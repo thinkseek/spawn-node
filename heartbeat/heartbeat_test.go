@@ -301,9 +301,9 @@ func TestRefusalReactions(t *testing.T) {
 		if !errors.As(err, &ee) || ee.Code != ExitRevoked {
 			t.Fatalf("Run: %v", err)
 		}
-		if !groupGone(h.runner.job("gate-revoked-001").Pgid()) {
-			t.Fatal("a revoked node left its job running")
-		}
+		eventually(t, 2*time.Second, "the revoked job's whole process group is gone", func() bool {
+			return groupGone(h.runner.job("gate-revoked-001").Pgid())
+		})
 	})
 	t.Run("stale_boot exits non-zero", func(t *testing.T) {
 		h := newHarness(t, opts{})

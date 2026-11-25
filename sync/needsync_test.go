@@ -44,7 +44,7 @@ func TestEmptyDiskHoldsRequires(t *testing.T) {
 	src := t.TempDir()
 	files := map[string]testrepo.File{
 		"registry/cache/idx/serde-1.0.0.crate": {Body: strings.Repeat("c", 5000)},
-		"git/db/x/HEAD":                       {Body: "ref\n"},
+		"git/db/x/HEAD":                        {Body: "ref\n"},
 	}
 	for p, f := range files {
 		os.MkdirAll(filepath.Join(src, filepath.Dir(p)), 0o755)
