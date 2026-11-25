@@ -38,12 +38,18 @@ const (
 	RequestTimeout  = 10 * time.Second
 )
 
-// Runner starts the job of an accepted grant. N2 has no executors: a nil
-// Runner accepts no grant (the ledger fences it as grant_lost and refunds
-// the attempt).
+// Runner starts the job of an accepted grant. A nil Runner accepts no
+// grant (the ledger fences it as grant_lost and refunds the attempt).
 type Runner interface {
 	Start(g *proto.Grant, resultDir string) (leases.Job, error)
 }
+
+// ErrRefused, wrapped in a Runner's error, refuses a grant locally (the
+// second lock: a cost that does not fit, a kind this node does not run).
+// The lease is not recorded; the next beat does not list it and the ledger
+// fences it as grant_lost, with the attempt refunded. Any other Start error
+// is a job that was accepted and failed at once.
+var ErrRefused = errors.New("grant refused locally")
 
 // Config is one node's loop.
 type Config struct {
@@ -60,6 +66,15 @@ type Config struct {
 
 	Leases *leases.Manager
 	Runner Runner
+
+	// OnNeedSync receives a signed answer's non-empty need_sync (called
+	// from the loop; it must not block).
+	OnNeedSync func(need map[string]string)
+	// WarmBases fills the beat's warm_bases (at most four).
+	WarmBases func() []string
+	// OnAck is called after every signed 200 to a beat (it must not
+	// block): results waiting for upload are retried then.
+	OnAck func()
 
 	// Clocks and randomness (tests replace them).
 	WallNow func() time.Time // wall clock for ts_ms; default time.Now
@@ -108,6 +123,8 @@ type Loop struct {
 	lastSent     time.Time
 	pendingEdge  string
 	edgeCh       chan struct{}
+	spec         []byte
+	specChanged  bool
 }
 
 // New builds a loop; Run starts it.
@@ -139,8 +156,44 @@ func New(cfg Config) (*Loop, error) {
 	return &Loop{
 		cfg: cfg, nodeID: proto.KeyID(cfg.Key.Public().(ed25519.PublicKey)),
 		nextBeat: DefaultNextBeat, leaseTTL: 90 * time.Second, edgeCh: make(chan struct{}, 1),
+		spec: append([]byte(nil), cfg.Spec...),
 	}, nil
 }
+
+// Spec is the spec the beats currently name.
+func (l *Loop) Spec() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.spec
+}
+
+// SetSpec replaces the registered spec (a sync finished, holds changed).
+// When its SHA-256 differs, the spec is posted before the next beat and a
+// `sync` edge asks for that beat now.
+func (l *Loop) SetSpec(b []byte) {
+	l.mu.Lock()
+	changed := proto.SHA256Hex(b) != proto.SHA256Hex(l.spec)
+	if changed {
+		l.spec = append([]byte(nil), b...)
+		l.specChanged = true
+	}
+	l.mu.Unlock()
+	if changed {
+		l.Notify(proto.EdgeSync)
+	}
+}
+
+// NewRequest signs a request with this boot's key, boot id, next seq and
+// learned clock offset. Every request of a boot draws from the one seq.
+func (l *Loop) NewRequest(method, target string, body []byte) (*proto.SignedRequest, error) {
+	return proto.NewSignedRequest(l.cfg.Key, method, target, l.nodeID, l.cfg.BootID, l.nextSeq(), l.tsMs(), body)
+}
+
+// NowMs is the node's clock plus its learned offset, in Unix ms.
+func (l *Loop) NowMs() uint64 { return l.tsMs() }
+
+// Primary is the pinned primary key.
+func (l *Loop) Primary() ed25519.PublicKey { return l.cfg.Primary }
 
 // Snapshot returns the loop's state.
 func (l *Loop) Snapshot() Snapshot {
@@ -248,6 +301,13 @@ func (l *Loop) Run(ctx context.Context) error {
 // for it (clock_skew, replay, beat_first), then the spec if the answer
 // asked for it.
 func (l *Loop) cycle(ctx context.Context, edge string) outcome {
+	if l.takeSpecChanged() {
+		// Register a changed spec first, so the beat names a spec the
+		// ledger knows; on beat_first (or any failure) it goes after.
+		if so := l.sendSpec(ctx); so.kind != beatOK {
+			l.setSpecPending()
+		}
+	}
 	out := l.beat(ctx, edge)
 	if out.kind == retryNow {
 		out = l.beat(ctx, edge)
@@ -318,6 +378,14 @@ func sleep(ctx context.Context, d time.Duration, early <-chan time.Time) bool {
 	return true
 }
 
+func (l *Loop) takeSpecChanged() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	c := l.specChanged
+	l.specChanged = false
+	return c
+}
+
 func (l *Loop) takeSpecPending() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -374,9 +442,16 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 		state = "draining"
 	}
 	hb := proto.Heartbeat{
-		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(l.cfg.Spec),
+		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(l.Spec()),
 		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: l.cfg.TmpfsTotalMB},
 		LeaseResultsPending: pending, Edge: edge,
+	}
+	if l.cfg.WarmBases != nil {
+		wb := l.cfg.WarmBases()
+		if len(wb) > 4 {
+			wb = wb[:4]
+		}
+		hb.WarmBases = wb
 	}
 	for _, h := range running {
 		el := int64(h.Elapsed / time.Second)
@@ -397,7 +472,7 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 // send sends one request and returns the answer only if its
 // signature verifies; otherwise a failure outcome.
 func (l *Loop) send(ctx context.Context, method, target string, body []byte) (*proto.SignedRequest, *transport.Result, *proto.Ack, *outcome) {
-	req, err := proto.NewSignedRequest(l.cfg.Key, method, target, l.nodeID, l.cfg.BootID, l.nextSeq(), l.tsMs(), body)
+	req, err := l.NewRequest(method, target, body)
 	if err != nil {
 		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("build %s: %w", target, err)}
 	}
@@ -480,6 +555,12 @@ func (l *Loop) beat(ctx context.Context, edge string) outcome {
 	l.mu.Lock()
 	l.failures = 0
 	l.mu.Unlock()
+	if len(ack.NeedSync) > 0 && l.cfg.OnNeedSync != nil {
+		l.cfg.OnNeedSync(ack.NeedSync)
+	}
+	if l.cfg.OnAck != nil {
+		l.cfg.OnAck()
+	}
 	return outcome{kind: beatOK}
 }
 
@@ -545,6 +626,10 @@ func (l *Loop) acceptGrant(sg proto.SignedGrant, sent time.Time, ttl time.Durati
 	}
 	dir := l.cfg.Leases.ResultDir(g.JobID, g.LeaseEpoch)
 	job, err := l.cfg.Runner.Start(g, dir)
+	if errors.Is(err, ErrRefused) {
+		l.cfg.Logf("heartbeat: grant %s@%d: %v", g.JobID, g.LeaseEpoch, err)
+		return false
+	}
 	if err != nil {
 		l.cfg.Logf("heartbeat: grant %s@%d: start: %v", g.JobID, g.LeaseEpoch, err)
 		if l.cfg.Leases.Add(g, sg, l.cfg.BootID, nil, sent, ttl) == nil {
@@ -586,7 +671,7 @@ func (l *Loop) fits(cost map[string]int64) bool {
 
 // sendSpec posts the spec (need_spec).
 func (l *Loop) sendSpec(ctx context.Context) outcome {
-	_, res, ack, bad := l.send(ctx, "POST", "/node/v1/spec", l.cfg.Spec)
+	_, res, ack, bad := l.send(ctx, "POST", "/node/v1/spec", l.Spec())
 	if bad != nil {
 		return *bad
 	}

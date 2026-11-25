@@ -65,37 +65,36 @@ type Result struct {
 	Truncated bool
 }
 
+// URL is the absolute URL a signed target is sent to.
+func (g *Gateway) URL(target string) (string, error) {
+	u := g.base
+	path, query, _ := strings.Cut(target, "?")
+	u.Path = g.base.Path + path
+	u.RawQuery = query
+	if got := u.RequestURI(); got != g.base.Path+target {
+		return "", fmt.Errorf("target %q would be sent as %q", target, got)
+	}
+	return u.String(), nil
+}
+
 // Do sends a signed request with a whole-request timeout and reads at most
 // limit bytes of the answer.
 func (g *Gateway) Do(ctx context.Context, r *proto.SignedRequest, timeout time.Duration, limit int64) (*Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	u := g.base
-	path, query, _ := strings.Cut(r.Path, "?")
-	u.Path = g.base.Path + path
-	u.RawQuery = query
-	if got := u.RequestURI(); got != g.base.Path+r.Path {
-		return nil, fmt.Errorf("target %q would be sent as %q", r.Path, got)
-	}
 	var body io.Reader
 	if len(r.Body) > 0 {
 		body = bytes.NewReader(r.Body)
 	}
-	req, err := http.NewRequestWithContext(ctx, r.Method, u.String(), body)
-	if err != nil {
-		return nil, err
-	}
-	for k, v := range r.Headers() {
-		req.Header[k] = v
-	}
-	if r.Method == "POST" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := g.Client.Do(req)
+	resp, err := g.send(ctx, r, body, int64(len(r.Body)), nil)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	return readLimited(resp, limit)
+}
+
+func readLimited(resp *http.Response, limit int64) (*Result, error) {
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return nil, err
@@ -105,4 +104,91 @@ func (g *Gateway) Do(ctx context.Context, r *proto.SignedRequest, timeout time.D
 		res.Body, res.Truncated = b[:limit], true
 	}
 	return res, nil
+}
+
+func (g *Gateway) send(ctx context.Context, r *proto.SignedRequest, body io.Reader, length int64, extra http.Header) (*http.Response, error) {
+	u, err := g.URL(r.Path)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, r.Method, u, body)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.ContentLength = length
+	}
+	for k, v := range extra {
+		req.Header[k] = v
+	}
+	for k, v := range r.Headers() {
+		req.Header[k] = v
+	}
+	if r.Method == "POST" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return g.Client.Do(req)
+}
+
+// Open sends a signed GET and returns the streaming answer (the caller
+// closes its body). extra headers (Range) are added; the envelope's five
+// headers cannot be overridden by them. ctx bounds the whole exchange,
+// including reading the body.
+func (g *Gateway) Open(ctx context.Context, r *proto.SignedRequest, extra http.Header) (*http.Response, error) {
+	if r.Method != "GET" {
+		return nil, errors.New("Open: GET only")
+	}
+	return g.send(ctx, r, nil, 0, extra)
+}
+
+// PostStream sends a signed POST whose body is streamed from body
+// (length bytes, Content-Length set). The request is abandoned when no
+// byte has moved for noProgress, in either direction. At most limit bytes
+// of the answer are read.
+func (g *Gateway) PostStream(ctx context.Context, r *proto.SignedRequest, body io.Reader, length int64, noProgress time.Duration, limit int64) (*Result, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	p := NewProgress(cancel, noProgress)
+	defer p.Stop()
+	resp, err := g.send(ctx, r, p.Reader(body), length, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	resp.Body = io.NopCloser(p.Reader(resp.Body))
+	return readLimited(resp, limit)
+}
+
+// Progress cancels an exchange when no byte has moved for a while (the
+// "30 s without progress" timeouts of section 3.2).
+type Progress struct {
+	t *time.Timer
+	d time.Duration
+}
+
+// NewProgress arms a timer that calls cancel after d without progress.
+func NewProgress(cancel context.CancelFunc, d time.Duration) *Progress {
+	if d <= 0 {
+		d = 30 * time.Second
+	}
+	return &Progress{t: time.AfterFunc(d, cancel), d: d}
+}
+
+// Stop disarms the timer.
+func (p *Progress) Stop() { p.t.Stop() }
+
+// Reader wraps r so that every byte read re-arms the timer.
+func (p *Progress) Reader(r io.Reader) io.Reader { return &progressReader{r, p} }
+
+type progressReader struct {
+	r io.Reader
+	p *Progress
+}
+
+func (pr *progressReader) Read(b []byte) (int, error) {
+	n, err := pr.r.Read(b)
+	if n > 0 {
+		pr.p.t.Reset(pr.p.d)
+	}
+	return n, err
 }

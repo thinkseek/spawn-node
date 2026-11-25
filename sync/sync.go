@@ -1,0 +1,403 @@
+// Package nodesync answers need_sync (section 3.4): it brings the node to
+// hold what the oldest job it could take requires, in versioned
+// directories that are never changed once made current.
+//
+//   - registry R: GET /node/v1/registry-manifest, fetch the pack (Range
+//     resumable, digest-verified), unpack into cargo-homes/.staging-*,
+//     check tree_sha256_v1 = R, make it read-only, and rename it to
+//     cargo-homes/<R> under the directory's flock. A running gate keeps the
+//     R it started with; nothing live is ever deleted or rewritten.
+//   - web_lock W: the lockfile is the content-addressed object sha256:W
+//     (from a controller pack already unpacked, or fetched from the
+//     gateway); `npm ci --ignore-scripts` runs in web-deps/.staging-*
+//     outside any sandbox (F16), and the result is renamed to web-deps/<W>.
+//   - toolchain: `rustup toolchain install <channel>` under the node's $HOME.
+//   - pg: fixed at setup; a node that lacks it cannot sync it.
+package nodesync
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+
+	"github.com/thinkseek/spawn-node/artifacts"
+	"github.com/thinkseek/spawn-node/cas"
+	"github.com/thinkseek/spawn-node/internal/untar"
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+// Config is one node's syncer.
+type Config struct {
+	Root    string // $HOME/.spawn-node
+	Store   *cas.Store
+	Fetcher *artifacts.Fetcher
+	// WebInstall is the argv run in the staging directory, which holds
+	// package.json and package-lock.json; it must create node_modules.
+	WebInstall []string
+	// ToolchainInstall is the argv to which the channel is appended.
+	ToolchainInstall []string
+	// Static holds fixed at setup (pg, and toolchain when not synced).
+	Static map[string]string
+	// Env is the environment of the install commands (default: the
+	// daemon's PATH and HOME).
+	Env  []string
+	Logf func(format string, a ...any)
+}
+
+// Defaults of the install commands.
+var (
+	DefaultWebInstall       = []string{"npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"}
+	DefaultToolchainInstall = []string{"rustup", "toolchain", "install", "--profile", "minimal"}
+)
+
+// Syncer is the node's need_sync handler; one sync runs at a time.
+type Syncer struct {
+	cfg Config
+	mu  sync.Mutex
+}
+
+// New creates cargo-homes/, web-deps/ and toolchains/ under root.
+func New(cfg Config) (*Syncer, error) {
+	if cfg.Store == nil || cfg.Fetcher == nil {
+		return nil, errors.New("nodesync: store and fetcher are required")
+	}
+	if cfg.WebInstall == nil {
+		cfg.WebInstall = DefaultWebInstall
+	}
+	if cfg.ToolchainInstall == nil {
+		cfg.ToolchainInstall = DefaultToolchainInstall
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	if cfg.Env == nil {
+		for _, k := range []string{"PATH", "HOME", "LANG"} {
+			if v, ok := os.LookupEnv(k); ok {
+				cfg.Env = append(cfg.Env, k+"="+v)
+			}
+		}
+	}
+	for _, d := range []string{"cargo-homes", "web-deps", "toolchains"} {
+		if err := os.MkdirAll(filepath.Join(cfg.Root, d), 0o700); err != nil {
+			return nil, err
+		}
+	}
+	return &Syncer{cfg: cfg}, nil
+}
+
+// RegistryDir is cargo-homes/<R> (the gate's CARGO_HOME).
+func (s *Syncer) RegistryDir(r string) string { return filepath.Join(s.cfg.Root, "cargo-homes", r) }
+
+// WebDir is web-deps/<W>; its node_modules is bound read-only into a job.
+func (s *Syncer) WebDir(w string) string { return filepath.Join(s.cfg.Root, "web-deps", w) }
+
+func (s *Syncer) current(kind string) string {
+	for _, v := range cas.ReadVersions(filepath.Join(s.cfg.Root, kind)) {
+		if fi, err := os.Stat(filepath.Join(s.cfg.Root, kind, v)); err == nil && fi.IsDir() {
+			return v
+		}
+	}
+	return ""
+}
+
+// Has reports whether the node holds key at value now (any version still
+// on disk counts: a job may name the previous R).
+func (s *Syncer) Has(key, value string) bool {
+	switch key {
+	case "registry":
+		return proto.IsLowerHex(value, 64) && isDir(s.RegistryDir(value))
+	case "web_lock":
+		return proto.IsLowerHex(value, 64) && isDir(filepath.Join(s.WebDir(value), "node_modules"))
+	}
+	return s.Holds()[key] == value
+}
+
+func isDir(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
+// Holds is what the spec's `holds` says now.
+func (s *Syncer) Holds() map[string]string {
+	h := map[string]string{}
+	for k, v := range s.cfg.Static {
+		h[k] = v
+	}
+	if r := s.current("cargo-homes"); r != "" {
+		h["registry"] = r
+	}
+	if w := s.current("web-deps"); w != "" {
+		h["web_lock"] = w
+	}
+	if t := s.current("toolchains"); t != "" {
+		h["toolchain"] = t
+	}
+	return h
+}
+
+// InUse names the versions GC must keep besides current and previous.
+type InUse struct{ Registry, Web map[string]bool }
+
+// GC keeps the current and previous R and W, and those in use.
+func (s *Syncer) GC(inUse InUse) []string {
+	var out []string
+	t := s.cfg.Store.Now()
+	out = append(out, cas.GCVersions(filepath.Join(s.cfg.Root, "cargo-homes"), inUse.Registry, t)...)
+	out = append(out, cas.GCVersions(filepath.Join(s.cfg.Root, "web-deps"), inUse.Web, t)...)
+	return out
+}
+
+// Sync brings the node to hold need. It reports whether holds changed.
+// Every key is attempted; the errors are joined.
+func (s *Syncer) Sync(ctx context.Context, need map[string]string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	var errs []error
+	for _, k := range []string{"toolchain", "registry", "web_lock", "pg"} {
+		v, ok := need[k]
+		if !ok || v == "" || s.Has(k, v) && s.Holds()[k] == v {
+			continue
+		}
+		var err error
+		switch k {
+		case "registry":
+			err = s.syncRegistry(ctx, v)
+		case "web_lock":
+			err = s.syncWeb(ctx, v)
+		case "toolchain":
+			err = s.syncToolchain(ctx, v)
+		case "pg":
+			err = fmt.Errorf("pg %q is fixed at setup; this node holds %q", v, s.cfg.Static["pg"])
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("sync %s: %w", k, err))
+			continue
+		}
+		changed = true
+		s.cfg.Logf("sync: now holds %s = %s", k, v)
+	}
+	for k := range need {
+		switch k {
+		case "toolchain", "registry", "web_lock", "pg":
+		default:
+			errs = append(errs, fmt.Errorf("sync: unknown requirement %q", k))
+		}
+	}
+	return changed, errors.Join(errs...)
+}
+
+// install renames staging to kind/<v> under kind/.lock and makes v current.
+func (s *Syncer) install(kind, staging, v string) error {
+	dir := filepath.Join(s.cfg.Root, kind)
+	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	dst := filepath.Join(dir, v)
+	if isDir(dst) {
+		cas.RemoveTree(staging) // already there (made by an earlier attempt): never replaced
+	} else {
+		// Rename, then make read-only (a read-only directory cannot be
+		// moved). A crash in between leaves a complete, writable copy.
+		if err := os.Rename(staging, dst); err != nil {
+			return err
+		}
+		if err := cas.MakeReadOnly(dst); err != nil {
+			return err
+		}
+	}
+	return cas.PushVersion(dir, v)
+}
+
+func (s *Syncer) syncRegistry(ctx context.Context, r string) error {
+	if !proto.IsLowerHex(r, 64) {
+		return fmt.Errorf("registry %q is not 64 hex", r)
+	}
+	if !isDir(s.RegistryDir(r)) {
+		m, err := s.cfg.Fetcher.RegistryManifest(ctx)
+		if err != nil {
+			return err
+		}
+		if m.Registry != r {
+			return fmt.Errorf("the gateway serves registry %s, not %s (the primary moved; retry later)", m.Registry, r)
+		}
+		pack, err := s.cfg.Fetcher.Fetch(ctx, cas.NSArtifacts, proto.ArtifactURL{
+			Role: "registry_pack", Digest: m.Pack.Digest, Size: m.Pack.Size, URL: "/node/v1/artifacts/" + m.Pack.Digest})
+		if err != nil {
+			return err
+		}
+		staging, err := os.MkdirTemp(filepath.Join(s.cfg.Root, "cargo-homes"), ".staging-")
+		if err != nil {
+			return err
+		}
+		ok := false
+		defer func() {
+			if !ok {
+				cas.RemoveTree(staging)
+			}
+		}()
+		f, err := os.Open(pack)
+		if err != nil {
+			return err
+		}
+		err = untar.Extract(f, staging, untar.Options{MaxBytes: 16 << 30, MaxFiles: 4_000_000})
+		f.Close()
+		if err != nil {
+			return err
+		}
+		got, err := proto.TreeSHA256V1(staging, true)
+		if err != nil {
+			return err
+		}
+		if got != r {
+			return fmt.Errorf("registry pack unpacks to tree_sha256_v1 %s, not %s", got, r)
+		}
+		if err := s.install("cargo-homes", staging, r); err != nil {
+			return err
+		}
+		ok = true
+		return nil
+	}
+	return cas.PushVersion(filepath.Join(s.cfg.Root, "cargo-homes"), r)
+}
+
+// PackageJSONFromLock writes the package.json npm ci needs from the
+// lockfile's own root entry (packages[""]), so the node needs nothing but
+// the content-addressed lockfile.
+func PackageJSONFromLock(lock []byte) ([]byte, error) {
+	var l struct {
+		Name     string                     `json:"name"`
+		Version  string                     `json:"version"`
+		Packages map[string]json.RawMessage `json:"packages"`
+	}
+	if err := json.Unmarshal(lock, &l); err != nil {
+		return nil, fmt.Errorf("package-lock.json: %w", err)
+	}
+	root := map[string]json.RawMessage{}
+	if raw, ok := l.Packages[""]; ok {
+		if err := json.Unmarshal(raw, &root); err != nil {
+			return nil, fmt.Errorf("package-lock.json packages[\"\"]: %w", err)
+		}
+	}
+	out := map[string]json.RawMessage{}
+	for _, k := range []string{"name", "version", "dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "workspaces", "engines"} {
+		if v, ok := root[k]; ok {
+			out[k] = v
+		}
+	}
+	if _, ok := out["name"]; !ok {
+		name := l.Name
+		if name == "" {
+			name = "spawn-web"
+		}
+		out["name"], _ = json.Marshal(name)
+	}
+	if _, ok := out["version"]; !ok && l.Version != "" {
+		out["version"], _ = json.Marshal(l.Version)
+	}
+	return json.MarshalIndent(out, "", "  ")
+}
+
+func (s *Syncer) syncWeb(ctx context.Context, w string) error {
+	if !proto.IsLowerHex(w, 64) {
+		return fmt.Errorf("web_lock %q is not 64 hex", w)
+	}
+	if isDir(filepath.Join(s.WebDir(w), "node_modules")) {
+		return cas.PushVersion(filepath.Join(s.cfg.Root, "web-deps"), w)
+	}
+	d := cas.Digest{Algo: cas.SHA256, Hex: w}
+	lockPath, err := s.cfg.Fetcher.Fetch(ctx, cas.NSArtifacts, proto.ArtifactURL{
+		Role: "web_lock", Digest: d.String(), URL: "/node/v1/artifacts/" + d.String()})
+	if err != nil {
+		return err
+	}
+	lock, err := os.ReadFile(lockPath)
+	if err != nil {
+		return err
+	}
+	if proto.SHA256Hex(lock) != w {
+		return errors.New("lockfile changed on disk")
+	}
+	pkg, err := PackageJSONFromLock(lock)
+	if err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(filepath.Join(s.cfg.Root, "web-deps"), ".staging-")
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			cas.RemoveTree(staging)
+		}
+	}()
+	if err := os.WriteFile(filepath.Join(staging, "package-lock.json"), lock, 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(staging, "package.json"), pkg, 0o644); err != nil {
+		return err
+	}
+	if err := s.runCmd(ctx, staging, s.cfg.WebInstall); err != nil {
+		return err
+	}
+	if !isDir(filepath.Join(staging, "node_modules")) {
+		return errors.New("web install made no node_modules")
+	}
+	if b, err := os.ReadFile(filepath.Join(staging, "package-lock.json")); err != nil || proto.SHA256Hex(b) != w {
+		return errors.New("web install rewrote package-lock.json")
+	}
+	if err := s.install("web-deps", staging, w); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+func (s *Syncer) syncToolchain(ctx context.Context, ch string) error {
+	if strings.ContainsAny(ch, " /\\\x00") || ch == "" || strings.HasPrefix(ch, "-") || len(ch) > 64 {
+		return fmt.Errorf("toolchain channel %q", ch)
+	}
+	argv := append(append([]string(nil), s.cfg.ToolchainInstall...), ch)
+	if err := s.runCmd(ctx, s.cfg.Root, argv); err != nil {
+		return err
+	}
+	dir := filepath.Join(s.cfg.Root, "toolchains")
+	if err := os.MkdirAll(filepath.Join(dir, ch), 0o700); err != nil {
+		return err
+	}
+	return cas.PushVersion(dir, ch)
+}
+
+func (s *Syncer) runCmd(ctx context.Context, dir string, argv []string) error {
+	if len(argv) == 0 {
+		return errors.New("no command")
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Dir = dir
+	cmd.Env = s.cfg.Env
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Run(); err != nil {
+		tail := out.String()
+		if len(tail) > 2000 {
+			tail = tail[len(tail)-2000:]
+		}
+		return fmt.Errorf("%s: %v: %s", strings.Join(argv, " "), err, tail)
+	}
+	return nil
+}

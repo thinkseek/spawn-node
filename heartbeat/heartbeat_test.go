@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -575,4 +576,38 @@ func mustB64(t *testing.T, s string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// A changed spec (holds updated by a sync) is posted before the next beat,
+// which a `sync` edge sends at once and which names the new spec_sha256.
+func TestSetSpecPostsBeforeSyncBeat(t *testing.T) {
+	h := newHarness(t, opts{})
+	var mu sync.Mutex
+	var order []string
+	h.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
+		mu.Lock()
+		order = append(order, "beat:"+hb.Edge+":"+hb.SpecSHA256[:8])
+		mu.Unlock()
+		return h.gw.Ack(proto.Ack{NextBeatMs: 60000, LeaseTTLS: 90})
+	}
+	h.gw.OnSpec = func(env proto.Envelope, body []byte) fakegw.Reply {
+		mu.Lock()
+		order = append(order, "spec:"+proto.SHA256Hex(body)[:8])
+		mu.Unlock()
+		return h.gw.Ack(proto.Ack{})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.loop.Run(ctx)
+	eventually(t, 5*time.Second, "boot beat", func() bool { mu.Lock(); defer mu.Unlock(); return len(order) == 1 })
+	spec := []byte(`{"v":1,"name":"t","cell_id":"c0","holds":{"registry":"r"}}`)
+	sum := proto.SHA256Hex(spec)[:8]
+	h.loop.SetSpec(spec)
+	h.loop.SetSpec(spec) // unchanged: nothing more
+	eventually(t, 5*time.Second, "spec then sync beat", func() bool { mu.Lock(); defer mu.Unlock(); return len(order) >= 3 })
+	mu.Lock()
+	defer mu.Unlock()
+	if order[1] != "spec:"+sum || order[2] != "beat:sync:"+sum || len(order) != 3 {
+		t.Fatalf("order %v", order)
+	}
 }
