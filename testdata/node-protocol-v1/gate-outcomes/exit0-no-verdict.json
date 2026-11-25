@@ -1,0 +1,22 @@
+{
+  "row": "0 without a verdict file",
+  "decide": "Aborted (wrote no verdict)",
+  "strike": "+1",
+  "job_next": "queued on another node, else fallback_local",
+  "gate": {
+    "exit": 0,
+    "kill_self": null,
+    "stdout": "| done\n",
+    "stderr": "",
+    "verdict": null,
+    "sleep_s": 0
+  },
+  "node": {
+    "timeout_s": 0,
+    "kill": "",
+    "corrupt": false,
+    "requires": ""
+  },
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":3,\"exit_code\":0,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":7,\"log_bytes\":7,\"log_sha256\":\"5bde10ab52ac4959c5ec33346cd53ed10ce5c47894d29efe63837e11803c8854\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "| done\n"
+}

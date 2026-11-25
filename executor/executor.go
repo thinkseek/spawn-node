@@ -1,0 +1,767 @@
+// Package executor runs `gate` (and `gate_shadow`) grants (sections 3.4,
+// 3.5, 6, 9.2): reserve the tmpfs budget and a slot, pin and fetch the
+// inputs, bring the mirror to hold base and candidate, unpack and verify
+// the controller pack, check the node holds what the job requires, launch
+// `sh c/scripts/rsi/gate.sh r.git <base> <candidate> c/<scenarios>` in the
+// sandbox with a cleared environment, enforce the wall clock, and leave
+// results/<job>.<epoch>/{log,meta.json} for the uploader. The node reports
+// facts only; the primary classifies them with gate.rs::decide.
+package executor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/thinkseek/spawn-node/artifacts"
+	"github.com/thinkseek/spawn-node/cas"
+	"github.com/thinkseek/spawn-node/heartbeat"
+	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/mirror"
+	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
+	"github.com/thinkseek/spawn-node/sandbox"
+	nodesync "github.com/thinkseek/spawn-node/sync"
+	"github.com/thinkseek/spawn-node/watchdog"
+)
+
+// Defaults of a gate on Tier 1 (section 9.2, F3, F4).
+const (
+	DefaultGateCapMB   = 16384
+	HeadroomMB         = 4096
+	DefaultMinFreeGB   = 8
+	DefaultTimeout     = 7200 * time.Second
+	DefaultGrace       = 10 * time.Second
+	DefaultGatePGBin   = "/usr/lib/postgresql/16/bin"
+	DefaultRepo        = "spawn"
+	GateScript         = "c/scripts/rsi/gate.sh"
+	PinOwnerLease      = "lease"
+	PinOwnerWarm       = "warm"
+	maxConcurrentSlots = 100
+)
+
+// Config is one node's gate executor.
+type Config struct {
+	Root     string // $HOME/.spawn-node
+	WorkRoot string // slots are <WorkRoot>/w/<slot>
+	Store    *cas.Store
+	Fetcher  *artifacts.Fetcher
+	Syncer   *nodesync.Syncer
+	Launcher sandbox.Launcher
+	Budget   *watchdog.Budget
+	Watchdog *watchdog.Watchdog // nil: none
+	Git      string
+
+	ForbidReadable []string // masked ro000 and asserted unreadable
+	StateDir       string   // masked too (the node key)
+
+	// The gate's environment (the node sets these itself; a grant may not).
+	Path       string
+	Home       string
+	RustupHome string
+	GatePGBin  string // SPAWN_GATE_PG_BIN (N252: /data00/spawn-toolchain/bin, F18)
+	GateCapMB  int64  // the outer tmpfs of a gate (16 384)
+	MinFreeGB  int64  // SPAWN_GATE_MIN_FREE_GB unless the grant sets it (8)
+
+	Env   result.Env // reported in the metadata
+	Grace time.Duration
+	Now   func() time.Time
+	Logf  func(format string, a ...any)
+	// OnFinished is called when a job's result directory is complete.
+	OnFinished func(je proto.JobEpoch)
+}
+
+// Executor implements heartbeat.Runner.
+type Executor struct {
+	cfg Config
+
+	mu      sync.Mutex
+	slots   map[string]bool
+	mirrors map[string]*mirror.Mirror
+	inUseR  map[string]int
+	inUseW  map[string]int
+}
+
+// New checks the configuration.
+func New(cfg Config) (*Executor, error) {
+	if cfg.Store == nil || cfg.Fetcher == nil || cfg.Syncer == nil || cfg.Launcher == nil || cfg.Budget == nil {
+		return nil, errors.New("executor: store, fetcher, syncer, launcher and budget are required")
+	}
+	if cfg.WorkRoot == "" || !filepath.IsAbs(cfg.WorkRoot) {
+		return nil, fmt.Errorf("executor: work root %q must be absolute", cfg.WorkRoot)
+	}
+	for _, p := range cfg.ForbidReadable {
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("executor: forbid_readable_paths: %q is not absolute", p)
+		}
+	}
+	if cfg.GateCapMB == 0 {
+		cfg.GateCapMB = DefaultGateCapMB
+	}
+	if cfg.MinFreeGB == 0 {
+		cfg.MinFreeGB = DefaultMinFreeGB
+	}
+	if cfg.GatePGBin == "" {
+		cfg.GatePGBin = DefaultGatePGBin
+	}
+	if cfg.Path == "" {
+		cfg.Path = "/usr/local/bin:/usr/bin:/bin"
+	}
+	if cfg.Grace == 0 {
+		cfg.Grace = DefaultGrace
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	if cfg.Git == "" {
+		cfg.Git = "git"
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.WorkRoot, "w"), 0o700); err != nil {
+		return nil, err
+	}
+	return &Executor{cfg: cfg, slots: map[string]bool{}, mirrors: map[string]*mirror.Mirror{},
+		inUseR: map[string]int{}, inUseW: map[string]int{}}, nil
+}
+
+// Mirror opens (once) the mirror of repo.
+func (e *Executor) Mirror(ctx context.Context, repo string) (*mirror.Mirror, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m, ok := e.mirrors[repo]; ok {
+		return m, nil
+	}
+	m, err := mirror.Open(ctx, filepath.Join(e.cfg.Root, "repos"), repo, e.cfg.Git)
+	if err != nil {
+		return nil, err
+	}
+	e.mirrors[repo] = m
+	return m, nil
+}
+
+// WarmBases is the default repository's warm_bases (for the beat).
+func (e *Executor) WarmBases() []string {
+	m, err := e.Mirror(context.Background(), DefaultRepo)
+	if err != nil {
+		return nil
+	}
+	return m.WarmBases(context.Background())
+}
+
+// InUse is the R and W of running jobs (GC keeps them).
+func (e *Executor) InUse() nodesync.InUse {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	u := nodesync.InUse{Registry: map[string]bool{}, Web: map[string]bool{}}
+	for r := range e.inUseR {
+		u.Registry[r] = true
+	}
+	for w := range e.inUseW {
+		u.Web[w] = true
+	}
+	return u
+}
+
+func (e *Executor) takeSlot() (string, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i := 0; i < maxConcurrentSlots; i++ {
+		s := fmt.Sprintf("g%02d", i)
+		if !e.slots[s] {
+			e.slots[s] = true
+			return s, true
+		}
+	}
+	return "", false
+}
+
+func (e *Executor) freeSlot(s string) {
+	e.mu.Lock()
+	delete(e.slots, s)
+	e.mu.Unlock()
+}
+
+func (e *Executor) use(r, w string, delta int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, x := range []struct {
+		m map[string]int
+		k string
+	}{{e.inUseR, r}, {e.inUseW, w}} {
+		if x.k == "" {
+			continue
+		}
+		x.m[x.k] += delta
+		if x.m[x.k] <= 0 {
+			delete(x.m, x.k)
+		}
+	}
+}
+
+// Charge is a grant's tmpfs charge in MB: cost.tmpfs_mb, or the gate's cap
+// plus 4 GiB of headroom when the grant names none.
+func (e *Executor) Charge(g *proto.Grant) int64 {
+	if v, ok := g.Cost["tmpfs_mb"]; ok && v > 0 {
+		return v
+	}
+	return e.cfg.GateCapMB + HeadroomMB
+}
+
+// Start accepts a grant: the budget and a slot are reserved now (or the
+// grant is refused locally), and everything else runs in the job.
+func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
+	if g.Kind != "gate" && g.Kind != "gate_shadow" {
+		return nil, fmt.Errorf("%w: kind %q is not run by this node yet", heartbeat.ErrRefused, g.Kind)
+	}
+	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
+	charge := e.Charge(g)
+	if charge < e.cfg.GateCapMB {
+		return nil, fmt.Errorf("%w: tmpfs_mb %d is below the gate's cap %d", heartbeat.ErrRefused, charge, e.cfg.GateCapMB)
+	}
+	if err := e.cfg.Budget.Reserve(id, charge); err != nil {
+		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+	}
+	slot, ok := e.takeSlot()
+	if !ok {
+		e.cfg.Budget.Release(id)
+		return nil, fmt.Errorf("%w: no free slot", heartbeat.ErrRefused)
+	}
+	if err := os.MkdirAll(resultDir, 0o700); err != nil {
+		e.cfg.Budget.Release(id)
+		e.freeSlot(slot)
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	j := &Job{e: e, g: g, id: id, dir: resultDir, slot: slot, charge: charge,
+		ctx: ctx, cancel: cancel, done: make(chan struct{}), started: e.cfg.Now(), code: -1}
+	go j.run()
+	return j, nil
+}
+
+// Job is one running gate; it implements leases.Job and leases.Canceler.
+type Job struct {
+	e       *Executor
+	g       *proto.Grant
+	id      string
+	dir     string
+	slot    string
+	charge  int64
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	started time.Time
+
+	mu     sync.Mutex
+	pid    int
+	reason string // why the node killed it: fenced, self_fenced, revoked, timed_out, tmpfs_budget_exceeded
+	code   int
+	phase  string
+}
+
+// Pgid is the sandbox's group (0 while fetching).
+func (j *Job) Pgid() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.pid
+}
+
+// Done is closed when the result directory is complete (or abandoned).
+func (j *Job) Done() <-chan struct{} { return j.done }
+
+// ExitCode is the gate's status, -1 otherwise.
+func (j *Job) ExitCode() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.code
+}
+
+// Phase is fetching, running or collecting.
+func (j *Job) Phase() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.phase
+}
+
+// Cancel stops the job for reason (leases calls it before signalling).
+func (j *Job) Cancel(reason string) { j.kill(reason) }
+
+func (j *Job) setReason(r string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.reason != "" {
+		return false
+	}
+	j.reason = r
+	return true
+}
+
+func (j *Job) getReason() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.reason
+}
+
+// kill records the first reason, stops any fetch, and signals the group
+// (SIGTERM, grace, SIGKILL).
+func (j *Job) kill(reason string) {
+	first := j.setReason(reason)
+	j.cancel()
+	if !first {
+		return
+	}
+	go func() {
+		pid := j.Pgid()
+		if pid <= 1 {
+			return // still fetching: the context stops it
+		}
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		select {
+		case <-j.done:
+			return
+		case <-time.After(j.e.cfg.Grace):
+		}
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}()
+}
+
+func (j *Job) setPhase(p string) {
+	j.mu.Lock()
+	j.phase = p
+	j.mu.Unlock()
+}
+
+// inputs is the grant's `inputs`.
+type inputs struct {
+	Repo            string  `json:"repo"`
+	Base            string  `json:"base"`
+	Candidate       string  `json:"candidate"`
+	Controller      string  `json:"controller"`
+	ScenariosSHA256 string  `json:"scenarios_sha256"`
+	Scenario        *string `json:"scenario"`
+	ScenariosDir    string  `json:"scenarios_dir"`
+}
+
+type wrapErr struct {
+	code string
+	err  error
+}
+
+func (w *wrapErr) Error() string { return w.code + ": " + w.err.Error() }
+
+func wrap(code string, err error) error { return &wrapErr{code, err} }
+
+func (j *Job) logf(format string, a ...any) {
+	j.e.cfg.Logf("job %s: "+format, append([]any{j.id}, a...)...)
+}
+
+func (j *Job) run() {
+	e := j.e
+	var cleanups []func()
+	defer func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+		e.cfg.Budget.Release(j.id)
+		e.freeSlot(j.slot)
+		close(j.done)
+		if e.cfg.OnFinished != nil && j.getReason() != leases.KillFenced && j.getReason() != leases.KillSelfFenced {
+			e.cfg.OnFinished(proto.JobEpoch{JobID: j.g.JobID, LeaseEpoch: j.g.LeaseEpoch})
+		}
+	}()
+	j.setPhase("fetching")
+	meta := result.Meta{JobID: j.g.JobID, LeaseEpoch: j.g.LeaseEpoch}
+	env := e.cfg.Env
+	meta.Env = &env
+	in, err := j.prepare(&cleanups, &meta)
+	if err != nil {
+		var we *wrapErr
+		code := result.WrapSandboxFailed
+		if errors.As(err, &we) {
+			code = we.code
+		}
+		j.logf("%v", err)
+		j.finish(meta, code, nil, nil)
+		return
+	}
+	j.setPhase("running")
+	j.launch(in, &cleanups, meta)
+}
+
+type prepared struct {
+	plan   *sandbox.Plan
+	commit struct{ base, candidate string }
+}
+
+// prepare fetches and checks everything before the sandbox starts. Any
+// error is a wrapper_error: the gate never started.
+func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) {
+	e, g, ctx := j.e, j.g, j.ctx
+	var in inputs
+	if err := json.Unmarshal(g.Inputs, &in); err != nil {
+		return nil, wrap(result.WrapInputsMissing, fmt.Errorf("inputs: %v", err))
+	}
+	if in.Repo == "" {
+		in.Repo = DefaultRepo
+	}
+	if in.ScenariosDir == "" {
+		in.ScenariosDir = mirror.DefaultScenariosDir
+	}
+	if !mirror.ValidCommit(in.Base) || !mirror.ValidCommit(in.Candidate) || !mirror.ValidRelDir(in.ScenariosDir) {
+		return nil, wrap(result.WrapInputsMissing, errors.New("inputs: base, candidate or scenarios_dir malformed"))
+	}
+	if in.Scenario != nil && (strings.HasPrefix(*in.Scenario, "-") || strings.ContainsAny(*in.Scenario, "/\x00")) {
+		return nil, wrap(result.WrapInputsMissing, errors.New("inputs: scenario malformed"))
+	}
+	// Pins first: nothing this job names can be collected while it holds it.
+	roles := map[string]proto.ArtifactURL{}
+	var digests []cas.Digest
+	for _, a := range g.ArtifactURLs {
+		d, err := cas.ParseDigest(a.Digest)
+		if err != nil {
+			return nil, wrap(result.WrapFetchFailed, err)
+		}
+		digests = append(digests, d)
+		roles[a.Role] = a
+	}
+	if err := e.cfg.Store.Pin(PinOwnerLease, j.id, digests); err != nil {
+		return nil, wrap(result.WrapFetchFailed, err)
+	}
+	*cleanups = append(*cleanups, func() { _ = e.cfg.Store.Unpin(PinOwnerLease, j.id) })
+	paths := map[string]string{}
+	for _, role := range sortedRoles(roles) {
+		p, err := e.cfg.Fetcher.Fetch(ctx, cas.NSArtifacts, roles[role])
+		if err != nil {
+			code := result.WrapFetchFailed
+			var ae *artifacts.Error
+			if errors.As(err, &ae) && ae.Code == artifacts.CodeDigestMismatch {
+				code = result.WrapDigestMismatch
+			}
+			return nil, wrap(code, fmt.Errorf("%s: %v", role, err))
+		}
+		paths[role] = p
+	}
+	if paths["controller_pack"] == "" {
+		return nil, wrap(result.WrapInputsMissing, errors.New("no controller_pack"))
+	}
+	// The mirror: a cold node's baseline first, then the delta.
+	m, err := e.Mirror(ctx, in.Repo)
+	if err != nil {
+		return nil, wrap(result.WrapInputsMissing, err)
+	}
+	if p := paths["baseline_bundle"]; p != "" && !m.Has(ctx, in.Base) {
+		if err := m.Unbundle(ctx, p); err != nil {
+			return nil, wrap(result.WrapInputsMissing, fmt.Errorf("baseline_bundle: %v", err))
+		}
+	}
+	if !m.Has(ctx, in.Base) {
+		return nil, wrap(result.WrapInputsMissing, fmt.Errorf("base %s is not in the mirror and no baseline_bundle came", in.Base))
+	}
+	if p := paths["delta_bundle"]; p != "" && !m.Has(ctx, in.Candidate) {
+		if err := m.Unbundle(ctx, p); err != nil {
+			return nil, wrap(result.WrapInputsMissing, fmt.Errorf("delta_bundle: %v", err))
+		}
+	}
+	if !m.Has(ctx, in.Candidate) {
+		return nil, wrap(result.WrapInputsMissing, fmt.Errorf("candidate %s is not in the mirror", in.Candidate))
+	}
+	refBase := "job/" + j.id + "/base"
+	refCand := "job/" + j.id + "/candidate"
+	if err := m.Keep(ctx, refBase, in.Base); err != nil {
+		return nil, wrap(result.WrapInputsMissing, err)
+	}
+	if err := m.Keep(ctx, refCand, in.Candidate); err != nil {
+		return nil, wrap(result.WrapInputsMissing, err)
+	}
+	*cleanups = append(*cleanups, func() {
+		_ = m.Release(context.Background(), refBase)
+		_ = m.Release(context.Background(), refCand)
+	})
+	dropped, err := m.MarkWarm(ctx, in.Base)
+	if err == nil {
+		if a, ok := roles["baseline_bundle"]; ok {
+			_ = e.cfg.Store.Pin(PinOwnerWarm, in.Base, []cas.Digest{cas.MustDigest(a.Digest)})
+		}
+		for _, b := range dropped {
+			_ = e.cfg.Store.Unpin(PinOwnerWarm, b)
+		}
+	}
+	// The controller pack, and the node's own scenarios_sha256.
+	cd := cas.MustDigest(roles["controller_pack"].Digest)
+	ctl, err := mirror.PrepareController(paths["controller_pack"], cd, filepath.Join(e.cfg.Root, "controllers"), in.ScenariosDir, in.ScenariosSHA256)
+	sc := ""
+	if ctl != nil {
+		sc = ctl.ScenariosSHA256
+	} else if mm, ok := err.(*mirror.ScenariosMismatchError); ok {
+		sc = mm.Got
+	}
+	meta.Inputs = &result.Inputs{Base: in.Base, Candidate: in.Candidate, Controller: in.Controller, ScenariosSHA256: sc, Scenario: in.Scenario}
+	if err != nil {
+		var mm *mirror.ScenariosMismatchError
+		if errors.As(err, &mm) {
+			return nil, wrap(result.WrapScenariosMismatch, err)
+		}
+		return nil, wrap(result.WrapInputsMissing, err)
+	}
+	if ctl.LockSHA256 != "" {
+		// The lockfile is the content-addressed web_lock: a later
+		// web sync finds it here instead of fetching it.
+		if b, err := os.ReadFile(filepath.Join(ctl.Dir, "web", "package-lock.json")); err == nil {
+			_, _ = e.cfg.Store.PutBytes(cas.NSArtifacts, b)
+		}
+	}
+	// What the job requires, the node must hold now.
+	for _, k := range sortedKeys(g.Requires) {
+		if !e.cfg.Syncer.Has(k, g.Requires[k]) {
+			return nil, wrap(result.WrapRequiresNotHeld, fmt.Errorf("requires %s = %s, not held", k, g.Requires[k]))
+		}
+	}
+	holds := e.cfg.Syncer.Holds()
+	r, w := g.Requires["registry"], g.Requires["web_lock"]
+	if r == "" {
+		r = holds["registry"]
+	}
+	if w == "" {
+		w = holds["web_lock"]
+	}
+	e.use(r, w, 1)
+	*cleanups = append(*cleanups, func() { e.use(r, w, -1) })
+	// F4: the gate's free-space floor must fit in the cap.
+	minFree := e.cfg.MinFreeGB
+	if v, ok := g.Env["SPAWN_GATE_MIN_FREE_GB"]; ok {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			return nil, wrap(result.WrapFloorOverCap, fmt.Errorf("SPAWN_GATE_MIN_FREE_GB %q", v))
+		}
+		minFree = n
+	}
+	if minFree*1024 > e.cfg.GateCapMB {
+		return nil, wrap(result.WrapFloorOverCap, fmt.Errorf("floor %d GiB over the %d MiB cap", minFree, e.cfg.GateCapMB))
+	}
+	slotDir := filepath.Join(e.cfg.WorkRoot, "w", j.slot)
+	if err := os.MkdirAll(slotDir, 0o700); err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
+	}
+	if !e.cfg.Launcher.Isolated() {
+		// No tmpfs: the slot is a plain directory that must start empty.
+		_ = cas.RemoveTree(slotDir)
+		if err := os.MkdirAll(slotDir, 0o700); err != nil {
+			return nil, wrap(result.WrapSandboxFailed, err)
+		}
+		*cleanups = append(*cleanups, func() { _ = cas.RemoveTree(slotDir); _ = os.MkdirAll(slotDir, 0o700) })
+	}
+	argv := []string{"sh", GateScript, "r.git", in.Base, in.Candidate, "c/" + in.ScenariosDir}
+	if in.Scenario != nil {
+		argv = append(argv, *in.Scenario)
+	}
+	cargoHome := ""
+	if r != "" {
+		cargoHome = e.cfg.Syncer.RegistryDir(r)
+	}
+	rustup := e.cfg.RustupHome
+	if rustup == "" && e.cfg.Home != "" {
+		rustup = filepath.Join(e.cfg.Home, ".rustup")
+	}
+	envm := map[string]string{
+		"PATH":                   e.cfg.Path,
+		"HOME":                   e.cfg.Home,
+		"LANG":                   "C.UTF-8",
+		"TMPDIR":                 filepath.Join(slotDir, "t"),
+		"CARGO_HOME":             cargoHome,
+		"RUSTUP_HOME":            rustup,
+		"SPAWN_GATE_PG_BIN":      e.cfg.GatePGBin,
+		"SPAWN_GATE_VERDICT":     filepath.Join(slotDir, "o", "verdict"),
+		"SPAWN_GATE_MIN_FREE_GB": strconv.FormatInt(e.cfg.MinFreeGB, 10),
+	}
+	if err := proto.CheckGrantEnv(g.Env); err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
+	}
+	for k, v := range g.Env {
+		envm[k] = v
+	}
+	var envv []string
+	for _, k := range sortedKeys(envm) {
+		if envm[k] != "" {
+			envv = append(envv, k+"="+envm[k])
+		}
+	}
+	plan := &sandbox.Plan{
+		Slot: slotDir, TmpfsMB: e.cfg.GateCapMB,
+		Mask:   append(append([]string(nil), e.cfg.ForbidReadable...), e.cfg.StateDir),
+		Mkdirs: []string{"c", "t", "o"},
+		Untar:  []sandbox.Untar{{Src: paths["controller_pack"], Dst: "c"}},
+		Clone:  &sandbox.Clone{Git: e.cfg.Git, Mirror: m.Dir, Dst: "r.git", Heads: map[string]string{"base": in.Base, "candidate": in.Candidate}},
+		Argv:   argv, Env: envv, Verdict: "o/verdict",
+	}
+	if e.cfg.StateDir == "" {
+		plan.Mask = plan.Mask[:len(plan.Mask)-1]
+	}
+	if w != "" {
+		if nm := filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules"); isDir(nm) {
+			plan.Binds = append(plan.Binds, sandbox.Bind{Src: nm, Dst: "c/web/node_modules"})
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
+	}
+	p := &prepared{plan: plan}
+	p.commit.base, p.commit.candidate = in.Base, in.Candidate
+	return p, nil
+}
+
+func isDir(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
+func sortedKeys[T any](m map[string]T) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+// sortedRoles fetches the baseline before the delta (cold node) and the
+// controller last.
+func sortedRoles(m map[string]proto.ArtifactURL) []string {
+	order := map[string]int{"baseline_bundle": 0, "delta_bundle": 1, "controller_pack": 2}
+	ks := sortedKeys(m)
+	sort.SliceStable(ks, func(a, b int) bool {
+		oa, ok := order[ks[a]]
+		if !ok {
+			oa = 9
+		}
+		ob, ok := order[ks[b]]
+		if !ok {
+			ob = 9
+		}
+		return oa < ob
+	})
+	return ks
+}
+
+func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
+	e := j.e
+	lim := result.DefaultLimits
+	stdout, err := result.NewCapture(j.dir, "stdout", lim)
+	if err != nil {
+		j.finish(meta, result.WrapSandboxFailed, nil, nil)
+		return
+	}
+	stderr, err := result.NewCapture(j.dir, "stderr", lim)
+	if err != nil {
+		stdout.Close()
+		stdout.Remove()
+		j.finish(meta, result.WrapSandboxFailed, nil, nil)
+		return
+	}
+	proc, err := e.cfg.Launcher.Start(j.ctx, p.plan, stdout, stderr)
+	if err != nil {
+		j.logf("launch: %v", err)
+		stdout.Close()
+		stderr.Close()
+		stdout.Remove()
+		stderr.Remove()
+		j.finish(meta, result.WrapSandboxFailed, nil, nil)
+		return
+	}
+	j.mu.Lock()
+	j.pid = proc.Pid()
+	j.mu.Unlock()
+	if e.cfg.Watchdog != nil && j.pid > 0 {
+		e.cfg.Watchdog.Add(watchdog.Job{ID: j.id, Pid: j.pid, Slot: p.plan.Slot, ChargeBytes: j.charge << 20, Kill: j.kill})
+	}
+	// A cancel that arrived while launching still kills the group.
+	if j.ctx.Err() != nil && j.getReason() != "" {
+		j.mu.Lock()
+		r := j.reason
+		j.reason = ""
+		j.mu.Unlock()
+		j.kill(r)
+	}
+	timeout := DefaultTimeout
+	if j.g.TimeoutS > 0 {
+		timeout = time.Duration(j.g.TimeoutS) * time.Second
+	}
+	timer := time.AfterFunc(timeout, func() { j.kill("timed_out") })
+	<-proc.Done()
+	timer.Stop()
+	if e.cfg.Watchdog != nil {
+		e.cfg.Watchdog.Remove(j.id)
+	}
+	j.setPhase("collecting")
+	o := proc.Outcome()
+	info, err := result.BuildLog(j.dir, stdout, stderr, lim)
+	if err != nil {
+		j.logf("log: %v", err)
+		j.finish(meta, result.WrapSandboxFailed, nil, nil)
+		return
+	}
+	code := o.WrapperError
+	if r := j.getReason(); r == watchdog.Reason {
+		code = r
+	}
+	if code == "" && !o.Started {
+		code = result.WrapSandboxFailed
+	}
+	if code != "" {
+		j.logf("sandbox: %s %s", code, o.Detail)
+	}
+	j.finishWith(meta, code, &o, &info)
+}
+
+// finish writes a result for a job whose gate never ran (empty log).
+func (j *Job) finish(meta result.Meta, code string, o *sandbox.Outcome, info *result.LogInfo) {
+	if info == nil {
+		li, err := result.WriteEmptyLog(j.dir)
+		if err != nil {
+			j.logf("empty log: %v", err)
+			return
+		}
+		info = &li
+	}
+	j.finishWith(meta, code, o, info)
+}
+
+func (j *Job) finishWith(meta result.Meta, code string, o *sandbox.Outcome, info *result.LogInfo) {
+	reason := j.getReason()
+	meta.WrapperError = code
+	meta.TimedOut = reason == "timed_out"
+	meta.SelfFenced = reason == leases.KillSelfFenced
+	meta.Seconds = int64(j.e.cfg.Now().Sub(j.started) / time.Second)
+	if o != nil && o.Started {
+		// The gate ran: its status (or signal) is a fact even when the
+		// node killed it; a verdict only when the node did not.
+		meta.ExitCode, meta.Signal = o.ExitCode, o.Signal
+		if code == "" {
+			meta.VerdictRaw = result.VerdictString(o.Verdict, o.HasVerdict)
+		}
+	}
+	meta.StdoutBytes, meta.LogBytes, meta.LogSHA256, meta.Truncated = info.StdoutBytes, info.Bytes, info.SHA256, info.Truncated
+	line, err := meta.Marshal()
+	if err != nil {
+		j.logf("metadata: %v", err)
+		return
+	}
+	if err := result.WriteMeta(j.dir, line); err != nil {
+		j.logf("metadata: %v", err)
+		return
+	}
+	j.mu.Lock()
+	if meta.ExitCode != nil {
+		j.code = *meta.ExitCode
+	}
+	j.mu.Unlock()
+}

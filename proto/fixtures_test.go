@@ -269,6 +269,19 @@ func TestFixtures(t *testing.T) {
 		}
 	}
 	want["vectors.json"] = vec
+	// gate-outcomes/*.json are derived by the executor's test from a fake
+	// gate (go test ./executor -run TestGateOutcomes -update); here they
+	// are only covered by the manifest.
+	_ = filepath.WalkDir(filepath.Join(fixtureDir, "gate-outcomes"), func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			rel, _ := filepath.Rel(fixtureDir, p)
+			b, rerr := os.ReadFile(p)
+			if rerr == nil {
+				want[filepath.ToSlash(rel)] = b
+			}
+		}
+		return nil
+	})
 	wantManifest := manifest(want)
 	if *update {
 		if err := os.WriteFile(filepath.Join(fixtureDir, "MANIFEST.sha256"), wantManifest, 0o644); err != nil {

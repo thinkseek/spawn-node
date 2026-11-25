@@ -1,0 +1,22 @@
+{
+  "row": "5 + no_room with tmpdir",
+  "decide": "NoRoom",
+  "strike": "+1 (the node's budget is wrong)",
+  "job_next": "queued, attempt not counted",
+  "gate": {
+    "exit": 5,
+    "kill_self": null,
+    "stdout": "{\"v\":1,\"no_room\":true,\"tmpdir\":\"/data01/spawn-node/w/g00/t\",\"free_gb\":6,\"need_gb\":8}\n",
+    "stderr": "",
+    "verdict": null,
+    "sleep_s": 0
+  },
+  "node": {
+    "timeout_s": 0,
+    "kill": "",
+    "corrupt": false,
+    "requires": ""
+  },
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":8,\"exit_code\":5,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":85,\"log_bytes\":85,\"log_sha256\":\"b9de5589ebe4f473be1780d58a531031a9eb12fba12d50833893b23d7acb116f\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "{\"v\":1,\"no_room\":true,\"tmpdir\":\"/data01/spawn-node/w/g00/t\",\"free_gb\":6,\"need_gb\":8}\n"
+}

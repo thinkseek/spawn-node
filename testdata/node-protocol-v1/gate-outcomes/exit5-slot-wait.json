@@ -1,0 +1,22 @@
+{
+  "row": "5 + no_room host scenario slot",
+  "decide": "NoRoom (slot wait)",
+  "strike": "none",
+  "job_next": "queued, attempt not counted",
+  "gate": {
+    "exit": 5,
+    "kill_self": null,
+    "stdout": "{\"v\":1,\"no_room\":true,\"check\":\"host scenario slot\"}\n",
+    "stderr": "",
+    "verdict": null,
+    "sleep_s": 0
+  },
+  "node": {
+    "timeout_s": 0,
+    "kill": "",
+    "corrupt": false,
+    "requires": ""
+  },
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":9,\"exit_code\":5,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":52,\"log_bytes\":52,\"log_sha256\":\"6eb3933ff9933281deaf114f0d3a636c300416fa60ad02a96e6357f21613c22c\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "{\"v\":1,\"no_room\":true,\"check\":\"host scenario slot\"}\n"
+}

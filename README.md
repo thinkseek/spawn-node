@@ -12,7 +12,17 @@ driver, no model SDK.
 | `enroll/` | `spawn-node enroll`: seq-0 proof of possession, primary key pinned through the token's 16-byte prefix |
 | `heartbeat/` | the strictly serial beat loop: adaptive pacing, jitter, edges, Full Jitter backoff, signed-only clock skew, refusals |
 | `leases/` | `state/leases.json` (crash-only, rewritten whole), monotonic self-fence, process-group kill, pending results |
-| `internal/fakegw` | a fake signing gateway (an `http.Handler`; tests wrap it in `httptest`) |
+| `cas/` | spawn-cas: `objects/<algo>/<2 hex>/<hex>` (0444), `pins/`, store-recorded LRU, crash-only GC (`artifacts` 20 GiB, `base-cache` 50 GiB), result and `cargo-homes`/`web-deps` retention; `sha256:`/`blake3:` digests (blake3 parsed, never verified: stdlib only) |
+| `artifacts/` | `GET /node/v1/artifacts/<algo:hex>` with the envelope, absolute `https://` URLs without it; `Range` resume, digest verification, refetch from zero on mismatch; signed `registry-manifest` |
+| `mirror/` | bare mirror `repos/<repo>.git`: baseline/delta unbundle, `warm_bases` (≤ 4), restricted no-hardlink clone; controller pack unpack + `scenarios_sha256` (`tree_sha256_v1`) |
+| `spec/` | the spec's exact bytes (section 3.3 key order) and `spec_sha256`; canonical `holds` |
+| `sync/` (package `nodesync`) | `need_sync`: registry pack → `cargo-homes/<R>`, lockfile → `web-deps/<W>`, toolchain; staging → verify → `flock` → rename, never touching a live version |
+| `sandbox/` | Tier 1 launcher and the `spawn-node sandbox-init` helper (Linux): identity-mapped user+mount namespace, sized tmpfs, `ro000` masks + readable-path assertion, full capability drop + `no_new_privs`; `Direct` (no isolation) for tests |
+| `watchdog/` | local `tmpfs_budget_mb` reservations and the 2 s `Shmem` watchdog with the 500 ms post-exit grace (`delayed_mntput`, addendum 16) |
+| `result/` | bounded stdout/stderr capture, streamed log with the 32 MiB head+tail rule, the metadata line, signed streaming upload with restart retry |
+| `executor/` | the `gate` executor: budget, pins, fetch, mirror, controller, `requires`, cleared environment, timeout, result |
+| `internal/daemon` | `spawn-node run`: everything above around one identity |
+| `internal/fakegw` | a fake signing gateway (an `http.Handler`; tests wrap it in `httptest`): beats, spec, artifacts with `Range`, registry manifest, results |
 | `testdata/node-protocol-v1/` | golden fixtures shared byte-for-byte with `crates/spawn-node-proto` |
 
 ## Fixtures
@@ -27,6 +37,28 @@ change (which must land in both repositories), regenerate with
 
 `TestProbeP6` is Probe P6: every key, id, digest and signature of `vectors.json`
 reproduced by `crypto/ed25519`.
+
+`gate-outcomes/*.json` (one per row of section 6.2) are produced by a fake
+`gate.sh` through the real executor; regenerate them (and the manifest) with
+
+    go test ./executor -run TestGateOutcomes -update
+
+The fact lines in them are illustrative of `gate.sh`'s; the Rust side asserts
+`gate.rs::decide`'s class on these exact bytes.
+
+## Configuration (`spawn-node run --config <file>`)
+
+JSON, every key optional. On N252:
+
+    {"work_root": "/data01/spawn-node",
+     "forbid_readable_paths": ["/data00/spawn-postgres"],
+     "gate_pg_bin": "/data00/spawn-toolchain/bin",
+     "holds": {"pg": "16"},
+     "labels": ["linux", "x86_64", "tier:tmpfs-bwrap", "kernel:5.4"],
+     "capacities_total": {"gate_sandbox": 4, "batch_cpu": 160},
+     "tmpfs_budget_mb": 262144}
+
+`sandbox` is `namespace` (default) or `direct-unsafe` (no isolation; tests only).
 
 ## Build
 

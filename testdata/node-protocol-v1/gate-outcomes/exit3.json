@@ -1,0 +1,22 @@
+{
+  "row": "3 (setup refused)",
+  "decide": "Aborted",
+  "strike": "+1, node added to excluded_nodes",
+  "job_next": "fallback_local",
+  "gate": {
+    "exit": 3,
+    "kill_self": null,
+    "stdout": "",
+    "stderr": "gate: bwrap not found\n",
+    "verdict": null,
+    "sleep_s": 0
+  },
+  "node": {
+    "timeout_s": 0,
+    "kill": "",
+    "corrupt": false,
+    "requires": ""
+  },
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":5,\"exit_code\":3,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":0,\"log_bytes\":22,\"log_sha256\":\"0bbe7f8b26d7d2e37f27762dc449df238abfdf7315aeb1d6f9908d913d4ffa3f\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "gate: bwrap not found\n"
+}

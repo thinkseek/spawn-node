@@ -1,0 +1,358 @@
+// Package sandbox launches one job (section 9.2, Tier 1 `tmpfs-bwrap`,
+// addendum 16).
+//
+// On Linux the daemon re-executes itself as `spawn-node sandbox-init` in a
+// new user and mount namespace (CLONE_NEWUSER|CLONE_NEWNS, uid and gid
+// mapped to themselves so the job stays a normal user and PostgreSQL agrees
+// to start: F2; setgroups "deny"; its own process group; Pdeathsig SIGKILL;
+// CAP_SYS_ADMIN and CAP_SETPCAP ambient for the helper only). The helper:
+//
+//  1. makes every mount private (MS_REC|MS_PRIVATE);
+//  2. mounts the job's sized tmpfs (size=<cap>m,mode=0700,nosuid,nodev) on
+//     the short slot path <work_root>/w/<slot>;
+//  3. mounts an empty read-only tmpfs (MS_RDONLY|MS_NOSUID|MS_NODEV|
+//     MS_NOEXEC, size=4k,mode=0000: "ro000") over every forbid_readable_path
+//     and over $HOME/.spawn-node/state, then asserts with open() that each
+//     is unreadable or empty, failing closed with
+//     wrapper_error: forbidden_path_readable before one byte of candidate
+//     code exists in the namespace. Never `bwrap --perms 0000`, which mounts
+//     read-write and can be chmod-ed back open (addendum 16.4);
+//  4. clears the ambient set (its children get no capability), populates
+//     the slot (c/ controller pack, r.git restricted clone, t/, o/) and binds
+//     web-deps/<W>/node_modules read-only;
+//  5. drops every capability (bounding set, ambient, capset to zero) and
+//     sets PR_SET_NO_NEW_PRIVS, verifies both from /proc/self/status, and
+//     asserts the masks again without capabilities;
+//  6. runs the gate as its child (inheriting nothing), waits, and reads the
+//     verdict file before the namespace — and with it the tmpfs — ends; it
+//     reports the facts on a status pipe.
+//
+// Everywhere else (and in tests) the Direct launcher runs the same plan on
+// a plain directory with no isolation at all; the daemon refuses it unless
+// configured for it explicitly.
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/thinkseek/spawn-node/internal/untar"
+	"github.com/thinkseek/spawn-node/mirror"
+)
+
+// Wrapper error codes the sandbox reports.
+const (
+	ErrMount     = "mount_failed"
+	ErrForbidden = "forbidden_path_readable"
+	ErrCapDrop   = "cap_drop_failed"
+	ErrPopulate  = "populate_failed"
+	ErrSandbox   = "sandbox_failed"
+)
+
+// ErrUnsupportedText explains why the namespace launcher is missing.
+const ErrUnsupportedText = "sandbox: user and mount namespaces need Linux; only the Direct launcher (no isolation) runs here"
+
+// MaxVerdict is the most of the verdict file read (one byte more marks it
+// as over the cap).
+const MaxVerdict = 64 << 10
+
+// Untar unpacks the tar file Src into Dst (relative to the slot).
+type Untar struct {
+	Src string `json:"src"`
+	Dst string `json:"dst"`
+}
+
+// Clone is the job's restricted clone of the mirror.
+type Clone struct {
+	Git    string            `json:"git"`
+	Mirror string            `json:"mirror"`
+	Dst    string            `json:"dst"`
+	Heads  map[string]string `json:"heads"`
+}
+
+// Bind is a read-only bind of Src onto Dst (relative to the slot).
+type Bind struct {
+	Src string `json:"src"`
+	Dst string `json:"dst"`
+}
+
+// Plan is everything the helper does, decided by the daemon.
+type Plan struct {
+	Slot    string   `json:"slot"`     // absolute mount point
+	TmpfsMB int64    `json:"tmpfs_mb"` // the outer tmpfs cap
+	Mask    []string `json:"mask"`     // ro000 + assertion
+	Mkdirs  []string `json:"mkdirs"`   // relative to the slot
+	Untar   []Untar  `json:"untar"`
+	Clone   *Clone   `json:"clone,omitempty"`
+	Binds   []Bind   `json:"binds"`
+	Argv    []string `json:"argv"`
+	Env     []string `json:"env"`
+	Dir     string   `json:"dir"`     // relative to the slot; "" is the slot
+	Verdict string   `json:"verdict"` // relative to the slot
+}
+
+// Validate checks the plan's shape (all relative paths stay in the slot).
+func (p *Plan) Validate() error {
+	if !filepath.IsAbs(p.Slot) || filepath.Clean(p.Slot) != p.Slot {
+		return fmt.Errorf("plan: slot %q", p.Slot)
+	}
+	rel := []string{p.Verdict}
+	rel = append(rel, p.Mkdirs...)
+	for _, u := range p.Untar {
+		rel = append(rel, u.Dst)
+	}
+	for _, b := range p.Binds {
+		rel = append(rel, b.Dst)
+	}
+	if p.Clone != nil {
+		rel = append(rel, p.Clone.Dst)
+	}
+	if p.Dir != "" {
+		rel = append(rel, p.Dir)
+	}
+	for _, r := range rel {
+		if !mirror.ValidRelDir(r) {
+			return fmt.Errorf("plan: path %q leaves the slot", r)
+		}
+	}
+	for _, m := range p.Mask {
+		if !filepath.IsAbs(m) || filepath.Clean(m) != m || m == "/" {
+			return fmt.Errorf("plan: mask %q", m)
+		}
+	}
+	if len(p.Argv) == 0 {
+		return errors.New("plan: no argv")
+	}
+	return nil
+}
+
+func (p *Plan) at(rel string) string { return filepath.Join(p.Slot, filepath.FromSlash(rel)) }
+
+// Outcome is what the job's run established.
+type Outcome struct {
+	Started      bool   `json:"started"`
+	ExitCode     *int   `json:"exit_code,omitempty"`
+	Signal       *int   `json:"signal,omitempty"`
+	Verdict      []byte `json:"verdict,omitempty"`
+	HasVerdict   bool   `json:"has_verdict"`
+	WrapperError string `json:"wrapper_error,omitempty"`
+	Detail       string `json:"detail,omitempty"`
+}
+
+// Launcher starts plans.
+type Launcher interface {
+	Start(ctx context.Context, plan *Plan, stdout, stderr io.Writer) (*Process, error)
+	// Isolated reports a real sandbox (namespace, tmpfs, masks).
+	Isolated() bool
+}
+
+// Process is a launched plan. Its Pid is the leader of its process group.
+type Process struct {
+	mu   sync.Mutex
+	pid  int
+	done chan struct{}
+	out  Outcome
+}
+
+func newProcess() *Process { return &Process{done: make(chan struct{})} }
+
+// Pid is the group leader (0 before it exists).
+func (p *Process) Pid() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pid
+}
+
+func (p *Process) setPid(pid int) {
+	p.mu.Lock()
+	p.pid = pid
+	p.mu.Unlock()
+}
+
+// Done is closed when the whole group's leader has been reaped and the
+// outcome is known.
+func (p *Process) Done() <-chan struct{} { return p.done }
+
+// Outcome is valid after Done.
+func (p *Process) Outcome() Outcome {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.out
+}
+
+func (p *Process) finish(o Outcome) {
+	p.mu.Lock()
+	p.out = o
+	p.mu.Unlock()
+	close(p.done)
+}
+
+// populate fills the slot: directories, unpacked tars, the clone. Binds are
+// the caller's (they need mount on Linux).
+func populate(ctx context.Context, p *Plan) error {
+	for _, d := range p.Mkdirs {
+		if err := os.MkdirAll(p.at(d), 0o700); err != nil {
+			return err
+		}
+	}
+	for _, u := range p.Untar {
+		dst := p.at(u.Dst)
+		if err := os.MkdirAll(dst, 0o700); err != nil {
+			return err
+		}
+		f, err := os.Open(u.Src)
+		if err != nil {
+			return err
+		}
+		err = untar.Extract(f, dst, untar.Options{MaxBytes: 1 << 30})
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	if c := p.Clone; c != nil {
+		m := &mirror.Mirror{Dir: c.Mirror, Git: c.Git}
+		if m.Git == "" {
+			m.Git = "git"
+		}
+		if err := m.CloneTo(ctx, p.at(c.Dst), c.Heads); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LookPath finds name in the PATH of env (not the daemon's own PATH).
+func LookPath(name string, env []string) (string, error) {
+	if strings.Contains(name, "/") {
+		return name, nil
+	}
+	path := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "PATH="); ok {
+			path = v
+		}
+	}
+	for _, dir := range filepath.SplitList(path) {
+		if dir == "" {
+			continue
+		}
+		f := filepath.Join(dir, name)
+		if fi, err := os.Stat(f); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+			return f, nil
+		}
+	}
+	return "", fmt.Errorf("%s: not found in the job's PATH", name)
+}
+
+// readVerdict reads at most MaxVerdict+1 bytes of the verdict file.
+func readVerdict(path string) ([]byte, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, MaxVerdict+1))
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+// waitOutcome turns a child's wait status into exit code or signal.
+func waitOutcome(cmd *exec.Cmd, err error) Outcome {
+	o := Outcome{Started: true}
+	if cmd.ProcessState == nil {
+		o.WrapperError, o.Detail = ErrSandbox, fmt.Sprint(err)
+		return o
+	}
+	if sig, ok := signalOf(cmd.ProcessState); ok {
+		o.Signal = &sig
+		return o
+	}
+	c := cmd.ProcessState.ExitCode()
+	o.ExitCode = &c
+	return o
+}
+
+// Direct runs plans with no isolation: no namespace, no tmpfs, no mask.
+// For tests and development hosts only.
+type Direct struct{}
+
+// Isolated is false.
+func (Direct) Isolated() bool { return false }
+
+// Start populates the slot directory and starts argv as the leader of a
+// new process group.
+func (Direct) Start(ctx context.Context, plan *Plan, stdout, stderr io.Writer) (*Process, error) {
+	if err := plan.Validate(); err != nil {
+		return nil, err
+	}
+	p := newProcess()
+	if err := os.MkdirAll(plan.Slot, 0o700); err != nil {
+		return nil, err
+	}
+	if err := populate(ctx, plan); err != nil {
+		go p.finish(Outcome{WrapperError: ErrPopulate, Detail: err.Error()})
+		return p, nil
+	}
+	for _, b := range plan.Binds {
+		if err := os.MkdirAll(filepath.Dir(plan.at(b.Dst)), 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.Symlink(b.Src, plan.at(b.Dst)); err != nil {
+			go p.finish(Outcome{WrapperError: ErrPopulate, Detail: err.Error()})
+			return p, nil
+		}
+	}
+	argv0, err := LookPath(plan.Argv[0], plan.Env)
+	if err != nil {
+		go p.finish(Outcome{WrapperError: ErrSandbox, Detail: err.Error()})
+		return p, nil
+	}
+	cmd := exec.Command(argv0, plan.Argv[1:]...)
+	cmd.Args[0] = plan.Argv[0]
+	cmd.Env = plan.Env
+	cmd.Dir = plan.Slot
+	if plan.Dir != "" {
+		cmd.Dir = plan.at(plan.Dir)
+	}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.SysProcAttr = groupAttr()
+	cmd.WaitDelay = waitDelay
+	if err := cmd.Start(); err != nil {
+		go p.finish(Outcome{WrapperError: ErrSandbox, Detail: err.Error()})
+		return p, nil
+	}
+	p.setPid(cmd.Process.Pid)
+	go func() {
+		err := cmd.Wait()
+		o := waitOutcome(cmd, err)
+		o.Verdict, o.HasVerdict = readVerdict(plan.at(plan.Verdict))
+		p.finish(o)
+	}()
+	return p, nil
+}
+
+// parseStatus reads the helper's status lines; the last one that parses
+// wins (a helper killed mid-run leaves only "started").
+func parseStatus(b []byte) (Outcome, bool) {
+	var last Outcome
+	ok := false
+	for _, line := range bytes.Split(b, []byte("\n")) {
+		var o Outcome
+		if len(bytes.TrimSpace(line)) > 0 && json.Unmarshal(line, &o) == nil {
+			last, ok = o, true
+		}
+	}
+	return last, ok
+}

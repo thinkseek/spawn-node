@@ -1,0 +1,269 @@
+// Package watchdog is the node's local hold on memory (sections 3.4, 9.2,
+// F3, addendum 16.5).
+//
+// The budget: every job reserves its cost.tmpfs_mb (a gate: 16 GiB cap +
+// 4 GiB headroom = 20 480 MB) before anything starts; a grant that does not
+// fit is refused locally even though the ledger already checked (the second
+// lock), and the reservation is refunded when the job's namespace is gone.
+//
+// The watchdog: the outer tmpfs is sized, but a gate's own --tmpfs mounts
+// are not. Every 2 s it reads the host's Shmem (/proc/meminfo) and each
+// running job's slot (statfs through /proc/<leader>/root). A slot over 95 %
+// full is left alone (the gate sees ENOSPC and says so). When Shmem has
+// grown since the idle baseline by more than the sum of the charges of the
+// running jobs, the newest job is killed and reported
+// wrapper_error: tmpfs_budget_exceeded. A job that ended less than the
+// grace (500 ms) ago still counts its charge: on Linux 5.4 the pages of an
+// unshared tmpfs are reclaimed asynchronously by delayed_mntput some
+// 40–71 ms after the last process exits, and that residue must not be
+// attributed to another job.
+package watchdog
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ErrInsufficient is a reservation that does not fit.
+var ErrInsufficient = errors.New("tmpfs budget: not enough free")
+
+// Budget is tmpfs_budget_mb as the node accounts it.
+type Budget struct {
+	mu    sync.Mutex
+	total int64
+	used  map[string]int64
+}
+
+// NewBudget makes a budget of totalMB.
+func NewBudget(totalMB int64) *Budget {
+	return &Budget{total: totalMB, used: map[string]int64{}}
+}
+
+// Reserve charges mb to id, or refuses with ErrInsufficient.
+func (b *Budget) Reserve(id string, mb int64) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if mb < 0 {
+		return fmt.Errorf("tmpfs budget: negative charge %d", mb)
+	}
+	if _, ok := b.used[id]; ok {
+		return fmt.Errorf("tmpfs budget: %s already holds a reservation", id)
+	}
+	var sum int64
+	for _, v := range b.used {
+		sum += v
+	}
+	if sum+mb > b.total {
+		return fmt.Errorf("%w: %d MB asked, %d of %d free", ErrInsufficient, mb, b.total-sum, b.total)
+	}
+	b.used[id] = mb
+	return nil
+}
+
+// Release refunds id's reservation.
+func (b *Budget) Release(id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.used, id)
+}
+
+// Free is what is not reserved.
+func (b *Budget) Free() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	free := b.total
+	for _, v := range b.used {
+		free -= v
+	}
+	return free
+}
+
+// Probe reads the host.
+type Probe interface {
+	// Shmem is /proc/meminfo's Shmem in bytes.
+	Shmem() (int64, error)
+	// Slot is statfs of slot as the process pid sees it (used and size in
+	// bytes).
+	Slot(pid int, slot string) (used, size int64, err error)
+}
+
+// Job is one running job the watchdog watches.
+type Job struct {
+	ID          string
+	Pid         int    // the namespace's leader
+	Slot        string // the tmpfs mount point
+	ChargeBytes int64  // cap + headroom
+	Kill        func(reason string)
+}
+
+type entry struct {
+	Job
+	added  time.Time
+	seq    uint64
+	killed bool
+	full   bool
+}
+
+type exited struct {
+	charge int64
+	at     time.Time
+}
+
+// Watchdog watches the running jobs.
+type Watchdog struct {
+	Probe    Probe
+	Interval time.Duration // 2 s
+	Grace    time.Duration // 500 ms
+	Now      func() time.Time
+	Logf     func(format string, a ...any)
+
+	mu       sync.Mutex
+	jobs     map[string]*entry
+	exits    []exited
+	baseline int64
+	haveBase bool
+	seq      uint64
+}
+
+// Reason is the wrapper_error of a job the watchdog kills.
+const Reason = "tmpfs_budget_exceeded"
+
+// New makes a watchdog with the calibrated defaults.
+func New(p Probe) *Watchdog {
+	return &Watchdog{Probe: p, Interval: 2 * time.Second, Grace: 500 * time.Millisecond, Now: time.Now,
+		Logf: func(string, ...any) {}, jobs: map[string]*entry{}}
+}
+
+// Baseline records the host's Shmem with no job running (at start).
+func (w *Watchdog) Baseline() error {
+	s, err := w.Probe.Shmem()
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	w.baseline, w.haveBase = s, true
+	w.mu.Unlock()
+	return nil
+}
+
+// Add starts watching j.
+func (w *Watchdog) Add(j Job) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.seq++
+	w.jobs[j.ID] = &entry{Job: j, added: w.Now(), seq: w.seq}
+}
+
+// Remove stops watching a job whose namespace is gone; its charge still
+// counts for the grace window.
+func (w *Watchdog) Remove(id string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if e, ok := w.jobs[id]; ok {
+		delete(w.jobs, id)
+		w.exits = append(w.exits, exited{e.ChargeBytes, w.Now()})
+	}
+}
+
+// Tick is one check; it returns the id of a job it killed, if any.
+func (w *Watchdog) Tick() string {
+	shmem, err := w.Probe.Shmem()
+	w.mu.Lock()
+	now := w.Now()
+	kept := w.exits[:0]
+	for _, x := range w.exits {
+		if now.Sub(x.at) < w.Grace {
+			kept = append(kept, x)
+		}
+	}
+	w.exits = kept
+	if err != nil {
+		w.mu.Unlock()
+		return ""
+	}
+	if len(w.jobs) == 0 && len(w.exits) == 0 || !w.haveBase {
+		// Idle (and past every grace): the host's own Shmem, whatever it
+		// is now, is the baseline.
+		w.baseline, w.haveBase = shmem, true
+		w.mu.Unlock()
+		return ""
+	}
+	var allowed int64
+	var newest *entry
+	for _, e := range w.jobs {
+		allowed += e.ChargeBytes
+		if !e.killed && (newest == nil || e.seq > newest.seq) {
+			newest = e
+		}
+	}
+	for _, x := range w.exits {
+		allowed += x.charge
+	}
+	growth := shmem - w.baseline
+	jobs := make([]*entry, 0, len(w.jobs))
+	for _, e := range w.jobs {
+		jobs = append(jobs, e)
+	}
+	var victim *entry
+	if growth > allowed && newest != nil {
+		victim = newest
+		victim.killed = true
+	}
+	w.mu.Unlock()
+
+	for _, e := range jobs {
+		if used, size, err := w.Probe.Slot(e.Pid, e.Slot); err == nil && size > 0 {
+			full := used*100 > size*95
+			if full && !e.full {
+				w.Logf("watchdog: %s: slot %d%% full; left alone (the gate sees ENOSPC)", e.ID, used*100/size)
+			}
+			e.full = full
+		}
+	}
+	if victim == nil {
+		return ""
+	}
+	w.Logf("watchdog: host Shmem grew %d MiB over the baseline, more than the %d MiB the running jobs may use: killing the newest, %s",
+		growth>>20, allowed>>20, victim.ID)
+	if victim.Kill != nil {
+		victim.Kill(Reason)
+	}
+	return victim.ID
+}
+
+// Run ticks every Interval until ctx ends.
+func (w *Watchdog) Run(ctx context.Context) {
+	t := time.NewTicker(w.Interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			w.Tick()
+		}
+	}
+}
+
+// ParseShmem reads the Shmem line (kB) of a /proc/meminfo text.
+func ParseShmem(b []byte) (int64, error) {
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) >= 2 && f[0] == "Shmem:" {
+			kb, err := strconv.ParseInt(f[1], 10, 64)
+			if err != nil {
+				return 0, err
+			}
+			return kb << 10, nil
+		}
+	}
+	return 0, errors.New("meminfo: no Shmem line")
+}

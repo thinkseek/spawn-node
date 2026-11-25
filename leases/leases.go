@@ -304,7 +304,7 @@ func (m *Manager) Fence(je proto.JobEpoch, reason string) {
 	}
 	m.opt.Logf("leases: %s@%d fenced by the primary (%s)", je.JobID, je.LeaseEpoch, reason)
 	if l.State == Running {
-		m.killLocked(l, true)
+		m.killLocked(l, true, KillFenced)
 		return
 	}
 	m.dropToGCLocked(l)
@@ -326,12 +326,45 @@ func (m *Manager) AckResult(je proto.JobEpoch) {
 func (m *Manager) dropToGCLocked(l *lease) {
 	delete(m.leases, key{l.JobID, l.LeaseEpoch})
 	m.gc = append(m.gc, proto.JobEpoch{JobID: l.JobID, LeaseEpoch: l.LeaseEpoch})
+	if !m.closed {
+		// The marker's mtime starts the 24 h the directory is kept.
+		_ = os.WriteFile(filepath.Join(m.ResultDir(l.JobID, l.LeaseEpoch), ".acked"), nil, 0o600)
+	}
 	m.save()
+}
+
+// PruneGC forgets GC entries whose result directory no longer exists.
+func (m *Manager) PruneGC() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	kept := m.gc[:0]
+	for _, je := range m.gc {
+		if _, err := os.Stat(m.ResultDir(je.JobID, je.LeaseEpoch)); err == nil {
+			kept = append(kept, je)
+		}
+	}
+	if len(kept) != len(m.gc) {
+		m.gc = kept
+		m.save()
+	}
+}
+
+// Kill reasons a Canceler is told.
+const (
+	KillSelfFenced = "self_fenced" // the node's own deadline passed
+	KillFenced     = "fenced"      // the primary fenced the lease
+	KillRevoked    = "revoked"     // the node was revoked
+)
+
+// Canceler is a Job that wants to know why it is being killed, before its
+// group is signalled (it may still be fetching, with no group yet).
+type Canceler interface {
+	Cancel(reason string)
 }
 
 // killLocked removes a running lease and kills its group in the
 // background; with deleteWork its result directory goes too.
-func (m *Manager) killLocked(l *lease, deleteWork bool) {
+func (m *Manager) killLocked(l *lease, deleteWork bool, reason string) {
 	l.killing = true
 	delete(m.leases, key{l.JobID, l.LeaseEpoch})
 	m.save()
@@ -340,6 +373,9 @@ func (m *Manager) killLocked(l *lease, deleteWork bool) {
 	go func() {
 		defer m.kills.Done()
 		if job != nil {
+			if c, ok := job.(Canceler); ok {
+				c.Cancel(reason)
+			}
 			KillGroup(job, m.opt.Grace)
 		}
 		if deleteWork {
@@ -354,7 +390,7 @@ func (m *Manager) StopAll() {
 	m.mu.Lock()
 	for _, l := range m.leases {
 		if l.State == Running {
-			m.killLocked(l, false)
+			m.killLocked(l, false, KillRevoked)
 		}
 	}
 	m.mu.Unlock()
@@ -376,7 +412,7 @@ func (m *Manager) fenceLoop() {
 			}
 			if !now.Before(l.deadline) {
 				m.opt.Logf("leases: %s@%d self-fenced (no renewal before the deadline)", l.JobID, l.LeaseEpoch)
-				m.killLocked(l, true)
+				m.killLocked(l, true, KillSelfFenced)
 				continue
 			}
 			if next.IsZero() || l.deadline.Before(next) {

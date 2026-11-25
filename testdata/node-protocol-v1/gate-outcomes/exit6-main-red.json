@@ -1,0 +1,22 @@
+{
+  "row": "6 + host_fault on main with failures",
+  "decide": "MainRed",
+  "strike": "none",
+  "job_next": "fallback_local",
+  "gate": {
+    "exit": 6,
+    "kill_self": null,
+    "stdout": "{\"v\":1,\"host_fault\":true,\"on\":\"main\",\"failures\":[\"spawn-core::fold::refold_matches\"]}\n",
+    "stderr": "",
+    "verdict": null,
+    "sleep_s": 0
+  },
+  "node": {
+    "timeout_s": 0,
+    "kill": "",
+    "corrupt": false,
+    "requires": ""
+  },
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":13,\"exit_code\":6,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":86,\"log_bytes\":86,\"log_sha256\":\"c699234bc5ad1ec93b7606c35469eca21ddd63a48a7edc6d015c8f89fbb6fb95\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "{\"v\":1,\"host_fault\":true,\"on\":\"main\",\"failures\":[\"spawn-core::fold::refold_matches\"]}\n"
+}

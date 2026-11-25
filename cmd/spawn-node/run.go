@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,53 +10,39 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"syscall"
 
-	"github.com/thinkseek/spawn-node/enroll"
-	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/identity"
+	"github.com/thinkseek/spawn-node/internal/daemon"
 	"github.com/thinkseek/spawn-node/internal/transport"
-	"github.com/thinkseek/spawn-node/leases"
-	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/sandbox"
 )
 
 func init() {
 	commands["run"] = cmdRun
+	commands["sandbox-init"] = cmdSandboxInit
 	extraUsage = append(extraUsage, `
-  spawn-node run --gateway <url> [--root <dir>]
-      Beat until stopped. Exit 78: revoked (do not restart). Exit 76: another
-      process owns this identity (stale_boot). v0.1 has no executors yet, so
-      grants are not accepted (the ledger refunds them as grant_lost).
+  spawn-node run --gateway <url> [--root <dir>] [--config <file>]
+      Beat, sync what need_sync names, run gate grants in the sandbox and
+      upload their results, until stopped. Exit 78: revoked (do not
+      restart). Exit 76: another process owns this identity (stale_boot).
+      The config file (JSON) sets work_root, forbid_readable_paths,
+      gate_pg_bin (N252: /data00/spawn-toolchain/bin), holds, capacities.
+  spawn-node sandbox-init
+      Internal: the job helper the daemon re-executes inside a new user and
+      mount namespace. Not for direct use.
 `)
 }
 
-// capacitiesFromSpec reads capacities_total and tmpfs_budget_mb from the
-// registered spec, so the beat reports the totals the spec names.
-func capacitiesFromSpec(spec []byte) (proto.Pools, int64, string) {
-	var s struct {
-		CellID          string           `json:"cell_id"`
-		CapacitiesTotal map[string]int64 `json:"capacities_total"`
-		TmpfsBudgetMB   int64            `json:"tmpfs_budget_mb"`
-	}
-	_ = json.Unmarshal(spec, &s)
-	names := make([]string, 0, len(s.CapacitiesTotal))
-	for n := range s.CapacitiesTotal {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	var pools proto.Pools
-	for _, n := range names {
-		pools = append(pools, proto.Pool{Name: n, Free: s.CapacitiesTotal[n], Total: s.CapacitiesTotal[n]})
-	}
-	return pools, s.TmpfsBudgetMB, s.CellID
-}
+// runHook lets tests adjust the daemon's options.
+var runHook func(*daemon.Options)
 
 func cmdRun(args []string, _ io.Reader, _, stderr io.Writer) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	gateway := fs.String("gateway", "", "gateway base URL (https://host[/prefix])")
 	root := fs.String("root", "", "state root (default $HOME/.spawn-node)")
+	config := fs.String("config", "", "node configuration file (JSON)")
 	if err := fs.Parse(args); err != nil || *gateway == "" || fs.NArg() != 0 {
 		fmt.Fprintln(stderr, "spawn-node run: --gateway is required")
 		return exitUsage
@@ -65,6 +50,10 @@ func cmdRun(args []string, _ io.Reader, _, stderr io.Writer) int {
 	logger := log.New(stderr, "spawn-node: ", log.LstdFlags|log.Lmsgprefix)
 	fail := func(err error) int { logger.Print(err); return exitFailure }
 
+	cfg, err := daemon.LoadConfig(*config)
+	if err != nil {
+		return fail(err)
+	}
 	g, err := transport.ParseGateway(*gateway, nil)
 	if err != nil {
 		return fail(err)
@@ -81,52 +70,31 @@ func cmdRun(args []string, _ io.Reader, _, stderr io.Writer) int {
 	if !st.HasPrimary() || !st.HasKey() {
 		return fail(errors.New("not enrolled: run spawn-node enroll first"))
 	}
-	key, err := st.LoadKey()
-	if err != nil {
-		return fail(err)
-	}
-	primary, err := st.PrimaryPub()
-	if err != nil {
-		return fail(err)
-	}
-	spec, err := os.ReadFile(filepath.Join(st.Dir, enroll.SpecFile))
-	if err != nil {
-		return fail(err)
-	}
-	bootID, counter, err := st.NextBoot()
-	if err != nil {
-		return fail(err)
-	}
-	pools, tmpfs, cell := capacitiesFromSpec(spec)
-
-	var loop *heartbeat.Loop
-	mgr, err := leases.Open(st.Dir, filepath.Join(dir, "results"), leases.Options{
-		Edge: func(e string) {
-			if loop != nil {
-				loop.Notify(e)
-			}
-		},
-		Logf: logger.Printf,
-	})
-	if err != nil {
-		return fail(err)
-	}
-	defer mgr.Close()
-	loop, err = heartbeat.New(heartbeat.Config{
-		Gateway: g, Key: key, BootID: bootID, Primary: primary, CellID: cell, Spec: spec,
-		Pools: pools, TmpfsTotalMB: tmpfs, Leases: mgr, Logf: logger.Printf,
-	})
-	if err != nil {
-		return fail(err)
-	}
-	logger.Printf("node %s boot %d (%s), primary %s", identity.NodeID(key), counter, bootID, proto.KeyID(primary))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	err = loop.Run(ctx)
-	var ee *heartbeat.ExitError
-	if errors.As(err, &ee) {
-		logger.Print(ee)
-		return ee.Code
+	opt := daemon.Options{Gateway: g, Root: dir, State: st, Config: cfg, Logf: logger.Printf}
+	if runHook != nil {
+		runHook(&opt)
+	}
+	err = daemon.Run(ctx, opt)
+	if code, ok := daemon.ExitCode(err); ok {
+		logger.Print(err)
+		return code
+	}
+	if err != nil && !errors.Is(err, context.Canceled) {
+		return fail(err)
 	}
 	return exitOK
+}
+
+func cmdSandboxInit(args []string, _ io.Reader, _, stderr io.Writer) int {
+	if len(args) != 0 {
+		fmt.Fprintln(stderr, "spawn-node sandbox-init: takes no argument")
+		return exitUsage
+	}
+	if !sandbox.Supported() {
+		fmt.Fprintln(stderr, "spawn-node sandbox-init:", sandbox.ErrUnsupportedText)
+		return exitFailure
+	}
+	return sandbox.RunInit()
 }

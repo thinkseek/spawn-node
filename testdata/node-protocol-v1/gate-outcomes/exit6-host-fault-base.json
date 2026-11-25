@@ -1,0 +1,22 @@
+{
+  "row": "6 + host_fault on base",
+  "decide": "HostFault (may be a validator defect)",
+  "strike": "+1",
+  "job_next": "fallback_local",
+  "gate": {
+    "exit": 6,
+    "kill_self": null,
+    "stdout": "{\"v\":1,\"host_fault\":true,\"on\":\"base\"}\n",
+    "stderr": "",
+    "verdict": null,
+    "sleep_s": 0
+  },
+  "node": {
+    "timeout_s": 0,
+    "kill": "",
+    "corrupt": false,
+    "requires": ""
+  },
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":12,\"exit_code\":6,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":38,\"log_bytes\":38,\"log_sha256\":\"2b658721246574ba123eaa4c125f9cf672364f3884ca6bf25a8aee5b713b9168\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "{\"v\":1,\"host_fault\":true,\"on\":\"base\"}\n"
+}

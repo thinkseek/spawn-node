@@ -71,6 +71,13 @@ func (p *Proc) ExitCode() int {
 func KillGroup(j Job, grace time.Duration) {
 	pgid := j.Pgid()
 	if pgid <= 1 {
+		// No group (yet): a Canceler stops by itself; wait for it.
+		if _, ok := j.(Canceler); ok {
+			select {
+			case <-j.Done():
+			case <-time.After(2*grace + time.Second):
+			}
+		}
 		return // never signal init's group or "every process"
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)

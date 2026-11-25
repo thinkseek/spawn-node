@@ -1,0 +1,22 @@
+{
+  "row": "wrapper_error tmpfs_budget_exceeded (the watchdog killed it)",
+  "decide": "none (node fault)",
+  "strike": "+1",
+  "job_next": "queued on another node, else fallback_local",
+  "gate": {
+    "exit": 0,
+    "kill_self": null,
+    "stdout": "| building\n",
+    "stderr": "",
+    "verdict": null,
+    "sleep_s": 30
+  },
+  "node": {
+    "timeout_s": 0,
+    "kill": "tmpfs_budget_exceeded",
+    "corrupt": false,
+    "requires": ""
+  },
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":22,\"exit_code\":null,\"signal\":15,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":11,\"log_bytes\":11,\"log_sha256\":\"adcec70f76a3a97a6357637fc0956d70a53cd514e9051a3173fed429c0024bcc\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"},\"wrapper_error\":\"tmpfs_budget_exceeded\"}",
+  "log": "| building\n"
+}

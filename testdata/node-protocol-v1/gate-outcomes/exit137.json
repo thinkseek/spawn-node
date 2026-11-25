@@ -1,0 +1,22 @@
+{
+  "row": "128+N: the gate's shell reports a killed child",
+  "decide": "Aborted",
+  "strike": "+1",
+  "job_next": "queued on another node, else fallback_local",
+  "gate": {
+    "exit": 137,
+    "kill_self": null,
+    "stdout": "",
+    "stderr": "Killed\n",
+    "verdict": null,
+    "sleep_s": 0
+  },
+  "node": {
+    "timeout_s": 0,
+    "kill": "",
+    "corrupt": false,
+    "requires": ""
+  },
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":17,\"exit_code\":137,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":0,\"log_bytes\":7,\"log_sha256\":\"0089bb674406997eb0e6850cf01c46d23d8689610788516cebf2a31b9276d691\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "Killed\n"
+}

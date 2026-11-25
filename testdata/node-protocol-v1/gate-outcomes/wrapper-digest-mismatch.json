@@ -1,0 +1,22 @@
+{
+  "row": "wrapper_error (the gate never started)",
+  "decide": "none (node fault)",
+  "strike": "+1",
+  "job_next": "queued on another node, else fallback_local",
+  "gate": {
+    "exit": 0,
+    "kill_self": null,
+    "stdout": "",
+    "stderr": "",
+    "verdict": null,
+    "sleep_s": 0
+  },
+  "node": {
+    "timeout_s": 0,
+    "kill": "",
+    "corrupt": true,
+    "requires": ""
+  },
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":20,\"exit_code\":null,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":0,\"log_bytes\":0,\"log_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"},\"wrapper_error\":\"digest_mismatch\"}",
+  "log": ""
+}

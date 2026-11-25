@@ -1,0 +1,403 @@
+// Package daemon assembles `spawn-node run`: the beat loop, the lease
+// table, the store, the syncer, the gate executor, the result uploader, the
+// watchdog and the idle GC, around one enrolled identity.
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/thinkseek/spawn-node/artifacts"
+	"github.com/thinkseek/spawn-node/cas"
+	"github.com/thinkseek/spawn-node/enroll"
+	"github.com/thinkseek/spawn-node/executor"
+	"github.com/thinkseek/spawn-node/heartbeat"
+	"github.com/thinkseek/spawn-node/identity"
+	"github.com/thinkseek/spawn-node/internal/transport"
+	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
+	"github.com/thinkseek/spawn-node/sandbox"
+	"github.com/thinkseek/spawn-node/spec"
+	nodesync "github.com/thinkseek/spawn-node/sync"
+	"github.com/thinkseek/spawn-node/watchdog"
+)
+
+// Config is the node's configuration file (JSON). Every field is optional:
+// without one, the enrolled spec says what the node is.
+type Config struct {
+	// Spec facts (section 3.3); empty fields come from the enrolled spec.
+	Name          string               `json:"name"`
+	CellID        string               `json:"cell_id"`
+	Labels        []string             `json:"labels"`
+	Resources     *spec.Resources      `json:"resources_total"`
+	Capacities    spec.Ordered[int64]  `json:"capacities_total"`
+	TmpfsBudgetMB int64                `json:"tmpfs_budget_mb"`
+	Holds         map[string]string    `json:"holds"` // fixed at setup: pg (and toolchain)
+	Versions      spec.Ordered[string] `json:"versions"`
+
+	// Execution.
+	WorkRoot            string   `json:"work_root"`             // slots at <work_root>/w/<slot>
+	ForbidReadablePaths []string `json:"forbid_readable_paths"` // N252: /data00/spawn-postgres
+	GatePGBin           string   `json:"gate_pg_bin"`           // N252: /data00/spawn-toolchain/bin (F18)
+	GatePath            string   `json:"gate_path"`
+	RustupHome          string   `json:"rustup_home"`
+	GateCapMB           int64    `json:"gate_cap_mb"`
+	MinFreeGB           int64    `json:"min_free_gb"`
+	Tier                string   `json:"tier"`
+	// Sandbox: "namespace" (default, Linux) or "direct-unsafe" (no
+	// isolation at all: tests and development only).
+	Sandbox          string   `json:"sandbox"`
+	WebInstall       []string `json:"web_install"`
+	ToolchainInstall []string `json:"toolchain_install"`
+	Git              string   `json:"git"`
+}
+
+// LoadConfig reads a configuration file ("" is the empty configuration).
+func LoadConfig(path string) (*Config, error) {
+	c := &Config{}
+	if path == "" {
+		return c, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(c); err != nil {
+		return nil, fmt.Errorf("config %s: %w", path, err)
+	}
+	return c, nil
+}
+
+// Options are what the command line and tests decide.
+type Options struct {
+	Gateway  *transport.Gateway
+	Root     string // $HOME/.spawn-node
+	State    *identity.State
+	Config   *Config
+	Launcher sandbox.Launcher // nil: from Config.Sandbox
+	HTTPS    *http.Client     // absolute artifact URLs
+	Logf     func(format string, a ...any)
+	// Heartbeat tuning for tests (zero: defaults).
+	MinNextBeat time.Duration
+	EdgeSpacing time.Duration
+	// FetchSleep replaces the artifact retry sleep (tests).
+	FetchSleep func(ctx context.Context, d time.Duration) bool
+	// Ready is called once everything is assembled.
+	Ready func(*Node)
+}
+
+// Node is the assembled daemon (exposed for tests).
+type Node struct {
+	Loop      *heartbeat.Loop
+	Leases    *leases.Manager
+	Store     *cas.Store
+	Syncer    *nodesync.Syncer
+	Executor  *executor.Executor
+	Submitter *result.Submitter
+	Budget    *watchdog.Budget
+	Watchdog  *watchdog.Watchdog
+	base      *spec.Spec
+	results   string
+
+	syncMu   sync.Mutex
+	syncing  bool
+	syncErrs int
+}
+
+// BaseSpec merges the configuration over the enrolled spec.
+func BaseSpec(enrolled []byte, c *Config) (*spec.Spec, error) {
+	s, err := spec.Parse(enrolled)
+	if err != nil {
+		return nil, err
+	}
+	if c.Name != "" {
+		s.Name = c.Name
+	}
+	if c.CellID != "" {
+		s.CellID = c.CellID
+	}
+	if c.Labels != nil {
+		s.Labels = c.Labels
+	}
+	if c.Resources != nil {
+		s.ResourcesTotal = *c.Resources
+	}
+	if c.Capacities != nil {
+		s.CapacitiesTotal = c.Capacities
+	}
+	if c.TmpfsBudgetMB != 0 {
+		s.TmpfsBudgetMB = c.TmpfsBudgetMB
+	}
+	if c.Versions != nil {
+		s.Versions = c.Versions
+	}
+	if c.Holds != nil {
+		s.Holds = spec.CanonicalHolds(c.Holds)
+	}
+	if s.CellID == "" {
+		s.CellID = "c0"
+	}
+	return s, nil
+}
+
+func tierOf(s *spec.Spec, c *Config) string {
+	if c.Tier != "" {
+		return c.Tier
+	}
+	for _, l := range s.Labels {
+		if t, ok := strings.CutPrefix(l, "tier:"); ok {
+			return t
+		}
+	}
+	return "tmpfs-bwrap"
+}
+
+// Run beats until ctx ends or the protocol demands an exit
+// (*heartbeat.ExitError).
+func Run(ctx context.Context, o Options) error {
+	logf := o.Logf
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	c := o.Config
+	if c == nil {
+		c = &Config{}
+	}
+	st := o.State
+	key, err := st.LoadKey()
+	if err != nil {
+		return err
+	}
+	primary, err := st.PrimaryPub()
+	if err != nil {
+		return err
+	}
+	enrolled, err := os.ReadFile(filepath.Join(st.Dir, enroll.SpecFile))
+	if err != nil {
+		return err
+	}
+	base, err := BaseSpec(enrolled, c)
+	if err != nil {
+		return err
+	}
+	bootID, counter, err := st.NextBoot()
+	if err != nil {
+		return err
+	}
+	store, err := cas.Open(filepath.Join(o.Root, "cas"))
+	if err != nil {
+		return err
+	}
+	n := &Node{Store: store, base: base, results: filepath.Join(o.Root, "results")}
+	launcher := o.Launcher
+	if launcher == nil {
+		switch c.Sandbox {
+		case "", "namespace":
+			if !sandbox.Supported() {
+				logf("sandbox: the namespace sandbox needs Linux; this node accepts no gate")
+			}
+			launcher = sandbox.Namespace{}
+		case "direct-unsafe":
+			logf("sandbox: direct-unsafe: jobs run WITHOUT isolation (tests and development only)")
+			launcher = sandbox.Direct{}
+		default:
+			return fmt.Errorf("config: sandbox %q", c.Sandbox)
+		}
+	}
+	n.Budget = watchdog.NewBudget(base.TmpfsBudgetMB)
+	n.Watchdog = watchdog.New(watchdog.HostProbe{})
+	n.Watchdog.Logf = logf
+	if watchdog.Supported() {
+		if err := n.Watchdog.Baseline(); err != nil {
+			logf("watchdog: %v", err)
+		}
+	}
+	n.Submitter = &result.Submitter{Gateway: o.Gateway, Primary: primary, Logf: logf}
+	n.Leases, err = leases.Open(st.Dir, n.results, leases.Options{
+		Edge: func(e string) {
+			if n.Loop != nil {
+				n.Loop.Notify(e)
+			}
+			if e == proto.EdgeCompleted {
+				n.Submitter.Notify()
+			}
+		},
+		Logf: logf,
+	})
+	if err != nil {
+		return err
+	}
+	defer n.Leases.Close()
+	n.Submitter.Leases = n.Leases
+
+	fetcher := &artifacts.Fetcher{Store: store, Gateway: o.Gateway, Primary: primary, HTTPS: o.HTTPS, Logf: logf, Sleep: o.FetchSleep}
+	n.Syncer, err = nodesync.New(nodesync.Config{
+		Root: o.Root, Store: store, Fetcher: fetcher, Static: base.HoldsMap(),
+		WebInstall: c.WebInstall, ToolchainInstall: c.ToolchainInstall, Logf: logf,
+	})
+	if err != nil {
+		return err
+	}
+	home, _ := os.UserHomeDir()
+	host, _ := os.Hostname()
+	workRoot := c.WorkRoot
+	if workRoot == "" {
+		workRoot = o.Root
+	}
+	holds := n.Syncer.Holds()
+	n.Executor, err = executor.New(executor.Config{
+		Root: o.Root, WorkRoot: workRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
+		Launcher: launcher, Budget: n.Budget, Watchdog: n.Watchdog, Git: c.Git,
+		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir,
+		Path: c.GatePath, Home: home, RustupHome: c.RustupHome, GatePGBin: c.GatePGBin,
+		GateCapMB: c.GateCapMB, MinFreeGB: c.MinFreeGB,
+		Env:  result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
+		Logf: logf,
+		OnFinished: func(proto.JobEpoch) {
+			n.Submitter.Notify()
+		},
+	})
+	if err != nil {
+		return err
+	}
+	var runner heartbeat.Runner = n.Executor
+	n.Loop, err = heartbeat.New(heartbeat.Config{
+		Gateway: o.Gateway, Key: key, BootID: bootID, Primary: primary, CellID: base.CellID, Spec: enrolled,
+		Pools: base.Pools(), TmpfsTotalMB: base.TmpfsBudgetMB, Leases: n.Leases, Runner: runner,
+		OnNeedSync: func(need map[string]string) { n.needSync(ctx, need, logf) },
+		WarmBases:  n.Executor.WarmBases,
+		OnAck:      n.Submitter.Notify,
+		Logf:       logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
+	})
+	if err != nil {
+		return err
+	}
+	fetcher.Signer = n.Loop
+	n.Submitter.Signer = n.Loop
+	n.Submitter.Edge = n.Loop.Notify
+	if err := n.refreshSpec(); err != nil {
+		return err
+	}
+	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
+
+	bg, stopBG := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() { stopBG(); wg.Wait() }()
+	wg.Add(3)
+	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
+	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
+	go func() { defer wg.Done(); n.gcLoop(bg, logf) }()
+	if o.Ready != nil {
+		o.Ready(n)
+	}
+	return n.Loop.Run(ctx)
+}
+
+// refreshSpec builds the spec from the base and what the node holds now,
+// and hands it to the loop (posted before the next beat when it changed).
+func (n *Node) refreshSpec() error {
+	b, err := n.base.WithHolds(n.Syncer.Holds()).Marshal()
+	if err != nil {
+		return err
+	}
+	n.Loop.SetSpec(b)
+	return nil
+}
+
+// needSync runs one sync at a time in the background; need_sync repeats on
+// every answer until the node holds it.
+func (n *Node) needSync(ctx context.Context, need map[string]string, logf func(string, ...any)) {
+	n.syncMu.Lock()
+	if n.syncing {
+		n.syncMu.Unlock()
+		return
+	}
+	n.syncing = true
+	n.syncMu.Unlock()
+	need = copyMap(need)
+	go func() {
+		defer func() {
+			n.syncMu.Lock()
+			n.syncing = false
+			n.syncMu.Unlock()
+		}()
+		changed, err := n.Syncer.Sync(ctx, need)
+		if err != nil {
+			logf("need_sync: %v", err)
+		}
+		if changed {
+			if err := n.refreshSpec(); err != nil {
+				logf("spec: %v", err)
+			}
+		}
+	}()
+}
+
+func copyMap(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// GCOnce is one idle GC pass: the store's LRU, results, R and W versions.
+func (n *Node) GCOnce(logf func(string, ...any)) {
+	running, pending := n.Leases.Snapshot()
+	held := map[string]bool{}
+	for _, h := range running {
+		held[fmt.Sprintf("%s.%d", h.JobID, h.LeaseEpoch)] = true
+	}
+	for _, je := range pending {
+		held[fmt.Sprintf("%s.%d", je.JobID, je.LeaseEpoch)] = true
+	}
+	rep, err := n.Store.GC(cas.DefaultQuotas)
+	if err != nil {
+		logf("gc: store: %v", err)
+	} else if len(rep.Evicted) > 0 {
+		logf("gc: evicted %d objects (%d MiB)", len(rep.Evicted), rep.FreedBytes>>20)
+	}
+	if rm := cas.GCResults(n.results, held, time.Now()); len(rm) > 0 {
+		logf("gc: removed results %v", rm)
+	}
+	n.Leases.PruneGC()
+	if rm := n.Syncer.GC(n.Executor.InUse()); len(rm) > 0 {
+		logf("gc: removed versions %v", rm)
+	}
+}
+
+// gcLoop collects when idle, every 10 minutes.
+func (n *Node) gcLoop(ctx context.Context, logf func(string, ...any)) {
+	t := time.NewTicker(10 * time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if running, _ := n.Leases.Snapshot(); len(running) == 0 {
+			n.GCOnce(logf)
+		}
+	}
+}
+
+// ExitCode maps Run's error to the process exit status.
+func ExitCode(err error) (int, bool) {
+	var ee *heartbeat.ExitError
+	if errors.As(err, &ee) {
+		return ee.Code, true
+	}
+	return 0, false
+}

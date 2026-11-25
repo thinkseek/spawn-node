@@ -1,0 +1,369 @@
+//go:build linux
+
+package sandbox
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+// Linux constants not all present in package syscall.
+const (
+	prCapbsetDrop           = 24
+	prSetNoNewPrivs         = 38
+	prCapAmbient            = 47
+	prCapAmbientClear       = 4
+	capSetpcap              = 8
+	capSysAdmin             = 21
+	linuxCapVersion3        = 0x20080522
+	msRDOnly                = syscall.MS_RDONLY
+	ro000Flags              = syscall.MS_RDONLY | syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC
+	ro000Data               = "size=4k,mode=0000"
+	statusFD, planFD        = 4, 3
+	defaultCapLastCap       = 40
+	maxPlanBytes            = 1 << 20
+	maxStatusBytes          = 256 << 10
+	helperSubcommand        = "sandbox-init"
+	helperExecutable        = "/proc/self/exe"
+	stRelatime              = 4096
+	stNoatime, stNodiratime = 1024, 2048
+)
+
+// Namespace is the real Tier 1 launcher.
+type Namespace struct {
+	// Exe is the spawn-node binary re-executed as the helper
+	// (default /proc/self/exe).
+	Exe string
+}
+
+// Isolated is true.
+func (Namespace) Isolated() bool { return true }
+
+// Supported reports whether this build has the namespace launcher.
+func Supported() bool { return true }
+
+// Start re-executes the daemon as `sandbox-init` in a new user and mount
+// namespace and hands it the plan.
+func (n Namespace) Start(ctx context.Context, plan *Plan, stdout, stderr io.Writer) (*Process, error) {
+	if err := plan.Validate(); err != nil {
+		return nil, err
+	}
+	if fi, err := os.Stat(plan.Slot); err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("sandbox: slot %s is not a directory", plan.Slot)
+	}
+	planJSON, err := json.Marshal(plan)
+	if err != nil {
+		return nil, err
+	}
+	planR, planW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	statusR, statusW, err := os.Pipe()
+	if err != nil {
+		planR.Close()
+		planW.Close()
+		return nil, err
+	}
+	exe := n.Exe
+	if exe == "" {
+		exe = helperExecutable
+	}
+	uid, gid := os.Getuid(), os.Getgid()
+	cmd := &exec.Cmd{
+		Path:       exe,
+		Args:       []string{"spawn-node", helperSubcommand},
+		Env:        helperEnv(),
+		Stdout:     stdout,
+		Stderr:     stderr,
+		ExtraFiles: []*os.File{planR, statusW}, // fd 3, fd 4
+		WaitDelay:  waitDelay,
+		SysProcAttr: &syscall.SysProcAttr{
+			Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+			UidMappings:                []syscall.SysProcIDMap{{ContainerID: uid, HostID: uid, Size: 1}},
+			GidMappings:                []syscall.SysProcIDMap{{ContainerID: gid, HostID: gid, Size: 1}},
+			GidMappingsEnableSetgroups: false, // writes "deny" to /proc/<pid>/setgroups
+			AmbientCaps:                []uintptr{capSysAdmin, capSetpcap},
+			Setpgid:                    true,
+			Pdeathsig:                  syscall.SIGKILL,
+		},
+	}
+	if err := cmd.Start(); err != nil {
+		planR.Close()
+		planW.Close()
+		statusR.Close()
+		statusW.Close()
+		return nil, fmt.Errorf("sandbox: start helper: %w", err)
+	}
+	planR.Close()
+	statusW.Close()
+	p := newProcess()
+	p.setPid(cmd.Process.Pid)
+	go func() {
+		planW.Write(planJSON)
+		planW.Close()
+	}()
+	statusCh := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(io.LimitReader(statusR, maxStatusBytes))
+		statusR.Close()
+		statusCh <- b
+	}()
+	go func() {
+		werr := cmd.Wait()
+		st := <-statusCh
+		o, ok := parseStatus(st)
+		if sig, killed := signalOf(cmd.ProcessState); killed {
+			// The helper itself died (the group was killed): its last
+			// status line says whether the gate had started.
+			o.Signal, o.ExitCode = &sig, nil
+			o.Verdict, o.HasVerdict = nil, false
+		} else if !ok {
+			o = Outcome{WrapperError: ErrSandbox, Detail: fmt.Sprintf("helper exited without a status: %v", werr)}
+		}
+		p.finish(o)
+	}()
+	return p, nil
+}
+
+func helperEnv() []string {
+	env := []string{"LC_ALL=C"}
+	for _, k := range []string{"PATH", "HOME"} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
+}
+
+// RunInit is `spawn-node sandbox-init`: the helper inside the namespace.
+// It returns the helper's exit status.
+func RunInit() int {
+	runtime.LockOSThread()
+	// Nothing the gate starts may inherit the plan or the status pipe.
+	syscall.CloseOnExec(planFD)
+	syscall.CloseOnExec(statusFD)
+	status := os.NewFile(statusFD, "status")
+	report := func(o Outcome) {
+		b, _ := json.Marshal(o)
+		status.Write(append(b, '\n'))
+	}
+	fail := func(code string, format string, a ...any) int {
+		report(Outcome{WrapperError: code, Detail: fmt.Sprintf(format, a...)})
+		return 1
+	}
+	planB, err := io.ReadAll(io.LimitReader(os.NewFile(planFD, "plan"), maxPlanBytes))
+	if err != nil {
+		return fail(ErrSandbox, "read plan: %v", err)
+	}
+	var plan Plan
+	if err := json.Unmarshal(planB, &plan); err != nil {
+		return fail(ErrSandbox, "plan: %v", err)
+	}
+	if err := plan.Validate(); err != nil {
+		return fail(ErrSandbox, "%v", err)
+	}
+	// Survive a SIGTERM to the group long enough to report; a handled
+	// signal is reset to its default in the gate at exec.
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+
+	// 1. Private mounts: nothing below propagates to the host.
+	if err := syscall.Mount("none", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+		return fail(ErrMount, "make / private: %v", err)
+	}
+	// 2. The sized tmpfs on the slot.
+	if err := syscall.Mount("tmpfs", plan.Slot, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV,
+		"size="+strconv.FormatInt(plan.TmpfsMB, 10)+"m,mode=0700"); err != nil {
+		return fail(ErrMount, "tmpfs on %s: %v", plan.Slot, err)
+	}
+	// 3. ro000 masks, then the assertion.
+	for _, m := range plan.Mask {
+		fi, err := os.Lstat(m)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // a path that does not exist passes
+		}
+		if err != nil {
+			if errors.Is(err, os.ErrPermission) {
+				// Not even reachable: unreadable already; mask what we can.
+				continue
+			}
+			return fail(ErrMount, "mask %s: %v", m, err)
+		}
+		if !fi.IsDir() {
+			return fail(ErrMount, "mask %s: not a directory", m)
+		}
+		if err := syscall.Mount("tmpfs", m, "tmpfs", ro000Flags, ro000Data); err != nil {
+			return fail(ErrMount, "ro000 over %s: %v", m, err)
+		}
+	}
+	if p, err := assertMasked(plan.Mask); err != nil {
+		return fail(ErrForbidden, "%s: %v", p, err)
+	}
+	// 4. Children get no capability; populate; bind node_modules.
+	if err := allThreads(syscall.SYS_PRCTL, prCapAmbient, prCapAmbientClear, 0); err != nil {
+		return fail(ErrCapDrop, "clear ambient: %v", err)
+	}
+	ctx := context.Background()
+	if err := populate(ctx, &plan); err != nil {
+		return fail(ErrPopulate, "%v", err)
+	}
+	for _, b := range plan.Binds {
+		if err := bindReadOnly(b.Src, plan.at(b.Dst)); err != nil {
+			return fail(ErrMount, "bind %s: %v", b.Dst, err)
+		}
+	}
+	// 5. Drop everything; no_new_privs; verify; assert again.
+	if err := dropAllCaps(); err != nil {
+		return fail(ErrCapDrop, "%v", err)
+	}
+	if err := verifyNoCaps(); err != nil {
+		return fail(ErrCapDrop, "%v", err)
+	}
+	if p, err := assertMasked(plan.Mask); err != nil {
+		return fail(ErrForbidden, "%s (without capabilities): %v", p, err)
+	}
+	// 6. The gate, as a child; then the verdict, before the tmpfs ends.
+	argv0, err := LookPath(plan.Argv[0], plan.Env)
+	if err != nil {
+		return fail(ErrSandbox, "%v", err)
+	}
+	devnull, err := os.Open(os.DevNull)
+	if err != nil {
+		return fail(ErrSandbox, "%v", err)
+	}
+	cmd := &exec.Cmd{
+		Path: argv0, Args: plan.Argv, Env: plan.Env, Dir: plan.Slot,
+		Stdin: devnull, Stdout: os.Stdout, Stderr: os.Stderr,
+		SysProcAttr: &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL},
+	}
+	if plan.Dir != "" {
+		cmd.Dir = plan.at(plan.Dir)
+	}
+	if err := cmd.Start(); err != nil {
+		return fail(ErrSandbox, "start %s: %v", plan.Argv[0], err)
+	}
+	report(Outcome{Started: true})
+	werr := cmd.Wait()
+	o := waitOutcome(cmd, werr)
+	o.Verdict, o.HasVerdict = readVerdict(plan.at(plan.Verdict))
+	report(o)
+	return 0
+}
+
+// assertMasked: each path must fail to open or list nothing.
+func assertMasked(paths []string) (string, error) {
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		names, _ := f.Readdirnames(1)
+		f.Close()
+		if len(names) > 0 {
+			return p, errors.New("readable inside the sandbox")
+		}
+	}
+	return "", nil
+}
+
+func allThreads(trap, a1, a2, a3 uintptr) error {
+	if _, _, e := syscall.AllThreadsSyscall(trap, a1, a2, a3); e != 0 {
+		return e
+	}
+	return nil
+}
+
+func capLastCap() int {
+	b, err := os.ReadFile("/proc/sys/kernel/cap_last_cap")
+	if err != nil {
+		return defaultCapLastCap
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || n < 0 || n > 63 {
+		return defaultCapLastCap
+	}
+	return n
+}
+
+// dropAllCaps empties the bounding set (needs CAP_SETPCAP), the ambient
+// set, and effective/permitted/inheritable (capset), on every thread, then
+// sets no_new_privs.
+func dropAllCaps() error {
+	for c := 0; c <= capLastCap(); c++ {
+		if err := allThreads(syscall.SYS_PRCTL, prCapbsetDrop, uintptr(c), 0); err != nil && err != syscall.EINVAL {
+			return fmt.Errorf("PR_CAPBSET_DROP %d: %v", c, err)
+		}
+	}
+	if err := allThreads(syscall.SYS_PRCTL, prCapAmbient, prCapAmbientClear, 0); err != nil {
+		return fmt.Errorf("PR_CAP_AMBIENT_CLEAR_ALL: %v", err)
+	}
+	hdr := struct {
+		version uint32
+		pid     int32
+	}{linuxCapVersion3, 0}
+	var data [2]struct{ effective, permitted, inheritable uint32 }
+	if err := allThreads(syscall.SYS_CAPSET, uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data[0])), 0); err != nil {
+		return fmt.Errorf("capset: %v", err)
+	}
+	runtime.KeepAlive(&hdr)
+	runtime.KeepAlive(&data)
+	if err := allThreads(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0); err != nil {
+		return fmt.Errorf("PR_SET_NO_NEW_PRIVS: %v", err)
+	}
+	return nil
+}
+
+// verifyNoCaps reads the five capability sets and NoNewPrivs back.
+func verifyNoCaps() error {
+	b, err := os.ReadFile("/proc/thread-self/status")
+	if err != nil {
+		b, err = os.ReadFile("/proc/self/status")
+	}
+	if err != nil {
+		return err
+	}
+	return CheckStatus(b)
+}
+
+// bindReadOnly binds src onto dst (created) and remounts it read-only,
+// keeping the flags the kernel locks on a mount from a less privileged
+// namespace.
+func bindReadOnly(src, dst string) error {
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return err
+	}
+	if err := syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return err
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(src, &st); err != nil {
+		return err
+	}
+	flags := uintptr(syscall.MS_BIND | syscall.MS_REMOUNT | msRDOnly | syscall.MS_NOSUID | syscall.MS_NODEV)
+	locked := uintptr(st.Flags) & (syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC)
+	if st.Flags&stNoatime != 0 {
+		locked |= syscall.MS_NOATIME
+	}
+	if st.Flags&stNodiratime != 0 {
+		locked |= syscall.MS_NODIRATIME
+	}
+	if st.Flags&stRelatime != 0 {
+		locked |= syscall.MS_RELATIME
+	}
+	if err := syscall.Mount("", dst, "", flags|locked, ""); err != nil {
+		return fmt.Errorf("remount read-only: %w", err)
+	}
+	return nil
+}
