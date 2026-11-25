@@ -1,0 +1,312 @@
+package proto
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
+)
+
+// Edges: why a heartbeat is sent now (section 3.1).
+const (
+	EdgeBoot      = "boot"
+	EdgeTimer     = "timer"
+	EdgeSlotFree  = "slot_free"
+	EdgeCompleted = "completed"
+	EdgeGrant     = "grant"
+	EdgeSync      = "sync"
+)
+
+// ValidEdge reports whether e is one of the six edges.
+func ValidEdge(e string) bool {
+	switch e {
+	case EdgeBoot, EdgeTimer, EdgeSlotFree, EdgeCompleted, EdgeGrant, EdgeSync:
+		return true
+	}
+	return false
+}
+
+// Pool is one named capacity: what is free after every lease, and the total.
+type Pool struct {
+	Name  string
+	Free  int64
+	Total int64
+}
+
+// Pools marshals as an object whose keys keep the slice's order, so a beat
+// is byte-for-byte reproducible (the fixture lists gate_sandbox first).
+type Pools []Pool
+
+// MarshalJSON writes {"<name>":{"free":F,"total":T},…} in slice order.
+func (p Pools) MarshalJSON() ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, pool := range p {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		name, err := json.Marshal(pool.Name)
+		if err != nil {
+			return nil, err
+		}
+		b.Write(name)
+		fmt.Fprintf(&b, `:{"free":%d,"total":%d}`, pool.Free, pool.Total)
+	}
+	b.WriteByte('}')
+	return b.Bytes(), nil
+}
+
+// FreeTotal is the tmpfs budget of a beat.
+type FreeTotal struct {
+	Free  int64 `json:"free"`
+	Total int64 `json:"total"`
+}
+
+// BeatLease is one entry of a beat's `leases`. Phase and ElapsedS are
+// informational and are the first thing dropped when a beat nears 4 KiB.
+type BeatLease struct {
+	JobID      string `json:"job_id"`
+	LeaseEpoch uint64 `json:"lease_epoch"`
+	Phase      string `json:"phase,omitempty"`
+	ElapsedS   *int64 `json:"elapsed_s,omitempty"`
+}
+
+// JobEpoch names one lease: a job at one epoch.
+type JobEpoch struct {
+	JobID      string `json:"job_id"`
+	LeaseEpoch uint64 `json:"lease_epoch"`
+}
+
+// Heartbeat is the request body of POST /node/v1/heartbeat, fields in the
+// order of section 3.1.
+type Heartbeat struct {
+	V                   int         `json:"v"`
+	CellID              string      `json:"cell_id"`
+	State               string      `json:"state"`
+	SpecSHA256          string      `json:"spec_sha256"`
+	Capacities          Pools       `json:"capacities"`
+	TmpfsBudgetMB       FreeTotal   `json:"tmpfs_budget_mb"`
+	Leases              []BeatLease `json:"leases"`
+	LeaseResultsPending []JobEpoch  `json:"lease_results_pending"`
+	WarmBases           []string    `json:"warm_bases"`
+	Load1Milli          *int64      `json:"load1_milli,omitempty"`
+	MemAvailableMB      *int64      `json:"mem_available_mb,omitempty"`
+	Edge                string      `json:"edge"`
+}
+
+// Marshal encodes the beat compactly, without HTML escaping, with empty
+// lists as [] (never null).
+func (h Heartbeat) Marshal() ([]byte, error) {
+	if h.Leases == nil {
+		h.Leases = []BeatLease{}
+	}
+	if h.LeaseResultsPending == nil {
+		h.LeaseResultsPending = []JobEpoch{}
+	}
+	if h.WarmBases == nil {
+		h.WarmBases = []string{}
+	}
+	if h.Capacities == nil {
+		h.Capacities = Pools{}
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(h); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}
+
+// Fenced is one entry of an answer's `fenced`.
+type Fenced struct {
+	JobID      string `json:"job_id"`
+	LeaseEpoch uint64 `json:"lease_epoch"`
+	Reason     string `json:"reason"`
+}
+
+// SignedGrant is one entry of an answer's `grants`.
+type SignedGrant struct {
+	Grant string `json:"grant"` // base64url of the grant's exact JSON bytes
+	Sig   string `json:"sig"`
+}
+
+// Ack is the answer body of a heartbeat (and the common fields of every
+// signed answer). Unknown keys are ignored.
+type Ack struct {
+	V            int               `json:"v"`
+	ServerTimeMs uint64            `json:"server_time_ms"`
+	Error        string            `json:"error,omitempty"`
+	NextBeatMs   int64             `json:"next_beat_ms"`
+	LeaseTTLS    int64             `json:"lease_ttl_s"`
+	NeedSpec     bool              `json:"need_spec"`
+	NeedSync     map[string]string `json:"need_sync"`
+	Renewed      []JobEpoch        `json:"renewed"`
+	Fenced       []Fenced          `json:"fenced"`
+	AckedResults []JobEpoch        `json:"acked_results"`
+	Grants       []SignedGrant     `json:"grants"`
+	Drain        bool              `json:"drain"`
+}
+
+// ArtifactURL is one input a grant names.
+type ArtifactURL struct {
+	Role   string `json:"role"`
+	Digest string `json:"digest"`
+	Size   int64  `json:"size"`
+	URL    string `json:"url"`
+}
+
+// Grant is a lease the primary signed (section 3.1).
+type Grant struct {
+	V            int               `json:"v"`
+	JobID        string            `json:"job_id"`
+	LeaseEpoch   uint64            `json:"lease_epoch"`
+	NodeID       string            `json:"node_id"`
+	Kind         string            `json:"kind"`
+	ExpiresMs    uint64            `json:"expires_ms"`
+	Attempt      int64             `json:"attempt"`
+	Cost         map[string]int64  `json:"cost"`
+	TimeoutS     int64             `json:"timeout_s"`
+	Inputs       json.RawMessage   `json:"inputs"`
+	Env          map[string]string `json:"env"`
+	Requires     map[string]string `json:"requires"`
+	ArtifactURLs []ArtifactURL     `json:"artifact_urls"`
+}
+
+// ForbiddenGrantEnv are GATE_ENV variables the node sets itself; a grant
+// that names one is refused.
+var ForbiddenGrantEnv = []string{
+	"PATH", "HOME", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME",
+	"SPAWN_TEST_DATABASE_URL", "SPAWN_GATE_PG_IMAGE", "SPAWN_GATE_PG_BIN",
+}
+
+// AllowedGrantEnv is gate.rs GATE_ENV minus ForbiddenGrantEnv.
+var AllowedGrantEnv = []string{
+	"LANG", "SPAWN_GATE_MIN_FREE_GB", "SPAWN_GATE_JOBS", "SPAWN_GATE_HOST_JOBS",
+	"SPAWN_GATE_BUILD_JOBS", "SUPPLY_PA_DEPS",
+}
+
+var jobIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{7,63}$`)
+
+// ValidJobID reports whether id is a job id of spawn_remote_jobs.
+func ValidJobID(id string) bool { return jobIDRE.MatchString(id) }
+
+// VerifyGrant decodes, verifies and parses one signed grant: the primary's
+// signature over the exact bytes first, then the JSON rules, then the
+// grant's own checks (its node, its expiry against the node's clock, its
+// env). It returns the grant and its exact bytes.
+func VerifyGrant(primary ed25519.PublicKey, sg SignedGrant, nodeID string, nowMs uint64) (*Grant, []byte, error) {
+	raw, err := DecodeB64U(sg.Grant)
+	if err != nil {
+		return nil, nil, fmt.Errorf("grant: %w", err)
+	}
+	if len(raw) > MaxGrantBytes {
+		return nil, nil, errors.New("grant: over 8 KiB")
+	}
+	if err := verifyB64(primary, GrantSigningInput(raw), sg.Sig); err != nil {
+		return nil, nil, fmt.Errorf("grant: %w", err)
+	}
+	if err := ValidateJSON(raw); err != nil {
+		return nil, nil, fmt.Errorf("grant: %w", err)
+	}
+	var g Grant
+	if err := json.Unmarshal(raw, &g); err != nil {
+		return nil, nil, fmt.Errorf("grant: %w", err)
+	}
+	if g.V != 1 {
+		return nil, nil, fmt.Errorf("grant: version %d", g.V)
+	}
+	if g.NodeID != nodeID {
+		return nil, nil, errors.New("grant: for another node")
+	}
+	if g.ExpiresMs <= nowMs {
+		return nil, nil, errors.New("grant: expired")
+	}
+	if !ValidJobID(g.JobID) || g.LeaseEpoch == 0 {
+		return nil, nil, errors.New("grant: bad job_id or lease_epoch")
+	}
+	switch g.Kind {
+	case "gate", "gate_shadow", "build", "de_batch":
+	default:
+		return nil, nil, fmt.Errorf("grant: kind %q", g.Kind)
+	}
+	if err := CheckGrantEnv(g.Env); err != nil {
+		return nil, nil, err
+	}
+	return &g, raw, nil
+}
+
+// CheckGrantEnv refuses a forbidden or unknown variable.
+func CheckGrantEnv(env map[string]string) error {
+	for k := range env {
+		for _, f := range ForbiddenGrantEnv {
+			if k == f {
+				return fmt.Errorf("grant: env names %s, which the node sets itself", k)
+			}
+		}
+		allowed := false
+		for _, a := range AllowedGrantEnv {
+			allowed = allowed || k == a
+		}
+		if !allowed {
+			return fmt.Errorf("grant: env names %s, which is not in GATE_ENV", k)
+		}
+	}
+	return nil
+}
+
+// VerifyResponse is the node's zero-trust check of a gateway answer
+// (section 2.3): exactly one Spawn-Primary-Key equal to the pinned key id,
+// a body that passes the JSON rules and carries server_time_ms, and a
+// signature over the seven lines bound to the request's node, boot and seq.
+// It returns server_time_ms. Any error means: transport failure, believe
+// nothing in the body.
+func VerifyResponse(primary ed25519.PublicKey, req Envelope, status int, h http.Header, body []byte) (uint64, error) {
+	keys, sigs := h.Values(HeaderPrimaryKey), h.Values(HeaderPrimarySig)
+	if len(keys) != 1 || len(sigs) != 1 {
+		return 0, errors.New("response: unsigned (want one Spawn-Primary-Key and one Spawn-Primary-Sig)")
+	}
+	if keys[0] != KeyID(primary) {
+		return 0, errors.New("response: signed by a key that is not the pinned primary")
+	}
+	if len(body) > MaxResponseBody {
+		return 0, errors.New("response: body over cap")
+	}
+	if err := ValidateJSON(body); err != nil {
+		return 0, fmt.Errorf("response: %w", err)
+	}
+	var common struct {
+		ServerTimeMs *json.Number `json:"server_time_ms"`
+	}
+	if err := json.Unmarshal(body, &common); err != nil || common.ServerTimeMs == nil {
+		return 0, errors.New("response: no server_time_ms")
+	}
+	st, err := ParseDecimal(common.ServerTimeMs.String())
+	if err != nil {
+		return 0, fmt.Errorf("response: server_time_ms: %w", err)
+	}
+	in := RespInput{status, req.NodeID, req.BootID, req.Seq, st, SHA256Hex(body)}
+	if err := in.Verify(primary, sigs[0]); err != nil {
+		return 0, fmt.Errorf("response: %w", err)
+	}
+	return st, nil
+}
+
+// SignResponse is the gateway side of VerifyResponse, used by the fake
+// gateway in tests and by fixture generation.
+func SignResponse(priv ed25519.PrivateKey, req Envelope, status int, serverTimeMs uint64, body []byte) (http.Header, error) {
+	sig, err := RespInput{status, req.NodeID, req.BootID, req.Seq, serverTimeMs, SHA256Hex(body)}.Sign(priv)
+	if err != nil {
+		return nil, err
+	}
+	h := http.Header{}
+	h.Set(HeaderPrimaryKey, KeyID(priv.Public().(ed25519.PublicKey)))
+	h.Set(HeaderPrimarySig, sig)
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	return h, nil
+}

@@ -1,0 +1,214 @@
+package proto
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+)
+
+// Size caps (sections 3 and 3.5).
+const (
+	MaxHeartbeatBody = 4 * 1024
+	MaxSpecBody      = 64 * 1024
+	MaxEnrollBody    = MaxSpecBody + 1024 // the spec plus token, key and framing
+	MaxGrantBytes    = 8 * 1024
+	MaxResultMeta    = 256 * 1024
+	MaxResultLog     = 32 * 1024 * 1024
+	MaxResponseBody  = 256 * 1024 // what the node reads of any signed answer
+)
+
+var targetRE = regexp.MustCompile(`^/node/v1/[A-Za-z0-9._:/-]{1,220}(\?[A-Za-z0-9._=&-]{1,200})?$`)
+
+// ValidateTarget applies rule 3 of section 2.2 to a request target (path
+// and query exactly as sent).
+func ValidateTarget(target string) error {
+	if strings.Contains(target, "%") {
+		return errors.New("target: '%' is not allowed")
+	}
+	if !targetRE.MatchString(target) {
+		return fmt.Errorf("target %q does not match the v1 pattern", target)
+	}
+	path := target
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
+	if strings.Contains(path, "//") {
+		return errors.New("target: empty segment ('//')")
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if seg == "." || seg == ".." {
+			return errors.New("target: '.' or '..' segment")
+		}
+	}
+	return nil
+}
+
+// ParseDecimal parses seq or ts_ms: ASCII digits only, no sign, no leading
+// zero (except "0" itself), no spaces, below 2^53.
+func ParseDecimal(s string) (uint64, error) {
+	if s == "" || len(s) > 16 {
+		return 0, fmt.Errorf("decimal %q: empty or too long", s)
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return 0, fmt.Errorf("decimal %q: leading zero", s)
+	}
+	var n uint64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, fmt.Errorf("decimal %q: not a digit", s)
+		}
+		n = n*10 + uint64(c-'0')
+	}
+	if n >= maxSafeInteger {
+		return 0, fmt.Errorf("decimal %q: not below 2^53", s)
+	}
+	return n, nil
+}
+
+// IsLowerHex reports whether s is exactly n lowercase hex digits.
+func IsLowerHex(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+var b64u = base64.RawURLEncoding.Strict()
+
+// B64U encodes as URL-safe base64 without padding.
+func B64U(b []byte) string { return b64u.EncodeToString(b) }
+
+// DecodeB64U decodes URL-safe base64 without padding; padding, the standard
+// alphabet, whitespace and non-canonical trailing bits are refused.
+func DecodeB64U(s string) ([]byte, error) {
+	if strings.ContainsAny(s, "=+/ \t\r\n") {
+		return nil, errors.New("base64url: padding, standard alphabet or whitespace")
+	}
+	return b64u.DecodeString(s)
+}
+
+// ValidateJSON applies rule 6 of section 2.2 to a body: one JSON value,
+// UTF-8 without a BOM, no duplicate keys, every number an integer whose
+// magnitude is below 2^53 (no fraction, no exponent).
+func ValidateJSON(b []byte) error {
+	if bytes.HasPrefix(b, []byte{0xEF, 0xBB, 0xBF}) {
+		return errors.New("json: byte order mark")
+	}
+	if !utf8.Valid(b) {
+		return errors.New("json: not valid UTF-8")
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if err := walkValue(dec, 0); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("json: trailing data after the value")
+	}
+	return nil
+}
+
+const maxJSONDepth = 64
+
+func walkValue(dec *json.Decoder, depth int) error {
+	if depth > maxJSONDepth {
+		return errors.New("json: nested too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("json: %w", err)
+	}
+	switch t := tok.(type) {
+	case json.Delim:
+		switch t {
+		case '{':
+			seen := map[string]struct{}{}
+			for dec.More() {
+				kt, err := dec.Token()
+				if err != nil {
+					return fmt.Errorf("json: %w", err)
+				}
+				k, ok := kt.(string)
+				if !ok {
+					return errors.New("json: object key is not a string")
+				}
+				if _, dup := seen[k]; dup {
+					return fmt.Errorf("json: duplicate key %q", k)
+				}
+				seen[k] = struct{}{}
+				if err := walkValue(dec, depth+1); err != nil {
+					return err
+				}
+			}
+			if _, err := dec.Token(); err != nil { // '}'
+				return fmt.Errorf("json: %w", err)
+			}
+		case '[':
+			for dec.More() {
+				if err := walkValue(dec, depth+1); err != nil {
+					return err
+				}
+			}
+			if _, err := dec.Token(); err != nil { // ']'
+				return fmt.Errorf("json: %w", err)
+			}
+		default:
+			return fmt.Errorf("json: unexpected %v", t)
+		}
+	case json.Number:
+		return checkInteger(string(t))
+	case string, bool, nil:
+	default:
+		return fmt.Errorf("json: unexpected token %T", tok)
+	}
+	return nil
+}
+
+func checkInteger(s string) error {
+	digits := strings.TrimPrefix(s, "-")
+	if strings.ContainsAny(digits, ".eE+-") {
+		return fmt.Errorf("json: number %s is not an integer (no floats)", s)
+	}
+	if len(digits) > 1 && digits[0] == '0' {
+		return fmt.Errorf("json: number %s has a leading zero", s)
+	}
+	if _, err := ParseDecimal(digits); err != nil {
+		return fmt.Errorf("json: number %s: magnitude must be below 2^53", s)
+	}
+	return nil
+}
+
+// CapFor is the request body cap of the verb a target names, and whether
+// the target names a known verb at all.
+func CapFor(method, target string) (int, bool) {
+	path := target
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
+	switch {
+	case method == "POST" && path == "/node/v1/heartbeat":
+		return MaxHeartbeatBody, true
+	case method == "POST" && path == "/node/v1/spec":
+		return MaxSpecBody, true
+	case method == "POST" && path == "/node/v1/enroll":
+		return MaxEnrollBody, true
+	case method == "POST" && strings.HasPrefix(path, "/node/v1/jobs/") && strings.HasSuffix(path, "/result"):
+		return MaxResultMeta, true // the signed metadata line
+	case method == "GET" && (strings.HasPrefix(path, "/node/v1/artifacts/") || path == "/node/v1/registry-manifest"):
+		return 0, true
+	}
+	return 0, false
+}
