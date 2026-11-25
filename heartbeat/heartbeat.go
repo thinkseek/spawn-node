@@ -1,0 +1,597 @@
+// Package heartbeat is the node's beat loop (sections 2.3, 2.4, 3.1, 3.2):
+// strictly serial (one beat in flight), paced by the signed answer's
+// next_beat_ms with U(0.8, 1.2) jitter, cut short by coalesced edges, and
+// backed off with Full Jitter on failure.
+//
+// Zero trust: an answer whose signature does not verify under the pinned
+// primary key, bound to this request's node, boot and seq, is a transport
+// failure. Nothing in it is believed: no lease, grant or clock change.
+package heartbeat
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"sync"
+	"time"
+
+	"github.com/thinkseek/spawn-node/internal/transport"
+	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+// Exit codes of Run.
+const (
+	ExitRevoked   = 78 // 401 revoked: stop every job, do not restart-loop
+	ExitStaleBoot = 76 // 409 stale_boot: another process owns the identity
+)
+
+// Pacing constants (section 3.2).
+const (
+	DefaultNextBeat = 30 * time.Second
+	MinEdgeSpacing  = 500 * time.Millisecond
+	BackoffBase     = time.Second
+	BackoffCap      = 60 * time.Second
+	RequestTimeout  = 10 * time.Second
+)
+
+// Runner starts the job of an accepted grant. N2 has no executors: a nil
+// Runner accepts no grant (the ledger fences it as grant_lost and refunds
+// the attempt).
+type Runner interface {
+	Start(g *proto.Grant, resultDir string) (leases.Job, error)
+}
+
+// Config is one node's loop.
+type Config struct {
+	Gateway *transport.Gateway
+	Key     ed25519.PrivateKey
+	BootID  string
+	Primary ed25519.PublicKey
+	CellID  string
+	Spec    []byte // the registered spec's exact bytes
+
+	Pools        proto.Pools // totals; Free is computed from the lease table
+	TmpfsTotalMB int64
+	Draining     bool // the node's own wish to take no work
+
+	Leases *leases.Manager
+	Runner Runner
+
+	// Clocks and randomness (tests replace them).
+	WallNow func() time.Time // wall clock for ts_ms; default time.Now
+	Rand    *rand.Rand
+
+	// MinNextBeat bounds a signed next_beat_ms from below (default 1 s).
+	MinNextBeat time.Duration
+	// EdgeSpacing is the least time between two beats an edge triggers
+	// (default 500 ms).
+	EdgeSpacing time.Duration
+	Timeout     time.Duration // per request (default 10 s)
+	Logf        func(format string, a ...any)
+}
+
+// Snapshot is the loop's observable state.
+type Snapshot struct {
+	Seq          uint64
+	OffsetMs     int64
+	Failures     int
+	NextBeat     time.Duration
+	LeaseTTL     time.Duration
+	BeatsSent    int
+	SignedAnswer int
+	GrantsPaused bool
+	Drain        bool
+	LastEdge     string
+}
+
+// Loop is the beat loop of one process (one boot).
+type Loop struct {
+	cfg    Config
+	nodeID string
+
+	mu           sync.Mutex
+	seq          uint64
+	offsetMs     int64
+	failures     int
+	nextBeat     time.Duration
+	leaseTTL     time.Duration
+	beatsSent    int
+	signed       int
+	grantsPaused bool
+	drain        bool
+	specPending  bool
+	lastEdge     string
+	lastSent     time.Time
+	pendingEdge  string
+	edgeCh       chan struct{}
+}
+
+// New builds a loop; Run starts it.
+func New(cfg Config) (*Loop, error) {
+	if cfg.Gateway == nil || cfg.Leases == nil || len(cfg.Key) != ed25519.PrivateKeySize || len(cfg.Primary) != ed25519.PublicKeySize {
+		return nil, errors.New("heartbeat: gateway, leases, key and primary key are required")
+	}
+	if cfg.CellID == "" {
+		cfg.CellID = "c0"
+	}
+	if cfg.WallNow == nil {
+		cfg.WallNow = time.Now
+	}
+	if cfg.Rand == nil {
+		cfg.Rand = rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
+	}
+	if cfg.MinNextBeat == 0 {
+		cfg.MinNextBeat = time.Second
+	}
+	if cfg.EdgeSpacing == 0 {
+		cfg.EdgeSpacing = MinEdgeSpacing
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = RequestTimeout
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	return &Loop{
+		cfg: cfg, nodeID: proto.KeyID(cfg.Key.Public().(ed25519.PublicKey)),
+		nextBeat: DefaultNextBeat, leaseTTL: 90 * time.Second, edgeCh: make(chan struct{}, 1),
+	}, nil
+}
+
+// Snapshot returns the loop's state.
+func (l *Loop) Snapshot() Snapshot {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return Snapshot{l.seq, l.offsetMs, l.failures, l.nextBeat, l.leaseTTL, l.beatsSent, l.signed, l.grantsPaused, l.drain, l.lastEdge}
+}
+
+// Notify asks for a beat soon (an edge). Edges coalesce: many notifications
+// before the next beat make one beat, at least EdgeSpacing after the last.
+func (l *Loop) Notify(edge string) {
+	if !proto.ValidEdge(edge) {
+		return
+	}
+	l.mu.Lock()
+	if l.pendingEdge == "" {
+		l.pendingEdge = edge
+	}
+	l.mu.Unlock()
+	select {
+	case l.edgeCh <- struct{}{}:
+	default:
+	}
+}
+
+// Jitter is next × U(0.8, 1.2).
+func Jitter(next time.Duration, r *rand.Rand) time.Duration {
+	return time.Duration(float64(next) * (0.8 + 0.4*r.Float64()))
+}
+
+// Backoff is Full Jitter: U(0, min(cap, base × 2^n)).
+func Backoff(n int, r *rand.Rand) time.Duration {
+	ceil := BackoffCap
+	if n < 16 {
+		if d := BackoffBase << n; d < ceil {
+			ceil = d
+		}
+	}
+	return time.Duration(r.Int64N(int64(ceil) + 1))
+}
+
+type outcomeKind int
+
+const (
+	beatOK    outcomeKind = iota // signed 200
+	retryNow                     // signed refusal asking for an immediate retry
+	failure                      // transport failure, unsigned answer, or a refusal that backs off
+	localSkip                    // the beat was refused locally (over 4 KiB)
+	exitNow                      // revoked or stale_boot
+)
+
+type outcome struct {
+	kind outcomeKind
+	code int // exit code for exitNow
+	err  error
+}
+
+// ExitError is Run's error for an exit the protocol demands.
+type ExitError struct {
+	Code   int
+	Reason string
+}
+
+func (e *ExitError) Error() string { return fmt.Sprintf("exit %d: %s", e.Code, e.Reason) }
+
+// Run beats until ctx ends or the protocol demands an exit (*ExitError).
+func (l *Loop) Run(ctx context.Context) error {
+	edge := proto.EdgeBoot
+	for {
+		out := l.cycle(ctx, edge)
+		switch out.kind {
+		case exitNow:
+			if out.code == ExitRevoked {
+				l.cfg.Leases.StopAll()
+			}
+			return &ExitError{out.code, out.err.Error()}
+		case failure, localSkip:
+			l.mu.Lock()
+			l.failures++
+			n := l.failures - 1
+			l.mu.Unlock()
+			if out.err != nil {
+				l.cfg.Logf("heartbeat: %v", out.err)
+			}
+			// Edges do not cut a backoff short: a failing gateway is not
+			// stampeded by a burst of local events.
+			if !sleep(ctx, Backoff(n, l.cfg.Rand), nil) {
+				return ctx.Err()
+			}
+			edge = proto.EdgeTimer
+			continue
+		}
+		l.mu.Lock()
+		next := l.nextBeat
+		l.mu.Unlock()
+		var woke bool
+		edge, woke = l.waitNext(ctx, Jitter(next, l.cfg.Rand))
+		if !woke {
+			return ctx.Err()
+		}
+	}
+}
+
+// cycle is one beat: an immediate retry, once, when a signed refusal asks
+// for it (clock_skew, replay, beat_first), then the spec if the answer
+// asked for it.
+func (l *Loop) cycle(ctx context.Context, edge string) outcome {
+	out := l.beat(ctx, edge)
+	if out.kind == retryNow {
+		out = l.beat(ctx, edge)
+		if out.kind == retryNow {
+			out = outcome{kind: failure, err: fmt.Errorf("refused again after an immediate retry: %v", out.err)}
+		}
+	}
+	if out.kind == beatOK && l.takeSpecPending() {
+		so := l.sendSpec(ctx)
+		if so.kind == retryNow { // beat_first: beat now, then retry the spec
+			if bo := l.beat(ctx, proto.EdgeSync); bo.kind == beatOK {
+				so = l.sendSpec(ctx)
+			}
+		}
+		if so.kind != beatOK {
+			l.setSpecPending()
+			if so.err != nil {
+				l.cfg.Logf("heartbeat: spec: %v", so.err)
+			}
+		}
+	}
+	return out
+}
+
+// waitNext sleeps until the timer or an edge (no sooner than EdgeSpacing
+// after the last beat) and returns the edge to send.
+func (l *Loop) waitNext(ctx context.Context, d time.Duration) (string, bool) {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return "", false
+		case <-timer.C:
+			l.mu.Lock()
+			l.pendingEdge = ""
+			l.mu.Unlock()
+			return proto.EdgeTimer, true
+		case <-l.edgeCh:
+			l.mu.Lock()
+			wait := time.Until(l.lastSent.Add(l.cfg.EdgeSpacing))
+			l.mu.Unlock()
+			if wait > 0 && !sleep(ctx, wait, timer.C) {
+				return "", false
+			}
+			l.mu.Lock()
+			e := l.pendingEdge
+			l.pendingEdge = ""
+			l.mu.Unlock()
+			if e == "" {
+				e = proto.EdgeTimer
+			}
+			return e, true
+		}
+	}
+}
+
+// sleep waits d (or until early fires); false when ctx ended.
+func sleep(ctx context.Context, d time.Duration, early <-chan time.Time) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+	case <-early:
+	}
+	return true
+}
+
+func (l *Loop) takeSpecPending() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	p := l.specPending
+	l.specPending = false
+	return p
+}
+
+func (l *Loop) setSpecPending() {
+	l.mu.Lock()
+	l.specPending = true
+	l.mu.Unlock()
+}
+
+func (l *Loop) nextSeq() uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.seq++
+	return l.seq
+}
+
+func (l *Loop) tsMs() uint64 {
+	l.mu.Lock()
+	off := l.offsetMs
+	l.mu.Unlock()
+	return uint64(l.cfg.WallNow().UnixMilli() + off)
+}
+
+// BuildBeat makes the beat body: the full form, then without phase and
+// elapsed_s if that passes 4 KiB; ok is false when even that does not fit.
+func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
+	running, pending := l.cfg.Leases.Snapshot()
+	pools := make(proto.Pools, len(l.cfg.Pools))
+	copy(pools, l.cfg.Pools)
+	tmpfsFree := l.cfg.TmpfsTotalMB
+	for _, h := range running {
+		for name, n := range h.Cost {
+			if name == "tmpfs_mb" {
+				tmpfsFree -= n
+				continue
+			}
+			for i := range pools {
+				if pools[i].Name == name {
+					pools[i].Free -= n
+				}
+			}
+		}
+	}
+	state := "idle"
+	if len(running)+len(pending) > 0 {
+		state = "active"
+	}
+	if l.cfg.Draining {
+		state = "draining"
+	}
+	hb := proto.Heartbeat{
+		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(l.cfg.Spec),
+		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: l.cfg.TmpfsTotalMB},
+		LeaseResultsPending: pending, Edge: edge,
+	}
+	for _, h := range running {
+		el := int64(h.Elapsed / time.Second)
+		hb.Leases = append(hb.Leases, proto.BeatLease{JobID: h.JobID, LeaseEpoch: h.LeaseEpoch, Phase: "running", ElapsedS: &el})
+	}
+	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
+		return body, err == nil, err
+	}
+	for i := range hb.Leases {
+		hb.Leases[i].Phase, hb.Leases[i].ElapsedS = "", nil
+	}
+	if body, err = hb.Marshal(); err != nil {
+		return nil, false, err
+	}
+	return body, len(body) <= proto.MaxHeartbeatBody, nil
+}
+
+// send sends one request and returns the answer only if its
+// signature verifies; otherwise a failure outcome.
+func (l *Loop) send(ctx context.Context, method, target string, body []byte) (*proto.SignedRequest, *transport.Result, *proto.Ack, *outcome) {
+	req, err := proto.NewSignedRequest(l.cfg.Key, method, target, l.nodeID, l.cfg.BootID, l.nextSeq(), l.tsMs(), body)
+	if err != nil {
+		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("build %s: %w", target, err)}
+	}
+	res, err := l.cfg.Gateway.Do(ctx, req, l.cfg.Timeout, proto.MaxResponseBody)
+	if err != nil {
+		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("%s: %w", target, err)}
+	}
+	if res.Truncated {
+		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("%s: answer over cap; believed nothing", target)}
+	}
+	st, err := proto.VerifyResponse(l.cfg.Primary, req.Envelope, res.Status, res.Header, res.Body)
+	if err != nil {
+		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("%s: status %d, %v; believed nothing", target, res.Status, err)}
+	}
+	var ack proto.Ack
+	if err := json.Unmarshal(res.Body, &ack); err != nil {
+		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("%s: signed answer does not parse: %v", target, err)}
+	}
+	ack.ServerTimeMs = st
+	l.mu.Lock()
+	l.signed++
+	l.mu.Unlock()
+	return req, res, &ack, nil
+}
+
+// refusal maps a signed non-200 answer to the reaction of section 2.4.
+func (l *Loop) refusal(target string, status int, ack *proto.Ack, rawBody []byte) outcome {
+	switch {
+	case status == 401 && ack.Error == "revoked":
+		return outcome{kind: exitNow, code: ExitRevoked, err: errors.New("revoked: stopping every job")}
+	case status == 409 && ack.Error == "stale_boot":
+		return outcome{kind: exitNow, code: ExitStaleBoot, err: errors.New("stale_boot: another process owns this identity")}
+	case status == 409 && ack.Error == "clock_skew":
+		local := l.cfg.WallNow().UnixMilli()
+		l.mu.Lock()
+		l.offsetMs = int64(ack.ServerTimeMs) - local
+		l.mu.Unlock()
+		return outcome{kind: retryNow, err: errors.New("clock_skew")}
+	case status == 409 && ack.Error == "replay":
+		var r struct {
+			Seq uint64 `json:"seq"`
+		}
+		_ = json.Unmarshal(rawBody, &r)
+		l.mu.Lock()
+		if r.Seq >= l.seq {
+			l.seq = r.Seq // the next request uses max(stored, local) + 1
+		}
+		l.mu.Unlock()
+		return outcome{kind: retryNow, err: errors.New("replay")}
+	case status == 409 && ack.Error == "beat_first":
+		return outcome{kind: retryNow, err: errors.New("beat_first")}
+	}
+	return outcome{kind: failure, err: fmt.Errorf("%s: signed refusal %d %s", target, status, ack.Error)}
+}
+
+// beat sends one heartbeat and applies a signed answer.
+func (l *Loop) beat(ctx context.Context, edge string) outcome {
+	body, fits, err := l.BuildBeat(edge)
+	if err != nil {
+		return outcome{kind: failure, err: err}
+	}
+	l.mu.Lock()
+	l.grantsPaused = !fits
+	l.mu.Unlock()
+	if !fits {
+		return outcome{kind: localSkip, err: errors.New("beat over 4 KiB even without phase and elapsed_s: refused locally, grants paused")}
+	}
+	sent := time.Now() // monotonic: the self-fence deadline counts from here
+	l.mu.Lock()
+	l.lastSent, l.beatsSent, l.lastEdge = sent, l.beatsSent+1, edge
+	l.mu.Unlock()
+	_, res, ack, bad := l.send(ctx, "POST", "/node/v1/heartbeat", body)
+	if bad != nil {
+		return *bad
+	}
+	if res.Status != 200 {
+		return l.refusal("/node/v1/heartbeat", res.Status, ack, res.Body)
+	}
+	l.applyAck(ack, sent)
+	l.mu.Lock()
+	l.failures = 0
+	l.mu.Unlock()
+	return outcome{kind: beatOK}
+}
+
+func (l *Loop) applyAck(ack *proto.Ack, sent time.Time) {
+	l.mu.Lock()
+	if ack.NextBeatMs > 0 {
+		nb := time.Duration(ack.NextBeatMs) * time.Millisecond
+		nb = max(nb, l.cfg.MinNextBeat)
+		l.nextBeat = min(nb, 5*time.Minute)
+	}
+	if ack.LeaseTTLS > 0 {
+		l.leaseTTL = time.Duration(ack.LeaseTTLS) * time.Second
+	}
+	ttl := l.leaseTTL
+	l.drain = ack.Drain
+	if ack.NeedSpec {
+		l.specPending = true
+	}
+	paused := l.grantsPaused
+	l.mu.Unlock()
+
+	for _, r := range ack.Renewed {
+		l.cfg.Leases.Renew(r, sent, ttl)
+	}
+	for _, f := range ack.Fenced {
+		l.cfg.Leases.Fence(proto.JobEpoch{JobID: f.JobID, LeaseEpoch: f.LeaseEpoch}, f.Reason)
+	}
+	for _, a := range ack.AckedResults {
+		l.cfg.Leases.AckResult(a)
+	}
+	accepted := 0
+	for i, sg := range ack.Grants {
+		if i >= 2 {
+			l.cfg.Logf("heartbeat: answer carried %d grants; at most 2 are read", len(ack.Grants))
+			break
+		}
+		if paused || ack.Drain || l.cfg.Draining || l.cfg.Runner == nil {
+			l.cfg.Logf("heartbeat: grant not accepted (paused, draining or no executor)")
+			continue
+		}
+		if l.acceptGrant(sg, sent, ttl) {
+			accepted++
+		}
+	}
+	if accepted > 0 {
+		l.Notify(proto.EdgeGrant)
+	}
+}
+
+func (l *Loop) acceptGrant(sg proto.SignedGrant, sent time.Time, ttl time.Duration) bool {
+	g, _, err := proto.VerifyGrant(l.cfg.Primary, sg, l.nodeID, l.tsMs())
+	if err != nil {
+		l.cfg.Logf("heartbeat: grant refused: %v", err)
+		return false
+	}
+	je := proto.JobEpoch{JobID: g.JobID, LeaseEpoch: g.LeaseEpoch}
+	if l.cfg.Leases.Holds(je) {
+		return false
+	}
+	if !l.fits(g.Cost) {
+		l.cfg.Logf("heartbeat: grant %s@%d does not fit what is free", g.JobID, g.LeaseEpoch)
+		return false
+	}
+	dir := l.cfg.Leases.ResultDir(g.JobID, g.LeaseEpoch)
+	job, err := l.cfg.Runner.Start(g, dir)
+	if err != nil {
+		l.cfg.Logf("heartbeat: grant %s@%d: start: %v", g.JobID, g.LeaseEpoch, err)
+		if l.cfg.Leases.Add(g, sg, l.cfg.BootID, nil, sent, ttl) == nil {
+			l.cfg.Leases.MarkFinished(je, -1)
+		}
+		return true
+	}
+	if err := l.cfg.Leases.Add(g, sg, l.cfg.BootID, job, sent, ttl); err != nil {
+		leases.KillGroup(job, time.Second)
+		return false
+	}
+	return true
+}
+
+func (l *Loop) fits(cost map[string]int64) bool {
+	running, _ := l.cfg.Leases.Snapshot()
+	used := map[string]int64{}
+	for _, h := range running {
+		for k, v := range h.Cost {
+			used[k] += v
+		}
+	}
+	for k, v := range cost {
+		var total int64 = -1
+		if k == "tmpfs_mb" {
+			total = l.cfg.TmpfsTotalMB
+		}
+		for _, p := range l.cfg.Pools {
+			if p.Name == k {
+				total = p.Total
+			}
+		}
+		if total < 0 || used[k]+v > total {
+			return false
+		}
+	}
+	return true
+}
+
+// sendSpec posts the spec (need_spec).
+func (l *Loop) sendSpec(ctx context.Context) outcome {
+	_, res, ack, bad := l.send(ctx, "POST", "/node/v1/spec", l.cfg.Spec)
+	if bad != nil {
+		return *bad
+	}
+	if res.Status == 200 {
+		return outcome{kind: beatOK}
+	}
+	return l.refusal("/node/v1/spec", res.Status, ack, res.Body)
+}

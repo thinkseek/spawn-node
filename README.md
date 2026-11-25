@@ -10,6 +10,8 @@ driver, no model SDK.
 | `proto/` | request envelope (8 signed lines), response signature (7 lines), grant signature, strict validators (target, decimals, JSON, base64url), size caps, `tree_sha256_v1` |
 | `identity/` | `node.key` (Ed25519, PKCS#8, 0600), state-directory `flock`, fsynced `boot_counter` → `boot_id`, pinned `primary.pub` |
 | `enroll/` | `spawn-node enroll`: seq-0 proof of possession, primary key pinned through the token's 16-byte prefix |
+| `heartbeat/` | the strictly serial beat loop: adaptive pacing, jitter, edges, Full Jitter backoff, signed-only clock skew, refusals |
+| `leases/` | `state/leases.json` (crash-only, rewritten whole), monotonic self-fence, process-group kill, pending results |
 | `internal/fakegw` | a fake signing gateway (an `http.Handler`; tests wrap it in `httptest`) |
 | `testdata/node-protocol-v1/` | golden fixtures shared byte-for-byte with `crates/spawn-node-proto` |
 

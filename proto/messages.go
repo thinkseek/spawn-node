@@ -60,6 +60,31 @@ func (p Pools) MarshalJSON() ([]byte, error) {
 	return b.Bytes(), nil
 }
 
+// UnmarshalJSON reads {"<name>":{"free":F,"total":T},…}, keeping key order.
+func (p *Pools) UnmarshalJSON(b []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return errors.New("capacities: want an object")
+	}
+	out := Pools{}
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		var ft FreeTotal
+		if err := dec.Decode(&ft); err != nil {
+			return fmt.Errorf("capacities.%v: %w", t, err)
+		}
+		out = append(out, Pool{Name: t.(string), Free: ft.Free, Total: ft.Total})
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	*p = out
+	return nil
+}
+
 // FreeTotal is the tmpfs budget of a beat.
 type FreeTotal struct {
 	Free  int64 `json:"free"`

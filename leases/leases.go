@@ -1,0 +1,443 @@
+// Package leases is the node's lease table (section 1): what it holds,
+// persisted crash-only in state/leases.json (rewritten whole through a
+// temporary file and a rename, never fsynced: a lost write costs at most a
+// lease the next boot's beat fences anyway), and the self-fence that kills
+// a job before the primary's lease can expire.
+//
+// Self-fence deadline, per lease, on the monotonic clock: the send time of
+// the last heartbeat acknowledged with the lease in `renewed` (or the beat
+// whose answer granted it) + lease_ttl_s − 10 s. Send precedes the
+// primary's receive, so the node always gives up first.
+package leases
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+// FileName is the lease table in the state directory.
+const FileName = "leases.json"
+
+// SelfFenceMargin is subtracted from lease_ttl_s (section 1).
+const SelfFenceMargin = 10 * time.Second
+
+// Entry states.
+const (
+	Running  = "running"  // held, the job's process group may be alive
+	Finished = "finished" // the job ended; its result is kept and advertised
+)
+
+// Entry is one lease as persisted.
+type Entry struct {
+	JobID      string           `json:"job_id"`
+	LeaseEpoch uint64           `json:"lease_epoch"`
+	Kind       string           `json:"kind"`
+	Cost       map[string]int64 `json:"cost,omitempty"`
+	State      string           `json:"state"`
+	BootID     string           `json:"boot_id"`
+	Grant      string           `json:"grant"` // base64url grant bytes, re-verifiable after a crash
+	GrantSig   string           `json:"grant_sig"`
+	StartedMs  int64            `json:"started_ms"`
+	FinishedMs int64            `json:"finished_ms,omitempty"`
+	ExitCode   *int             `json:"exit_code,omitempty"`
+}
+
+type file struct {
+	V      int              `json:"v"`
+	Leases []Entry          `json:"leases"`
+	GC     []proto.JobEpoch `json:"gc"` // result directories kept only until GC
+}
+
+type key struct {
+	job   string
+	epoch uint64
+}
+
+type lease struct {
+	Entry
+	job      Job
+	deadline time.Time // monotonic; zero for a finished entry
+	started  time.Time
+	killing  bool
+}
+
+// Options tune a Manager.
+type Options struct {
+	// Grace between SIGTERM and SIGKILL (default 10 s).
+	Grace time.Duration
+	// Edge is called with "slot_free" when a self-fence frees a slot and
+	// "completed" when a job ends.
+	Edge func(edge string)
+	// Logf logs (default: nothing).
+	Logf func(format string, a ...any)
+}
+
+// Manager is the lease table.
+type Manager struct {
+	path       string
+	resultsDir string
+	opt        Options
+
+	mu      sync.Mutex
+	closed  bool // after Close nothing is written (a crashed process writes nothing)
+	leases  map[key]*lease
+	gc      []proto.JobEpoch
+	wake    chan struct{}
+	stop    chan struct{}
+	stopped chan struct{}
+	kills   sync.WaitGroup
+}
+
+// Open loads stateDir/leases.json. Entries a previous process left running
+// are dropped with their work (that process is gone, and this boot's first
+// beat fences them in the ledger); finished ones are kept and advertised in
+// lease_results_pending until acknowledged or fenced.
+func Open(stateDir, resultsDir string, opt Options) (*Manager, error) {
+	if opt.Grace == 0 {
+		opt.Grace = 10 * time.Second
+	}
+	if opt.Edge == nil {
+		opt.Edge = func(string) {}
+	}
+	if opt.Logf == nil {
+		opt.Logf = func(string, ...any) {}
+	}
+	if err := os.MkdirAll(resultsDir, 0o700); err != nil {
+		return nil, err
+	}
+	m := &Manager{
+		path: filepath.Join(stateDir, FileName), resultsDir: resultsDir, opt: opt,
+		leases: map[key]*lease{}, wake: make(chan struct{}, 1),
+		stop: make(chan struct{}), stopped: make(chan struct{}),
+	}
+	b, err := os.ReadFile(m.path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return nil, err
+	default:
+		var f file
+		if err := json.Unmarshal(b, &f); err != nil {
+			// Crash-only: an unreadable table is treated as empty; the
+			// ledger fences whatever it held at this boot's first beat.
+			opt.Logf("leases: %s unreadable (%v); starting empty", m.path, err)
+		}
+		for _, e := range f.Leases {
+			switch e.State {
+			case Finished:
+				m.leases[key{e.JobID, e.LeaseEpoch}] = &lease{Entry: e}
+			default:
+				opt.Logf("leases: %s@%d was running in boot %s; dropped", e.JobID, e.LeaseEpoch, e.BootID)
+				_ = os.RemoveAll(m.ResultDir(e.JobID, e.LeaseEpoch))
+			}
+		}
+		m.gc = f.GC
+	}
+	if err := m.saveLocked(); err != nil {
+		return nil, err
+	}
+	go m.fenceLoop()
+	return m, nil
+}
+
+// ResultDir is results/<job>.<epoch>/.
+func (m *Manager) ResultDir(job string, epoch uint64) string {
+	return filepath.Join(m.resultsDir, job+"."+strconv.FormatUint(epoch, 10))
+}
+
+// Close stops the self-fence timer and every later write; running jobs
+// are left alone.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	select {
+	case <-m.stop:
+	default:
+		close(m.stop)
+	}
+	<-m.stopped
+	m.kills.Wait()
+}
+
+func (m *Manager) poke() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+// saveLocked rewrites leases.json whole: temporary file, rename, no fsync.
+func (m *Manager) saveLocked() error {
+	if m.closed {
+		return nil
+	}
+	f := file{V: 1, Leases: []Entry{}, GC: m.gc}
+	for _, l := range m.leases {
+		f.Leases = append(f.Leases, l.Entry)
+	}
+	sort.Slice(f.Leases, func(i, j int) bool {
+		a, b := f.Leases[i], f.Leases[j]
+		return a.JobID < b.JobID || a.JobID == b.JobID && a.LeaseEpoch < b.LeaseEpoch
+	})
+	if f.GC == nil {
+		f.GC = []proto.JobEpoch{}
+	}
+	b, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(m.path), "."+FileName+".tmp*")
+	if err != nil {
+		return err
+	}
+	_, werr := tmp.Write(append(b, '\n'))
+	cerr := tmp.Close()
+	if werr != nil || cerr != nil {
+		os.Remove(tmp.Name())
+		return errors.Join(werr, cerr)
+	}
+	if err := os.Rename(tmp.Name(), m.path); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) save() {
+	if err := m.saveLocked(); err != nil {
+		m.opt.Logf("leases: save: %v", err)
+	}
+}
+
+// Holds reports whether the node holds job at epoch (running or finished).
+func (m *Manager) Holds(je proto.JobEpoch) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.leases[key{je.JobID, je.LeaseEpoch}]
+	return ok
+}
+
+// Add records a granted lease whose job has been started. beatSent is the
+// send time of the beat whose answer carried the grant.
+func (m *Manager) Add(g *proto.Grant, signed proto.SignedGrant, bootID string, job Job, beatSent time.Time, ttl time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := key{g.JobID, g.LeaseEpoch}
+	if _, ok := m.leases[k]; ok {
+		return fmt.Errorf("lease %s@%d already held", g.JobID, g.LeaseEpoch)
+	}
+	l := &lease{
+		Entry: Entry{JobID: g.JobID, LeaseEpoch: g.LeaseEpoch, Kind: g.Kind, Cost: g.Cost, State: Running,
+			BootID: bootID, Grant: signed.Grant, GrantSig: signed.Sig, StartedMs: time.Now().UnixMilli()},
+		job: job, deadline: beatSent.Add(ttl - SelfFenceMargin), started: time.Now(),
+	}
+	m.leases[k] = l
+	m.save()
+	m.poke()
+	if job != nil {
+		go m.watch(k, l, job)
+	}
+	return nil
+}
+
+// MarkFinished records a job that ended without a process (for example a
+// wrapper error before start).
+func (m *Manager) MarkFinished(je proto.JobEpoch, exitCode int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.leases[key{je.JobID, je.LeaseEpoch}]; ok && l.State == Running && !l.killing {
+		m.finishLocked(l, exitCode)
+	}
+}
+
+func (m *Manager) finishLocked(l *lease, code int) {
+	l.State, l.FinishedMs, l.ExitCode = Finished, time.Now().UnixMilli(), &code
+	l.deadline, l.job = time.Time{}, nil
+	m.save()
+}
+
+func (m *Manager) watch(k key, l *lease, job Job) {
+	<-job.Done()
+	m.mu.Lock()
+	cur, ok := m.leases[k]
+	finished := ok && cur == l && l.State == Running && !l.killing
+	if finished {
+		m.finishLocked(l, job.ExitCode())
+	}
+	m.mu.Unlock()
+	if finished {
+		m.opt.Edge(proto.EdgeCompleted)
+	}
+}
+
+// Renew moves the self-fence deadline of a lease listed in `renewed`.
+func (m *Manager) Renew(je proto.JobEpoch, beatSent time.Time, ttl time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.leases[key{je.JobID, je.LeaseEpoch}]; ok && l.State == Running && !l.killing {
+		if d := beatSent.Add(ttl - SelfFenceMargin); d.After(l.deadline) {
+			l.deadline = d
+		}
+		m.poke()
+	}
+}
+
+// Fence handles an entry of a signed answer's `fenced`: a running job is
+// killed and its work deleted; a finished one stops being advertised and
+// its result directory is left to GC.
+func (m *Manager) Fence(je proto.JobEpoch, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.leases[key{je.JobID, je.LeaseEpoch}]
+	if !ok {
+		return
+	}
+	m.opt.Logf("leases: %s@%d fenced by the primary (%s)", je.JobID, je.LeaseEpoch, reason)
+	if l.State == Running {
+		m.killLocked(l, true)
+		return
+	}
+	m.dropToGCLocked(l)
+}
+
+// ResultFenced handles a signed 409 lease_fenced for a result upload.
+func (m *Manager) ResultFenced(je proto.JobEpoch) { m.Fence(je, "lease_fenced") }
+
+// AckResult handles an entry of `acked_results`: the job is completed in
+// the ledger; the result directory is kept for GC (24 h).
+func (m *Manager) AckResult(je proto.JobEpoch) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.leases[key{je.JobID, je.LeaseEpoch}]; ok && l.State == Finished {
+		m.dropToGCLocked(l)
+	}
+}
+
+func (m *Manager) dropToGCLocked(l *lease) {
+	delete(m.leases, key{l.JobID, l.LeaseEpoch})
+	m.gc = append(m.gc, proto.JobEpoch{JobID: l.JobID, LeaseEpoch: l.LeaseEpoch})
+	m.save()
+}
+
+// killLocked removes a running lease and kills its group in the
+// background; with deleteWork its result directory goes too.
+func (m *Manager) killLocked(l *lease, deleteWork bool) {
+	l.killing = true
+	delete(m.leases, key{l.JobID, l.LeaseEpoch})
+	m.save()
+	job, dir := l.job, m.ResultDir(l.JobID, l.LeaseEpoch)
+	m.kills.Add(1)
+	go func() {
+		defer m.kills.Done()
+		if job != nil {
+			KillGroup(job, m.opt.Grace)
+		}
+		if deleteWork {
+			_ = os.RemoveAll(dir)
+		}
+		m.opt.Edge(proto.EdgeSlotFree)
+	}()
+}
+
+// StopAll kills every running job and waits (a revoked node).
+func (m *Manager) StopAll() {
+	m.mu.Lock()
+	for _, l := range m.leases {
+		if l.State == Running {
+			m.killLocked(l, false)
+		}
+	}
+	m.mu.Unlock()
+	m.kills.Wait()
+}
+
+// fenceLoop enforces the self-fence deadlines.
+func (m *Manager) fenceLoop() {
+	defer close(m.stopped)
+	t := time.NewTimer(time.Hour)
+	defer t.Stop()
+	for {
+		m.mu.Lock()
+		now := time.Now()
+		var next time.Time
+		for _, l := range m.leases {
+			if l.State != Running || l.killing || l.deadline.IsZero() {
+				continue
+			}
+			if !now.Before(l.deadline) {
+				m.opt.Logf("leases: %s@%d self-fenced (no renewal before the deadline)", l.JobID, l.LeaseEpoch)
+				m.killLocked(l, true)
+				continue
+			}
+			if next.IsZero() || l.deadline.Before(next) {
+				next = l.deadline
+			}
+		}
+		m.mu.Unlock()
+		wait := time.Hour
+		if !next.IsZero() {
+			wait = time.Until(next)
+		}
+		if !t.Stop() {
+			select {
+			case <-t.C:
+			default:
+			}
+		}
+		t.Reset(wait)
+		select {
+		case <-m.stop:
+			return
+		case <-m.wake:
+		case <-t.C:
+		}
+	}
+}
+
+// Held is one running lease as a beat reports it.
+type Held struct {
+	proto.JobEpoch
+	Kind     string
+	Cost     map[string]int64
+	Elapsed  time.Duration
+	Deadline time.Time
+}
+
+// Snapshot returns the running leases (for `leases`) and the finished,
+// unacknowledged ones (for `lease_results_pending`), sorted.
+func (m *Manager) Snapshot() (running []Held, pending []proto.JobEpoch) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, l := range m.leases {
+		je := proto.JobEpoch{JobID: l.JobID, LeaseEpoch: l.LeaseEpoch}
+		if l.State == Running {
+			running = append(running, Held{je, l.Kind, l.Cost, time.Since(l.started), l.deadline})
+		} else {
+			pending = append(pending, je)
+		}
+	}
+	sort.Slice(running, func(i, j int) bool { return less(running[i].JobEpoch, running[j].JobEpoch) })
+	sort.Slice(pending, func(i, j int) bool { return less(pending[i], pending[j]) })
+	return running, pending
+}
+
+// GCList is the result directories waiting for GC.
+func (m *Manager) GCList() []proto.JobEpoch {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]proto.JobEpoch(nil), m.gc...)
+}
+
+func less(a, b proto.JobEpoch) bool {
+	return a.JobID < b.JobID || a.JobID == b.JobID && a.LeaseEpoch < b.LeaseEpoch
+}
