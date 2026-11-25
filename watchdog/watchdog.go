@@ -12,11 +12,16 @@
 // full is left alone (the gate sees ENOSPC and says so). When Shmem has
 // grown since the idle baseline by more than the sum of the charges of the
 // running jobs, the newest job is killed and reported
-// wrapper_error: tmpfs_budget_exceeded. A job that ended less than the
-// grace (500 ms) ago still counts its charge: on Linux 5.4 the pages of an
-// unshared tmpfs are reclaimed asynchronously by delayed_mntput some
-// 40–71 ms after the last process exits, and that residue must not be
-// attributed to another job.
+// wrapper_error: tmpfs_budget_exceeded. One victim at a time: while a job
+// the watchdog killed is still running (its SIGTERM grace) and then within
+// the post-exit grace, no other job is chosen, since its pages are not
+// freed yet and the next tick would otherwise blame the next newest job
+// for them. A job that ended less than the grace (2 s, one Interval) ago
+// still counts its charge: on Linux 5.4 the pages of an unshared tmpfs are
+// reclaimed asynchronously by delayed_mntput, measured at 40–71 ms after
+// the last process exits with 278 MiB in it (addendum 16.5); a full 16 GiB
+// slot was not measured, so the grace is one whole tick, which costs
+// nothing but one tick of attribution delay.
 package watchdog
 
 import (
@@ -114,13 +119,14 @@ type entry struct {
 type exited struct {
 	charge int64
 	at     time.Time
+	killed bool // the watchdog's own victim
 }
 
 // Watchdog watches the running jobs.
 type Watchdog struct {
 	Probe    Probe
 	Interval time.Duration // 2 s
-	Grace    time.Duration // 500 ms
+	Grace    time.Duration // 2 s (DefaultGrace)
 	Now      func() time.Time
 	Logf     func(format string, a ...any)
 
@@ -135,9 +141,16 @@ type Watchdog struct {
 // Reason is the wrapper_error of a job the watchdog kills.
 const Reason = "tmpfs_budget_exceeded"
 
+// Defaults: the tick, and the post-exit grace of an ended job's charge (one
+// tick: a full 16 GiB tmpfs's delayed_mntput was never measured).
+const (
+	DefaultInterval = 2 * time.Second
+	DefaultGrace    = 2 * time.Second
+)
+
 // New makes a watchdog with the calibrated defaults.
 func New(p Probe) *Watchdog {
-	return &Watchdog{Probe: p, Interval: 2 * time.Second, Grace: 500 * time.Millisecond, Now: time.Now,
+	return &Watchdog{Probe: p, Interval: DefaultInterval, Grace: DefaultGrace, Now: time.Now,
 		Logf: func(string, ...any) {}, jobs: map[string]*entry{}}
 }
 
@@ -168,7 +181,7 @@ func (w *Watchdog) Remove(id string) {
 	defer w.mu.Unlock()
 	if e, ok := w.jobs[id]; ok {
 		delete(w.jobs, id)
-		w.exits = append(w.exits, exited{e.ChargeBytes, w.Now()})
+		w.exits = append(w.exits, exited{e.ChargeBytes, w.Now(), e.killed})
 	}
 }
 
@@ -197,14 +210,17 @@ func (w *Watchdog) Tick() string {
 	}
 	var allowed int64
 	var newest *entry
+	dying := false // a victim still running, or ended within the grace
 	for _, e := range w.jobs {
 		allowed += e.ChargeBytes
+		dying = dying || e.killed
 		if !e.killed && (newest == nil || e.seq > newest.seq) {
 			newest = e
 		}
 	}
 	for _, x := range w.exits {
 		allowed += x.charge
+		dying = dying || x.killed
 	}
 	growth := shmem - w.baseline
 	jobs := make([]*entry, 0, len(w.jobs))
@@ -212,7 +228,7 @@ func (w *Watchdog) Tick() string {
 		jobs = append(jobs, e)
 	}
 	var victim *entry
-	if growth > allowed && newest != nil {
+	if growth > allowed && newest != nil && !dying {
 		victim = newest
 		victim.killed = true
 	}

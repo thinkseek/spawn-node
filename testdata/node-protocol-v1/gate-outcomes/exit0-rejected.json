@@ -6,9 +6,9 @@
   "gate": {
     "exit": 0,
     "kill_self": null,
-    "stdout": "| scenario 012 failed\n",
+    "stdout": "| == candidate: 012.sh\n| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n| stage gate rejected 385012ms total\n{\"v\":1,\"verdict\":\"rejected\",\"reason\":\"012.sh: unsolved on the candidate, solved on the base\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
     "stderr": "",
-    "verdict": "{\"v\":1,\"verdict\":\"rejected\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
+    "verdict": "{\"v\":1,\"verdict\":\"rejected\",\"reason\":\"012.sh: unsolved on the candidate, solved on the base\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
     "sleep_s": 0
   },
   "node": {
@@ -17,6 +17,6 @@
     "corrupt": false,
     "requires": ""
   },
-  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":2,\"exit_code\":0,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":\"{\\\"v\\\":1,\\\"verdict\\\":\\\"rejected\\\",\\\"base\\\":\\\"bd70ebd2b117b619585190e5bd186053135c3f88\\\",\\\"candidate\\\":\\\"39dc69147e038543a740ea68857b3dc0b3d743d2\\\"}\\n\",\"stdout_bytes\":22,\"log_bytes\":22,\"log_sha256\":\"7f7bfb3de8b1c8407585399097d917a93ef9f8e1e0f18f48d654f6cfe0b9cde8\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
-  "log": "| scenario 012 failed\n"
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":2,\"exit_code\":0,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":\"{\\\"v\\\":1,\\\"verdict\\\":\\\"rejected\\\",\\\"reason\\\":\\\"012.sh: unsolved on the candidate, solved on the base\\\",\\\"base\\\":\\\"bd70ebd2b117b619585190e5bd186053135c3f88\\\",\\\"candidate\\\":\\\"39dc69147e038543a740ea68857b3dc0b3d743d2\\\"}\\n\",\"stdout_bytes\":407,\"log_bytes\":407,\"log_sha256\":\"1ad06de389f6fb0817050dd577499d472c0a01c40ac478f5e811f80105be7414\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "| == candidate: 012.sh\n| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n| stage gate rejected 385012ms total\n{\"v\":1,\"verdict\":\"rejected\",\"reason\":\"012.sh: unsolved on the candidate, solved on the base\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n"
 }

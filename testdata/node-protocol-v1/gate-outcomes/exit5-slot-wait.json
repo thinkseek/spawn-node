@@ -6,9 +6,9 @@
   "gate": {
     "exit": 5,
     "kill_self": null,
-    "stdout": "{\"v\":1,\"no_room\":true,\"check\":\"host scenario slot\"}\n",
+    "stdout": "| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n| stage gate no_room 600512ms total\n| 011.sh: gave up waiting for a host scenario slot after 10.0 min (all 4 taken, shared by every gate on this host)\n{\"v\":1,\"no_room\":true,\"check\":\"host scenario slot\",\"waited_ms\":600000,\"budget\":4,\"scenario\":\"011.sh\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
     "stderr": "",
-    "verdict": null,
+    "verdict": "{\"v\":1,\"no_room\":true,\"check\":\"host scenario slot\",\"waited_ms\":600000,\"budget\":4,\"scenario\":\"011.sh\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
     "sleep_s": 0
   },
   "node": {
@@ -17,6 +17,6 @@
     "corrupt": false,
     "requires": ""
   },
-  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":9,\"exit_code\":5,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":52,\"log_bytes\":52,\"log_sha256\":\"6eb3933ff9933281deaf114f0d3a636c300416fa60ad02a96e6357f21613c22c\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
-  "log": "{\"v\":1,\"no_room\":true,\"check\":\"host scenario slot\"}\n"
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":9,\"exit_code\":5,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":\"{\\\"v\\\":1,\\\"no_room\\\":true,\\\"check\\\":\\\"host scenario slot\\\",\\\"waited_ms\\\":600000,\\\"budget\\\":4,\\\"scenario\\\":\\\"011.sh\\\",\\\"base\\\":\\\"bd70ebd2b117b619585190e5bd186053135c3f88\\\",\\\"candidate\\\":\\\"39dc69147e038543a740ea68857b3dc0b3d743d2\\\"}\\n\",\"stdout_bytes\":506,\"log_bytes\":506,\"log_sha256\":\"1e1e52f5c7ca0c185c63c48018e3f075f66a545dbcc9986a55f43d192bc14157\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n| stage gate no_room 600512ms total\n| 011.sh: gave up waiting for a host scenario slot after 10.0 min (all 4 taken, shared by every gate on this host)\n{\"v\":1,\"no_room\":true,\"check\":\"host scenario slot\",\"waited_ms\":600000,\"budget\":4,\"scenario\":\"011.sh\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n"
 }

@@ -49,7 +49,9 @@ func (f *fakeProbe) Slot(int, string) (int64, int64, error) {
 
 const gib = int64(1) << 30
 
-// Growth beyond the running jobs' charges kills the newest job, once.
+// Growth beyond the running jobs' charges kills the newest job, once; the
+// next newest only after the first victim is gone and past the grace, if
+// the host is still over.
 func TestKillsNewestOverCharges(t *testing.T) {
 	p := &fakeProbe{shmem: 10 * gib}
 	w := New(p)
@@ -77,7 +79,21 @@ func TestKillsNewestOverCharges(t *testing.T) {
 	if got := w.Tick(); got != "new" {
 		t.Fatalf("killed %q", got)
 	}
-	// Still over on the next tick (the kill takes time): the next newest.
+	// Still over on the next ticks (the victim is in its SIGTERM grace and
+	// its pages are not freed): nobody else is blamed.
+	for i := 0; i < 5; i++ {
+		now = now.Add(w.Interval)
+		if got := w.Tick(); got != "" {
+			t.Fatalf("tick %d during the victim's grace killed %q", i, got)
+		}
+	}
+	w.Remove("new")
+	now = now.Add(w.Grace / 2)
+	if got := w.Tick(); got != "" {
+		t.Fatalf("within the post-exit grace killed %q", got)
+	}
+	// Gone and past the grace, yet still over: then the next newest.
+	now = now.Add(w.Grace)
 	if got := w.Tick(); got != "old" {
 		t.Fatalf("second kill %q", got)
 	}
@@ -86,13 +102,45 @@ func TestKillsNewestOverCharges(t *testing.T) {
 	}
 }
 
+// NB1: five running jobs and one overrun kill exactly one job across the
+// whole SIGTERM grace (10 s = 5 ticks), not one per tick.
+func TestNoCascadeWhileVictimDies(t *testing.T) {
+	p := &fakeProbe{shmem: 1 * gib}
+	w := New(p)
+	now := time.Unix(0, 0)
+	w.Now = func() time.Time { return now }
+	w.Baseline()
+	var killed []string
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		w.Add(Job{ID: id, ChargeBytes: 20 * gib, Kill: func(string) { killed = append(killed, id) }})
+	}
+	p.set(1*gib + 101*gib)
+	for elapsed := time.Duration(0); elapsed <= 10*time.Second; elapsed += w.Interval {
+		w.Tick()
+		now = now.Add(w.Interval)
+	}
+	if len(killed) != 1 || killed[0] != "e" {
+		t.Fatalf("killed %v, want only the newest", killed)
+	}
+	// The victim ends and its pages go: nothing more.
+	w.Remove("e")
+	p.set(1*gib + 60*gib)
+	now = now.Add(w.Grace + time.Millisecond)
+	if got := w.Tick(); got != "" || len(killed) != 1 {
+		t.Fatalf("after the victim ended: killed %q (%v)", got, killed)
+	}
+}
+
 // Linux 5.4's delayed_mntput: a job that just ended still holds its pages
-// for tens of ms. Within the grace its charge still counts, so the residue
-// is not blamed on the job still running; after the grace it no longer
-// counts.
+// for a while. Within the grace (2 s, one tick) its charge still counts,
+// so the residue is not blamed on the job still running; after the grace
+// it no longer counts.
 func TestPostExitGrace(t *testing.T) {
 	p := &fakeProbe{shmem: 1 * gib}
 	w := New(p)
+	if w.Grace != 2*time.Second || w.Grace < w.Interval {
+		t.Fatalf("grace %v, interval %v", w.Grace, w.Interval)
+	}
 	now := time.Unix(100, 0)
 	w.Now = func() time.Time { return now }
 	w.Baseline()
@@ -101,14 +149,17 @@ func TestPostExitGrace(t *testing.T) {
 	w.Add(Job{ID: "b", ChargeBytes: 20 * gib, Kill: func(string) { killed = append(killed, "b") }})
 	p.set(1*gib + 35*gib) // a uses 19, b 16
 	w.Tick()
-	w.Remove("a") // a exits; its 19 GiB are reclaimed ~70 ms later
+	w.Remove("a") // a exits; its 19 GiB of a full slot are reclaimed later
 	now = now.Add(70 * time.Millisecond)
 	if w.Tick() != "" {
 		t.Fatalf("residue of an exited job blamed on another within the grace: %v", killed)
 	}
-	now = now.Add(100 * time.Millisecond)
+	now = now.Add(1500 * time.Millisecond) // a slow reclaim, still inside 2 s
+	if w.Tick() != "" {
+		t.Fatalf("residue blamed at 1.57 s: %v", killed)
+	}
 	p.set(1*gib + 16*gib) // reclaimed
-	now = now.Add(400 * time.Millisecond)
+	now = now.Add(500 * time.Millisecond)
 	if w.Tick() != "" {
 		t.Fatal("killed after reclaim")
 	}

@@ -6,7 +6,7 @@
   "gate": {
     "exit": 4,
     "kill_self": null,
-    "stdout": "| base\n",
+    "stdout": "| 011.sh: the gate could not run it on the base; the gate aborts\n| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n",
     "stderr": "",
     "verdict": null,
     "sleep_s": 0
@@ -17,6 +17,6 @@
     "corrupt": false,
     "requires": ""
   },
-  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":7,\"exit_code\":4,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":7,\"log_bytes\":7,\"log_sha256\":\"11122a9e2a70aedc8230a1a380d0c424c76cb1d7e85432034e03edf51291ae99\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
-  "log": "| base\n"
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":7,\"exit_code\":4,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":213,\"log_bytes\":213,\"log_sha256\":\"7b4bb601c4b2bff0bfb0469dbaf50959fde21d95b4fd615f54fdfc32d2c94620\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "| 011.sh: the gate could not run it on the base; the gate aborts\n| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n"
 }

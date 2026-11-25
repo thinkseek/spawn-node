@@ -89,6 +89,10 @@ type Executor struct {
 	mirrors map[string]*mirror.Mirror
 	inUseR  map[string]int
 	inUseW  map[string]int
+
+	// beforeRelease (tests) runs just before a job's budget and slot
+	// return.
+	beforeRelease func(j *Job)
 }
 
 // New checks the configuration.
@@ -329,10 +333,34 @@ func (j *Job) kill(reason string) {
 		select {
 		case <-j.done:
 			return
-		case <-time.After(j.e.cfg.Grace):
+		case <-time.After(leases.KillGrace(reason, j.e.cfg.Grace)):
 		}
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}()
+}
+
+// groupGoneWait bounds how long killGroup waits for a SIGKILLed group to
+// be gone (its members reaped by their parent or init).
+const groupGoneWait = 2 * time.Second
+
+// killGroup SIGKILLs whatever is left of the job's process group once its
+// leader has exited, and waits (bounded) until no member is left.
+func (j *Job) killGroup() {
+	pgid := j.Pgid()
+	if pgid <= 1 {
+		return // never init's group or "every process"
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil {
+		return // ESRCH: the group is already empty
+	}
+	deadline := time.Now().Add(groupGoneWait)
+	for syscall.Kill(-pgid, 0) == nil {
+		if time.Now().After(deadline) {
+			j.logf("process group %d still has members %v after SIGKILL", pgid, groupGoneWait)
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func (j *Job) setPhase(p string) {
@@ -371,6 +399,9 @@ func (j *Job) run() {
 	defer func() {
 		for i := len(cleanups) - 1; i >= 0; i-- {
 			cleanups[i]()
+		}
+		if e.beforeRelease != nil {
+			e.beforeRelease(j)
 		}
 		e.cfg.Budget.Release(j.id)
 		e.freeSlot(j.slot)
@@ -698,6 +729,13 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 	timer := time.AfterFunc(timeout, func() { j.kill("timed_out") })
 	<-proc.Done()
 	timer.Stop()
+	// The helper is gone, but anything it or the gate left behind in the
+	// group (a background child) would keep the job's mount namespace, and
+	// with it the tmpfs, alive after the budget is refunded, and the
+	// watchdog would blame the next job for it (section 9.2 step 6):
+	// SIGKILL the whole group now, before the watchdog forgets the job and
+	// before the budget and the slot return.
+	j.killGroup()
 	if e.cfg.Watchdog != nil {
 		e.cfg.Watchdog.Remove(j.id)
 	}
@@ -743,9 +781,12 @@ func (j *Job) finishWith(meta result.Meta, code string, o *sandbox.Outcome, info
 	meta.Seconds = int64(j.e.cfg.Now().Sub(j.started) / time.Second)
 	if o != nil && o.Started {
 		// The gate ran: its status (or signal) is a fact even when the
-		// node killed it; a verdict only when the node did not.
+		// node killed it; a verdict only when the node did not (no
+		// wrapper_error and no kill reason: timed_out, fenced, revoked,
+		// self_fenced or the watchdog's). A run the node killed never
+		// carries a verdict the gate wrote before it was killed.
 		meta.ExitCode, meta.Signal = o.ExitCode, o.Signal
-		if code == "" {
+		if code == "" && reason == "" {
 			meta.VerdictRaw = result.VerdictString(o.Verdict, o.HasVerdict)
 		}
 	}

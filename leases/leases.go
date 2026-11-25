@@ -7,7 +7,10 @@
 // Self-fence deadline, per lease, on the monotonic clock: the send time of
 // the last heartbeat acknowledged with the lease in `renewed` (or the beat
 // whose answer granted it) + lease_ttl_s − 10 s. Send precedes the
-// primary's receive, so the node always gives up first.
+// primary's receive, so the node always gives up first: a self-fence's
+// SIGTERM→SIGKILL grace (SelfFenceGrace, 5 s) fits inside that 10 s
+// margin, so the group is SIGKILLed before the primary's lease can expire,
+// whatever the configured grace of other kills.
 package leases
 
 import (
@@ -29,6 +32,21 @@ const FileName = "leases.json"
 
 // SelfFenceMargin is subtracted from lease_ttl_s (section 1).
 const SelfFenceMargin = 10 * time.Second
+
+// SelfFenceGrace is the longest SIGTERM→SIGKILL grace of a self-fence: the
+// SIGKILL lands at most this long after the deadline, still inside
+// SelfFenceMargin (half of it is left for the timer, the signal and the
+// exit).
+const SelfFenceGrace = SelfFenceMargin / 2
+
+// KillGrace is the SIGTERM→SIGKILL grace for a kill of reason, given the
+// configured grace: a self-fence's never exceeds SelfFenceGrace.
+func KillGrace(reason string, configured time.Duration) time.Duration {
+	if reason == KillSelfFenced && configured > SelfFenceGrace {
+		return SelfFenceGrace
+	}
+	return configured
+}
 
 // Entry states.
 const (
@@ -376,7 +394,7 @@ func (m *Manager) killLocked(l *lease, deleteWork bool, reason string) {
 			if c, ok := job.(Canceler); ok {
 				c.Cancel(reason)
 			}
-			KillGroup(job, m.opt.Grace)
+			KillGroup(job, KillGrace(reason, m.opt.Grace))
 		}
 		if deleteWork {
 			_ = os.RemoveAll(dir)

@@ -6,9 +6,9 @@
   "gate": {
     "exit": 6,
     "kill_self": null,
-    "stdout": "{\"v\":1,\"cannot_judge\":true,\"scenario\":\"021-web-e2e\",\"why\":\"x86_64\"}\n",
+    "stdout": "| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n| stage gate cannot_judge 1203ms total\n{\"v\":1,\"cannot_judge\":true,\"scenario\":\"021-web-e2e.sh\",\"runs\":\"none: a prerequisite is missing\",\"prerequisite\":\"x86_64\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
     "stderr": "",
-    "verdict": null,
+    "verdict": "{\"v\":1,\"cannot_judge\":true,\"scenario\":\"021-web-e2e.sh\",\"runs\":\"none: a prerequisite is missing\",\"prerequisite\":\"x86_64\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
     "sleep_s": 0
   },
   "node": {
@@ -17,6 +17,6 @@
     "corrupt": false,
     "requires": ""
   },
-  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":14,\"exit_code\":6,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":68,\"log_bytes\":68,\"log_sha256\":\"00fab4fb9dbbc61c607d9cfa71e6f9498fb0c4761f99846eae66c008cbf02402\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
-  "log": "{\"v\":1,\"cannot_judge\":true,\"scenario\":\"021-web-e2e\",\"why\":\"x86_64\"}\n"
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":14,\"exit_code\":6,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":\"{\\\"v\\\":1,\\\"cannot_judge\\\":true,\\\"scenario\\\":\\\"021-web-e2e.sh\\\",\\\"runs\\\":\\\"none: a prerequisite is missing\\\",\\\"prerequisite\\\":\\\"x86_64\\\",\\\"base\\\":\\\"bd70ebd2b117b619585190e5bd186053135c3f88\\\",\\\"candidate\\\":\\\"39dc69147e038543a740ea68857b3dc0b3d743d2\\\"}\\n\",\"stdout_bytes\":413,\"log_bytes\":413,\"log_sha256\":\"f141cd3a3d9693698ea152d7a2fd16a8b5596c5989d60044894f6f3a6b43e444\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n| stage gate cannot_judge 1203ms total\n{\"v\":1,\"cannot_judge\":true,\"scenario\":\"021-web-e2e.sh\",\"runs\":\"none: a prerequisite is missing\",\"prerequisite\":\"x86_64\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n"
 }

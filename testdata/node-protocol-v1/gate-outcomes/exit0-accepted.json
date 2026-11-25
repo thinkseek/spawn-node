@@ -6,8 +6,8 @@
   "gate": {
     "exit": 0,
     "kill_self": null,
-    "stdout": "| gate ok\n",
-    "stderr": "! warn\n",
+    "stdout": "| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n| stage gate accepted 385012ms total\n{\"v\":1,\"verdict\":\"accepted\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
+    "stderr": "warning: unused variable `n`\n",
     "verdict": "{\"v\":1,\"verdict\":\"accepted\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
     "sleep_s": 0
   },
@@ -17,6 +17,6 @@
     "corrupt": false,
     "requires": ""
   },
-  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":1,\"exit_code\":0,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":\"{\\\"v\\\":1,\\\"verdict\\\":\\\"accepted\\\",\\\"base\\\":\\\"bd70ebd2b117b619585190e5bd186053135c3f88\\\",\\\"candidate\\\":\\\"39dc69147e038543a740ea68857b3dc0b3d743d2\\\"}\\n\",\"stdout_bytes\":10,\"log_bytes\":17,\"log_sha256\":\"0bc24cd6ed56ef79bd1a75e7761ad234333a280cbf28adca879990be552cc70f\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
-  "log": "| gate ok\n! warn\n"
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":1,\"exit_code\":0,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":\"{\\\"v\\\":1,\\\"verdict\\\":\\\"accepted\\\",\\\"base\\\":\\\"bd70ebd2b117b619585190e5bd186053135c3f88\\\",\\\"candidate\\\":\\\"39dc69147e038543a740ea68857b3dc0b3d743d2\\\"}\\n\",\"stdout_bytes\":319,\"log_bytes\":348,\"log_sha256\":\"94230991c423cf9119c40b2a7ede74b7ca8e022630ea0da863abcc5f4689a3c1\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n| stage gate accepted 385012ms total\n{\"v\":1,\"verdict\":\"accepted\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\nwarning: unused variable `n`\n"
 }

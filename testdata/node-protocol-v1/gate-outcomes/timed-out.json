@@ -8,7 +8,7 @@
     "kill_self": null,
     "stdout": "| scenario 001\n",
     "stderr": "",
-    "verdict": null,
+    "verdict": "{\"v\":1,\"verdict\":\"accepted\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
     "sleep_s": 30
   },
   "node": {

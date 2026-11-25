@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -37,6 +38,15 @@ type Store struct {
 	Root string
 	// Now is the clock of access records (tests replace it).
 	Now func() time.Time
+
+	// pinMu orders Pin against GC: GC holds it from reading the pins to its
+	// last eviction, so a pin either is read by that pass or is written
+	// after it, never in between (a pin that returned protects its objects
+	// from every later pass; one written while GC runs waits for it, and
+	// the caller then finds an evicted object missing and fetches it).
+	pinMu sync.Mutex
+	// afterPinned (tests) runs in GC right after the pins were read.
+	afterPinned func()
 }
 
 // Open creates the layout under root (0700) if needed.
@@ -179,11 +189,14 @@ func (s *Store) PutBytes(ns string, b []byte) (Digest, error) {
 	return d, err
 }
 
-// Pin writes pins/<owner>/<name>: one digest per line (tmp + rename).
+// Pin writes pins/<owner>/<name>: one digest per line (tmp + rename). It
+// never interleaves with a GC pass (see pinMu).
 func (s *Store) Pin(owner, name string, ds []Digest) error {
 	if !nameRE.MatchString(owner) || !nameRE.MatchString(name) {
 		return fmt.Errorf("cas: pin %q/%q: bad name", owner, name)
 	}
+	s.pinMu.Lock()
+	defer s.pinMu.Unlock()
 	var b strings.Builder
 	for _, d := range ds {
 		if d.IsZero() {
@@ -282,12 +295,36 @@ const TmpMaxAge = 7 * 24 * time.Hour
 // GC is crash-only LRU eviction per namespace (section 10.3): within each
 // namespace over its quota, the least recently used unpinned objects are
 // deleted, object first and access record second, until the namespace fits.
-// A pinned object is never deleted. Old files in tmp/ go too.
+// A pinned object is never deleted, including one pinned while the pass
+// runs (Pin waits for it). Old files in tmp/ go too.
 func (s *Store) GC(quotas map[string]int64) (GCReport, error) {
 	rep := GCReport{NamespaceUse: map[string]int64{}}
+	if err := s.evict(quotas, &rep); err != nil {
+		return rep, err
+	}
+	tmps, _ := os.ReadDir(filepath.Join(s.Root, "tmp"))
+	for _, e := range tmps {
+		fi, err := e.Info()
+		if err == nil && s.Now().Sub(fi.ModTime()) > TmpMaxAge {
+			if os.RemoveAll(filepath.Join(s.Root, "tmp", e.Name())) == nil {
+				rep.StaleTmp++
+			}
+		}
+	}
+	return rep, nil
+}
+
+// evict is GC's LRU part, under pinMu from reading the pins to the last
+// removal.
+func (s *Store) evict(quotas map[string]int64, rep *GCReport) error {
+	s.pinMu.Lock()
+	defer s.pinMu.Unlock()
 	pinned, err := s.Pinned()
 	if err != nil {
-		return rep, err
+		return err
+	}
+	if s.afterPinned != nil {
+		s.afterPinned()
 	}
 	nss, _ := os.ReadDir(filepath.Join(s.Root, "access"))
 	for _, nsEnt := range nss {
@@ -343,14 +380,5 @@ func (s *Store) GC(quotas map[string]int64) (GCReport, error) {
 		}
 		rep.NamespaceUse[ns] = total
 	}
-	tmps, _ := os.ReadDir(filepath.Join(s.Root, "tmp"))
-	for _, e := range tmps {
-		fi, err := e.Info()
-		if err == nil && s.Now().Sub(fi.ModTime()) > TmpMaxAge {
-			if os.RemoveAll(filepath.Join(s.Root, "tmp", e.Name())) == nil {
-				rep.StaleTmp++
-			}
-		}
-	}
-	return rep, nil
+	return nil
 }

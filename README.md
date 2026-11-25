@@ -18,7 +18,7 @@ driver, no model SDK.
 | `spec/` | the spec's exact bytes (section 3.3 key order) and `spec_sha256`; canonical `holds` |
 | `sync/` (package `nodesync`) | `need_sync`: registry pack → `cargo-homes/<R>`, lockfile → `web-deps/<W>`, toolchain; staging → verify → `flock` → rename, never touching a live version |
 | `sandbox/` | Tier 1 launcher and the `spawn-node sandbox-init` helper (Linux): identity-mapped user+mount namespace, sized tmpfs, `ro000` masks + readable-path assertion, full capability drop + `no_new_privs`; `Direct` (no isolation) for tests |
-| `watchdog/` | local `tmpfs_budget_mb` reservations and the 2 s `Shmem` watchdog with the 500 ms post-exit grace (`delayed_mntput`, addendum 16) |
+| `watchdog/` | local `tmpfs_budget_mb` reservations and the 2 s `Shmem` watchdog with the 2 s post-exit grace (`delayed_mntput`, addendum 16), one victim at a time |
 | `result/` | bounded stdout/stderr capture, streamed log with the 32 MiB head+tail rule, the metadata line, signed streaming upload with restart retry |
 | `executor/` | the `gate` executor: budget, pins, fetch, mirror, controller, `requires`, cleared environment, timeout, result |
 | `internal/daemon` | `spawn-node run`: everything above around one identity |
@@ -43,8 +43,13 @@ reproduced by `crypto/ed25519`.
 
     go test ./executor -run TestGateOutcomes -update
 
-The fact lines in them are illustrative of `gate.sh`'s; the Rust side asserts
-`gate.rs::decide`'s class on these exact bytes.
+Every fact in them has `scripts/rsi/gate.sh`'s exact shape (main `a2f1ab397`):
+written as one line to `$SPAWN_GATE_VERDICT` (so it is in `verdict_raw`, the
+only place `gate.rs::decide` reads it) and echoed as stdout's last line;
+exit 4's base disagreement is the gate's own two text lines. The Rust side
+asserts `decide`'s class (the `decide` field) on these exact bytes, so a
+change of wording lands in both repositories at once. A run the node killed
+(`timed_out`, fenced, revoked, self-fenced, the watchdog) carries no verdict.
 
 ## Configuration (`spawn-node run --config <file>`)
 
@@ -64,6 +69,17 @@ JSON, every key optional. On N252:
 
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" ./cmd/spawn-node
 
+`CGO_ENABLED=0` is required on Linux: the capability drop uses
+`syscall.AllThreadsSyscall`, which returns `ENOTSUP` whenever `runtime/cgo` is
+linked (a native Linux build links it through `net` by default).
+`sandbox/nocgo_linux.go` makes a Linux build with cgo fail to compile
+(`undefined: spawn_node_needs_CGO_ENABLED_0_on_Linux_...`).
+
 ## Checks
 
     go vet ./... && go test -race ./...
+
+On Linux, `-race` needs cgo, which the guard refuses for `sandbox` and the
+packages that import it (`executor`, `internal/daemon`, `cmd/spawn-node`); run
+
+    CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...

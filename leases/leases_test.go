@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -110,5 +111,54 @@ func TestSelfFenceDeadline(t *testing.T) {
 	<-p.Done()
 	if since := time.Since(sent); since < 700*time.Millisecond {
 		t.Fatalf("fenced after %v", since)
+	}
+}
+
+// NB4: a self-fence SIGKILLs a group that ignores SIGTERM within
+// SelfFenceGrace of the deadline, inside SelfFenceMargin, even when the
+// configured grace (the 10 s default) would reach the primary's expiry.
+func TestSelfFenceKillInsideMargin(t *testing.T) {
+	if leases.SelfFenceGrace >= leases.SelfFenceMargin {
+		t.Fatalf("grace %v does not fit the margin %v", leases.SelfFenceGrace, leases.SelfFenceMargin)
+	}
+	if g := leases.KillGrace(leases.KillSelfFenced, 10*time.Second); g != leases.SelfFenceGrace {
+		t.Fatalf("self-fence grace %v", g)
+	}
+	if g := leases.KillGrace(leases.KillFenced, 10*time.Second); g != 10*time.Second {
+		t.Fatalf("fence grace %v", g)
+	}
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "state"), 0o700)
+	m, err := leases.Open(filepath.Join(dir, "state"), filepath.Join(dir, "results"), leases.Options{Logf: t.Logf}) // default 10 s grace
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	// SIGTERM is ignored by the shell and (inherited) by its children.
+	p, err := leases.StartCommand(exec.Command("sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-p.Done(): // reaped: its pgid may be another process's now
+		default:
+			_ = syscall.Kill(-p.Pgid(), syscall.SIGKILL)
+		}
+	})
+	ttl := leases.SelfFenceMargin + 200*time.Millisecond
+	sent := time.Now()
+	m.Add(grant("gate-selfkill1", 1), proto.SignedGrant{}, "b", p, sent, ttl)
+	select {
+	case <-p.Done():
+	case <-time.After(ttl + leases.SelfFenceMargin):
+		t.Fatal("group never killed")
+	}
+	expiry := sent.Add(ttl) // the earliest the primary's lease could expire
+	if el := time.Now(); !el.Before(expiry) {
+		t.Fatalf("SIGKILL landed %v after the lease could expire", el.Sub(expiry))
+	}
+	if el := time.Since(sent); el < 200*time.Millisecond+leases.SelfFenceGrace-time.Second {
+		t.Fatalf("killed after %v: SIGTERM was not ignored?", el)
 	}
 }

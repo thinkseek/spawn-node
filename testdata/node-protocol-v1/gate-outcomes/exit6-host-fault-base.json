@@ -6,9 +6,9 @@
   "gate": {
     "exit": 6,
     "kill_self": null,
-    "stdout": "{\"v\":1,\"host_fault\":true,\"on\":\"base\"}\n",
+    "stdout": "| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n| stage gate host_fault 66871ms total\n{\"v\":1,\"host_fault\":true,\"scenario\":\"011.sh\",\"on\":\"base\",\"runs\":\"2\",\"reason\":\"011.sh exited 2 on the base, before any candidate code ran: a host or harness fault, not a verdict on the candidate\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
     "stderr": "",
-    "verdict": null,
+    "verdict": "{\"v\":1,\"host_fault\":true,\"scenario\":\"011.sh\",\"on\":\"base\",\"runs\":\"2\",\"reason\":\"011.sh exited 2 on the base, before any candidate code ran: a host or harness fault, not a verdict on the candidate\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n",
     "sleep_s": 0
   },
   "node": {
@@ -17,6 +17,6 @@
     "corrupt": false,
     "requires": ""
   },
-  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":12,\"exit_code\":6,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":null,\"stdout_bytes\":38,\"log_bytes\":38,\"log_sha256\":\"2b658721246574ba123eaa4c125f9cf672364f3884ca6bf25a8aee5b713b9168\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
-  "log": "{\"v\":1,\"host_fault\":true,\"on\":\"base\"}\n"
+  "meta": "{\"v\":1,\"job_id\":\"gate-0123456789ab-k3x9q2ma\",\"lease_epoch\":12,\"exit_code\":6,\"signal\":null,\"timed_out\":false,\"self_fenced\":false,\"seconds\":0,\"verdict_raw\":\"{\\\"v\\\":1,\\\"host_fault\\\":true,\\\"scenario\\\":\\\"011.sh\\\",\\\"on\\\":\\\"base\\\",\\\"runs\\\":\\\"2\\\",\\\"reason\\\":\\\"011.sh exited 2 on the base, before any candidate code ran: a host or harness fault, not a verdict on the candidate\\\",\\\"base\\\":\\\"bd70ebd2b117b619585190e5bd186053135c3f88\\\",\\\"candidate\\\":\\\"39dc69147e038543a740ea68857b3dc0b3d743d2\\\"}\\n\",\"stdout_bytes\":487,\"log_bytes\":487,\"log_sha256\":\"a85ffe665b92f39819232cc9fbbdb53e553312215ea8a85329f6e9126db76597\",\"inputs\":{\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\",\"controller\":\"cccccccccccccccccccccccccccccccccccccccc\",\"scenarios_sha256\":\"191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707\",\"scenario\":null},\"env\":{\"host\":\"n252\",\"toolchain\":\"1.95.0\",\"node\":\"n252\",\"tier\":\"tmpfs-bwrap\"}}",
+  "log": "| gate time: base 141 s (2 scenario runs, 19 results from the cache), candidate 0 s, setup 244 s (exports, socket scan, static checks), total 385 s\n| stage gate host_fault 66871ms total\n{\"v\":1,\"host_fault\":true,\"scenario\":\"011.sh\",\"on\":\"base\",\"runs\":\"2\",\"reason\":\"011.sh exited 2 on the base, before any candidate code ran: a host or harness fault, not a verdict on the candidate\",\"base\":\"bd70ebd2b117b619585190e5bd186053135c3f88\",\"candidate\":\"39dc69147e038543a740ea68857b3dc0b3d743d2\"}\n"
 }
