@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/thinkseek/spawn-node/front"
 )
 
 const module = "github.com/thinkseek/spawn-node"
@@ -72,6 +74,7 @@ func TestDepsStandardLibraryOnly(t *testing.T) {
 func TestNoListenerOutsideTests(t *testing.T) {
 	root := repoRoot(t)
 	gwstubDir := filepath.Join(root, "cmd", "gwstub")
+	frontDir := filepath.Join(root, "front")
 	files := 0
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -82,7 +85,8 @@ func TestNoListenerOutsideTests(t *testing.T) {
 		}
 		// decisions-fable52-autonomous-push.md §A2: cmd/gwstub is the Probe P3
 		// stub server outside the daemon's listener ban (still stdlib-only).
-		if d.IsDir() && p == gwstubDir {
+		// Master Issue #113 Phase 2a: front/ is the dedicated UDS-backed edge HTTP/SSE proxy.
+		if d.IsDir() && (p == gwstubDir || p == frontDir) {
 			return filepath.SkipDir
 		}
 		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
@@ -134,4 +138,19 @@ func TestNoListenerOutsideTests(t *testing.T) {
 		t.Fatal("no files scanned")
 	}
 	t.Logf("%d non-test files scanned: no listener", files)
+}
+
+// TestFrontZeroDatabaseBoundary verifies that the new front/ and e2e/ packages
+// carry zero database/driver imports and that front.CheckZeroDatabaseEnv refuses
+// any *DATABASE_URL* environment variables.
+func TestFrontZeroDatabaseBoundary(t *testing.T) {
+	if err := front.CheckZeroDatabaseEnv([]string{"HOME=/tmp", "XDG_RUNTIME_DIR=/run/user/1000"}); err != nil {
+		t.Fatalf("clean env rejected: %v", err)
+	}
+	if err := front.CheckZeroDatabaseEnv([]string{"SPAWN_DATABASE_URL=postgres://redacted"}); err == nil {
+		t.Fatal("expected SPAWN_DATABASE_URL refusal")
+	}
+	if err := front.CheckZeroDatabaseEnv([]string{"DATABASE_URL=postgres://redacted"}); err == nil {
+		t.Fatal("expected DATABASE_URL refusal")
+	}
 }

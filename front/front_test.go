@@ -1,0 +1,396 @@
+package front
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func shortTempSock(t *testing.T, name string) string {
+	t.Helper()
+	// UNIX socket sun_path limit is ~104 bytes; use os.MkdirTemp in /tmp.
+	dir, err := os.MkdirTemp("", "spawn-front-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, name)
+}
+
+func TestValidateCoreSocketAndDialer(t *testing.T) {
+	if _, err := os.Stat("/dev/null"); err == nil {
+		if err := ValidateCoreSocket(filepath.Join(t.TempDir(), "missing.sock")); err == nil {
+			t.Fatal("expected error for missing socket")
+		}
+	}
+
+	// Regular file must be refused.
+	regFile := filepath.Join(t.TempDir(), "not-a-sock")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateCoreSocket(regFile); err == nil {
+		t.Fatal("expected error for regular file")
+	}
+
+	// Valid 0600 unix socket succeeds.
+	sock := shortTempSock(t, "core.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateCoreSocket(sock); err != nil {
+		t.Fatalf("valid 0600 socket failed: %v", err)
+	}
+
+	// Symlink to valid socket must be refused (Lstat check).
+	sym := shortTempSock(t, "link.sock")
+	if err := os.Symlink(sock, sym); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateCoreSocket(sym); err == nil {
+		t.Fatal("expected symlink refusal")
+	}
+
+	// Loose permissions (group/world readable) must be refused.
+	if err := os.Chmod(sock, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateCoreSocket(sock); err == nil {
+		t.Fatal("expected permission refusal for 0640")
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tr := NewCoreTransport(sock)
+	if tr.IdleConnTimeout != 30*time.Second {
+		t.Fatalf("IdleConnTimeout = %v, want 30s", tr.IdleConnTimeout)
+	}
+}
+
+func TestCheckZeroDatabaseEnv(t *testing.T) {
+	if err := CheckZeroDatabaseEnv([]string{"HOME=/tmp", "XDG_RUNTIME_DIR=/run/user/1000"}); err != nil {
+		t.Fatalf("unexpected error on clean env: %v", err)
+	}
+	for _, env := range []string{
+		"SPAWN_DATABASE_URL=postgres://user:pass@localhost/db",
+		"DATABASE_URL=postgres://x",
+		"custom_database_url=postgres://y",
+	} {
+		if err := CheckZeroDatabaseEnv([]string{env}); err == nil {
+			t.Fatalf("expected refusal for %q", strings.SplitN(env, "=", 2)[0])
+		}
+	}
+}
+
+func TestLockFreeCacheWeakETagAndInvalidation(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	c := NewCache(time.Second)
+	c.now = func() time.Time { return now }
+
+	epoch := c.Epoch()
+	c.PutIfEpoch("/api/overview", &CachedEntry{
+		Status:      200,
+		ContentType: "application/json; charset=utf-8",
+		ETag:        `W/"abc123"`,
+		Body:        []byte(`{"sessions":[]}`),
+		FetchedAt:   now,
+	}, epoch)
+
+	// Concurrent lock-free readers hit.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, ok := c.Get("/api/overview", AcceptedCacheAge("", c.ttl))
+			if !ok || string(got.Body) != `{"sessions":[]}` {
+				t.Errorf("concurrent cache read miss: ok=%v", ok)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if !WeakETagMatches(`W/"abc123"`, `W/"abc123"`) || !WeakETagMatches(`"abc123"`, `W/"abc123"`) {
+		t.Fatal("weak ETag matching failed")
+	}
+	if AcceptedCacheAge("no-cache", c.ttl) != 0 || AcceptedCacheAge("max-age=0", c.ttl) != 0 {
+		t.Fatal("expected cache bypass for no-cache/max-age=0")
+	}
+	if !IsCacheablePath("/api/sessions/sess_1/pane") || !IsCacheablePath("/api/overview") {
+		t.Fatal("expected shared paths cacheable")
+	}
+	if IsCacheablePath("/api/sessions/sess_1") {
+		t.Fatal("session detail path should not be cached")
+	}
+
+	// Expiry and epoch invalidation race protection.
+	now = now.Add(2 * time.Second)
+	if _, ok := c.Get("/api/overview", c.ttl); ok {
+		t.Fatal("expected expired entry miss")
+	}
+	staleEpoch := c.Epoch()
+	c.Invalidate()
+	c.PutIfEpoch("/api/overview", &CachedEntry{Status: 200, Body: []byte("stale"), FetchedAt: now}, staleEpoch)
+	if _, ok := c.Get("/api/overview", c.ttl); ok {
+		t.Fatal("stale epoch PutIfEpoch should be discarded after Invalidate")
+	}
+}
+
+func TestStreamHubRingRollbackGapsAndSlowConsumer(t *testing.T) {
+	if StreamRingCapacity < 4096 {
+		t.Fatalf("StreamRingCapacity = %d, want >= 4096", StreamRingCapacity)
+	}
+	cache := NewCache(time.Second)
+	epoch := cache.Epoch()
+	cache.PutIfEpoch("/api/overview", &CachedEntry{Status: 200, Body: []byte("{}"), FetchedAt: time.Now()}, epoch)
+
+	hub := NewStreamHub(nil, cache)
+	hub.IngestMessage(upstreamMsg{Type: "ready", LatestID: 100, RecordedAtMs: 1_795_600_000_000})
+
+	// Rollback sequence skip: 101 -> 104 must NOT trigger resync, MUST invalidate cache.
+	hub.IngestMessage(upstreamMsg{
+		Type:         "event",
+		ID:           101,
+		AgentID:      "builder-1",
+		SessionID:    "session_a",
+		Source:       "hook",
+		EventName:    "TurnCompleted",
+		Detail:       json.RawMessage(`{"ok":true}`),
+		RecordedAtMs: 1_795_600_000_100,
+	})
+	if _, ok := cache.Get("/api/overview", time.Second); ok {
+		t.Fatal("incoming event must invalidate L4 cache")
+	}
+	hub.IngestMessage(upstreamMsg{
+		Type:         "event",
+		ID:           104,
+		AgentID:      "builder-1",
+		SessionID:    "session_a",
+		Source:       "bridge",
+		EventName:    "ScreenObserved",
+		Detail:       json.RawMessage(`{"state":"ready"}`),
+		RecordedAtMs: 1_795_600_000_250,
+	})
+
+	// Client catching up from ?after=100 gets 101 and 104 without resync.
+	srv := httptest.NewServer(http.HandlerFunc(hub.ServeSSE))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/api/stream?after=100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	var frames strings.Builder
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		line, err := reader.ReadString('\n')
+		if err != nil && err != io.EOF {
+			t.Fatal(err)
+		}
+		frames.WriteString(line)
+		if strings.Contains(frames.String(), "event: ready") {
+			break
+		}
+	}
+	got := frames.String()
+	if strings.Contains(got, "event: resync") {
+		t.Fatalf("unexpected resync on normal rollback skip: %s", got)
+	}
+	if !strings.Contains(got, "id: 101\n") || !strings.Contains(got, "id: 104\n") {
+		t.Fatalf("missing replayed frames in SSE output: %s", got)
+	}
+
+	// Cursor ahead emits resync.
+	aheadResp, err := http.Get(srv.URL + "/api/stream?after=999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aheadResp.Body.Close()
+	aheadReader := bufio.NewReader(aheadResp.Body)
+	var aheadBuf strings.Builder
+	for !strings.Contains(aheadBuf.String(), "event: ready") {
+		line, err := aheadReader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		aheadBuf.WriteString(line)
+	}
+	if !strings.Contains(aheadBuf.String(), `"reason":"cursor_ahead"`) {
+		t.Fatalf("expected cursor_ahead resync, got: %s", aheadBuf.String())
+	}
+
+	// Fill a slow subscriber past ClientBufferSize -> publisher disconnects slow consumer cleanly.
+	slowSub := &sseSubscriber{ch: make(chan []byte, ClientBufferSize)}
+	hub.mu.Lock()
+	hub.subscribers[slowSub] = struct{}{}
+	hub.mu.Unlock()
+	for i := 0; i < ClientBufferSize+5; i++ {
+		hub.IngestMessage(upstreamMsg{
+			Type:         "event",
+			ID:           uint64(200 + i),
+			AgentID:      "builder-1",
+			SessionID:    "session_a",
+			Source:       "bridge",
+			EventName:    "HeartBeat",
+			Detail:       json.RawMessage(`{}`),
+			RecordedAtMs: 1_795_600_001_000 + int64(i),
+		})
+	}
+	hub.mu.Lock()
+	_, stillPresent := hub.subscribers[slowSub]
+	hub.mu.Unlock()
+	if stillPresent {
+		t.Fatal("expected slow consumer to be evicted")
+	}
+}
+
+func TestEdgeHTTPIntegrationWithMockUDSCore(t *testing.T) {
+	sock := shortTempSock(t, "core.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var overviewHits int
+	var gotProbeIdemKey string
+	var gotBodyLen int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1","build":"test","schema":1,"epoch":"e1","latest_id":1}`)
+	})
+	mux.HandleFunc("/ipc/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, "{\"type\":\"ready\",\"latest_id\":1,\"recorded_at_ms\":1000,\"replayed\":0}\n")
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
+		overviewHits++
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `W/"ov-1"`)
+		_, _ = fmt.Fprintf(w, `{"hits":%d}`, overviewHits)
+	})
+	mux.HandleFunc("/api/master/message", func(w http.ResponseWriter, r *http.Request) {
+		gotProbeIdemKey = r.Header.Get("Idempotency-Key")
+		gotBodyLen = r.ContentLength
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"writable":true}`)
+	})
+
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	edge, err := NewEdgeHandler(Config{CoreSock: sock, CacheTTL: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer edge.Close()
+	edgeSrv := httptest.NewServer(edge)
+	defer edgeSrv.Close()
+
+	// First GET hits core, returns ETag.
+	r1, err := http.Get(edgeSrv.URL + "/api/overview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(r1.Body)
+	r1.Body.Close()
+	if r1.StatusCode != 200 || !strings.Contains(string(b1), `"hits":1`) {
+		t.Fatalf("first overview = %d %s", r1.StatusCode, b1)
+	}
+	etag := r1.Header.Get("ETag")
+
+	// Conditional GET hits L4 cache -> 304 without calling core again.
+	req2, _ := http.NewRequest(http.MethodGet, edgeSrv.URL+"/api/overview", nil)
+	req2.Header.Set("If-None-Match", etag)
+	r2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2.Body.Close()
+	if r2.StatusCode != 304 || overviewHits != 1 {
+		t.Fatalf("second conditional GET: status=%d hits=%d", r2.StatusCode, overviewHits)
+	}
+
+	// Probe POST injects Idempotency-Key & explicit Content-Length over UDS.
+	pr, err := http.Post(edgeSrv.URL+"/api/master/message", "application/json", strings.NewReader(`{"probe":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.Body.Close()
+	if pr.StatusCode != 200 || gotProbeIdemKey == "" || gotBodyLen != int64(len(`{"probe":true}`)) {
+		t.Fatalf("probe forward failed: status=%d key=%q len=%d", pr.StatusCode, gotProbeIdemKey, gotBodyLen)
+	}
+}
+
+func TestMirroredIPCManifestMatchesFixtures(t *testing.T) {
+	dir := filepath.Join("..", "testdata", "spawn-ipc-v1")
+	raw, err := os.ReadFile(filepath.Join(dir, "MANIFEST.sha256"))
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	listed := make([]string, 0)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		wantHex, name, ok := strings.Cut(line, "  ")
+		if !ok {
+			t.Fatalf("bad manifest line: %q", line)
+		}
+		listed = append(listed, name)
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(data)
+		if gotHex := hex.EncodeToString(sum[:]); gotHex != wantHex {
+			t.Fatalf("%s sha256 mismatch: %s vs %s", name, gotHex, wantHex)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual := make([]string, 0)
+	for _, e := range entries {
+		if e.Name() != "MANIFEST.sha256" {
+			actual = append(actual, e.Name())
+		}
+	}
+	sort.Strings(listed)
+	sort.Strings(actual)
+	if !reflect.DeepEqual(listed, actual) {
+		t.Fatalf("manifest mismatch: %v vs %v", listed, actual)
+	}
+}
