@@ -2,6 +2,7 @@ package front
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,8 +23,13 @@ import (
 
 func shortTempSock(t *testing.T, name string) string {
 	t.Helper()
-	// UNIX socket sun_path limit is ~104 bytes; use os.MkdirTemp in /tmp.
-	dir, err := os.MkdirTemp("", "spawn-front-test-")
+	// UNIX socket sun_path limit is ~104 bytes; prefer /tmp when writable since
+	// TMPDIR may already be deeply nested.
+	base := ""
+	if fi, err := os.Stat("/tmp"); err == nil && fi.IsDir() {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, "sp-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,5 +398,210 @@ func TestMirroredIPCManifestMatchesFixtures(t *testing.T) {
 	sort.Strings(actual)
 	if !reflect.DeepEqual(listed, actual) {
 		t.Fatalf("manifest mismatch: %v vs %v", listed, actual)
+	}
+}
+
+func TestEdgeServeStaticSymlinkConfinement(t *testing.T) {
+	outsideDir := t.TempDir()
+	secretFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(secretFile, []byte("TOP_SECRET_LEAK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	webDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<html>spa</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(webDir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(webDir, "assets", "app.js"), []byte("console.log('ok')"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Valid symlink inside webDir -> allowed.
+	if err := os.Symlink(filepath.Join(webDir, "assets", "app.js"), filepath.Join(webDir, "app-link.js")); err != nil {
+		t.Fatal(err)
+	}
+	// Escaping symlinks (file, directory, broken) -> forbidden 403.
+	if err := os.Symlink(secretFile, filepath.Join(webDir, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(webDir, "leakdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "does-not-exist"), filepath.Join(webDir, "broken-escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &EdgeHandler{webDir: webDir}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// Normal file & in-root symlink succeed.
+	for _, tc := range []struct {
+		path, want string
+	}{
+		{"/", "<html>spa</html>"},
+		{"/assets/app.js", "console.log('ok')"},
+		{"/app-link.js", "console.log('ok')"},
+		{"/spa-route/123", "<html>spa</html>"},
+		{"/../../etc/passwd", "<html>spa</html>"}, // Clean("/") stops traversal inside webDir -> SPA fallback
+	} {
+		resp, err := http.Get(srv.URL + tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(b) != tc.want {
+			t.Fatalf("GET %s = %d %q, want 200 %q", tc.path, resp.StatusCode, b, tc.want)
+		}
+	}
+
+	// Escaping symlinks are rejected with 403 and never leak outside data.
+	for _, escPath := range []string{"/leak.txt", "/leakdir/secret.txt", "/leakdir/missing.txt", "/broken-escape"} {
+		resp, err := http.Get(srv.URL + escPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("GET %s = %d (%s), want 403", escPath, resp.StatusCode, b)
+		}
+		if strings.Contains(string(b), "TOP_SECRET_LEAK") {
+			t.Fatalf("GET %s leaked outside secret!", escPath)
+		}
+	}
+
+	// If index.html itself is an escaping symlink, fallback also refuses with 403.
+	_ = os.Remove(filepath.Join(webDir, "index.html"))
+	if err := os.Symlink(secretFile, filepath.Join(webDir, "index.html")); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(srv.URL + "/any")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || strings.Contains(string(b), "TOP_SECRET_LEAK") {
+		t.Fatalf("escaping index.html = %d (%s), want 403 without secret", resp.StatusCode, b)
+	}
+}
+
+func TestEdgeServeTokenGuardAndNonLoopbackRefusal(t *testing.T) {
+	if !IsLoopbackListenAddr("127.0.0.1:8787") || !IsLoopbackListenAddr("[::1]:8787") || !IsLoopbackListenAddr("localhost:8787") {
+		t.Fatal("expected explicit loopback addresses to return true")
+	}
+	for _, nonLoop := range []string{"0.0.0.0:8787", "[::]:8787", ":8787", "192.168.1.50:8787"} {
+		if IsLoopbackListenAddr(nonLoop) {
+			t.Fatalf("expected non-loopback for %q", nonLoop)
+		}
+		err := ListenAndServe(context.Background(), Config{
+			CoreSock:      "/tmp/unused.sock",
+			ListenAddr:    nonLoop,
+			SkipStartPing: true,
+		})
+		if err == nil || !strings.Contains(err.Error(), "SPAWN_SERVE_TOKEN") {
+			t.Fatalf("ListenAndServe(%q) without token err = %v, want SPAWN_SERVE_TOKEN refusal", nonLoop, err)
+		}
+	}
+
+	if err := ValidateServeToken("bad token with space"); err == nil {
+		t.Fatal("expected whitespace token rejection")
+	}
+
+	sock := shortTempSock(t, "core-auth.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_ = os.Chmod(sock, 0o600)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, "{\"type\":\"ready\",\"latest_id\":1,\"recorded_at_ms\":1000,\"replayed\":0}\n")
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	webDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(webDir, "index.html"), []byte("public-ui"), 0o644)
+
+	const secretToken = "edge-secret-token-42"
+	edge, err := NewEdgeHandler(Config{CoreSock: sock, WebDir: webDir, ServeToken: secretToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer edge.Close()
+	srv := httptest.NewServer(edge)
+	defer srv.Close()
+
+	// Static files stay accessible without token.
+	staticResp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticResp.Body.Close()
+	if staticResp.StatusCode != http.StatusOK {
+		t.Fatalf("static GET = %d, want 200", staticResp.StatusCode)
+	}
+
+	// API requests without or with wrong token -> 401.
+	for _, auth := range []string{"", "Bearer wrong", "Basic ZWRnZQ=="} {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/overview", nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("auth %q status = %d, want 401", auth, resp.StatusCode)
+		}
+	}
+	sseNoAuth, err := http.Get(srv.URL + "/api/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseNoAuth.Body.Close()
+	if sseNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("/api/stream without token = %d, want 401", sseNoAuth.StatusCode)
+	}
+
+	// Correct Bearer header passes.
+	okReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/overview", nil)
+	okReq.Header.Set("Authorization", "Bearer "+secretToken)
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("valid Bearer GET = %d, want 200", okResp.StatusCode)
+	}
+
+	// ?token= works for EventSource SSE.
+	sseAuth, err := http.Get(srv.URL + "/api/stream?token=" + secretToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseAuth.Body.Close()
+	if sseAuth.StatusCode != http.StatusOK {
+		t.Fatalf("/api/stream with ?token = %d, want 200", sseAuth.StatusCode)
 	}
 }

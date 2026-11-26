@@ -41,7 +41,11 @@ func TestCrossProcessRustUDSAndGoEdge(t *testing.T) {
 	pw := strings.TrimSpace(string(pwBytes))
 	ownerURL := fmt.Sprintf("postgres://spawn_test:%s@127.0.0.1:%s/spawn_test", pw, pgPort)
 
-	sockDir, err := os.MkdirTemp("", "spawn-xproc-")
+	baseTmp := ""
+	if fi, err := os.Stat("/tmp"); err == nil && fi.IsDir() {
+		baseTmp = "/tmp"
+	}
+	sockDir, err := os.MkdirTemp(baseTmp, "sp-xp-")
 	if err != nil {
 		t.Fatal(err)
 	}

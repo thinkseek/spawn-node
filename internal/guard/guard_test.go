@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thinkseek/spawn-node/coord"
 	"github.com/thinkseek/spawn-node/front"
 )
 
@@ -69,12 +70,14 @@ func TestDepsStandardLibraryOnly(t *testing.T) {
 	}
 }
 
-// TestNoListenerOutsideTests: no non-test file calls a Listen* or Serve*
-// function of net, net/http or crypto/tls, or imports httptest.
+// TestNoListenerOutsideTests: no non-test file outside cmd/gwstub, front, and
+// coord calls a Listen* or Serve* function of net, net/http or crypto/tls, or
+// imports httptest.
 func TestNoListenerOutsideTests(t *testing.T) {
 	root := repoRoot(t)
 	gwstubDir := filepath.Join(root, "cmd", "gwstub")
 	frontDir := filepath.Join(root, "front")
+	coordDir := filepath.Join(root, "coord")
 	files := 0
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -83,10 +86,9 @@ func TestNoListenerOutsideTests(t *testing.T) {
 		if d.IsDir() && (d.Name() == ".git" || d.Name() == "testdata") {
 			return filepath.SkipDir
 		}
-		// decisions-fable52-autonomous-push.md §A2: cmd/gwstub is the Probe P3
-		// stub server outside the daemon's listener ban (still stdlib-only).
-		// Master Issue #113 Phase 2a: front/ is the dedicated UDS-backed edge HTTP/SSE proxy.
-		if d.IsDir() && (p == gwstubDir || p == frontDir) {
+		// Only cmd/gwstub (Probe P3 test stub), front/ (edge/node-gw/outbound),
+		// and coord/ (blind E2E relay) may instantiate listeners.
+		if d.IsDir() && (p == gwstubDir || p == frontDir || p == coordDir) {
 			return filepath.SkipDir
 		}
 		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
@@ -140,17 +142,85 @@ func TestNoListenerOutsideTests(t *testing.T) {
 	t.Logf("%d non-test files scanned: no listener", files)
 }
 
-// TestFrontZeroDatabaseBoundary verifies that the new front/ and e2e/ packages
-// carry zero database/driver imports and that front.CheckZeroDatabaseEnv refuses
-// any *DATABASE_URL* environment variables.
+// TestWorkerPackagesDoNotImportListeners enforces Issue #113 Safeguard #7:
+// worker packages never import front/ or coord/ listener packages directly or
+// transitively.
+func TestWorkerPackagesDoNotImportListeners(t *testing.T) {
+	root := repoRoot(t)
+	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
+	workerPkgs := []string{
+		"./enroll", "./heartbeat", "./executor", "./cas",
+		"./internal/daemon", "./sandbox", "./result", "./mirror",
+		"./leases", "./identity", "./artifacts", "./proto", "./e2e",
+	}
+	cmd := exec.Command(goBin, append([]string{"list", "-deps"}, workerPkgs...)...)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=-mod=mod")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list worker deps: %v\n%s", err, out)
+	}
+	for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if dep == module+"/front" || dep == module+"/coord" {
+			t.Errorf("worker dependency graph imports listener package %s", dep)
+		}
+	}
+}
+
+// TestFrontZeroDatabaseBoundary verifies that front (edge, node, outbound) and
+// coord (blind relay) entrypoints carry zero database/driver imports and refuse
+// any `*DATABASE_URL*` environment variables.
 func TestFrontZeroDatabaseBoundary(t *testing.T) {
 	if err := front.CheckZeroDatabaseEnv([]string{"HOME=/tmp", "XDG_RUNTIME_DIR=/run/user/1000"}); err != nil {
 		t.Fatalf("clean env rejected: %v", err)
 	}
-	if err := front.CheckZeroDatabaseEnv([]string{"SPAWN_DATABASE_URL=postgres://redacted"}); err == nil {
-		t.Fatal("expected SPAWN_DATABASE_URL refusal")
+	if err := coord.CheckZeroDatabaseEnv([]string{"HOME=/tmp"}); err != nil {
+		t.Fatalf("clean coord env rejected: %v", err)
 	}
-	if err := front.CheckZeroDatabaseEnv([]string{"DATABASE_URL=postgres://redacted"}); err == nil {
-		t.Fatal("expected DATABASE_URL refusal")
+	for _, bad := range []string{"SPAWN_DATABASE_URL", "DATABASE_URL", "CUSTOM_DATABASE_URL"} {
+		t.Setenv(bad, "postgres://redacted")
+		if err := front.CheckZeroDatabaseEnv(os.Environ()); err == nil {
+			t.Fatalf("front allowed %s", bad)
+		}
+		if err := coord.CheckZeroDatabaseEnv(os.Environ()); err == nil {
+			t.Fatalf("coord allowed %s", bad)
+		}
+		if _, err := front.NewEdgeHandler(front.Config{CoreSock: "/tmp/unused.sock", SkipStartPing: true}); err == nil {
+			t.Fatalf("NewEdgeHandler allowed %s", bad)
+		}
+		if _, err := front.NewNodeGWHandler(front.NodeGWConfig{CoreSock: "/tmp/unused.sock", SkipStartPing: true}); err == nil {
+			t.Fatalf("NewNodeGWHandler allowed %s", bad)
+		}
+		if _, err := front.NewOutboundHandler(front.OutboundConfig{}); err == nil {
+			t.Fatalf("NewOutboundHandler allowed %s", bad)
+		}
+		if _, err := coord.NewHandler(coord.Config{}); err == nil {
+			t.Fatalf("coord.NewHandler allowed %s", bad)
+		}
+	}
+}
+
+// TestSystemdUnitsNoSpawnEnv verifies reference systemd templates never reference
+// spawn.env or DATABASE_URL.
+func TestSystemdUnitsNoSpawnEnv(t *testing.T) {
+	root := repoRoot(t)
+	units := []string{
+		"spawn-node-edge.service",
+		"spawn-node-gw.service",
+		"spawn-node-out.service",
+	}
+	for _, name := range units {
+		p := filepath.Join(root, "deploy", "systemd", name)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read systemd unit %s: %v", name, err)
+		}
+		text := string(raw)
+		if strings.Contains(strings.ToLower(text), "spawn.env") {
+			t.Errorf("%s must never reference spawn.env", name)
+		}
+		if strings.Contains(strings.ToUpper(text), "DATABASE_URL") {
+			t.Errorf("%s must never reference DATABASE_URL", name)
+		}
 	}
 }
