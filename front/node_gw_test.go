@@ -1,0 +1,602 @@
+package front
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+func TestLoadOrCreatePrimaryKeyAndAllPKCS8Formats(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "gw.pk8")
+
+	first, err := LoadOrCreatePrimaryKey(keyPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreatePrimaryKey create: %v", err)
+	}
+	fi, err := os.Lstat(keyPath)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key mode = %v (%v), want 0600", fi, err)
+	}
+	again, err := LoadOrCreatePrimaryKey(keyPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreatePrimaryKey reload: %v", err)
+	}
+	if !bytes.Equal(first, again) {
+		t.Fatal("reloaded key differs from created key")
+	}
+
+	// Loose permissions -> refused.
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreatePrimaryKey(keyPath); err == nil {
+		t.Fatal("expected mode 0644 refusal")
+	}
+
+	// Symlink -> refused.
+	_ = os.Chmod(keyPath, 0o600)
+	symPath := filepath.Join(dir, "sym.pk8")
+	if err := os.Symlink(keyPath, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreatePrimaryKey(symPath); err == nil {
+		t.Fatal("expected symlink refusal")
+	}
+
+	// Cross-language PKCS#8 parity: v1 (48B), v2_ring (83B), v2_rfc8410 (85B).
+	pkcs8Dir := filepath.Join("..", "testdata", "pkcs8-ed25519-v2")
+	vecBytes, err := os.ReadFile(filepath.Join(pkcs8Dir, "vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vec struct {
+		PubkeyB64U    string `json:"pubkey_b64u"`
+		KeyID         string `json:"key_id"`
+		Message       string `json:"message"`
+		SignatureB64U string `json:"signature_b64u"`
+	}
+	if err := json.Unmarshal(vecBytes, &vec); err != nil {
+		t.Fatal(err)
+	}
+	for _, fname := range []string{"key.v1.der", "key.v2-ring.der", "key.v2-rfc8410.der"} {
+		der, err := os.ReadFile(filepath.Join(pkcs8Dir, fname))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, fname)
+		if err := os.WriteFile(p, der, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		priv, err := LoadOrCreatePrimaryKey(p)
+		if err != nil {
+			t.Fatalf("%s failed LoadOrCreatePrimaryKey: %v", fname, err)
+		}
+		pub := priv.Public().(ed25519.PublicKey)
+		if proto.B64U(pub) != vec.PubkeyB64U || proto.KeyID(pub) != vec.KeyID {
+			t.Fatalf("%s public key mismatch", fname)
+		}
+		if gotSig := proto.B64U(ed25519.Sign(priv, []byte(vec.Message))); gotSig != vec.SignatureB64U {
+			t.Fatalf("%s sig mismatch: got %s want %s", fname, gotSig, vec.SignatureB64U)
+		}
+	}
+}
+
+func TestNodeGWRejectFixturesAllRefused(t *testing.T) {
+	fixDir := filepath.Join("..", "testdata", "node-protocol-v1")
+	vecRaw, err := os.ReadFile(filepath.Join(fixDir, "vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vec struct {
+		NodeSeedHex string `json:"node_seed_hex"`
+		NodeID      string `json:"node_id"`
+		BootID      string `json:"boot_id"`
+	}
+	if err := json.Unmarshal(vecRaw, &vec); err != nil {
+		t.Fatal(err)
+	}
+	seed, _ := hex.DecodeString(vec.NodeSeedHex)
+	nodePub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+
+	sock := shortTempSock(t, "core-reject.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_ = os.Chmod(sock, 0o600)
+
+	var beatCalls atomic.Uint64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/node/key", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"node_id":%q,"pubkey_b64":%q,"boot_id":%q,"revoked":false}`,
+			vec.NodeID, base64.StdEncoding.EncodeToString(nodePub), vec.BootID)
+	})
+	mux.HandleFunc("/ipc/v1/node/beat", func(w http.ResponseWriter, r *http.Request) {
+		beatCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	gw, err := NewNodeGWHandler(NodeGWConfig{
+		CoreSock:   sock,
+		PrimaryKey: priv,
+		CASDir:     t.TempDir(),
+		Clock:      func() time.Time { return time.UnixMilli(1795600000000) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	gwSrv := &http.Server{Handler: gw}
+	go func() { _ = gwSrv.Serve(tcpLn) }()
+	defer gwSrv.Close()
+
+	files, err := filepath.Glob(filepath.Join(fixDir, "reject", "*.txt"))
+	if err != nil || len(files) < 9 {
+		t.Fatalf("reject fixtures count = %d (%v)", len(files), err)
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := proto.ParseRawRequest(b)
+		if err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+
+		// Send verbatim HTTP/1.1 bytes over TCP so client URL normalization never masks defects.
+		conn, err := net.Dial("tcp", tcpLn.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire bytes.Buffer
+		fmt.Fprintf(&wire, "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n", raw.Method, raw.Target)
+		for name, vals := range raw.Header {
+			for _, v := range vals {
+				fmt.Fprintf(&wire, "%s: %s\r\n", name, v)
+			}
+		}
+		if raw.Method == http.MethodPost {
+			fmt.Fprintf(&wire, "Content-Length: %d\r\n", len(raw.Body))
+		}
+		wire.WriteString("\r\n")
+		wire.Write(raw.Body)
+		if _, err := conn.Write(wire.Bytes()); err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		conn.Close()
+		if err != nil {
+			t.Fatalf("%s ReadResponse: %v", filepath.Base(f), err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode < 400 || resp.StatusCode >= 500 {
+			t.Errorf("%s accepted or wrong status: got %d, want 4xx", filepath.Base(f), resp.StatusCode)
+		}
+	}
+	if got := beatCalls.Load(); got != 0 {
+		t.Fatalf("reject fixtures triggered %d /ipc/v1/node/beat calls, want 0", got)
+	}
+}
+
+func TestNodeGWKeyCacheClockSkewRateLimitAndVerifyThenCommit(t *testing.T) {
+	_, primaryPriv, _ := ed25519.GenerateKey(rand.Reader)
+	primaryPub := primaryPriv.Public().(ed25519.PublicKey)
+	_, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
+	nodePub := nodePriv.Public().(ed25519.PublicKey)
+	nodeID := proto.KeyID(nodePub)
+	bootID := strings.Repeat("0", 15) + "1" + strings.Repeat("a", 16)
+
+	var (
+		mu           sync.Mutex
+		beatCalls    int
+		wantBaseline bool
+	)
+
+	sock := shortTempSock(t, "core-mockgw.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_ = os.Chmod(sock, 0o600)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/node/key", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"node_id":%q,"pubkey_b64":%q,"boot_id":%q,"revoked":false}`,
+			nodeID, base64.StdEncoding.EncodeToString(nodePub), bootID)
+	})
+	mux.HandleFunc("/ipc/v1/node/beat", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		beatCalls++
+		needBase := wantBaseline
+		mu.Unlock()
+
+		grant := map[string]any{
+			"job_id":         "gate-0123456789ab-unit0001",
+			"lease_epoch":    2,
+			"kind":           "gate_shadow",
+			"cost":           map[string]int{"gate_sandbox": 1},
+			"attempt":        1,
+			"needs_baseline": needBase,
+			"spec": map[string]any{
+				"timeout_s": 600,
+				"artifact_urls": []map[string]any{
+					{"role": "delta_bundle", "digest": "sha256:" + strings.Repeat("a", 64), "size": 10, "url": "/node/v1/artifacts/sha256:" + strings.Repeat("a", 64)},
+					{"role": "baseline_bundle", "digest": "sha256:" + strings.Repeat("b", 64), "size": 20, "url": "/node/v1/artifacts/sha256:" + strings.Repeat("b", 64)},
+				},
+			},
+		}
+		ans := map[string]any{
+			"ok":             true,
+			"pubkey":         base64.StdEncoding.EncodeToString(nodePub),
+			"server_time_ms": 1795600000000,
+			"next_beat_ms":   5000,
+			"lease_ttl_s":    90,
+			"need_spec":      false,
+			"need_sync":      map[string]string{},
+			"renewed":        []any{},
+			"fenced":         []any{},
+			"acked_results":  []any{},
+			"grants":         []any{grant},
+			"drain":          false,
+		}
+		_ = json.NewEncoder(w).Encode(ans)
+	})
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	nowMs := uint64(1795600000000)
+	gw, err := NewNodeGWHandler(NodeGWConfig{
+		CoreSock:   sock,
+		PrimaryKey: primaryPriv,
+		CASDir:     t.TempDir(),
+		Clock:      func() time.Time { return time.UnixMilli(int64(nowMs)) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	beatBody := []byte(fmt.Sprintf(
+		`{"v":1,"cell_id":"c0","state":"idle","spec_sha256":%q,"capacities":{"gate_sandbox":{"free":2,"total":4}},"tmpfs_budget_mb":{"free":1024,"total":2048},"leases":[],"lease_results_pending":[],"warm_bases":[],"edge":"boot"}`,
+		strings.Repeat("0", 64),
+	))
+
+	sendSigned := func(method, target string, seq, ts uint64, body []byte, tamperSig bool) (*http.Response, []byte) {
+		sr, err := proto.NewSignedRequest(nodePriv, method, target, nodeID, bootID, seq, ts, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(method, srv.URL+target, bytes.NewReader(body))
+		for k, vals := range sr.Headers() {
+			for _, v := range vals {
+				req.Header.Add(k, v)
+			}
+		}
+		if tamperSig {
+			sig := req.Header.Get(proto.HeaderNodeSig)
+			if sig[0] == 'A' {
+				req.Header.Set(proto.HeaderNodeSig, "B"+sig[1:])
+			} else {
+				req.Header.Set(proto.HeaderNodeSig, "A"+sig[1:])
+			}
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, rb
+	}
+
+	// 1. Tampered signature on cold cache misses -> calls /ipc/v1/node/key, NEVER /ipc/v1/node/beat -> signed 401.
+	resp, rb := sendSigned(http.MethodPost, "/node/v1/heartbeat", 1, nowMs, beatBody, true)
+	if resp.StatusCode != http.StatusUnauthorized || gw.KeyLookupCount() != 1 {
+		t.Fatalf("tampered cold beat status=%d lookups=%d body=%s", resp.StatusCode, gw.KeyLookupCount(), rb)
+	}
+	if _, err := proto.VerifyResponse(primaryPub, proto.Envelope{NodeID: nodeID, BootID: bootID, Seq: 1}, resp.StatusCode, resp.Header, rb); err != nil {
+		t.Fatalf("tampered response sig failed: %v", err)
+	}
+	mu.Lock()
+	bc := beatCalls
+	mu.Unlock()
+	if bc != 0 {
+		t.Fatalf("beatCalls = %d after bad signature, want 0", bc)
+	}
+
+	// 2. Valid beat populates NodeKeyCache and returns signed Ack + verified grant omitting baseline_bundle.
+	resp, rb = sendSigned(http.MethodPost, "/node/v1/heartbeat", 2, nowMs, beatBody, false)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("valid beat status=%d body=%s", resp.StatusCode, rb)
+	}
+	if _, err := proto.VerifyResponse(primaryPub, proto.Envelope{NodeID: nodeID, BootID: bootID, Seq: 2}, resp.StatusCode, resp.Header, rb); err != nil {
+		t.Fatalf("ack VerifyResponse: %v", err)
+	}
+	var ack proto.Ack
+	if err := json.Unmarshal(rb, &ack); err != nil || len(ack.Grants) != 1 {
+		t.Fatalf("bad ack (%v): %s", err, rb)
+	}
+	grant, _, err := proto.VerifyGrant(primaryPub, ack.Grants[0], nodeID, nowMs)
+	if err != nil {
+		t.Fatalf("VerifyGrant failed: %v", err)
+	}
+	if grant.Kind != "gate" || len(grant.ArtifactURLs) != 1 || grant.ArtifactURLs[0].Role != "delta_bundle" {
+		t.Fatalf("unexpected grant: %+v", grant)
+	}
+
+	// 3. Subsequent tampered beat hits verified NodeKeyCache with ZERO /ipc/v1/node/key AND ZERO /ipc/v1/node/beat calls.
+	prevLookups := gw.KeyLookupCount()
+	mu.Lock()
+	prevBeats := beatCalls
+	mu.Unlock()
+	resp, _ = sendSigned(http.MethodPost, "/node/v1/heartbeat", 3, nowMs, beatBody, true)
+	mu.Lock()
+	afterBeats := beatCalls
+	mu.Unlock()
+	if resp.StatusCode != http.StatusUnauthorized || gw.KeyLookupCount() != prevLookups || afterBeats != prevBeats {
+		t.Fatalf("cache hit forged beat status=%d lookups=%d->%d beats=%d->%d",
+			resp.StatusCode, prevLookups, gw.KeyLookupCount(), prevBeats, afterBeats)
+	}
+
+	// 4. Clock skew (>120s) -> signed 409 clock_skew.
+	resp, rb = sendSigned(http.MethodPost, "/node/v1/heartbeat", 4, nowMs-130_000, beatBody, false)
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(rb), `"clock_skew"`) {
+		t.Fatalf("clock skew status=%d body=%s", resp.StatusCode, rb)
+	}
+
+	// 5. Exhaust API bucket (20 per 10s, 4 already used above) -> 21st hits 429 busy.
+	got429 := false
+	for seq := uint64(5); seq <= 25; seq++ {
+		resp, _ = sendSigned(http.MethodPost, "/node/v1/heartbeat", seq, nowMs, beatBody, false)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected 429 busy after exhausting API rate bucket")
+	}
+}
+
+func TestNodeGWCASArtifactUploadPinDownloadRangeAndResults(t *testing.T) {
+	_, primaryPriv, _ := ed25519.GenerateKey(rand.Reader)
+	_, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
+	nodePub := nodePriv.Public().(ed25519.PublicKey)
+	nodeID := proto.KeyID(nodePub)
+	bootID := strings.Repeat("0", 15) + "1" + strings.Repeat("b", 16)
+
+	casDir := t.TempDir()
+	artDir := t.TempDir()
+	resDir := t.TempDir()
+
+	var casPins []string
+	var resultFence atomic.Bool
+
+	sock := shortTempSock(t, "core-casres.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_ = os.Chmod(sock, 0o600)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/node/key", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"node_id":%q,"pubkey_b64":%q,"boot_id":%q,"revoked":false}`,
+			nodeID, base64.StdEncoding.EncodeToString(nodePub), bootID)
+	})
+	mux.HandleFunc("/ipc/v1/node/cas", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Action string `json:"action"`
+			Digest string `json:"digest"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		casPins = append(casPins, req.Action+":"+req.Digest)
+		_, _ = fmt.Fprintf(w, `{"status":"ok","digest":%q,"size_bytes":11}`, req.Digest)
+	})
+	mux.HandleFunc("/ipc/v1/node/result", func(w http.ResponseWriter, r *http.Request) {
+		fenced := resultFence.Load()
+		_, _ = fmt.Fprintf(w, `{"ok":%t,"committed":%t,"lease_fenced":%t}`, !fenced, !fenced, fenced)
+	})
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	nowMs := uint64(1795600000000)
+	gw, err := NewNodeGWHandler(NodeGWConfig{
+		CoreSock:     sock,
+		PrimaryKey:   primaryPriv,
+		CASDir:       casDir,
+		ArtifactsDir: artDir,
+		ResultsDir:   resDir,
+		Clock:        func() time.Time { return time.UnixMilli(int64(nowMs)) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	signHeaders := func(method, target string, seq uint64, bodySHA string) http.Header {
+		env := proto.Envelope{
+			Method:        method,
+			Path:          target,
+			NodeID:        nodeID,
+			BootID:        bootID,
+			Seq:           seq,
+			TsMs:          nowMs,
+			BodySHA256Hex: bodySHA,
+		}
+		sig, err := ed25519.Sign(nodePriv, env.SigningInput()), error(nil)
+		_ = err
+		h := http.Header{}
+		h.Set(proto.HeaderNodeID, nodeID)
+		h.Set(proto.HeaderNodeBoot, bootID)
+		h.Set(proto.HeaderNodeSeq, strconv.FormatUint(seq, 10))
+		h.Set(proto.HeaderNodeTs, strconv.FormatUint(nowMs, 10))
+		h.Set(proto.HeaderNodeSig, proto.B64U(sig))
+		return h
+	}
+
+	// 1. Artifact PUT with wrong sha256 -> refused 400 and NO CAS pin/file written.
+	payload := []byte("hello-world")
+	sum := sha256.Sum256(payload)
+	hexDigest := hex.EncodeToString(sum[:])
+	target := "/node/v1/artifacts/sha256:" + hexDigest
+
+	badReq, _ := http.NewRequest(http.MethodPut, srv.URL+target, bytes.NewReader([]byte("corruptdata")))
+	badReq.Header = signHeaders(http.MethodPut, target, 1, hexDigest)
+	badResp, _ := http.DefaultClient.Do(badReq)
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest || len(casPins) != 0 {
+		t.Fatalf("bad PUT status=%d pins=%v", badResp.StatusCode, casPins)
+	}
+
+	// 2. Valid artifact PUT -> written atomically (0444) + /ipc/v1/node/cas pinned.
+	putReq, _ := http.NewRequest(http.MethodPut, srv.URL+target, bytes.NewReader(payload))
+	putReq.Header = signHeaders(http.MethodPut, target, 2, hexDigest)
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putBody, _ := io.ReadAll(putResp.Body)
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK || len(casPins) != 1 {
+		t.Fatalf("valid PUT status=%d body=%s pins=%v", putResp.StatusCode, putBody, casPins)
+	}
+	objPath := filepath.Join(casDir, "objects", "sha256", hexDigest[:2], hexDigest)
+	if fi, err := os.Stat(objPath); err != nil || fi.Mode().Perm() != 0o444 {
+		t.Fatalf("CAS object stat = %v (%v), want 0444", fi, err)
+	}
+
+	// 3. GET artifact whole + single Range 206 + 416.
+	getReq, _ := http.NewRequest(http.MethodGet, srv.URL+target, nil)
+	getReq.Header = signHeaders(http.MethodGet, target, 3, proto.EmptySHA256Hex)
+	gr, _ := http.DefaultClient.Do(getReq)
+	gb, _ := io.ReadAll(gr.Body)
+	gr.Body.Close()
+	if gr.StatusCode != http.StatusOK || !bytes.Equal(gb, payload) {
+		t.Fatalf("GET artifact = %d %q", gr.StatusCode, gb)
+	}
+
+	rangeReq, _ := http.NewRequest(http.MethodGet, srv.URL+target, nil)
+	rangeReq.Header = signHeaders(http.MethodGet, target, 4, proto.EmptySHA256Hex)
+	rangeReq.Header.Set("Range", "bytes=2-5")
+	rr, _ := http.DefaultClient.Do(rangeReq)
+	rb, _ := io.ReadAll(rr.Body)
+	rr.Body.Close()
+	if rr.StatusCode != http.StatusPartialContent || string(rb) != "llo-" || rr.Header.Get("Content-Range") != "bytes 2-5/11" {
+		t.Fatalf("Range GET = %d %q cr=%q", rr.StatusCode, rb, rr.Header.Get("Content-Range"))
+	}
+
+	unsatReq, _ := http.NewRequest(http.MethodGet, srv.URL+target, nil)
+	unsatReq.Header = signHeaders(http.MethodGet, target, 5, proto.EmptySHA256Hex)
+	unsatReq.Header.Set("Range", "bytes=999-")
+	ur, _ := http.DefaultClient.Do(unsatReq)
+	ur.Body.Close()
+	if ur.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		t.Fatalf("Unsatisfiable Range GET = %d, want 416", ur.StatusCode)
+	}
+
+	// 4. GET /node/v1/registry-manifest -> signed 200.
+	manifestRaw := fmt.Sprintf(`{"registry":%q,"pack":{"digest":%q,"size":11}}`, strings.Repeat("a", 64), "sha256:"+hexDigest)
+	if err := os.WriteFile(filepath.Join(artDir, RegistryManifestFile), []byte(manifestRaw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/node/v1/registry-manifest", nil)
+	mReq.Header = signHeaders(http.MethodGet, "/node/v1/registry-manifest", 6, proto.EmptySHA256Hex)
+	mr, _ := http.DefaultClient.Do(mReq)
+	mb, _ := io.ReadAll(mr.Body)
+	mr.Body.Close()
+	if mr.StatusCode != http.StatusOK || !strings.Contains(string(mb), `"v":1`) {
+		t.Fatalf("manifest = %d %s", mr.StatusCode, mb)
+	}
+
+	// 5. Result upload committed + lease_fenced file cleanup.
+	const jobID = "gate-0123456789ab-unit0002"
+	logData := []byte("pass log\n")
+	metaJSON := []byte(fmt.Sprintf(
+		`{"v":1,"job_id":%q,"lease_epoch":1,"exit_code":0,"signal":null,"timed_out":false,"self_fenced":false,"seconds":3,"verdict_raw":null,"stdout_bytes":0,"log_bytes":%d,"log_sha256":%q}`,
+		jobID, len(logData), proto.SHA256Hex(logData),
+	))
+	resBody := append(append([]byte(nil), metaJSON...), '\n')
+	resBody = append(resBody, logData...)
+	resTarget := "/node/v1/jobs/" + jobID + "/result"
+
+	resReq, _ := http.NewRequest(http.MethodPost, srv.URL+resTarget, bytes.NewReader(resBody))
+	resReq.Header = signHeaders(http.MethodPost, resTarget, 7, proto.SHA256Hex(metaJSON))
+	resResp, _ := http.DefaultClient.Do(resReq)
+	resResp.Body.Close()
+	if resResp.StatusCode != http.StatusOK {
+		t.Fatalf("valid result = %d, want 200", resResp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(ResultDir(resDir, jobID, 1), "log")); err != nil {
+		t.Fatalf("missing persisted result log: %v", err)
+	}
+
+	// Fenced result removes newly written files on disk.
+	resultFence.Store(true)
+	fencedMeta := bytes.ReplaceAll(metaJSON, []byte(`"lease_epoch":1`), []byte(`"lease_epoch":99`))
+	fencedBody := append(append([]byte(nil), fencedMeta...), '\n')
+	fencedBody = append(fencedBody, logData...)
+	fReq, _ := http.NewRequest(http.MethodPost, srv.URL+resTarget, bytes.NewReader(fencedBody))
+	fReq.Header = signHeaders(http.MethodPost, resTarget, 8, proto.SHA256Hex(fencedMeta))
+	fResp, _ := http.DefaultClient.Do(fReq)
+	fResp.Body.Close()
+	if fResp.StatusCode != http.StatusConflict {
+		t.Fatalf("fenced result = %d, want 409", fResp.StatusCode)
+	}
+	if _, err := os.Stat(ResultDir(resDir, jobID, 99)); !os.IsNotExist(err) {
+		t.Fatalf("fenced result directory should be deleted, got err=%v", err)
+	}
+}
