@@ -76,6 +76,18 @@ type Gateway struct {
 	// OnResult answers a verified result upload; nil answers a signed 200.
 	OnResult func(env proto.Envelope, meta, log []byte) Reply
 	results  []Result
+
+	// ServeArtifact, when non-nil, handles GET /node/v1/artifacts/<digest>
+	// after request envelope verification. Returning true indicates the
+	// response was written; false falls back to the in-memory artifacts map.
+	ServeArtifact func(w http.ResponseWriter, r *http.Request, digest string) bool
+
+	// DiscardSeen skips retaining accepted requests in seen (bounds RAM in
+	// long soaks such as gwstub).
+	DiscardSeen bool
+	// DiscardResults skips retaining verified result uploads in results
+	// (bounds RAM across repeated 32 MiB uploads in gwstub).
+	DiscardResults bool
 }
 
 // Result is one verified result upload.
@@ -219,9 +231,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	g.mu.Lock()
-	g.seen = append(g.seen, Seen{env, body, time.Now()})
-	g.mu.Unlock()
+	if !g.DiscardSeen {
+		g.mu.Lock()
+		g.seen = append(g.seen, Seen{env, body, time.Now()})
+		g.mu.Unlock()
+	}
 
 	var reply Reply
 	switch {
@@ -243,7 +257,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case env.Path == "/node/v1/spec" && g.OnSpec != nil:
 		reply = g.OnSpec(env, body)
 	case strings.HasPrefix(env.Path, "/node/v1/artifacts/"):
-		g.serveArtifact(w, r, strings.TrimPrefix(env.Path, "/node/v1/artifacts/"))
+		digest := strings.TrimPrefix(env.Path, "/node/v1/artifacts/")
+		if g.ServeArtifact != nil && g.ServeArtifact(w, r, digest) {
+			return
+		}
+		g.serveArtifact(w, r, digest)
 		return
 	case env.Path == "/node/v1/registry-manifest":
 		g.mu.Lock()
@@ -272,9 +290,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reply = g.Refusal(400, "bad_request")
 			break
 		}
-		g.mu.Lock()
-		g.results = append(g.results, Result{env, append([]byte(nil), meta...), append([]byte(nil), log...)})
-		g.mu.Unlock()
+		if !g.DiscardResults {
+			g.mu.Lock()
+			g.results = append(g.results, Result{env, append([]byte(nil), meta...), append([]byte(nil), log...)})
+			g.mu.Unlock()
+		}
 		if g.OnResult != nil {
 			reply = g.OnResult(env, meta, log)
 		} else {

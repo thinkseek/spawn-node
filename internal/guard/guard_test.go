@@ -71,12 +71,18 @@ func TestDepsStandardLibraryOnly(t *testing.T) {
 // function of net, net/http or crypto/tls, or imports httptest.
 func TestNoListenerOutsideTests(t *testing.T) {
 	root := repoRoot(t)
+	gwstubDir := filepath.Join(root, "cmd", "gwstub")
 	files := 0
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() && (d.Name() == ".git" || d.Name() == "testdata") {
+			return filepath.SkipDir
+		}
+		// decisions-fable52-autonomous-push.md §A2: cmd/gwstub is the Probe P3
+		// stub server outside the daemon's listener ban (still stdlib-only).
+		if d.IsDir() && p == gwstubDir {
 			return filepath.SkipDir
 		}
 		if d.IsDir() || !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {

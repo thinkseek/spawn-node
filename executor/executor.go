@@ -580,6 +580,13 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		return nil, wrap(result.WrapFloorOverCap, fmt.Errorf("floor %d GiB over the %d MiB cap", minFree, e.cfg.GateCapMB))
 	}
 	slotDir := filepath.Join(e.cfg.WorkRoot, "w", j.slot)
+	if !filepath.IsAbs(slotDir) {
+		abs, err := filepath.Abs(slotDir)
+		if err != nil {
+			return nil, wrap(result.WrapSandboxFailed, err)
+		}
+		slotDir = abs
+	}
 	if err := os.MkdirAll(slotDir, 0o700); err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
