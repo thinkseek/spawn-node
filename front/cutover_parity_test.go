@@ -94,6 +94,10 @@ func TestCutoverParityRustServeVsGoEdge(t *testing.T) {
 	}
 
 	tag := fmt.Sprintf("cutover-%d", time.Now().UnixNano())
+	truthRepo := filepath.Join(workDir, "truth-repo")
+	seedTruthFixtureRepo(t, truthRepo)
+	rustEnv = append(rustEnv, "SPAWN_FEATURE_ROOT="+truthRepo)
+	seedGradedMissionAndTask(t, spawnBin, workDir, rustEnv, truthRepo)
 	ev1ID := recordTestAlert(t, spawnBin, workDir, rustEnv, tag+"-1", "cutover initial event 1")
 
 	// 2. Start Rust UDS core server (`spawn serve --ipc`).
@@ -188,6 +192,7 @@ func TestCutoverParityRustServeVsGoEdge(t *testing.T) {
 		"/api/features/coverage",
 		"/api/features/coverage/projects",
 		"/api/features/truth",
+		"/api/episodes",
 		"/api/attention",
 		"/api/scorecard",
 		"/api/capabilities",
@@ -277,6 +282,9 @@ func TestCutoverParityRustServeVsGoEdge(t *testing.T) {
 		}
 	}
 
+	// === Phase A2: Truth, Episodes, Missions grading fields, HEAD Content-Length, and 405 Allow parity ===
+	verifyExtendedPhaseAParity(t, rustBaseURL, cmpSrv.URL, serveToken)
+
 	// === Phase B: SSE /api/stream?after=0 parity & zero-downtime 50ms bind-retry cutover ===
 	rustEvents := readSSEAfterZero(t, rustBaseURL+"/api/stream?after=0", serveToken)
 	goEvents := readSSEAfterZero(t, cmpSrv.URL+"/api/stream?after=0", serveToken)
@@ -364,7 +372,7 @@ func TestCutoverParityRustServeVsGoEdge(t *testing.T) {
 		t.Fatalf("wrong token status = %d www-auth=%q, want 401 Bearer", badTokResp.StatusCode, badTokResp.Header.Get("WWW-Authenticate"))
 	}
 
-	// 3. Invalid method -> 405.
+	// 3. Invalid method -> 405 with exact Allow: GET.
 	delReq, _ := http.NewRequest(http.MethodDelete, rustBaseURL+"/api/overview", nil)
 	delReq.Header.Set("Authorization", "Bearer "+serveToken)
 	delResp, err := http.DefaultClient.Do(delReq)
@@ -372,8 +380,8 @@ func TestCutoverParityRustServeVsGoEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	delResp.Body.Close()
-	if delResp.StatusCode != http.StatusMethodNotAllowed || delResp.Header.Get("Allow") == "" {
-		t.Fatalf("DELETE /api/overview status = %d allow=%q, want 405", delResp.StatusCode, delResp.Header.Get("Allow"))
+	if delResp.StatusCode != http.StatusMethodNotAllowed || delResp.Header.Get("Allow") != "GET" {
+		t.Fatalf("DELETE /api/overview status = %d allow=%q, want 405 Allow=GET", delResp.StatusCode, delResp.Header.Get("Allow"))
 	}
 	postGetReq, _ := http.NewRequest(http.MethodPost, rustBaseURL+"/api/overview", strings.NewReader(`{}`))
 	postGetReq.Header.Set("Authorization", "Bearer "+serveToken)
@@ -384,8 +392,8 @@ func TestCutoverParityRustServeVsGoEdge(t *testing.T) {
 		t.Fatal(err)
 	}
 	postGetResp.Body.Close()
-	if postGetResp.StatusCode != http.StatusMethodNotAllowed || postGetResp.Header.Get("Allow") == "" {
-		t.Fatalf("POST /api/overview status = %d allow=%q, want 405", postGetResp.StatusCode, postGetResp.Header.Get("Allow"))
+	if postGetResp.StatusCode != http.StatusMethodNotAllowed || postGetResp.Header.Get("Allow") != "GET" {
+		t.Fatalf("POST /api/overview status = %d allow=%q, want 405 Allow=GET", postGetResp.StatusCode, postGetResp.Header.Get("Allow"))
 	}
 
 	// 4. Escaping symlink -> 403.
@@ -540,7 +548,7 @@ func normalizeVolatileJSON(v any) any {
 		out := make(map[string]any, len(tv))
 		for k, val := range tv {
 			switch k {
-			case "generated_at_ms", "captured_at_ms", "now_ms", "server_time_ms", "read_at_ms", "probed_at_ms":
+			case "generated_at_ms", "captured_at_ms", "now_ms", "server_time_ms", "read_at_ms", "probed_at_ms", "scanned_at_ms":
 				if val != nil {
 					out[k] = "<volatile-ts>"
 				} else {
@@ -734,4 +742,277 @@ func sseEventSlicesEqual(a, b []sseFrame) bool {
 		}
 	}
 	return true
+}
+
+func seedTruthFixtureRepo(t *testing.T, root string) {
+	t.Helper()
+	for _, sub := range []string{"src", filepath.Join("docs", "feature-map")} {
+		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+		"src/lib.rs": "pub mod a;\npub mod b;\n",
+		"src/a.rs":   "use crate::b::val;\npub fn f() -> u32 { val() }\n",
+		"src/b.rs":   "pub fn val() -> u32 { 7 }\n",
+		"docs/feature-map/registry.json": `{
+  "schema_version": 1,
+  "initiative_id": "fx",
+  "boundary": {
+    "project_name": "TruthSample",
+    "description": "Fixture for /api/features/truth",
+    "included_categories": ["tracked-source"],
+    "exclusions": []
+  },
+  "features": [
+    {
+      "id": "dom-root",
+      "title": "Root Domain",
+      "kind": "domain",
+      "summary": "Domain root",
+      "files": [],
+      "relations": [],
+      "provenance": {}
+    },
+    {
+      "id": "cap-a",
+      "title": "Feature A",
+      "kind": "capability",
+      "parent": "dom-root",
+      "summary": "Depends on B in code",
+      "files": ["src/a.rs"],
+      "relations": [{"kind": "depends_on", "target": "cap-b"}],
+      "provenance": {}
+    },
+    {
+      "id": "cap-b",
+      "title": "Feature B",
+      "kind": "capability",
+      "parent": "dom-root",
+      "summary": "Library base",
+      "files": ["Cargo.toml", "src/b.rs", "src/lib.rs"],
+      "relations": [],
+      "provenance": {}
+    }
+  ]
+}
+`,
+	}
+	for rel, content := range files {
+		if err := os.WriteFile(filepath.Join(root, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitEnv := append(cleanEnvWithoutDB(),
+		"GIT_AUTHOR_NAME=Spawn Test",
+		"GIT_AUTHOR_EMAIL=spawn-test@example.invalid",
+		"GIT_COMMITTER_NAME=Spawn Test",
+		"GIT_COMMITTER_EMAIL=spawn-test@example.invalid",
+	)
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"add", "."},
+		{"commit", "-q", "-m", "init truth fixture"},
+	} {
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		cmd.Env = gitEnv
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, root, err, out)
+		}
+	}
+}
+
+func seedGradedMissionAndTask(t *testing.T, spawnBin, workDir string, rustEnv []string, repoDir string) {
+	t.Helper()
+	runJSON := func(args ...string) []byte {
+		cmd := exec.Command(spawnBin, args...)
+		cmd.Dir = workDir
+		cmd.Env = rustEnv
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("spawn %v failed: %v\n%s", args, err, out)
+		}
+		return out
+	}
+
+	_ = runJSON("grade", "init-topdown", "--with-l1", "--json")
+	mOut := runJSON("mission", "add", "--text", "Phase 2 final parity mission", "--source", repoDir)
+	var mRes struct {
+		Mission int64 `json:"mission"`
+	}
+	if err := json.Unmarshal(mOut, &mRes); err != nil || mRes.Mission <= 0 {
+		t.Fatalf("unexpected spawn mission add output %q: %v", mOut, err)
+	}
+	_ = runJSON(
+		"task", "assign",
+		"--mission", strconv.FormatInt(mRes.Mission, 10),
+		"--kind", "ephemeral",
+		"--worker", "parity-worker",
+		"--difficulty", "l2",
+		"--brief", "Parity test task with native grading fields",
+	)
+}
+
+func verifyExtendedPhaseAParity(t *testing.T, rustBaseURL, goBaseURL, serveToken string) {
+	t.Helper()
+
+	// 1. HEAD parity on /api/features/truth, /api/episodes, and /api/fleet (exact Content-Length & ETag, empty body).
+	for _, p := range []string{"/api/features/truth", "/api/episodes", "/api/fleet"} {
+		rustGet, rustBody := doAuthGET(t, rustBaseURL+p, serveToken, map[string]string{"Cache-Control": "no-cache"})
+		goGet, goBody := doAuthGET(t, goBaseURL+p, serveToken, map[string]string{"Cache-Control": "no-cache"})
+		if rustGet.StatusCode != http.StatusOK || goGet.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s expected 200: rust=%d go=%d", p, rustGet.StatusCode, goGet.StatusCode)
+		}
+		if len(rustBody) == 0 || len(goBody) == 0 {
+			t.Fatalf("GET %s returned empty body", p)
+		}
+
+		rustHead, rustHeadBody := doAuthReq(t, http.MethodHead, rustBaseURL+p, serveToken, "", map[string]string{"Cache-Control": "max-age=1"})
+		goHead, goHeadBody := doAuthReq(t, http.MethodHead, goBaseURL+p, serveToken, "", map[string]string{"Cache-Control": "max-age=1"})
+		if rustHead.StatusCode != http.StatusOK || goHead.StatusCode != http.StatusOK {
+			t.Fatalf("HEAD %s status rust=%d go=%d", p, rustHead.StatusCode, goHead.StatusCode)
+		}
+		if len(rustHeadBody) != 0 || len(goHeadBody) != 0 {
+			t.Fatalf("HEAD %s non-empty body: rust=%d go=%d", p, len(rustHeadBody), len(goHeadBody))
+		}
+		wantGoCL := strconv.Itoa(len(goBody))
+		gotGoCL := goHead.Header.Get("Content-Length")
+		if gotGoCL != wantGoCL {
+			t.Fatalf("Go HEAD %s Content-Length = %q, want %s (rust CL=%q)", p, gotGoCL, wantGoCL, rustHead.Header.Get("Content-Length"))
+		}
+		if rustCL := rustHead.Header.Get("Content-Length"); rustCL != "" && rustCL != gotGoCL {
+			t.Fatalf("HEAD %s Content-Length mismatch: rust=%q go=%q", p, rustCL, gotGoCL)
+		}
+		if !strings.HasPrefix(goHead.Header.Get("ETag"), `W/"`) {
+			t.Fatalf("HEAD %s missing weak ETag on Go: %q", p, goHead.Header.Get("ETag"))
+		}
+	}
+
+	// 2. ?token= query parameter parity on /api/features/truth & error parity (?project=unknown -> 404, /api/episodes?mission=abc -> 400).
+	for _, tc := range []struct {
+		path       string
+		useQueryTk bool
+		wantStatus int
+	}{
+		{"/api/features/truth?project=TruthSample&token=" + serveToken, true, http.StatusOK},
+		{"/api/features/truth?project=nonexistent-project-parity", false, http.StatusNotFound},
+		{"/api/episodes?mission=abc", false, http.StatusBadRequest},
+	} {
+		tok := serveToken
+		if tc.useQueryTk {
+			tok = ""
+		}
+		rResp, rBody := doAuthReq(t, http.MethodGet, rustBaseURL+tc.path, tok, "", nil)
+		gResp, gBody := doAuthReq(t, http.MethodGet, goBaseURL+tc.path, tok, "", nil)
+		if rResp.StatusCode != tc.wantStatus || gResp.StatusCode != tc.wantStatus {
+			t.Fatalf("GET %s status rust=%d (%s) go=%d (%s), want %d", tc.path, rResp.StatusCode, rBody, gResp.StatusCode, gBody, tc.wantStatus)
+		}
+		if rResp.Header.Get("Content-Type") != gResp.Header.Get("Content-Type") {
+			t.Fatalf("GET %s Content-Type rust=%q go=%q", tc.path, rResp.Header.Get("Content-Type"), gResp.Header.Get("Content-Type"))
+		}
+		var rVal, gVal any
+		if err := json.Unmarshal(rBody, &rVal); err != nil {
+			t.Fatalf("unmarshal rust %s: %v", tc.path, err)
+		}
+		if err := json.Unmarshal(gBody, &gVal); err != nil {
+			t.Fatalf("unmarshal go %s: %v", tc.path, err)
+		}
+		if !reflect.DeepEqual(normalizeVolatileJSON(rVal), normalizeVolatileJSON(gVal)) {
+			t.Fatalf("JSON mismatch on %s:\nrust=%s\ngo=%s", tc.path, rBody, gBody)
+		}
+	}
+
+	// 3. GET /api/missions native grading fields parity on seeded mission+task.
+	rMResp, rMBody := doAuthGET(t, rustBaseURL+"/api/missions", serveToken, map[string]string{"Cache-Control": "no-cache"})
+	gMResp, gMBody := doAuthGET(t, goBaseURL+"/api/missions", serveToken, map[string]string{"Cache-Control": "no-cache"})
+	if rMResp.StatusCode != http.StatusOK || gMResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/missions status rust=%d go=%d", rMResp.StatusCode, gMResp.StatusCode)
+	}
+	var mDoc struct {
+		Missions []struct {
+			ID    int64            `json:"id"`
+			Tasks []map[string]any `json:"tasks"`
+		} `json:"missions"`
+	}
+	if err := json.Unmarshal(gMBody, &mDoc); err != nil {
+		t.Fatalf("unmarshal Go /api/missions: %v (%s)", err, gMBody)
+	}
+	if len(mDoc.Missions) == 0 || len(mDoc.Missions[0].Tasks) == 0 {
+		t.Fatalf("expected seeded mission and task in /api/missions, got %s", gMBody)
+	}
+	task := mDoc.Missions[0].Tasks[0]
+	for _, requiredKey := range []string{"difficulty", "routed_difficulty", "preset_id", "first_preset_id", "tier_role", "engine_label", "model_label", "rework_step_up"} {
+		if _, ok := task[requiredKey]; !ok {
+			t.Fatalf("Go /api/missions task missing grading field %q: %+v", requiredKey, task)
+		}
+	}
+	if task["difficulty"] != "l2" || task["routed_difficulty"] != "l2" || task["preset_id"] == "" {
+		t.Fatalf("unexpected seeded task grading values: %+v (rust=%s)", task, rMBody)
+	}
+
+	// 4. Method/405/Allow header parity across GET-only and POST-only routes.
+	methodCases := []struct {
+		method    string
+		path      string
+		headers   map[string]string
+		wantCode  int
+		wantAllow string
+	}{
+		{http.MethodPost, "/api/features/truth", nil, http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPost, "/api/features/truth", map[string]string{"Idempotency-Key": "parity-truth-1"}, http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPost, "/api/episodes", nil, http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPost, "/api/episodes", map[string]string{"Idempotency-Key": "parity-ep-1"}, http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPut, "/api/fleet", nil, http.StatusMethodNotAllowed, "GET"},
+		{http.MethodDelete, "/api/overview", nil, http.StatusMethodNotAllowed, "GET"},
+		{http.MethodDelete, "/api/features/truth", nil, http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPatch, "/api/episodes", nil, http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPut, "/api/sessions/session_nonexistent/input", nil, http.StatusMethodNotAllowed, "POST"},
+		{http.MethodDelete, "/api/master/message", nil, http.StatusMethodNotAllowed, "POST"},
+	}
+	for _, mc := range methodCases {
+		rResp, rBody := doAuthReq(t, mc.method, rustBaseURL+mc.path, serveToken, "{}", mc.headers)
+		gResp, gBody := doAuthReq(t, mc.method, goBaseURL+mc.path, serveToken, "{}", mc.headers)
+		if rResp.StatusCode != mc.wantCode || gResp.StatusCode != mc.wantCode {
+			t.Fatalf("%s %s status rust=%d (%s) go=%d (%s), want %d", mc.method, mc.path, rResp.StatusCode, rBody, gResp.StatusCode, gBody, mc.wantCode)
+		}
+		if rResp.Header.Get("Allow") != mc.wantAllow || gResp.Header.Get("Allow") != mc.wantAllow {
+			t.Fatalf("%s %s Allow mismatch: rust=%q go=%q, want %q", mc.method, mc.path, rResp.Header.Get("Allow"), gResp.Header.Get("Allow"), mc.wantAllow)
+		}
+		if rResp.Header.Get("Content-Type") != gResp.Header.Get("Content-Type") {
+			t.Fatalf("%s %s Content-Type mismatch: rust=%q go=%q", mc.method, mc.path, rResp.Header.Get("Content-Type"), gResp.Header.Get("Content-Type"))
+		}
+	}
+}
+
+func doAuthReq(t *testing.T, method, rawURL, token, body string, extra map[string]string) (*http.Response, []byte) {
+	t.Helper()
+	var bodyReader io.Reader
+	if method != http.MethodGet && method != http.MethodHead && body != "" {
+		bodyReader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, rawURL, bodyReader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if bodyReader != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range extra {
+		req.Header.Set(k, v)
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, rawURL, err)
+	}
+	respBody, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read body %s %s: %v", method, rawURL, err)
+	}
+	return resp, respBody
 }

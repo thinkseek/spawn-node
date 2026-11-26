@@ -285,21 +285,29 @@ func (h *OutboundHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.URL.Path {
 	case "/out/v1/health":
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", "GET")
-			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or HEAD only")
 			return
 		}
+		configured := h.apiKey != ""
+		status := http.StatusOK
+		if !configured {
+			status = http.StatusServiceUnavailable
+		}
 		payload, _ := json.Marshal(map[string]any{
-			"ok":             true,
+			"ok":             configured,
 			"role":           "outbound",
 			"routes":         []string{"/out/v1/health", "/out/v1/jev/call"},
-			"jev_configured": h.apiKey != "",
+			"jev_configured": configured,
 		})
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store, no-transform")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(payload)
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(status)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(payload)
+		}
 
 	case "/out/v1/jev/call":
 		h.handleJevCall(w, r)

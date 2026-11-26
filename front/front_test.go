@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -1140,5 +1141,312 @@ func TestListenAndServeBindRetryTakeover(t *testing.T) {
 	gwCancel()
 	if err := <-gwErrCh; err != nil {
 		t.Fatalf("ListenAndServeNodeGW returned unexpected error: %v", err)
+	}
+}
+
+func TestEdgeCacheTruthEpisodesTokenStripAndHEADParity(t *testing.T) {
+	if !IsCacheablePath("/api/features/truth") || !IsCacheablePath("/api/episodes") {
+		t.Fatal("expected /api/features/truth and /api/episodes to be cacheable")
+	}
+	if got := CanonicalCacheKey("/api/features/truth", "token=sec-1&project=alpha&mission=7"); got != "/api/features/truth?mission=7&project=alpha" {
+		t.Fatalf("CanonicalCacheKey truth = %q", got)
+	}
+	if got := CanonicalCacheKey("/api/episodes", "token=sec-1"); got != "/api/episodes" {
+		t.Fatalf("CanonicalCacheKey episodes = %q", got)
+	}
+	if got := CanonicalCacheKey("/api/episodes", "%74oken=sec-1&mission=3"); got != "/api/episodes?mission=3" {
+		t.Fatalf("CanonicalCacheKey encoded token = %q", got)
+	}
+	if got := StripTokenQuery("token=secret&mission=9&%74oken=secret2&project=p"); got != "mission=9&project=p" {
+		t.Fatalf("StripTokenQuery = %q", got)
+	}
+
+	sock := shortTempSock(t, "edge-parity.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var upstreamReqs []string
+	var truthHits, episodesHits int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, "{\"type\":\"ready\",\"latest_id\":1,\"recorded_at_ms\":1000,\"replayed\":0}\n")
+		<-r.Context().Done()
+	})
+	recordReq := func(r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		upstreamReqs = append(upstreamReqs, r.Method+" "+r.URL.RequestURI()+" auth="+r.Header.Get("Authorization"))
+	}
+	mux.HandleFunc("/api/features/truth", func(w http.ResponseWriter, r *http.Request) {
+		recordReq(r)
+		if r.URL.Query().Get("project") == "missing" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":"project missing not found"}`)
+			return
+		}
+		truthHits++
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("ETag", `W/"truth-1"`)
+		_, _ = fmt.Fprintf(w, `{"truth":true,"hits":%d,"project":%q}`, truthHits, r.URL.Query().Get("project"))
+	})
+	mux.HandleFunc("/api/episodes", func(w http.ResponseWriter, r *http.Request) {
+		recordReq(r)
+		if r.URL.Query().Get("mission") == "abc" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"bad_request: bad mission abc"}`)
+			return
+		}
+		episodesHits++
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("ETag", `W/"ep-1"`)
+		_, _ = fmt.Fprintf(w, `{"episodes":[],"hits":%d,"mission":%q}`, episodesHits, r.URL.Query().Get("mission"))
+	})
+	mux.HandleFunc("/api/nodes", func(w http.ResponseWriter, r *http.Request) {
+		recordReq(r)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = io.WriteString(w, `{"nodes":[]}`)
+	})
+
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	const serveToken = "unit-edge-secret-token"
+	edge, err := NewEdgeHandler(Config{CoreSock: sock, ServeToken: serveToken, CacheTTL: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer edge.Close()
+	srv := httptest.NewServer(edge)
+	defer srv.Close()
+
+	// 1. GET /api/features/truth?project=demo&token=... strips token before upstream AND shares cache key across callers.
+	rTruth, err := http.Get(srv.URL + "/api/features/truth?project=demo&token=" + serveToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bTruth, _ := io.ReadAll(rTruth.Body)
+	rTruth.Body.Close()
+	if rTruth.StatusCode != http.StatusOK || rTruth.Header.Get("ETag") != `W/"truth-1"` {
+		t.Fatalf("GET truth = %d %s (etag=%q)", rTruth.StatusCode, bTruth, rTruth.Header.Get("ETag"))
+	}
+
+	// HEAD hits cache and preserves exact Content-Length & empty body.
+	reqHeadTruth, _ := http.NewRequest(http.MethodHead, srv.URL+"/api/features/truth?project=demo", nil)
+	reqHeadTruth.Header.Set("Authorization", "Bearer "+serveToken)
+	hTruth, err := http.DefaultClient.Do(reqHeadTruth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hbTruth, _ := io.ReadAll(hTruth.Body)
+	hTruth.Body.Close()
+	if hTruth.StatusCode != http.StatusOK || len(hbTruth) != 0 || hTruth.Header.Get("Content-Length") != strconv.Itoa(len(bTruth)) || truthHits != 1 {
+		t.Fatalf("HEAD truth = %d len=%d cl=%q hits=%d (want cl=%d hits=1)", hTruth.StatusCode, len(hbTruth), hTruth.Header.Get("Content-Length"), truthHits, len(bTruth))
+	}
+
+	// Conditional 304 on /api/features/truth.
+	condTruth, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/features/truth?project=demo&token="+serveToken, nil)
+	condTruth.Header.Set("If-None-Match", `W/"truth-1"`)
+	cTruthResp, err := http.DefaultClient.Do(condTruth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cTruthResp.Body.Close()
+	if cTruthResp.StatusCode != http.StatusNotModified || truthHits != 1 {
+		t.Fatalf("304 truth status=%d hits=%d", cTruthResp.StatusCode, truthHits)
+	}
+
+	// 2. /api/episodes cache + HEAD Content-Length + 304.
+	rEp, err := http.Get(srv.URL + "/api/episodes?mission=12&token=" + serveToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bEp, _ := io.ReadAll(rEp.Body)
+	rEp.Body.Close()
+	if rEp.StatusCode != http.StatusOK || rEp.Header.Get("ETag") != `W/"ep-1"` {
+		t.Fatalf("GET episodes = %d %s", rEp.StatusCode, bEp)
+	}
+	hEpReq, _ := http.NewRequest(http.MethodHead, srv.URL+"/api/episodes?mission=12", nil)
+	hEpReq.Header.Set("Authorization", "Bearer "+serveToken)
+	hEp, err := http.DefaultClient.Do(hEpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hbEp, _ := io.ReadAll(hEp.Body)
+	hEp.Body.Close()
+	if hEp.StatusCode != http.StatusOK || len(hbEp) != 0 || hEp.Header.Get("Content-Length") != strconv.Itoa(len(bEp)) || episodesHits != 1 {
+		t.Fatalf("HEAD episodes = %d len=%d cl=%q hits=%d (want cl=%d)", hEp.StatusCode, len(hbEp), hEp.Header.Get("Content-Length"), episodesHits, len(bEp))
+	}
+
+	// 3. Uncacheable 404/400 preserve status & HEAD Content-Length cleanly.
+	head404Req, _ := http.NewRequest(http.MethodHead, srv.URL+"/api/features/truth?project=missing", nil)
+	head404Req.Header.Set("Authorization", "Bearer "+serveToken)
+	head404Resp, err := http.DefaultClient.Do(head404Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head404Body, _ := io.ReadAll(head404Resp.Body)
+	head404Resp.Body.Close()
+	want404Len := strconv.Itoa(len(`{"error":"project missing not found"}`))
+	if head404Resp.StatusCode != http.StatusNotFound || len(head404Body) != 0 || head404Resp.Header.Get("Content-Length") != want404Len {
+		t.Fatalf("HEAD 404 truth = %d len=%d cl=%q, want 404 len=0 cl=%s", head404Resp.StatusCode, len(head404Body), head404Resp.Header.Get("Content-Length"), want404Len)
+	}
+
+	// 4. Non-cacheable proxy route /api/nodes?token=...&limit=5 also strips token and Authorization.
+	nodesResp, err := http.Get(srv.URL + "/api/nodes?token=" + serveToken + "&limit=5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodesResp.Body.Close()
+	if nodesResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/nodes = %d", nodesResp.StatusCode)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, seen := range upstreamReqs {
+		if strings.Contains(seen, serveToken) || strings.Contains(seen, "token=") {
+			t.Fatalf("upstream request leaked edge token: %q", seen)
+		}
+	}
+}
+
+func TestEdgeWriteMethodForwarding405AllowParity(t *testing.T) {
+	sock := shortTempSock(t, "edge-405.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	type seenReq struct {
+		method string
+		uri    string
+		clHdr  string
+		teHdr  string
+		idem   string
+	}
+	var mu sync.Mutex
+	var seen []seenReq
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, "{\"type\":\"ready\",\"latest_id\":1,\"recorded_at_ms\":1000,\"replayed\":0}\n")
+		<-r.Context().Done()
+	})
+	record := func(r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		seen = append(seen, seenReq{
+			method: r.Method,
+			uri:    r.URL.RequestURI(),
+			clHdr:  strconv.FormatInt(r.ContentLength, 10),
+			teHdr:  strings.Join(r.TransferEncoding, ","),
+			idem:   r.Header.Get("Idempotency-Key"),
+		})
+	}
+	getOnly405 := func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Allow", "GET")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		_, _ = io.WriteString(w, `{"error":"method not allowed: this path takes GET only"}`)
+	}
+	mux.HandleFunc("/api/fleet", getOnly405)
+	mux.HandleFunc("/api/features/truth", getOnly405)
+	mux.HandleFunc("/api/episodes", getOnly405)
+	mux.HandleFunc("/api/sessions/s1/input", func(w http.ResponseWriter, r *http.Request) {
+		record(r)
+		if r.Method != http.MethodPost {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Allow", "POST")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = io.WriteString(w, `{"error":"method not allowed: this path takes POST only"}`)
+			return
+		}
+		if r.Header.Get("Idempotency-Key") == "" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":"Idempotency-Key required"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	edge, err := NewEdgeHandler(Config{CoreSock: sock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer edge.Close()
+	srv := httptest.NewServer(edge)
+	defer srv.Close()
+
+	cases := []struct {
+		method    string
+		path      string
+		wantCode  int
+		wantAllow string
+	}{
+		{http.MethodPut, "/api/fleet", http.StatusMethodNotAllowed, "GET"},
+		{http.MethodDelete, "/api/features/truth", http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPatch, "/api/episodes", http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPost, "/api/features/truth", http.StatusMethodNotAllowed, "GET"},
+		{http.MethodPut, "/api/sessions/s1/input", http.StatusMethodNotAllowed, "POST"},
+		{http.MethodDelete, "/api/sessions/s1/input", http.StatusMethodNotAllowed, "POST"},
+		{http.MethodPost, "/api/sessions/s1/input", http.StatusBadRequest, ""},
+	}
+	for _, tc := range cases {
+		req, _ := http.NewRequest(tc.method, srv.URL+tc.path+"?token=dropme", nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.wantCode || resp.Header.Get("Allow") != tc.wantAllow {
+			t.Fatalf("%s %s = %d Allow=%q, want %d Allow=%q", tc.method, tc.path, resp.StatusCode, resp.Header.Get("Allow"), tc.wantCode, tc.wantAllow)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != len(cases) {
+		t.Fatalf("seen %d upstream requests, want %d", len(seen), len(cases))
+	}
+	for i, tc := range cases {
+		got := seen[i]
+		if got.method != tc.method || got.uri != tc.path || got.clHdr != "0" || got.teHdr != "" {
+			t.Fatalf("case %d (%s %s) upstream = %+v", i, tc.method, tc.path, got)
+		}
+		if tc.wantCode == http.StatusMethodNotAllowed && got.idem == "" {
+			t.Fatalf("case %d (%s %s) missing synthetic Idempotency-Key for Rust IPC pre-route check", i, tc.method, tc.path)
+		}
+		if tc.method == http.MethodPost && tc.path == "/api/sessions/s1/input" && got.idem != "" {
+			t.Fatalf("POST write route must NOT synthesize Idempotency-Key when caller omitted it: got %q", got.idem)
+		}
 	}
 }
