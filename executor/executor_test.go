@@ -159,6 +159,67 @@ printf '{"v":1,"verdict":"accepted","base":"%s","candidate":"%s"}\n' "$2" "$3" >
 	}
 }
 
+// Defensive guard: even if WorkRoot is mutated to a relative path after New,
+// prepare normalizes slotDir with filepath.Abs so gate.sh never receives
+// relative paths.
+func TestSlotDirAbsGuard(t *testing.T) {
+	h := newHarness(t)
+	stub := `#!/bin/sh
+set -eu
+for p in "$0" "$1" "$4" "$5" "$TMPDIR" "$SPAWN_GATE_VERDICT"; do
+	case "$p" in
+	/*) ;;
+	*) echo "relative path: $p" >&2; exit 99 ;;
+	esac
+done
+echo "script=$0"
+echo "repo=$1"
+echo "scenarios=$4"
+echo "scenario=$5"
+echo "tmpdir=$TMPDIR"
+echo "verdict=$SPAWN_GATE_VERDICT"
+printf '{"v":1,"verdict":"accepted","base":"%s","candidate":"%s"}\n' "$2" "$3" >"$SPAWN_GATE_VERDICT"
+`
+	ctl := h.controller(fakeGate{}, map[string]testrepo.File{"scripts/rsi/gate.sh": {Body: stub, Exec: true}})
+	g := h.grant(1, ctl, 60, func(g *proto.Grant) {
+		g.Inputs = []byte(strings.Replace(string(g.Inputs), `"scenario":null`, `"scenario":"001.sh"`, 1))
+	})
+
+	absWorkRoot := h.exec.cfg.WorkRoot
+	t.Chdir(filepath.Dir(absWorkRoot))
+	h.exec.cfg.WorkRoot = filepath.Base(absWorkRoot)
+	if filepath.IsAbs(h.exec.cfg.WorkRoot) {
+		t.Fatalf("expected relative WorkRoot, got %q", h.exec.cfg.WorkRoot)
+	}
+	wantWorkRoot, err := filepath.Abs(h.exec.cfg.WorkRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSlot := filepath.Join(wantWorkRoot, "w", "g00")
+
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	meta, log := h.read(g)
+	if !strings.Contains(meta, `"exit_code":0`) || strings.Contains(meta, `"wrapper_error"`) {
+		t.Fatalf("unexpected meta=%s\nlog=%s", meta, log)
+	}
+	for _, want := range []string{
+		"script=" + filepath.Join(wantSlot, "c", "scripts", "rsi", "gate.sh") + "\n",
+		"repo=" + filepath.Join(wantSlot, "r.git") + "\n",
+		"scenarios=" + filepath.Join(wantSlot, "c", "rsi", "scenarios") + "\n",
+		"scenario=" + filepath.Join(wantSlot, "c", "rsi", "scenarios", "001.sh") + "\n",
+		"tmpdir=" + filepath.Join(wantSlot, "t") + "\n",
+		"verdict=" + filepath.Join(wantSlot, "o", "verdict") + "\n",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("log lacks %q:\n%s", want, log)
+		}
+	}
+}
+
 // Refusals before anything starts: a kind this node does not run, a
 // charge that does not fit the local budget (the second lock).
 func TestLocalRefusals(t *testing.T) {

@@ -51,7 +51,15 @@ func ParseGateway(raw string, client *http.Client) (*Gateway, error) {
 		return nil, errors.New("gateway URL: prefix must be plain")
 	}
 	if client == nil {
-		client = &http.Client{}
+		var tr *http.Transport
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+			tr = dt.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.DisableCompression = true
+		tr.IdleConnTimeout = 180 * time.Second
+		client = &http.Client{Transport: tr}
 	}
 	return &Gateway{base: *u, Client: client}, nil
 }
@@ -124,6 +132,7 @@ func (g *Gateway) send(ctx context.Context, r *proto.SignedRequest, body io.Read
 	for k, v := range r.Headers() {
 		req.Header[k] = v
 	}
+	req.Header.Set("Accept-Encoding", "identity")
 	if r.Method == "POST" {
 		req.Header.Set("Content-Type", "application/json")
 	}
