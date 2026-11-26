@@ -1263,34 +1263,8 @@ func validateHeartbeatBody(body []byte) (string, bool) {
 	if err := json.Unmarshal(body, &hb); err != nil {
 		return "", false
 	}
-	if hb.V != 1 || hb.CellID == "" || !proto.IsLowerHex(hb.SpecSHA256, 64) {
+	if err := proto.ValidateHeartbeat(hb); err != nil {
 		return "", false
-	}
-	switch hb.State {
-	case "idle", "active", "draining":
-	default:
-		return "", false
-	}
-	if !proto.ValidEdge(hb.Edge) {
-		return "", false
-	}
-	if len(hb.WarmBases) > 4 {
-		return "", false
-	}
-	for _, base := range hb.WarmBases {
-		if !proto.IsLowerHex(base, 40) {
-			return "", false
-		}
-	}
-	for _, l := range hb.Leases {
-		if !proto.ValidJobID(l.JobID) {
-			return "", false
-		}
-	}
-	for _, p := range hb.LeaseResultsPending {
-		if !proto.ValidJobID(p.JobID) {
-			return "", false
-		}
 	}
 	return hb.CellID, true
 }

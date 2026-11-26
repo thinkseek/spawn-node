@@ -212,3 +212,70 @@ func CapFor(method, target string) (int, bool) {
 	}
 	return 0, false
 }
+
+// ValidatePower enforces bounds on optional PowerTelemetry (`battery_pct <= 100`,
+// `remaining_mins <= 999_999_999`).
+func ValidatePower(p *PowerTelemetry) error {
+	if p == nil {
+		return nil
+	}
+	if p.BatteryPct != nil && *p.BatteryPct > MaxBatteryPct {
+		return fmt.Errorf("power.battery_pct %d exceeds %d", *p.BatteryPct, MaxBatteryPct)
+	}
+	if p.RemainingMins != nil && *p.RemainingMins > MaxRemainingMins {
+		return fmt.Errorf("power.remaining_mins %d exceeds %d", *p.RemainingMins, MaxRemainingMins)
+	}
+	return nil
+}
+
+// ValidateHeartbeat validates required fields, digests, job IDs, and power bounds.
+func ValidateHeartbeat(hb Heartbeat) error {
+	if hb.V != 1 || hb.CellID == "" || !IsLowerHex(hb.SpecSHA256, 64) {
+		return errors.New("heartbeat: invalid v, cell_id, or spec_sha256")
+	}
+	switch hb.State {
+	case "idle", "active", "draining":
+	default:
+		return fmt.Errorf("heartbeat: invalid state %q", hb.State)
+	}
+	if !ValidEdge(hb.Edge) {
+		return fmt.Errorf("heartbeat: invalid edge %q", hb.Edge)
+	}
+	if len(hb.WarmBases) > 4 {
+		return errors.New("heartbeat: warm_bases exceeds 4")
+	}
+	for _, base := range hb.WarmBases {
+		if !IsLowerHex(base, 40) {
+			return errors.New("heartbeat: invalid warm_base digest")
+		}
+	}
+	for _, l := range hb.Leases {
+		if !ValidJobID(l.JobID) {
+			return errors.New("heartbeat: invalid lease job_id")
+		}
+	}
+	for _, p := range hb.LeaseResultsPending {
+		if !ValidJobID(p.JobID) {
+			return errors.New("heartbeat: invalid pending job_id")
+		}
+	}
+	return ValidatePower(hb.Power)
+}
+
+// ParseHeartbeat enforces size, strict integer JSON rules, and field validation.
+func ParseHeartbeat(body []byte) (Heartbeat, error) {
+	var hb Heartbeat
+	if len(body) > MaxHeartbeatBody {
+		return hb, fmt.Errorf("heartbeat: body of %d bytes exceeds %d", len(body), MaxHeartbeatBody)
+	}
+	if err := ValidateJSON(body); err != nil {
+		return hb, err
+	}
+	if err := json.Unmarshal(body, &hb); err != nil {
+		return hb, err
+	}
+	if err := ValidateHeartbeat(hb); err != nil {
+		return Heartbeat{}, err
+	}
+	return hb, nil
+}

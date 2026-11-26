@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -206,4 +207,74 @@ func between(s, start, end string) string {
 		return ""
 	}
 	return s[:j]
+}
+
+func TestHeartbeatPowerMarshalAndValidate(t *testing.T) {
+	v := loadVectors(t)
+	pct := uint8(42)
+	mins := uint32(95)
+	hb := proto.Heartbeat{
+		V: 1, CellID: "c0", State: "idle", SpecSHA256: v.SpecSHA256,
+		Capacities:    proto.Pools{{Name: "gate_sandbox", Free: 4, Total: 4}},
+		TmpfsBudgetMB: proto.FreeTotal{Free: 1024, Total: 1024},
+		Power: &proto.PowerTelemetry{
+			OnAC:          false,
+			BatteryPct:    &pct,
+			Charging:      false,
+			RemainingMins: &mins,
+		},
+		Edge: proto.EdgeTimer,
+	}
+	raw, err := hb.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := proto.ParseHeartbeat(raw)
+	if err != nil {
+		t.Fatalf("ParseHeartbeat failed: %v", err)
+	}
+	if parsed.Power == nil || parsed.Power.OnAC || parsed.Power.Charging ||
+		parsed.Power.BatteryPct == nil || *parsed.Power.BatteryPct != 42 ||
+		parsed.Power.RemainingMins == nil || *parsed.Power.RemainingMins != 95 {
+		t.Fatalf("roundtrip mismatch: %+v", parsed.Power)
+	}
+
+	// Desktop / AC-only (`BatteryPct == nil`, `RemainingMins == nil`) serializes explicit nulls inside power object.
+	hb.Power = &proto.PowerTelemetry{OnAC: true}
+	rawAC, err := hb.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var acMap map[string]any
+	if err := json.Unmarshal(rawAC, &acMap); err != nil {
+		t.Fatal(err)
+	}
+	powMap := acMap["power"].(map[string]any)
+	if _, ok := powMap["battery_pct"]; !ok {
+		t.Fatalf("expected explicit battery_pct key in %s", rawAC)
+	}
+
+	// Boundary maxima pass.
+	maxPct := proto.MaxBatteryPct
+	maxMins := proto.MaxRemainingMins
+	hb.Power = &proto.PowerTelemetry{OnAC: true, BatteryPct: &maxPct, Charging: true, RemainingMins: &maxMins}
+	if err := proto.ValidateHeartbeat(hb); err != nil {
+		t.Fatalf("max boundary rejected: %v", err)
+	}
+
+	// Out-of-bounds rejected.
+	badPct := uint8(101)
+	hb.Power.BatteryPct = &badPct
+	rawBadPct, _ := hb.Marshal()
+	if _, err := proto.ParseHeartbeat(rawBadPct); err == nil {
+		t.Fatal("expected rejection for battery_pct 101")
+	}
+
+	hb.Power.BatteryPct = &maxPct
+	badMins := proto.MaxRemainingMins + 1
+	hb.Power.RemainingMins = &badMins
+	rawBadMins, _ := hb.Marshal()
+	if _, err := proto.ParseHeartbeat(rawBadMins); err == nil {
+		t.Fatal("expected rejection for remaining_mins > 999_999_999")
+	}
 }
