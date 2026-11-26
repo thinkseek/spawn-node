@@ -1,0 +1,594 @@
+package front
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// StreamRingCapacity is the upstream event ring size (>= 4096 per D3 / Phase 2a).
+	StreamRingCapacity = 4096
+	// MaxNDJSONLineBytes caps upstream NDJSON lines at 4 MiB.
+	MaxNDJSONLineBytes = 4 * 1024 * 1024
+	// ClientBufferSize bounds each SSE subscriber channel before slow-consumer drop.
+	ClientBufferSize = 256
+	// SSEProbeInterval triggers periodic comment probes to detect closed clients quickly.
+	SSEProbeInterval = 500 * time.Millisecond
+)
+
+type upstreamMsg struct {
+	Type         string          `json:"type"`
+	ID           uint64          `json:"id,omitempty"`
+	AgentID      string          `json:"agent_id,omitempty"`
+	SessionID    string          `json:"session_id,omitempty"`
+	ExecutionID  *string         `json:"execution_id,omitempty"`
+	Source       string          `json:"source,omitempty"`
+	EventName    string          `json:"event_name,omitempty"`
+	Detail       json.RawMessage `json:"detail,omitempty"`
+	RecordedAtMs int64           `json:"recorded_at_ms,omitempty"`
+	LatestID     uint64          `json:"latest_id,omitempty"`
+	Replayed     int             `json:"replayed,omitempty"`
+	Reason       string          `json:"reason,omitempty"`
+	AfterID      *uint64         `json:"after_id,omitempty"`
+}
+
+// RingEvent stores one upstream event rendered for SSE fan-out.
+type RingEvent struct {
+	ID           uint64
+	RecordedAtMs int64
+	EventName    string
+	WireBytes    []byte
+}
+
+type sseSubscriber struct {
+	ch     chan []byte
+	closed bool
+}
+
+// StreamHub fans out upstream `GET /ipc/v1/events` NDJSON events over an
+// `atomic` L4-invalidating `>= 4096` ring buffer to downstream `GET /api/stream` SSE clients.
+type StreamHub struct {
+	client *http.Client
+	cache  *Cache
+
+	mu            sync.Mutex
+	ring          []RingEvent
+	ringStart     int
+	ringCount     int
+	ringBaseID    uint64
+	lastRingID    uint64
+	tailTruncated bool
+	totalEvents   uint64
+	readySeen     bool
+	readyNotify   chan struct{}
+	latestID      uint64
+	latestTsMs    int64
+	lastRecorded  int64
+	subscribers   map[*sseSubscriber]struct{}
+	closed        bool
+}
+
+// NewStreamHub creates a StreamHub backed by an empty ring of capacity >= StreamRingCapacity.
+func NewStreamHub(transport *http.Transport, cache *Cache) *StreamHub {
+	var client *http.Client
+	if transport != nil {
+		client = &http.Client{Transport: transport}
+	}
+	return &StreamHub{
+		client:      client,
+		cache:       cache,
+		ring:        make([]RingEvent, StreamRingCapacity),
+		readyNotify: make(chan struct{}),
+		subscribers: make(map[*sseSubscriber]struct{}),
+	}
+}
+
+// Run subscribes upstream to `/ipc/v1/events` until ctx is canceled.
+func (h *StreamHub) Run(ctx context.Context) {
+	backoff := 200 * time.Millisecond
+	startedOnce := false
+	for {
+		if ctx.Err() != nil {
+			h.shutdownSubscribers()
+			return
+		}
+		reqURL := "http://spawn-core/ipc/v1/events?tail=500"
+		h.mu.Lock()
+		if startedOnce && h.latestID > 0 {
+			reqURL = fmt.Sprintf("http://spawn-core/ipc/v1/events?after=%d&after_ts=%d", h.latestID, h.latestTsMs)
+		}
+		h.mu.Unlock()
+
+		connected, err := h.consumeOnce(ctx, reqURL)
+		if ctx.Err() != nil {
+			h.shutdownSubscribers()
+			return
+		}
+		if connected {
+			startedOnce = true
+			backoff = 200 * time.Millisecond
+		} else if err != nil {
+			backoff *= 2
+			if backoff > 5*time.Second {
+				backoff = 5 * time.Second
+			}
+		}
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			h.shutdownSubscribers()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (h *StreamHub) consumeOnce(ctx context.Context, reqURL string) (bool, error) {
+	if h.client == nil {
+		return false, errors.New("front: nil IPC HTTP client")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("front: upstream /ipc/v1/events status %d", resp.StatusCode)
+	}
+
+	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	for {
+		line, readErr := readNDJSONLine(reader, MaxNDJSONLineBytes)
+		if len(line) > 0 {
+			var msg upstreamMsg
+			if err := json.Unmarshal(line, &msg); err != nil {
+				return true, err
+			}
+			h.IngestMessage(msg)
+		}
+		if readErr != nil {
+			return true, readErr
+		}
+	}
+}
+
+func readNDJSONLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	var line []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		line = append(line, frag...)
+		if len(line) > maxBytes {
+			return nil, fmt.Errorf("front: NDJSON line exceeded %d bytes", maxBytes)
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			trimmed := strings.TrimSpace(string(line))
+			if len(trimmed) == 0 {
+				return nil, err
+			}
+			return []byte(trimmed), err
+		}
+	}
+}
+
+// IngestMessage processes one decoded `/ipc/v1/events` message (exposed for deterministic tests).
+// Note: rollback sequence skips (`next.ID > prev.ID + 1`) are normal PostgreSQL transaction aborts
+// and never trigger resync; only `recorded_at_ms` regression or upstream `resync` resets cursor state.
+func (h *StreamHub) IngestMessage(msg upstreamMsg) {
+	switch msg.Type {
+	case "ready":
+		h.mu.Lock()
+		wasReady := h.readySeen
+		h.readySeen = true
+		if !wasReady {
+			if msg.Replayed == 0 {
+				h.ringBaseID = msg.LatestID
+			} else if msg.Replayed >= 500 {
+				h.tailTruncated = true
+			}
+		}
+		if msg.LatestID > h.latestID {
+			h.latestID = msg.LatestID
+		}
+		if msg.RecordedAtMs > h.latestTsMs {
+			h.latestTsMs = msg.RecordedAtMs
+		}
+		h.mu.Unlock()
+		if !wasReady {
+			close(h.readyNotify)
+		}
+
+	case "hb":
+		h.mu.Lock()
+		if msg.LatestID > h.latestID {
+			h.latestID = msg.LatestID
+		}
+		if msg.RecordedAtMs > h.latestTsMs {
+			h.latestTsMs = msg.RecordedAtMs
+		}
+		h.mu.Unlock()
+
+	case "event":
+		if h.cache != nil {
+			h.cache.Invalidate()
+		}
+		wire := formatSSEEvent(msg)
+		ev := RingEvent{
+			ID:           msg.ID,
+			RecordedAtMs: msg.RecordedAtMs,
+			EventName:    msg.EventName,
+			WireBytes:    wire,
+		}
+		var dropped []*sseSubscriber
+		var resyncBytes []byte
+
+		h.mu.Lock()
+		if h.lastRecorded > 0 && msg.RecordedAtMs < h.lastRecorded {
+			// True stream reset (timestamp went backward): clear ring and broadcast resync.
+			resyncBytes = formatSSEResync("stream_reset", int64(h.latestID), int64(msg.ID))
+			h.ringStart = 0
+			h.ringCount = 0
+			h.ringBaseID = msg.ID - 1
+			h.lastRingID = 0
+			h.tailTruncated = false
+		} else if h.ringCount > 0 && msg.ID <= h.lastRingID {
+			h.mu.Unlock()
+			return
+		}
+		h.pushRingLocked(ev)
+		h.lastRingID = msg.ID
+		if msg.ID > h.latestID {
+			h.latestID = msg.ID
+		}
+		h.latestTsMs = msg.RecordedAtMs
+		if msg.RecordedAtMs > h.lastRecorded {
+			h.lastRecorded = msg.RecordedAtMs
+		}
+		for sub := range h.subscribers {
+			if sub.closed {
+				continue
+			}
+			if resyncBytes != nil {
+				if !trySendNonBlocking(sub, resyncBytes) {
+					sub.closed = true
+					close(sub.ch)
+					delete(h.subscribers, sub)
+					dropped = append(dropped, sub)
+					continue
+				}
+			}
+			if !trySendNonBlocking(sub, wire) {
+				sub.closed = true
+				close(sub.ch)
+				delete(h.subscribers, sub)
+				dropped = append(dropped, sub)
+			}
+		}
+		h.mu.Unlock()
+		_ = dropped
+
+	case "resync":
+		if h.cache != nil {
+			h.cache.Invalidate()
+		}
+		afterID := int64(0)
+		if msg.AfterID != nil {
+			afterID = int64(*msg.AfterID)
+		}
+		latest := int64(msg.LatestID)
+		reason := msg.Reason
+		if reason == "" {
+			reason = "stream_reset"
+		}
+		wire := formatSSEResync(reason, afterID, latest)
+
+		h.mu.Lock()
+		h.ringStart = 0
+		h.ringCount = 0
+		h.ringBaseID = msg.LatestID
+		h.lastRingID = msg.LatestID
+		h.tailTruncated = false
+		if msg.LatestID > 0 {
+			h.latestID = msg.LatestID
+		}
+		if msg.RecordedAtMs > 0 {
+			h.latestTsMs = msg.RecordedAtMs
+			h.lastRecorded = msg.RecordedAtMs
+		}
+		for sub := range h.subscribers {
+			if sub.closed {
+				continue
+			}
+			if !trySendNonBlocking(sub, wire) {
+				sub.closed = true
+				close(sub.ch)
+				delete(h.subscribers, sub)
+			}
+		}
+		h.mu.Unlock()
+	}
+}
+
+func trySendNonBlocking(sub *sseSubscriber, data []byte) bool {
+	select {
+	case sub.ch <- data:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *StreamHub) pushRingLocked(ev RingEvent) {
+	if h.ringCount < len(h.ring) {
+		idx := (h.ringStart + h.ringCount) % len(h.ring)
+		h.ring[idx] = ev
+		h.ringCount++
+	} else {
+		evicted := h.ring[h.ringStart]
+		h.ringBaseID = evicted.ID
+		h.ring[h.ringStart] = ev
+		h.ringStart = (h.ringStart + 1) % len(h.ring)
+	}
+	h.totalEvents++
+}
+
+func (h *StreamHub) shutdownSubscribers() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+	h.closed = true
+	for sub := range h.subscribers {
+		if !sub.closed {
+			sub.closed = true
+			close(sub.ch)
+		}
+		delete(h.subscribers, sub)
+	}
+}
+
+// WaitReady waits briefly for initial upstream ready event (used at cold startup).
+func (h *StreamHub) WaitReady(timeout time.Duration) {
+	select {
+	case <-h.readyNotify:
+	case <-time.After(timeout):
+	}
+}
+
+// ServeSSE serves `GET /api/stream` with Last-Event-ID / ?after= catch-up and bounded fan-out.
+func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed: this path takes GET only")
+		return
+	}
+	cursor, hasCursor, err := parseSSECursor(r.Header.Get("Last-Event-ID"), r.URL.RawQuery)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	h.WaitReady(1500 * time.Millisecond)
+
+	replay, resyncReason, latestSnapshot, sub := h.attachSubscriber(cursor, hasCursor)
+	if sub == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "stream hub closed")
+		return
+	}
+	defer h.detachSubscriber(sub)
+
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.WriteHeader(http.StatusOK)
+
+	if _, err := io.WriteString(w, "retry: 3000\n\n"); err != nil {
+		return
+	}
+	if resyncReason != "" {
+		if _, err := w.Write(formatSSEResync(resyncReason, cursor, int64(latestSnapshot))); err != nil {
+			return
+		}
+	} else {
+		for _, frame := range replay {
+			if _, err := w.Write(frame.WireBytes); err != nil {
+				return
+			}
+		}
+	}
+	readyJSON, _ := json.Marshal(map[string]any{
+		"latest_event_id": latestSnapshot,
+		"replayed":        len(replay),
+	})
+	if _, err := fmt.Fprintf(w, "event: ready\ndata: %s\n\n", readyJSON); err != nil {
+		return
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	ticker := time.NewTicker(SSEProbeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case msg, ok := <-sub.ch:
+			if !ok {
+				// Slow consumer dropped by publisher: emit resync frame best-effort before closing.
+				_, _ = w.Write(formatSSEResync("slow_consumer", cursor, -1))
+				if flusher != nil {
+					flusher.Flush()
+				}
+				return
+			}
+			if _, err := w.Write(msg); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ":\n\n"); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent, string, uint64, *sseSubscriber) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return nil, "", 0, nil
+	}
+	sub := &sseSubscriber{ch: make(chan []byte, ClientBufferSize)}
+	h.subscribers[sub] = struct{}{}
+
+	if !hasCursor {
+		return nil, "", h.latestID, sub
+	}
+	if cursor < 0 {
+		return nil, "bad_request", h.latestID, sub
+	}
+	c := uint64(cursor)
+	if c > h.latestID {
+		return nil, "cursor_ahead", h.latestID, sub
+	}
+	if c == h.latestID {
+		return nil, "", h.latestID, sub
+	}
+	if h.ringCount == 0 {
+		if c < h.ringBaseID {
+			return nil, "behind", h.latestID, sub
+		}
+		return nil, "", h.latestID, sub
+	}
+
+	oldest := h.ring[h.ringStart]
+	evicted := h.totalEvents > uint64(h.ringCount)
+	if evicted && c < h.ringBaseID {
+		return nil, "behind", h.latestID, sub
+	}
+	if h.tailTruncated && c < oldest.ID {
+		return nil, "behind", h.latestID, sub
+	}
+	if !h.tailTruncated && h.ringBaseID > 0 && c < h.ringBaseID {
+		return nil, "behind", h.latestID, sub
+	}
+
+	var out []RingEvent
+	for i := 0; i < h.ringCount; i++ {
+		ev := h.ring[(h.ringStart+i)%len(h.ring)]
+		if ev.ID > c {
+			out = append(out, ev)
+		}
+	}
+	return out, "", h.latestID, sub
+}
+
+func (h *StreamHub) detachSubscriber(sub *sseSubscriber) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !sub.closed {
+		sub.closed = true
+		close(sub.ch)
+	}
+	delete(h.subscribers, sub)
+}
+
+func parseSSECursor(lastEventID, rawQuery string) (int64, bool, error) {
+	if lastEventID != "" {
+		n, err := strconv.ParseInt(strings.TrimSpace(lastEventID), 10, 64)
+		if err != nil || n < 0 {
+			return 0, false, fmt.Errorf("bad request: invalid Last-Event-ID %q", lastEventID)
+		}
+		return n, true, nil
+	}
+	var afterVal *string
+	var afterEventVal *string
+	for _, pair := range strings.Split(rawQuery, "&") {
+		if pair == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok {
+			if k == "after" || k == "after_event_id" {
+				return 0, false, fmt.Errorf("bad request: missing value for %s", k)
+			}
+			continue
+		}
+		switch k {
+		case "after":
+			val := v
+			afterVal = &val
+		case "after_event_id":
+			val := v
+			afterEventVal = &val
+		}
+	}
+	if afterVal != nil && afterEventVal != nil {
+		return 0, false, errors.New("bad request: specify either after or after_event_id, not both")
+	}
+	chosen := afterVal
+	if chosen == nil {
+		chosen = afterEventVal
+	}
+	if chosen == nil {
+		return 0, false, nil
+	}
+	n, err := strconv.ParseInt(*chosen, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false, fmt.Errorf("bad request: invalid stream cursor %q", *chosen)
+	}
+	return n, true, nil
+}
+
+func formatSSEEvent(msg upstreamMsg) []byte {
+	detail := msg.Detail
+	if len(detail) == 0 {
+		detail = json.RawMessage("null")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"id":             msg.ID,
+		"agent_id":       msg.AgentID,
+		"session_id":     msg.SessionID,
+		"execution_id":   msg.ExecutionID,
+		"source":         msg.Source,
+		"event_name":     msg.EventName,
+		"detail":         detail,
+		"recorded_at_ms": msg.RecordedAtMs,
+	})
+	return []byte(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", msg.ID, msg.EventName, payload))
+}
+
+func formatSSEResync(reason string, afterEventID, latestEventID int64) []byte {
+	var latestVal any
+	if latestEventID >= 0 {
+		latestVal = latestEventID
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"reason":          reason,
+		"after_event_id":  afterEventID,
+		"latest_event_id": latestVal,
+	})
+	return []byte(fmt.Sprintf("event: resync\ndata: %s\n\n", payload))
+}
