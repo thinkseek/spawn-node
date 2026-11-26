@@ -142,6 +142,9 @@ func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 	proxy.Director = func(r *http.Request) {
 		origDirector(r)
 		r.Host = "spawn-core"
+		r.URL.ForceQuery = false
+		r.URL.RawQuery = StripTokenQuery(r.URL.RawQuery)
+		r.Header.Del("Authorization")
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSONError(w, http.StatusBadGateway, "upstream_unavailable", fmt.Sprintf("core ipc error: %v", err))
@@ -251,6 +254,18 @@ func bearerToken(authHeader string) (string, bool) {
 	return tok, true
 }
 
+func sanitizedRequestURI(u *url.URL) string {
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	q := StripTokenQuery(u.RawQuery)
+	if q == "" {
+		return path
+	}
+	return path + "?" + q
+}
+
 func (h *EdgeHandler) serveAPIGet(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if IsCacheablePath(path) {
@@ -261,7 +276,7 @@ func (h *EdgeHandler) serveAPIGet(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		epoch := h.cache.Epoch()
-		entry, err := h.fetchUpstreamGet(r.Context(), r.URL.RequestURI())
+		entry, err := h.fetchUpstreamGet(r.Context(), sanitizedRequestURI(r.URL))
 		if err != nil {
 			writeJSONError(w, http.StatusBadGateway, "upstream_unavailable", fmt.Sprintf("core ipc error: %v", err))
 			return
@@ -315,6 +330,7 @@ func writeCachedAnswer(w http.ResponseWriter, r *http.Request, entry *CachedEntr
 	}
 	w.Header().Set("Content-Type", entry.ContentType)
 	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Length", strconv.Itoa(len(entry.Body)))
 	if entry.ETag != "" {
 		w.Header().Set("ETag", entry.ETag)
 	}
@@ -325,11 +341,6 @@ func writeCachedAnswer(w http.ResponseWriter, r *http.Request, entry *CachedEntr
 }
 
 func (h *EdgeHandler) serveAPIWrite(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed: this path takes POST only")
-		return
-	}
 	limited := http.MaxBytesReader(w, r.Body, MaxIPCBodyBytes)
 	body, err := io.ReadAll(limited)
 	if err != nil {
@@ -342,16 +353,22 @@ func (h *EdgeHandler) serveAPIWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	outURL := "http://spawn-core" + r.URL.RequestURI()
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, outURL, bytes.NewReader(body))
+	outURL := "http://spawn-core" + sanitizedRequestURI(r.URL)
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL, bytes.NewReader(body))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
 	// Always set explicit Content-Length (even 0) and strip Transfer-Encoding so
 	// Go net/http never sends chunked encoding over core.sock (`spawn-ipc-v1` §2).
+	// For zero-length bodies (e.g. DELETE/PUT), force identity TransferEncoding so
+	// Go's transport emits `Content-Length: 0` without a `Transfer-Encoding` header.
 	upReq.ContentLength = int64(len(body))
-	upReq.TransferEncoding = nil
+	if len(body) == 0 {
+		upReq.TransferEncoding = []string{"identity"}
+	} else {
+		upReq.TransferEncoding = nil
+	}
 	if ct := r.Header.Get("Content-Type"); ct != "" {
 		upReq.Header.Set("Content-Type", ct)
 	} else {
@@ -362,7 +379,7 @@ func (h *EdgeHandler) serveAPIWrite(w http.ResponseWriter, r *http.Request) {
 	if idemKey == "" {
 		if bodyKey := extractJSONKey(body); bodyKey != "" {
 			idemKey = bodyKey
-		} else if isJSONProbe(body) || r.URL.Path == "/api/features/scan" || r.URL.Path == "/api/features/associate" {
+		} else if r.Method != http.MethodPost || IsCacheablePath(r.URL.Path) || isJSONProbe(body) || r.URL.Path == "/api/features/scan" || r.URL.Path == "/api/features/associate" {
 			idemKey = fmt.Sprintf("edge-%d-%d", time.Now().UnixNano(), h.seq.Add(1))
 		}
 	}
@@ -395,6 +412,7 @@ func (h *EdgeHandler) serveAPIWrite(w http.ResponseWriter, r *http.Request) {
 	if allow := resp.Header.Get("Allow"); allow != "" {
 		w.Header().Set("Allow", allow)
 	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
 }

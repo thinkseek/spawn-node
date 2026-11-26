@@ -1,7 +1,9 @@
 package front
 
 import (
+	"net/url"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -208,12 +210,15 @@ var sharedStaticPaths = map[string]bool{
 	"/api/objectives":      true,
 	"/api/objectives/pane": true,
 	"/api/features":        true,
+	"/api/features/truth":  true,
+	"/api/episodes":        true,
 	"/api/scorecard":       true,
 	"/api/approvals":       true,
 	"/api/context/digest":  true,
 }
 
-// IsCacheablePath matches `crates/spawn-cli/src/serve/answers.rs::shared`.
+// IsCacheablePath matches `crates/spawn-cli/src/serve/answers.rs::shared`
+// plus out-of-table validator-bearing read routes (`/api/features/truth`, `/api/episodes`).
 func IsCacheablePath(path string) bool {
 	if sharedStaticPaths[path] {
 		return true
@@ -225,6 +230,33 @@ func IsCacheablePath(path string) bool {
 	return false
 }
 
+func isTokenQueryPair(pair string) bool {
+	key, _, _ := strings.Cut(pair, "=")
+	if key == "token" {
+		return true
+	}
+	if decoded, err := url.QueryUnescape(key); err == nil && decoded == "token" {
+		return true
+	}
+	return false
+}
+
+// StripTokenQuery removes empty pairs and any `token` query parameter from rawQuery
+// so auth credentials never cross callers in cache keys or leak to upstream core.sock.
+func StripTokenQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	var kept []string
+	for _, pair := range strings.Split(rawQuery, "&") {
+		if pair == "" || isTokenQueryPair(pair) {
+			continue
+		}
+		kept = append(kept, pair)
+	}
+	return strings.Join(kept, "&")
+}
+
 // CanonicalCacheKey returns `path` plus sorted/filtered query parameters omitting `token`.
 func CanonicalCacheKey(path, rawQuery string) string {
 	if rawQuery == "" {
@@ -232,7 +264,7 @@ func CanonicalCacheKey(path, rawQuery string) string {
 	}
 	var kept []string
 	for _, pair := range strings.Split(rawQuery, "&") {
-		if pair == "" || pair == "token" || strings.HasPrefix(pair, "token=") {
+		if pair == "" || isTokenQueryPair(pair) {
 			continue
 		}
 		kept = append(kept, pair)
@@ -240,6 +272,7 @@ func CanonicalCacheKey(path, rawQuery string) string {
 	if len(kept) == 0 {
 		return path
 	}
+	sort.Strings(kept)
 	return path + "?" + strings.Join(kept, "&")
 }
 
