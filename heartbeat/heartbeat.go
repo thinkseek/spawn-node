@@ -20,6 +20,7 @@ import (
 
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/power"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -76,6 +77,13 @@ type Config struct {
 	// block): results waiting for upload are retried then.
 	OnAck func()
 
+	// Power optionally samples AC/battery telemetry included on each beat.
+	// When PowerPollInterval > 0 (or defaults to 5 s when Power != nil),
+	// significant transitions (power.MovedFrom) trigger an early beat
+	// respecting EdgeSpacing.
+	Power             func() *proto.PowerTelemetry
+	PowerPollInterval time.Duration
+
 	// Clocks and randomness (tests replace them).
 	WallNow func() time.Time // wall clock for ts_ms; default time.Now
 	Rand    *rand.Rand
@@ -108,23 +116,27 @@ type Loop struct {
 	cfg    Config
 	nodeID string
 
-	mu           sync.Mutex
-	seq          uint64
-	offsetMs     int64
-	failures     int
-	nextBeat     time.Duration
-	leaseTTL     time.Duration
-	beatsSent    int
-	signed       int
-	grantsPaused bool
-	drain        bool
-	specPending  bool
-	lastEdge     string
-	lastSent     time.Time
-	pendingEdge  string
-	edgeCh       chan struct{}
-	spec         []byte
-	specChanged  bool
+	mu              sync.Mutex
+	seq             uint64
+	offsetMs        int64
+	failures        int
+	nextBeat        time.Duration
+	leaseTTL        time.Duration
+	beatsSent       int
+	signed          int
+	grantsPaused    bool
+	drain           bool
+	specPending     bool
+	lastEdge        string
+	lastSent        time.Time
+	pendingEdge     string
+	edgeCh          chan struct{}
+	spec            []byte
+	specChanged     bool
+	lastPower       *proto.PowerTelemetry
+	hasLastPower    bool
+	pendingPower    *proto.PowerTelemetry
+	hasPendingPower bool
 }
 
 // New builds a loop; Run starts it.
@@ -149,6 +161,9 @@ func New(cfg Config) (*Loop, error) {
 	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = RequestTimeout
+	}
+	if cfg.Power != nil && cfg.PowerPollInterval <= 0 {
+		cfg.PowerPollInterval = 5 * time.Second
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
@@ -337,6 +352,28 @@ func (l *Loop) cycle(ctx context.Context, edge string) outcome {
 func (l *Loop) waitNext(ctx context.Context, d time.Duration) (string, bool) {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
+	var powerTick <-chan time.Time
+	if l.cfg.Power != nil && l.cfg.PowerPollInterval > 0 {
+		pt := time.NewTicker(l.cfg.PowerPollInterval)
+		defer pt.Stop()
+		powerTick = pt.C
+	}
+	waitEdgeSpacing := func() (string, bool) {
+		l.mu.Lock()
+		wait := time.Until(l.lastSent.Add(l.cfg.EdgeSpacing))
+		l.mu.Unlock()
+		if wait > 0 && !sleep(ctx, wait, timer.C) {
+			return "", false
+		}
+		l.mu.Lock()
+		e := l.pendingEdge
+		l.pendingEdge = ""
+		l.mu.Unlock()
+		if e == "" {
+			e = proto.EdgeTimer
+		}
+		return e, true
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -347,20 +384,19 @@ func (l *Loop) waitNext(ctx context.Context, d time.Duration) (string, bool) {
 			l.mu.Unlock()
 			return proto.EdgeTimer, true
 		case <-l.edgeCh:
+			return waitEdgeSpacing()
+		case <-powerTick:
+			cur := power.Clone(l.cfg.Power())
 			l.mu.Lock()
-			wait := time.Until(l.lastSent.Add(l.cfg.EdgeSpacing))
-			l.mu.Unlock()
-			if wait > 0 && !sleep(ctx, wait, timer.C) {
-				return "", false
+			moved := l.hasLastPower && power.MovedFrom(cur, l.lastPower)
+			if moved {
+				l.pendingPower = cur
+				l.hasPendingPower = true
 			}
-			l.mu.Lock()
-			e := l.pendingEdge
-			l.pendingEdge = ""
 			l.mu.Unlock()
-			if e == "" {
-				e = proto.EdgeTimer
+			if moved {
+				return waitEdgeSpacing()
 			}
-			return e, true
 		}
 	}
 }
@@ -445,6 +481,28 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(l.Spec()),
 		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: l.cfg.TmpfsTotalMB},
 		LeaseResultsPending: pending, Edge: edge,
+	}
+	if l.cfg.Power != nil {
+		l.mu.Lock()
+		usePending := l.hasPendingPower
+		var curPower *proto.PowerTelemetry
+		if usePending {
+			curPower = power.Clone(l.pendingPower)
+			l.hasPendingPower = false
+			l.pendingPower = nil
+		}
+		l.mu.Unlock()
+		if !usePending {
+			curPower = power.Clone(l.cfg.Power())
+		}
+		if err := proto.ValidatePower(curPower); err != nil {
+			return nil, false, err
+		}
+		l.mu.Lock()
+		l.lastPower = power.Clone(curPower)
+		l.hasLastPower = true
+		l.mu.Unlock()
+		hb.Power = curPower
 	}
 	if l.cfg.WarmBases != nil {
 		wb := l.cfg.WarmBases()

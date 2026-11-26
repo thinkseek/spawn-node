@@ -23,6 +23,7 @@ import (
 	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/power"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/sandbox"
@@ -89,8 +90,10 @@ type Options struct {
 	HTTPS    *http.Client     // absolute artifact URLs
 	Logf     func(format string, a ...any)
 	// Heartbeat tuning for tests (zero: defaults).
-	MinNextBeat time.Duration
-	EdgeSpacing time.Duration
+	MinNextBeat       time.Duration
+	EdgeSpacing       time.Duration
+	Power             func() *proto.PowerTelemetry
+	PowerPollInterval time.Duration
 	// FetchSleep replaces the artifact retry sleep (tests).
 	FetchSleep func(ctx context.Context, d time.Duration) bool
 	// Ready is called once everything is assembled.
@@ -272,13 +275,18 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	var runner heartbeat.Runner = n.Executor
+	powerProbe := o.Power
+	if powerProbe == nil {
+		powerProbe = power.Probe
+	}
 	n.Loop, err = heartbeat.New(heartbeat.Config{
 		Gateway: o.Gateway, Key: key, BootID: bootID, Primary: primary, CellID: base.CellID, Spec: enrolled,
 		Pools: base.Pools(), TmpfsTotalMB: base.TmpfsBudgetMB, Leases: n.Leases, Runner: runner,
 		OnNeedSync: func(need map[string]string) { n.needSync(ctx, need, logf) },
 		WarmBases:  n.Executor.WarmBases,
 		OnAck:      n.Submitter.Notify,
-		Logf:       logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
+		Power:      powerProbe, PowerPollInterval: o.PowerPollInterval,
+		Logf: logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
 	})
 	if err != nil {
 		return err
