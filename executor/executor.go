@@ -2,7 +2,7 @@
 // 3.5, 6, 9.2): reserve the tmpfs budget and a slot, pin and fetch the
 // inputs, bring the mirror to hold base and candidate, unpack and verify
 // the controller pack, check the node holds what the job requires, launch
-// `sh c/scripts/rsi/gate.sh r.git <base> <candidate> c/<scenarios>` in the
+// `sh <slot>/c/scripts/rsi/gate.sh <slot>/r.git <base> <candidate> <slot>/c/<scenarios>` in the
 // sandbox with a cleared environment, enforce the wall clock, and leave
 // results/<job>.<epoch>/{log,meta.json} for the uploader. The node reports
 // facts only; the primary classifies them with gate.rs::decide.
@@ -451,7 +451,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if !mirror.ValidCommit(in.Base) || !mirror.ValidCommit(in.Candidate) || !mirror.ValidRelDir(in.ScenariosDir) {
 		return nil, wrap(result.WrapInputsMissing, errors.New("inputs: base, candidate or scenarios_dir malformed"))
 	}
-	if in.Scenario != nil && (strings.HasPrefix(*in.Scenario, "-") || strings.ContainsAny(*in.Scenario, "/\x00")) {
+	if in.Scenario != nil && (*in.Scenario == "" || *in.Scenario == "." || *in.Scenario == ".." || strings.HasPrefix(*in.Scenario, "-") || strings.ContainsAny(*in.Scenario, "/\x00")) {
 		return nil, wrap(result.WrapInputsMissing, errors.New("inputs: scenario malformed"))
 	}
 	// Pins first: nothing this job names can be collected while it holds it.
@@ -591,9 +591,17 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		*cleanups = append(*cleanups, func() { _ = cas.RemoveTree(slotDir); _ = os.MkdirAll(slotDir, 0o700) })
 	}
-	argv := []string{"sh", GateScript, "r.git", in.Base, in.Candidate, "c/" + in.ScenariosDir}
+	scenariosDir := filepath.Join(slotDir, "c", filepath.FromSlash(in.ScenariosDir))
+	argv := []string{
+		"sh",
+		filepath.Join(slotDir, filepath.FromSlash(GateScript)),
+		filepath.Join(slotDir, "r.git"),
+		in.Base,
+		in.Candidate,
+		scenariosDir,
+	}
 	if in.Scenario != nil {
-		argv = append(argv, *in.Scenario)
+		argv = append(argv, filepath.Join(scenariosDir, *in.Scenario))
 	}
 	cargoHome := ""
 	if r != "" {
