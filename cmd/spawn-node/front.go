@@ -47,6 +47,8 @@ type frontCLIOpts struct {
 	allowlist  string
 	jevKeyFile string
 	jevTimeout time.Duration
+
+	bindRetryTimeout time.Duration
 }
 
 func parseFrontFlags(args []string, stderr io.Writer) ([]string, frontCLIOpts, error) {
@@ -58,6 +60,7 @@ func parseFrontFlags(args []string, stderr io.Writer) ([]string, frontCLIOpts, e
 	fs.StringVar(&opts.coreSock, "core-sock", "", "UNIX socket path (default $XDG_RUNTIME_DIR/spawn/core.sock)")
 	fs.StringVar(&opts.edgeListen, "listen", "", "edge TCP listen address (default 127.0.0.1:8787)")
 	fs.StringVar(&opts.webDir, "web", os.Getenv("SPAWN_WEB_DIR"), "optional static web dist directory")
+	fs.DurationVar(&opts.bindRetryTimeout, "bind-retry-timeout", front.DefaultBindRetryTimeout, "retry TCP bind every 50ms on EADDRINUSE up to this timeout (0 disables)")
 
 	fs.StringVar(&opts.nodeListen, "node-listen", "", "node gateway TCP listen address (default 127.0.0.1:18096)")
 	fs.StringVar(&opts.nodeKey, "node-key-file", os.Getenv("SPAWN_NODE_GATEWAY_KEY_FILE"), "primary Ed25519 PKCS#8 key file")
@@ -78,6 +81,9 @@ func parseFrontFlags(args []string, stderr io.Writer) ([]string, frontCLIOpts, e
 	}
 	if fs.NArg() != 0 {
 		return nil, opts, errors.New("unexpected positional arguments")
+	}
+	if opts.bindRetryTimeout < 0 {
+		return nil, opts, errors.New("--bind-retry-timeout must be >= 0")
 	}
 	roles, err := front.ParseServeRoles(opts.serveSpec)
 	if err != nil {
@@ -176,20 +182,22 @@ func cmdFront(args []string, _ io.Reader, _, stderr io.Writer) int {
 	svcCfg := front.FrontServicesConfig{
 		Roles: roles,
 		Edge: front.Config{
-			CoreSock:   coreSock,
-			ListenAddr: edgeListen,
-			WebDir:     opts.webDir,
-			ServeToken: os.Getenv("SPAWN_SERVE_TOKEN"),
+			CoreSock:         coreSock,
+			ListenAddr:       edgeListen,
+			WebDir:           opts.webDir,
+			ServeToken:       os.Getenv("SPAWN_SERVE_TOKEN"),
+			BindRetryTimeout: opts.bindRetryTimeout,
 		},
 		NodeGW: front.NodeGWConfig{
-			CoreSock:     coreSock,
-			ListenAddr:   nodeListen,
-			KeyFile:      opts.nodeKey,
-			CASDir:       opts.casDir,
-			ArtifactsDir: opts.artDir,
-			ResultsDir:   opts.resDir,
-			PublicPrefix: opts.nodePrefix,
-			Cells:        cells,
+			CoreSock:         coreSock,
+			ListenAddr:       nodeListen,
+			KeyFile:          opts.nodeKey,
+			CASDir:           opts.casDir,
+			ArtifactsDir:     opts.artDir,
+			ResultsDir:       opts.resDir,
+			PublicPrefix:     opts.nodePrefix,
+			Cells:            cells,
+			BindRetryTimeout: opts.bindRetryTimeout,
 		},
 		Outbound: front.OutboundConfig{
 			OutSock:    outSock,

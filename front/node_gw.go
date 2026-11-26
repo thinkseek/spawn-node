@@ -44,6 +44,7 @@ type NodeGWConfig struct {
 	PublicPrefix           string
 	Cells                  []string
 	MaxArtifactUploadBytes uint64
+	BindRetryTimeout       time.Duration
 	Clock                  func() time.Time
 	SkipStartPing          bool
 }
@@ -1534,7 +1535,7 @@ func ListenAndServeNodeGW(ctx context.Context, cfg NodeGWConfig) error {
 	}
 	defer handler.Close()
 
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	ln, err := listenTCPWithRetry(ctx, cfg.ListenAddr, cfg.BindRetryTimeout)
 	if err != nil {
 		return fmt.Errorf("node-gw: listen %s: %w", cfg.ListenAddr, err)
 	}

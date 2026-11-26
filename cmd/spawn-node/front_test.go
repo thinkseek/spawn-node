@@ -6,6 +6,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/thinkseek/spawn-node/front"
 )
 
 func TestFrontCLIParsesRolesAndFlags(t *testing.T) {
@@ -30,6 +33,27 @@ func TestFrontCLIParsesRolesAndFlags(t *testing.T) {
 	}
 	if opts.edgeListen != "127.0.0.1:8788" || opts.nodeListen != "127.0.0.1:18097" || opts.outSock != "/tmp/o.sock" {
 		t.Fatalf("unexpected opts: %+v", opts)
+	}
+	if opts.bindRetryTimeout != front.DefaultBindRetryTimeout {
+		t.Fatalf("default bindRetryTimeout = %v, want %v", opts.bindRetryTimeout, front.DefaultBindRetryTimeout)
+	}
+
+	_, explicitOpts, err := parseFrontFlags([]string{
+		"--serve", "edge",
+		"--bind-retry-timeout", "250ms",
+	}, &errb)
+	if err != nil || explicitOpts.bindRetryTimeout != 250*time.Millisecond {
+		t.Fatalf("explicit --bind-retry-timeout = (%v, %v), want 250ms", explicitOpts.bindRetryTimeout, err)
+	}
+	_, zeroOpts, err := parseFrontFlags([]string{
+		"--serve", "edge",
+		"--bind-retry-timeout", "0s",
+	}, &errb)
+	if err != nil || zeroOpts.bindRetryTimeout != 0 {
+		t.Fatalf("zero --bind-retry-timeout = (%v, %v), want 0", zeroOpts.bindRetryTimeout, err)
+	}
+	if code := run([]string{"front", "--serve", "edge", "--bind-retry-timeout", "-1s"}, nil, &errb, &errb); code != exitUsage {
+		t.Fatalf("negative --bind-retry-timeout exit = %d, want exitUsage", code)
 	}
 
 	if code := run([]string{"front", "--serve", "bogus"}, nil, &errb, &errb); code != exitUsage {
