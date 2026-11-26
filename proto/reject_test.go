@@ -109,4 +109,16 @@ func TestStrictValidators(t *testing.T) {
 	if _, err := proto.DecodeB64U("A+/A"); err == nil {
 		t.Error("standard-alphabet base64 accepted")
 	}
+	v := loadVectors(t)
+	for _, badPower := range []string{
+		`{"on_ac":false,"battery_pct":101,"charging":false,"remaining_mins":10}`,
+		`{"on_ac":false,"battery_pct":-1,"charging":false,"remaining_mins":10}`,
+		`{"on_ac":false,"battery_pct":50,"charging":false,"remaining_mins":1000000000}`,
+		`{"on_ac":false,"battery_pct":50.5,"charging":false,"remaining_mins":10}`,
+	} {
+		body := []byte(`{"v":1,"cell_id":"c0","state":"idle","spec_sha256":"` + v.SpecSHA256 + `","capacities":{"gate_sandbox":{"free":4,"total":4}},"tmpfs_budget_mb":{"free":1,"total":1},"leases":[],"lease_results_pending":[],"warm_bases":[],"power":` + badPower + `,"edge":"timer"}`)
+		if _, err := proto.ParseHeartbeat(body); err == nil {
+			t.Errorf("ParseHeartbeat accepted invalid power %s", badPower)
+		}
+	}
 }

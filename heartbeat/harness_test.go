@@ -72,6 +72,7 @@ type opts struct {
 	dir     string // reuse a state root (a restart)
 	node    ed25519.PrivateKey
 	gw      *fakegw.Gateway
+	cfg     func(*Config)
 }
 
 func newHarness(t *testing.T, o opts) *harness {
@@ -129,6 +130,9 @@ func newHarness(t *testing.T, o opts) *harness {
 	}
 	if h.runner != nil {
 		cfg.Runner = h.runner
+	}
+	if o.cfg != nil {
+		o.cfg(&cfg)
 	}
 	loop, err = New(cfg)
 	if err != nil {

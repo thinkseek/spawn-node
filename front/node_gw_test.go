@@ -600,3 +600,126 @@ func TestNodeGWCASArtifactUploadPinDownloadRangeAndResults(t *testing.T) {
 		t.Fatalf("fenced result directory should be deleted, got err=%v", err)
 	}
 }
+
+func TestNodeGWBeatPowerValidationAndForwarding(t *testing.T) {
+	nodePub, nodePriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, primaryPriv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID := proto.KeyID(nodePub)
+	bootID := strings.Repeat("b", 32)
+	specSHA := strings.Repeat("c", 64)
+
+	sock := shortTempSock(t, "core-gw-pow.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_ = os.Chmod(sock, 0o600)
+
+	var forwardedBeats []json.RawMessage
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/node/key", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"node_id":    nodeID,
+			"pubkey_b64": base64.StdEncoding.EncodeToString(nodePub),
+			"boot_id":    bootID,
+			"revoked":    false,
+		})
+	})
+	mux.HandleFunc("/ipc/v1/node/beat", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Beat json.RawMessage `json:"beat"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		forwardedBeats = append(forwardedBeats, req.Beat)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":             true,
+			"server_time_ms": 1795600000100,
+			"next_beat_ms":   5000,
+			"lease_ttl_s":    90,
+		})
+	})
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	nowMs := uint64(1795600000000)
+	gw, err := NewNodeGWHandler(NodeGWConfig{
+		CoreSock:   sock,
+		PrimaryKey: primaryPriv,
+		KeyFile:    filepath.Join(t.TempDir(), "unused.pk8"),
+		Clock:      func() time.Time { return time.UnixMilli(int64(nowMs)) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	postBeat := func(seq uint64, body []byte) *http.Response {
+		sr, err := proto.NewSignedRequest(nodePriv, http.MethodPost, "/node/v1/heartbeat", nodeID, bootID, seq, nowMs, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/node/v1/heartbeat", bytes.NewReader(body))
+		req.Header = sr.Headers()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// Invalid battery_pct (101) & remaining_mins (> 999_999_999) rejected with 400 and never hit IPC.
+	for i, badPower := range []string{
+		`{"on_ac":false,"battery_pct":101,"charging":false,"remaining_mins":10}`,
+		`{"on_ac":false,"battery_pct":10,"charging":false,"remaining_mins":1000000000}`,
+	} {
+		badBody := []byte(fmt.Sprintf(`{"v":1,"cell_id":"c0","state":"idle","spec_sha256":%q,"capacities":{"gate_sandbox":{"free":1,"total":1}},"tmpfs_budget_mb":{"free":1,"total":1},"leases":[],"lease_results_pending":[],"warm_bases":[],"power":%s,"edge":"timer"}`, specSHA, badPower))
+		resp := postBeat(uint64(i+1), badBody)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("case %d status=%d, want 400", i, resp.StatusCode)
+		}
+	}
+	if len(forwardedBeats) != 0 {
+		t.Fatalf("invalid beats reached IPC: %d", len(forwardedBeats))
+	}
+
+	// Valid Beat.power is forwarded verbatim to /ipc/v1/node/beat.
+	pct := uint8(18)
+	mins := uint32(42)
+	hb := proto.Heartbeat{
+		V: 1, CellID: "c0", State: "idle", SpecSHA256: specSHA,
+		Capacities:    proto.Pools{{Name: "gate_sandbox", Free: 1, Total: 1}},
+		TmpfsBudgetMB: proto.FreeTotal{Free: 1, Total: 1},
+		Power:         &proto.PowerTelemetry{OnAC: false, BatteryPct: &pct, Charging: false, RemainingMins: &mins},
+		Edge:          proto.EdgeTimer,
+	}
+	rawOK, err := hb.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := postBeat(3, rawOK)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(forwardedBeats) != 1 {
+		t.Fatalf("valid beat status=%d forwarded=%d", resp.StatusCode, len(forwardedBeats))
+	}
+	var gotHB proto.Heartbeat
+	if err := json.Unmarshal(forwardedBeats[0], &gotHB); err != nil {
+		t.Fatal(err)
+	}
+	if gotHB.Power == nil || gotHB.Power.OnAC || *gotHB.Power.BatteryPct != 18 || *gotHB.Power.RemainingMins != 42 {
+		t.Fatalf("forwarded Beat.power = %+v", gotHB.Power)
+	}
+}

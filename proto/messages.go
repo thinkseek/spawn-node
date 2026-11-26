@@ -18,7 +18,12 @@ const (
 	EdgeSlotFree  = "slot_free"
 	EdgeCompleted = "completed"
 	EdgeGrant     = "grant"
-	EdgeSync      = "sync"
+	// EdgeCompleted .. EdgeSync are the six protocol edges.
+	EdgeSync = "sync"
+
+	// MaxBatteryPct and MaxRemainingMins bound PowerTelemetry fields.
+	MaxBatteryPct    uint8  = 100
+	MaxRemainingMins uint32 = 999_999_999
 )
 
 // ValidEdge reports whether e is one of the six edges.
@@ -106,21 +111,31 @@ type JobEpoch struct {
 	LeaseEpoch uint64 `json:"lease_epoch"`
 }
 
+// PowerTelemetry reports optional AC/battery state on Heartbeat, matching
+// Rust `PowerTelemetry` wire fields (`null` left explicit on optional values).
+type PowerTelemetry struct {
+	OnAC          bool    `json:"on_ac"`
+	BatteryPct    *uint8  `json:"battery_pct"`
+	Charging      bool    `json:"charging"`
+	RemainingMins *uint32 `json:"remaining_mins"`
+}
+
 // Heartbeat is the request body of POST /node/v1/heartbeat, fields in the
 // order of section 3.1.
 type Heartbeat struct {
-	V                   int         `json:"v"`
-	CellID              string      `json:"cell_id"`
-	State               string      `json:"state"`
-	SpecSHA256          string      `json:"spec_sha256"`
-	Capacities          Pools       `json:"capacities"`
-	TmpfsBudgetMB       FreeTotal   `json:"tmpfs_budget_mb"`
-	Leases              []BeatLease `json:"leases"`
-	LeaseResultsPending []JobEpoch  `json:"lease_results_pending"`
-	WarmBases           []string    `json:"warm_bases"`
-	Load1Milli          *int64      `json:"load1_milli,omitempty"`
-	MemAvailableMB      *int64      `json:"mem_available_mb,omitempty"`
-	Edge                string      `json:"edge"`
+	V                   int             `json:"v"`
+	CellID              string          `json:"cell_id"`
+	State               string          `json:"state"`
+	SpecSHA256          string          `json:"spec_sha256"`
+	Capacities          Pools           `json:"capacities"`
+	TmpfsBudgetMB       FreeTotal       `json:"tmpfs_budget_mb"`
+	Leases              []BeatLease     `json:"leases"`
+	LeaseResultsPending []JobEpoch      `json:"lease_results_pending"`
+	WarmBases           []string        `json:"warm_bases"`
+	Load1Milli          *int64          `json:"load1_milli,omitempty"`
+	MemAvailableMB      *int64          `json:"mem_available_mb,omitempty"`
+	Power               *PowerTelemetry `json:"power,omitempty"`
+	Edge                string          `json:"edge"`
 }
 
 // Marshal encodes the beat compactly, without HTML escaping, with empty
