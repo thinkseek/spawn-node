@@ -3,6 +3,7 @@ package front
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,11 +22,15 @@ import (
 // MaxIPCBodyBytes mirrors `MAX_IPC_BODY_BYTES` (4 MiB) enforced on core.sock.
 const MaxIPCBodyBytes = 4 * 1024 * 1024
 
+// MaxServeTokenLen matches `serve.rs::MAX_TOKEN_LEN`.
+const MaxServeTokenLen = 256
+
 // Config configures `spawn-node front --serve edge`.
 type Config struct {
 	CoreSock      string
 	ListenAddr    string
 	WebDir        string
+	ServeToken    string
 	CacheTTL      time.Duration
 	SkipStartPing bool
 }
@@ -42,23 +47,66 @@ func CheckZeroDatabaseEnv(environ []string) error {
 	return nil
 }
 
+// ValidateServeToken validates SPAWN_SERVE_TOKEN: 1..=256 visible ASCII
+// characters (0x21..=0x7e), matching Rust serve.rs::access_token.
+func ValidateServeToken(token string) error {
+	if token == "" {
+		return nil
+	}
+	if len(token) > MaxServeTokenLen {
+		return fmt.Errorf("front: SPAWN_SERVE_TOKEN exceeds %d bytes", MaxServeTokenLen)
+	}
+	for i := 0; i < len(token); i++ {
+		b := token[i]
+		if b < 0x21 || b > 0x7e {
+			return errors.New("front: SPAWN_SERVE_TOKEN must contain visible ASCII only (no space or control bytes)")
+		}
+	}
+	return nil
+}
+
+// IsLoopbackListenAddr reports whether addr explicitly names a loopback host
+// (127.0.0.0/8, ::1, or localhost). Empty host (e.g. ":8787"), 0.0.0.0, and [::]
+// bind all interfaces and therefore return false.
+func IsLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
 // EdgeHandler serves browser/PWA `/api/*` and `/api/stream` traffic by validating
 // L4 caches and forwarding over UDS (`core.sock`) to Rust `spawn serve --ipc`.
 type EdgeHandler struct {
-	sockPath  string
-	transport *http.Transport
-	cache     *Cache
-	stream    *StreamHub
-	proxy     *httputil.ReverseProxy
-	webDir    string
-	seq       atomic.Uint64
-	cancel    context.CancelFunc
+	sockPath   string
+	transport  *http.Transport
+	cache      *Cache
+	stream     *StreamHub
+	proxy      *httputil.ReverseProxy
+	webDir     string
+	serveToken string
+	seq        atomic.Uint64
+	cancel     context.CancelFunc
 }
 
 // NewEdgeHandler validates the zero-DB boundary and UDS socket, starts the
 // background `/ipc/v1/events` stream hub, and returns the HTTP handler.
 func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
+		return nil, err
+	}
+	if err := ValidateServeToken(cfg.ServeToken); err != nil {
 		return nil, err
 	}
 	if err := ValidateCoreSocket(cfg.CoreSock); err != nil {
@@ -88,13 +136,14 @@ func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &EdgeHandler{
-		sockPath:  cfg.CoreSock,
-		transport: transport,
-		cache:     cache,
-		stream:    stream,
-		proxy:     proxy,
-		webDir:    cfg.WebDir,
-		cancel:    cancel,
+		sockPath:   cfg.CoreSock,
+		transport:  transport,
+		cache:      cache,
+		stream:     stream,
+		proxy:      proxy,
+		webDir:     cfg.WebDir,
+		serveToken: cfg.ServeToken,
+		cancel:     cancel,
 	}
 	go stream.Run(ctx)
 	return h, nil
@@ -138,6 +187,11 @@ func (h *EdgeHandler) StreamHub() *StreamHub { return h.stream }
 // ServeHTTP dispatches `/api/stream`, `/api/*`, and optional static web assets.
 func (h *EdgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+	if path == "/api/stream" || strings.HasPrefix(path, "/api/") {
+		if !h.authorizeAPIRequest(w, r) {
+			return
+		}
+	}
 	if path == "/api/stream" {
 		h.stream.ServeSSE(w, r)
 		return
@@ -155,6 +209,33 @@ func (h *EdgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+}
+
+func (h *EdgeHandler) authorizeAPIRequest(w http.ResponseWriter, r *http.Request) bool {
+	if h.serveToken == "" {
+		return true
+	}
+	if tok, ok := bearerToken(r.Header.Get("Authorization")); ok {
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(h.serveToken)) == 1 {
+			return true
+		}
+	}
+	if qtok := r.URL.Query().Get("token"); qtok != "" {
+		if subtle.ConstantTimeCompare([]byte(qtok), []byte(h.serveToken)) == 1 {
+			return true
+		}
+	}
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	writeJSONError(w, http.StatusUnauthorized, "unauthorized", "unauthorized: bearer token required")
+	return false
+}
+
+func bearerToken(authHeader string) (string, bool) {
+	tok, ok := strings.CutPrefix(authHeader, "Bearer ")
+	if !ok || tok == "" {
+		return "", false
+	}
+	return tok, true
 }
 
 func (h *EdgeHandler) serveAPIGet(w http.ResponseWriter, r *http.Request) {
@@ -325,29 +406,142 @@ func isJSONProbe(body []byte) bool {
 	return json.Unmarshal(body, &obj) == nil && obj.Probe
 }
 
+func isPathWithin(rootReal, targetReal string) bool {
+	rel, err := filepath.Rel(rootReal, targetReal)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func hasEscapingSymlink(rootReal, rel string) bool {
+	if rel == "" || rel == "." {
+		return false
+	}
+	cur := rootReal
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return true
+			}
+			absResolved, err := filepath.Abs(resolved)
+			if err != nil || !isPathWithin(rootReal, absResolved) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func serveStaticFile(w http.ResponseWriter, r *http.Request, resolvedPath string) {
+	f, err := os.Open(resolvedPath)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+}
+
 func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+	rootResolved, err := filepath.EvalSymlinks(h.webDir)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+	rootReal, err := filepath.Abs(rootResolved)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+
 	clean := filepath.Clean("/" + r.URL.Path)
 	rel := strings.TrimPrefix(clean, "/")
 	if rel == "" {
 		rel = "index.html"
 	}
-	full := filepath.Join(h.webDir, rel)
-	if _, err := os.Stat(full); err != nil {
-		index := filepath.Join(h.webDir, "index.html")
-		if _, idxErr := os.Stat(index); idxErr == nil {
-			http.ServeFile(w, r, index)
-			return
-		}
-		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+	candidate := filepath.Join(rootReal, filepath.FromSlash(rel))
+	if !isPathWithin(rootReal, candidate) || hasEscapingSymlink(rootReal, rel) {
+		writeJSONError(w, http.StatusForbidden, "forbidden", "path escapes web root")
 		return
 	}
-	http.ServeFile(w, r, full)
+
+	if evalPath, err := filepath.EvalSymlinks(candidate); err == nil {
+		absEval, absErr := filepath.Abs(evalPath)
+		if absErr != nil || !isPathWithin(rootReal, absEval) {
+			writeJSONError(w, http.StatusForbidden, "forbidden", "path escapes web root")
+			return
+		}
+		if fi, statErr := os.Stat(absEval); statErr == nil {
+			if fi.IsDir() {
+				dirIdx := filepath.Join(absEval, "index.html")
+				if evalIdx, derr := filepath.EvalSymlinks(dirIdx); derr == nil {
+					if absIdx, aerr := filepath.Abs(evalIdx); aerr == nil && isPathWithin(rootReal, absIdx) {
+						serveStaticFile(w, r, absIdx)
+						return
+					}
+					writeJSONError(w, http.StatusForbidden, "forbidden", "path escapes web root")
+					return
+				}
+			} else if fi.Mode().IsRegular() {
+				serveStaticFile(w, r, absEval)
+				return
+			}
+		}
+	}
+
+	idxCandidate := filepath.Join(rootReal, "index.html")
+	if hasEscapingSymlink(rootReal, "index.html") {
+		writeJSONError(w, http.StatusForbidden, "forbidden", "index.html escapes web root")
+		return
+	}
+	if idxEval, idxErr := filepath.EvalSymlinks(idxCandidate); idxErr == nil {
+		absIdx, absErr := filepath.Abs(idxEval)
+		if absErr != nil || !isPathWithin(rootReal, absIdx) {
+			writeJSONError(w, http.StatusForbidden, "forbidden", "index.html escapes web root")
+			return
+		}
+		serveStaticFile(w, r, absIdx)
+		return
+	}
+	writeJSONError(w, http.StatusNotFound, "not_found", "not found")
 }
 
 // ListenAndServe runs the HTTP edge listener until ctx is canceled.
 func ListenAndServe(ctx context.Context, cfg Config) error {
+	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
+		return err
+	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:8787"
+	}
+	if err := ValidateServeToken(cfg.ServeToken); err != nil {
+		return err
+	}
+	if !IsLoopbackListenAddr(cfg.ListenAddr) && cfg.ServeToken == "" {
+		return fmt.Errorf("front: refusing to serve edge on non-loopback %s without SPAWN_SERVE_TOKEN", cfg.ListenAddr)
 	}
 	handler, err := NewEdgeHandler(cfg)
 	if err != nil {
