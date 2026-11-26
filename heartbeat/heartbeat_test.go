@@ -611,3 +611,96 @@ func TestSetSpecPostsBeforeSyncBeat(t *testing.T) {
 		t.Fatalf("order %v", order)
 	}
 }
+
+func TestPowerTelemetryInBeatsAndEarlyMoveTrigger(t *testing.T) {
+	u8 := func(v uint8) *uint8 { return &v }
+	u32 := func(v uint32) *uint32 { return &v }
+
+	var mu sync.Mutex
+	curPower := &proto.PowerTelemetry{OnAC: true, BatteryPct: u8(80), Charging: true, RemainingMins: u32(45)}
+
+	h := newHarness(t, opts{
+		cfg: func(c *Config) {
+			c.MinNextBeat = 10 * time.Second
+			c.EdgeSpacing = 60 * time.Millisecond
+			c.PowerPollInterval = 15 * time.Millisecond
+			c.Power = func() *proto.PowerTelemetry {
+				mu.Lock()
+				defer mu.Unlock()
+				if curPower == nil {
+					return nil
+				}
+				cp := *curPower
+				if curPower.BatteryPct != nil {
+					v := *curPower.BatteryPct
+					cp.BatteryPct = &v
+				}
+				if curPower.RemainingMins != nil {
+					v := *curPower.RemainingMins
+					cp.RemainingMins = &v
+				}
+				return &cp
+			}
+		},
+	})
+
+	var beats []proto.Heartbeat
+	h.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
+		mu.Lock()
+		beats = append(beats, hb)
+		mu.Unlock()
+		return h.gw.Ack(proto.Ack{NextBeatMs: 60_000, LeaseTTLS: 90})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go h.loop.Run(ctx)
+
+	// 1. Boot beat carries initial AC 80% telemetry.
+	eventually(t, 3*time.Second, "boot beat", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(beats) == 1
+	})
+	mu.Lock()
+	first := beats[0]
+	mu.Unlock()
+	if first.Power == nil || !first.Power.OnAC || first.Power.BatteryPct == nil || *first.Power.BatteryPct != 80 {
+		t.Fatalf("boot beat power = %+v", first.Power)
+	}
+
+	// 2. Sub-threshold change (80 -> 77) while AC+charging stay same MUST NOT trigger early beat.
+	mu.Lock()
+	curPower = &proto.PowerTelemetry{OnAC: true, BatteryPct: u8(77), Charging: true, RemainingMins: u32(40)}
+	mu.Unlock()
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	countBeforeMove := len(beats)
+	mu.Unlock()
+	if countBeforeMove != 1 {
+		t.Fatalf("expected no early beat for 3-point change, got %d beats", countBeforeMove)
+	}
+
+	// 3. Significant transition (unplugged AC -> battery 75%) triggers early beat cleanly.
+	started := time.Now()
+	mu.Lock()
+	curPower = &proto.PowerTelemetry{OnAC: false, BatteryPct: u8(75), Charging: false, RemainingMins: u32(180)}
+	mu.Unlock()
+	eventually(t, 3*time.Second, "early power move beat", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(beats) >= 2
+	})
+	elapsed := time.Since(started)
+	if elapsed > 2*time.Second {
+		t.Fatalf("early beat took %v, expected well below 10s MinNextBeat", elapsed)
+	}
+	mu.Lock()
+	second := beats[1]
+	mu.Unlock()
+	if second.Power == nil || second.Power.OnAC || second.Power.Charging ||
+		second.Power.BatteryPct == nil || *second.Power.BatteryPct != 75 ||
+		second.Power.RemainingMins == nil || *second.Power.RemainingMins != 180 {
+		t.Fatalf("second beat power = %+v", second.Power)
+	}
+}
