@@ -1,0 +1,858 @@
+// Package coord implements the CGO_ENABLED=0 pure-stdlib E2E blind relay
+// (`spawn-node coord`) forwarding `spawn-e2e-v2` ciphertext envelopes between
+// paired channels with strict size, rate, and TTL enforcement and zero
+// plaintext decryption or database access.
+package coord
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// DefaultMaxEnvelopeBytes caps each forwarded ciphertext envelope (256 KiB).
+	DefaultMaxEnvelopeBytes = 256 * 1024
+	// DefaultEnvelopeTTL expires unread queued envelopes after 60s.
+	DefaultEnvelopeTTL = 60 * time.Second
+	// DefaultChannelTTL evicts idle paired channels after 10 minutes.
+	DefaultChannelTTL = 10 * time.Minute
+	// DefaultMaxChannels caps active paired channels cleanly.
+	DefaultMaxChannels = 4096
+	// DefaultMaxQueuePerPeer caps queued envelopes per peer on a channel.
+	DefaultMaxQueuePerPeer = 256
+	// DefaultRatePerSec refills token buckets per peer/source.
+	DefaultRatePerSec = 50.0
+	// DefaultRateBurst allows short bursts per peer/source.
+	DefaultRateBurst = 100.0
+	// MaxCoordTokenLen bounds SPAWN_COORD_TOKEN length.
+	MaxCoordTokenLen = 256
+	// MaxClockSkewMs enforces request timestamp window (±120s).
+	MaxClockSkewMs int64 = 120_000
+
+	requestVersion = "spawn-e2e-v2"
+	replyVersion   = "spawn-e2e-reply-v2"
+)
+
+var strictB64U = base64.RawURLEncoding.Strict()
+
+// CheckZeroDatabaseEnv enforces that the coordinator relay environment carries
+// zero `*DATABASE_URL*` variables.
+func CheckZeroDatabaseEnv(environ []string) error {
+	for _, entry := range environ {
+		k, _, _ := strings.Cut(entry, "=")
+		if strings.Contains(strings.ToUpper(k), "DATABASE_URL") {
+			return fmt.Errorf("coord: forbidden database environment variable %q in blind relay process", k)
+		}
+	}
+	return nil
+}
+
+// Config configures `spawn-node coord`.
+type Config struct {
+	ListenAddr       string
+	CoordToken       string
+	MaxEnvelopeBytes int64
+	EnvelopeTTL      time.Duration
+	ChannelTTL       time.Duration
+	MaxChannels      int
+	MaxQueuePerPeer  int
+	RatePerSec       float64
+	RateBurst        float64
+	Clock            func() time.Time
+}
+
+type queuedEnvelope struct {
+	raw       json.RawMessage
+	expiresAt time.Time
+}
+
+type channelState struct {
+	id         string
+	peers      map[string]struct{}
+	queues     map[string][]queuedEnvelope
+	waiters    map[string][]chan struct{}
+	sseSubs    map[string]map[chan []byte]struct{}
+	lastActive time.Time
+}
+
+type rateBucket struct {
+	tokens float64
+	at     time.Time
+}
+
+// Handler is a pure-stdlib blind relay for `spawn-e2e-v2` ciphertext envelopes.
+type Handler struct {
+	cfg      Config
+	clock    func() time.Time
+	stopCh   chan struct{}
+	stopOnce sync.Once
+
+	mu       sync.Mutex
+	channels map[string]*channelState
+	buckets  map[string]rateBucket
+}
+
+// NewHandler validates the zero-DB boundary and token rules and returns a blind relay Handler.
+func NewHandler(cfg Config) (*Handler, error) {
+	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
+		return nil, err
+	}
+	if err := validateToken(cfg.CoordToken); err != nil {
+		return nil, err
+	}
+	if cfg.MaxEnvelopeBytes <= 0 {
+		cfg.MaxEnvelopeBytes = DefaultMaxEnvelopeBytes
+	}
+	if cfg.EnvelopeTTL <= 0 {
+		cfg.EnvelopeTTL = DefaultEnvelopeTTL
+	}
+	if cfg.ChannelTTL <= 0 {
+		cfg.ChannelTTL = DefaultChannelTTL
+	}
+	if cfg.MaxChannels <= 0 {
+		cfg.MaxChannels = DefaultMaxChannels
+	}
+	if cfg.MaxQueuePerPeer <= 0 {
+		cfg.MaxQueuePerPeer = DefaultMaxQueuePerPeer
+	}
+	if cfg.RatePerSec <= 0 {
+		cfg.RatePerSec = DefaultRatePerSec
+	}
+	if cfg.RateBurst <= 0 {
+		cfg.RateBurst = DefaultRateBurst
+	}
+	clk := cfg.Clock
+	if clk == nil {
+		clk = time.Now
+	}
+	h := &Handler{
+		cfg:      cfg,
+		clock:    clk,
+		stopCh:   make(chan struct{}),
+		channels: make(map[string]*channelState),
+		buckets:  make(map[string]rateBucket),
+	}
+	go h.sweepLoop()
+	return h, nil
+}
+
+// Close stops background TTL eviction and closes SSE streams.
+func (h *Handler) Close() {
+	h.stopOnce.Do(func() {
+		close(h.stopCh)
+		h.mu.Lock()
+		for _, ch := range h.channels {
+			for _, subs := range ch.sseSubs {
+				for sub := range subs {
+					close(sub)
+				}
+			}
+			ch.sseSubs = nil
+			for _, ws := range ch.waiters {
+				for _, wch := range ws {
+					close(wch)
+				}
+			}
+			ch.waiters = nil
+		}
+		h.mu.Unlock()
+	})
+}
+
+func (h *Handler) sweepLoop() {
+	interval := h.cfg.EnvelopeTTL / 2
+	if interval < 50*time.Millisecond {
+		interval = 50 * time.Millisecond
+	}
+	if interval > 5*time.Second {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.stopCh:
+			return
+		case <-ticker.C:
+			h.SweepExpired()
+		}
+	}
+}
+
+// SweepExpired prunes expired queued envelopes and idle channels past ChannelTTL.
+func (h *Handler) SweepExpired() {
+	now := h.clock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.sweepLocked(now)
+}
+
+func (h *Handler) sweepLocked(now time.Time) {
+	for id, ch := range h.channels {
+		for peer, q := range ch.queues {
+			kept := q[:0]
+			for _, env := range q {
+				if now.Before(env.expiresAt) {
+					kept = append(kept, env)
+				}
+			}
+			if len(kept) == 0 {
+				delete(ch.queues, peer)
+			} else {
+				ch.queues[peer] = kept
+			}
+		}
+		hasSubs := false
+		for _, subs := range ch.sseSubs {
+			if len(subs) > 0 {
+				hasSubs = true
+				break
+			}
+		}
+		if !hasSubs && now.Sub(ch.lastActive) >= h.cfg.ChannelTTL {
+			delete(h.channels, id)
+		}
+	}
+}
+
+func validateToken(token string) error {
+	if token == "" {
+		return nil
+	}
+	if len(token) > MaxCoordTokenLen {
+		return fmt.Errorf("coord: SPAWN_COORD_TOKEN exceeds %d bytes", MaxCoordTokenLen)
+	}
+	for i := 0; i < len(token); i++ {
+		if token[i] < 0x21 || token[i] > 0x7e {
+			return errors.New("coord: SPAWN_COORD_TOKEN must contain visible ASCII only")
+		}
+	}
+	return nil
+}
+
+// IsLoopbackListenAddr returns true iff addr explicitly names a loopback interface.
+func IsLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.authorize(w, r) {
+		return
+	}
+	path := r.URL.Path
+	if path == "/coord/v1/health" {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", "GET")
+			writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
+			return
+		}
+		h.mu.Lock()
+		n := len(h.channels)
+		h.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"proto":    "spawn-coord-e2e-v2",
+			"channels": n,
+		})
+		return
+	}
+
+	rest, ok := strings.CutPrefix(path, "/coord/v1/channels/")
+	if !ok || rest == "" {
+		writeJSONError(w, http.StatusNotFound, "not_found", "unknown coord route")
+		return
+	}
+	channelID, action, ok := strings.Cut(rest, "/")
+	if !ok || !isValidChannelID(channelID) {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid channel_id")
+		return
+	}
+
+	switch action {
+	case "pair":
+		h.handlePair(w, r, channelID)
+	case "send":
+		h.handleSend(w, r, channelID)
+	case "recv":
+		h.handleRecv(w, r, channelID)
+	case "stream":
+		h.handleStream(w, r, channelID)
+	default:
+		writeJSONError(w, http.StatusNotFound, "not_found", "unknown channel action")
+	}
+}
+
+func (h *Handler) authorize(w http.ResponseWriter, r *http.Request) bool {
+	if h.cfg.CoordToken == "" {
+		return true
+	}
+	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && tok != "" {
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(h.cfg.CoordToken)) == 1 {
+			return true
+		}
+	}
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	writeJSONError(w, http.StatusUnauthorized, "unauthorized", "unauthorized: valid bearer token required")
+	return false
+}
+
+func (h *Handler) handlePair(w http.ResponseWriter, r *http.Request, channelID string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
+		return
+	}
+	body, status, code, msg := readBoundedBody(w, r, 1024)
+	if status != 0 {
+		writeJSONError(w, status, code, msg)
+		return
+	}
+	var req struct {
+		PeerID string `json:"peer_id"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || !isLowerHex64(req.PeerID) {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "pair requires 64-hex peer_id")
+		return
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "trailing data in pair body")
+		return
+	}
+
+	now := h.clock()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.sweepLocked(now)
+
+	ch, exists := h.channels[channelID]
+	if !exists {
+		if len(h.channels) >= h.cfg.MaxChannels {
+			writeJSONError(w, http.StatusServiceUnavailable, "busy", "coordinator channel limit reached")
+			return
+		}
+		ch = &channelState{
+			id:      channelID,
+			peers:   make(map[string]struct{}),
+			queues:  make(map[string][]queuedEnvelope),
+			waiters: make(map[string][]chan struct{}),
+			sseSubs: make(map[string]map[chan []byte]struct{}),
+		}
+		h.channels[channelID] = ch
+	}
+	if _, already := ch.peers[req.PeerID]; !already && len(ch.peers) >= 2 {
+		writeJSONError(w, http.StatusForbidden, "forbidden", "channel already paired to two peers")
+		return
+	}
+	ch.peers[req.PeerID] = struct{}{}
+	ch.lastActive = now
+
+	peers := make([]string, 0, len(ch.peers))
+	for p := range ch.peers {
+		peers = append(peers, p)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"channel_id": channelID,
+		"peers":      peers,
+		"ttl_s":      int64(h.cfg.ChannelTTL.Seconds()),
+	})
+}
+
+func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID string) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
+		return
+	}
+	raw, status, code, msg := readBoundedBody(w, r, h.cfg.MaxEnvelopeBytes)
+	if status != 0 {
+		writeJSONError(w, status, code, msg)
+		return
+	}
+
+	// Inspect ONLY cleartext routing metadata. Never decrypt or touch ciphertext plaintext.
+	var meta struct {
+		V         string `json:"v"`
+		From      string `json:"from"`
+		To        string `json:"to"`
+		ChannelID string `json:"channel_id"`
+		AtMs      *int64 `json:"at_ms"`
+		CT        string `json:"ct"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "malformed envelope JSON")
+		return
+	}
+	if meta.V != requestVersion && meta.V != replyVersion {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "unsupported envelope version")
+		return
+	}
+	if !isLowerHex64(meta.From) || !isLowerHex64(meta.To) || meta.From == meta.To {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid sender or recipient id")
+		return
+	}
+	if meta.ChannelID != channelID {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "envelope channel_id mismatch")
+		return
+	}
+	if !isStrictB64UNonEmpty(meta.CT) {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "envelope ct must be strict unpadded base64url")
+		return
+	}
+	now := h.clock()
+	if meta.V == requestVersion {
+		if meta.AtMs == nil {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "missing at_ms")
+			return
+		}
+		skew := now.UnixMilli() - *meta.AtMs
+		if skew < 0 {
+			skew = -skew
+		}
+		if skew > MaxClockSkewMs {
+			writeJSONError(w, http.StatusConflict, "clock_skew", "envelope timestamp outside ±120s window")
+			return
+		}
+	}
+
+	rawCopy := append([]byte(nil), bytes.TrimSpace(raw)...)
+	expiresAt := now.Add(h.cfg.EnvelopeTTL)
+	srcIP := clientIP(r.RemoteAddr)
+
+	h.mu.Lock()
+	h.sweepLocked(now)
+	ch, exists := h.channels[channelID]
+	if !exists {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusForbidden, "forbidden", "channel not paired")
+		return
+	}
+	_, fromPaired := ch.peers[meta.From]
+	_, toPaired := ch.peers[meta.To]
+	if !fromPaired || !toPaired {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusForbidden, "forbidden", "both sender and recipient must be paired on channel")
+		return
+	}
+	if !h.allowRateLocked("src:"+srcIP, now) || !h.allowRateLocked("peer:"+channelID+":"+meta.From, now) {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusTooManyRequests, "rate_limited", "relay rate limit exceeded")
+		return
+	}
+
+	// Deliver to live SSE subscribers first if present, else queue up to MaxQueuePerPeer.
+	deliveredSSE := false
+	if subs := ch.sseSubs[meta.To]; len(subs) > 0 {
+		for sub := range subs {
+			select {
+			case sub <- rawCopy:
+				deliveredSSE = true
+			default:
+			}
+		}
+	}
+	q := ch.queues[meta.To]
+	if !deliveredSSE {
+		if len(q) >= h.cfg.MaxQueuePerPeer {
+			h.mu.Unlock()
+			writeJSONError(w, http.StatusTooManyRequests, "queue_full", "recipient queue full")
+			return
+		}
+		q = append(q, queuedEnvelope{raw: json.RawMessage(rawCopy), expiresAt: expiresAt})
+		ch.queues[meta.To] = q
+	}
+	ch.lastActive = now
+
+	// Wake long-poll waiters for meta.To.
+	if ws := ch.waiters[meta.To]; len(ws) > 0 {
+		for _, wch := range ws {
+			close(wch)
+		}
+		delete(ch.waiters, meta.To)
+	}
+	queuedCount := len(q)
+	h.mu.Unlock()
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":         true,
+		"queued":     queuedCount,
+		"expires_ms": expiresAt.UnixMilli(),
+	})
+}
+
+func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID string) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
+		return
+	}
+	peer := r.URL.Query().Get("peer")
+	if !isLowerHex64(peer) {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "valid 64-hex peer query param required")
+		return
+	}
+	waitMs := int64(0)
+	if ws := r.URL.Query().Get("wait_ms"); ws != "" {
+		v, err := strconv.ParseInt(ws, 10, 64)
+		if err != nil || v < 0 || v > 30000 {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "wait_ms must be 0..=30000")
+			return
+		}
+		waitMs = v
+	}
+
+	deadline := h.clock().Add(time.Duration(waitMs) * time.Millisecond)
+	for {
+		now := h.clock()
+		h.mu.Lock()
+		h.sweepLocked(now)
+		ch, exists := h.channels[channelID]
+		if !exists {
+			h.mu.Unlock()
+			writeJSONError(w, http.StatusForbidden, "forbidden", "channel not paired")
+			return
+		}
+		if _, ok := ch.peers[peer]; !ok {
+			h.mu.Unlock()
+			writeJSONError(w, http.StatusForbidden, "forbidden", "peer not paired on channel")
+			return
+		}
+		ch.lastActive = now
+		q := ch.queues[peer]
+		if len(q) > 0 {
+			out := make([]json.RawMessage, 0, len(q))
+			for _, item := range q {
+				out = append(out, item.raw)
+			}
+			delete(ch.queues, peer)
+			h.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"channel_id": channelID,
+				"peer":       peer,
+				"envelopes":  out,
+			})
+			return
+		}
+		rem := deadline.Sub(now)
+		if rem <= 0 {
+			h.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"channel_id": channelID,
+				"peer":       peer,
+				"envelopes":  []json.RawMessage{},
+			})
+			return
+		}
+		wch := make(chan struct{})
+		ch.waiters[peer] = append(ch.waiters[peer], wch)
+		h.mu.Unlock()
+
+		timer := time.NewTimer(rem)
+		select {
+		case <-r.Context().Done():
+			timer.Stop()
+			h.removeWaiter(channelID, peer, wch)
+			return
+		case <-wch:
+			timer.Stop()
+		case <-timer.C:
+			h.removeWaiter(channelID, peer, wch)
+		}
+	}
+}
+
+func (h *Handler) removeWaiter(channelID, peer string, target chan struct{}) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	ch := h.channels[channelID]
+	if ch == nil {
+		return
+	}
+	ws := ch.waiters[peer]
+	for i, c := range ws {
+		if c == target {
+			ch.waiters[peer] = append(ws[:i], ws[i+1:]...)
+			break
+		}
+	}
+}
+
+func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID string) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET only")
+		return
+	}
+	peer := r.URL.Query().Get("peer")
+	if !isLowerHex64(peer) {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "valid 64-hex peer query param required")
+		return
+	}
+
+	now := h.clock()
+	h.mu.Lock()
+	h.sweepLocked(now)
+	ch, exists := h.channels[channelID]
+	if !exists {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusForbidden, "forbidden", "channel not paired")
+		return
+	}
+	if _, ok := ch.peers[peer]; !ok {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusForbidden, "forbidden", "peer not paired on channel")
+		return
+	}
+	ch.lastActive = now
+	backlog := make([]json.RawMessage, 0, len(ch.queues[peer]))
+	for _, item := range ch.queues[peer] {
+		backlog = append(backlog, item.raw)
+	}
+	delete(ch.queues, peer)
+
+	sub := make(chan []byte, h.cfg.MaxQueuePerPeer)
+	if ch.sseSubs[peer] == nil {
+		ch.sseSubs[peer] = make(map[chan []byte]struct{})
+	}
+	ch.sseSubs[peer][sub] = struct{}{}
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		if chCur := h.channels[channelID]; chCur != nil && chCur.sseSubs != nil {
+			if subs := chCur.sseSubs[peer]; subs != nil {
+				delete(subs, sub)
+			}
+		}
+		h.mu.Unlock()
+	}()
+
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.WriteHeader(http.StatusOK)
+
+	if _, err := io.WriteString(w, "retry: 2000\n\n"); err != nil {
+		return
+	}
+	for _, raw := range backlog {
+		if _, err := fmt.Fprintf(w, "event: envelope\ndata: %s\n\n", raw); err != nil {
+			return
+		}
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.stopCh:
+			return
+		case <-r.Context().Done():
+			return
+		case raw, ok := <-sub:
+			if !ok {
+				return
+			}
+			if _, err := fmt.Fprintf(w, "event: envelope\ndata: %s\n\n", raw); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
+}
+
+func (h *Handler) allowRateLocked(key string, now time.Time) bool {
+	if len(h.buckets) > 16384 {
+		for k, b := range h.buckets {
+			if b.tokens+now.Sub(b.at).Seconds()*h.cfg.RatePerSec >= h.cfg.RateBurst {
+				delete(h.buckets, k)
+			}
+		}
+	}
+	b, ok := h.buckets[key]
+	tokens := h.cfg.RateBurst
+	if ok {
+		elapsed := now.Sub(b.at).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		tokens = b.tokens + elapsed*h.cfg.RatePerSec
+		if tokens > h.cfg.RateBurst {
+			tokens = h.cfg.RateBurst
+		}
+	}
+	if tokens < 1.0 {
+		h.buckets[key] = rateBucket{tokens: tokens, at: now}
+		return false
+	}
+	h.buckets[key] = rateBucket{tokens: tokens - 1.0, at: now}
+	return true
+}
+
+func readBoundedBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, int, string, string) {
+	if len(r.TransferEncoding) > 0 || len(r.Header.Values("Transfer-Encoding")) > 0 {
+		return nil, http.StatusBadRequest, "bad_request", "Transfer-Encoding is not allowed"
+	}
+	limited := http.MaxBytesReader(w, r.Body, maxBytes)
+	body, err := io.ReadAll(limited)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "envelope exceeds max size"
+		}
+		return nil, http.StatusBadRequest, "bad_request", "failed to read request body"
+	}
+	if len(body) == 0 {
+		return nil, http.StatusBadRequest, "bad_request", "empty request body"
+	}
+	return body, 0, "", ""
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidChannelID(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func isStrictB64UNonEmpty(s string) bool {
+	if s == "" || strings.ContainsAny(s, "=+/ \t\r\n") {
+		return false
+	}
+	_, err := strictB64U.DecodeString(s)
+	return err == nil
+}
+
+func clientIP(remoteAddr string) string {
+	host := remoteAddr
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		host = h
+	}
+	if addr, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
+		return addr.String()
+	}
+	return "127.0.0.1"
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	b, _ := json.Marshal(payload)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store, no-transform")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{
+		"error": msg,
+		"code":  code,
+	})
+}
+
+// ListenAndServe runs the HTTP blind relay until ctx is canceled.
+func ListenAndServe(ctx context.Context, cfg Config) error {
+	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
+		return err
+	}
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "127.0.0.1:8792"
+	}
+	if err := validateToken(cfg.CoordToken); err != nil {
+		return err
+	}
+	if !IsLoopbackListenAddr(cfg.ListenAddr) && cfg.CoordToken == "" {
+		return fmt.Errorf("coord: refusing to serve on non-loopback %s without SPAWN_COORD_TOKEN", cfg.ListenAddr)
+	}
+	h, err := NewHandler(cfg)
+	if err != nil {
+		return err
+	}
+	defer h.Close()
+
+	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("coord: listen %s: %w", cfg.ListenAddr, err)
+	}
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		return nil
+	case err := <-errCh:
+		return err
+	}
+}

@@ -1,0 +1,599 @@
+package front
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/thinkseek/spawn-node/cas"
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+const (
+	// RateWindow matches Rust `limits.rs::WINDOW`.
+	RateWindow = 10 * time.Second
+	// APIPerWindow matches Rust `limits.rs::API_PER_WINDOW`.
+	APIPerWindow = 20
+	// ArtifactPerWindow matches Rust `limits.rs::ARTIFACT_PER_WINDOW`.
+	ArtifactPerWindow = 200
+	ratePruneAt       = 16 * 1024
+	rateMaxBuckets    = 64 * 1024
+
+	// MaxManifestBytes matches Rust `artifacts.rs::MAX_MANIFEST` (1 MiB).
+	MaxManifestBytes = 1024 * 1024
+	// RegistryManifestFile matches Rust `artifacts.rs::REGISTRY_MANIFEST`.
+	RegistryManifestFile = "registry-manifest.json"
+)
+
+type limitClass int
+
+const (
+	limitClassAPI limitClass = iota
+	limitClassArtifact
+)
+
+func (c limitClass) perWindow() float64 {
+	if c == limitClassArtifact {
+		return ArtifactPerWindow
+	}
+	return APIPerWindow
+}
+
+type bucketKey struct {
+	class   limitClass
+	isNode  bool
+	subject string
+}
+
+type tokenBucket struct {
+	tokens float64
+	at     time.Time
+}
+
+// NodeLimiter enforces per-source-IP and per-node_id token-bucket rate limits
+// mirroring Rust `spawn-node-gateway/src/limits.rs`.
+type NodeLimiter struct {
+	mu      sync.Mutex
+	buckets map[bucketKey]tokenBucket
+	now     func() time.Time
+}
+
+// NewNodeLimiter constructs a rate limiter with an optional custom clock.
+func NewNodeLimiter(now func() time.Time) *NodeLimiter {
+	if now == nil {
+		now = time.Now
+	}
+	return &NodeLimiter{
+		buckets: make(map[bucketKey]tokenBucket),
+		now:     now,
+	}
+}
+
+// Allow checks and consumes one token from both source and node_id buckets.
+// If the source bucket is empty, the node_id bucket is untouched.
+func (l *NodeLimiter) Allow(class limitClass, source netip.Addr, nodeID string) bool {
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.buckets) >= ratePruneAt {
+		for k, b := range l.buckets {
+			if refillBucket(k.class, b, now) >= k.class.perWindow() {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	if !l.takeLocked(bucketKey{class: class, isNode: false, subject: source.String()}, now) {
+		return false
+	}
+	return l.takeLocked(bucketKey{class: class, isNode: true, subject: nodeID}, now)
+}
+
+func refillBucket(class limitClass, b tokenBucket, now time.Time) float64 {
+	capVal := class.perWindow()
+	rate := capVal / RateWindow.Seconds()
+	elapsed := now.Sub(b.at).Seconds()
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	tokens := b.tokens + elapsed*rate
+	if tokens > capVal {
+		tokens = capVal
+	}
+	return tokens
+}
+
+func (l *NodeLimiter) takeLocked(key bucketKey, now time.Time) bool {
+	b, exists := l.buckets[key]
+	var tokens float64
+	if !exists {
+		if len(l.buckets) >= rateMaxBuckets {
+			return false
+		}
+		tokens = key.class.perWindow()
+	} else {
+		tokens = refillBucket(key.class, b, now)
+	}
+	if tokens < 1.0 {
+		l.buckets[key] = tokenBucket{tokens: tokens, at: now}
+		return false
+	}
+	l.buckets[key] = tokenBucket{tokens: tokens - 1.0, at: now}
+	return true
+}
+
+// ResultInFlight claims `<job_id>.<lease_epoch>` so concurrent uploads for the
+// same result do not race on disk.
+type ResultInFlight struct {
+	mu    sync.Mutex
+	names map[string]struct{}
+}
+
+func NewResultInFlight() *ResultInFlight {
+	return &ResultInFlight{names: make(map[string]struct{})}
+}
+
+func (f *ResultInFlight) Claim(name string) (release func(), ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, exists := f.names[name]; exists {
+		return nil, false
+	}
+	f.names[name] = struct{}{}
+	return func() {
+		f.mu.Lock()
+		delete(f.names, name)
+		f.mu.Unlock()
+	}, true
+}
+
+var (
+	errResultMismatch = errors.New("result log length or sha256 mismatch")
+	errResultTooLarge = errors.New("result log exceeds 32 MiB")
+	errResultConflict = errors.New("result for job and epoch already stored with different metadata")
+)
+
+// StoreResult streams a job result log and metadata atomically under `<resultsDir>/<jobID>.<epoch>/`.
+func StoreResult(resultsDir, jobID string, epoch uint64, metaLine []byte, logBytes uint64, logSHA256 string, body io.Reader) (written bool, err error) {
+	if resultsDir == "" {
+		return false, errors.New("results directory not configured")
+	}
+	if logBytes > uint64(proto.MaxResultLog) {
+		return false, errResultTooLarge
+	}
+	dir := ResultDir(resultsDir, jobID, epoch)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false, err
+	}
+
+	logPart := filepath.Join(dir, "log.part")
+	if err := streamVerifiedFile(logPart, logBytes, logSHA256, body); err != nil {
+		_ = os.Remove(logPart)
+		return false, err
+	}
+
+	metaPath := filepath.Join(dir, "meta.json")
+	if existing, rerr := os.ReadFile(metaPath); rerr == nil {
+		_ = os.Remove(logPart)
+		if bytes.Equal(existing, metaLine) {
+			return false, nil
+		}
+		return false, errResultConflict
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		_ = os.Remove(logPart)
+		return false, rerr
+	}
+
+	if err := os.Rename(logPart, filepath.Join(dir, "log")); err != nil {
+		_ = os.Remove(logPart)
+		return false, err
+	}
+	metaPart := filepath.Join(dir, "meta.json.part")
+	mf, err := os.OpenFile(metaPart, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return false, err
+	}
+	_, werr := mf.Write(metaLine)
+	serr := mf.Sync()
+	cerr := mf.Close()
+	if jerr := errors.Join(werr, serr, cerr); jerr != nil {
+		_ = os.Remove(metaPart)
+		return false, jerr
+	}
+	if err := os.Rename(metaPart, metaPath); err != nil {
+		_ = os.Remove(metaPart)
+		return false, err
+	}
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
+	return true, nil
+}
+
+// ResultDir returns `<root>/<jobID>.<epoch>`.
+func ResultDir(root, jobID string, epoch uint64) string {
+	return filepath.Join(root, fmt.Sprintf("%s.%d", jobID, epoch))
+}
+
+// RemoveResultDir removes files written for an evicted/fenced result directory.
+func RemoveResultDir(resultsDir, jobID string, epoch uint64) {
+	if resultsDir == "" {
+		return
+	}
+	dir := ResultDir(resultsDir, jobID, epoch)
+	for _, name := range []string{"log.part", "log", "meta.json.part", "meta.json"} {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
+	_ = os.Remove(dir)
+}
+
+func streamVerifiedFile(partPath string, wantBytes uint64, wantSHA256 string, body io.Reader) error {
+	f, err := os.OpenFile(partPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	buf := make([]byte, 64*1024)
+	limited := io.LimitReader(body, int64(wantBytes)+1)
+	var total uint64
+	for {
+		n, rerr := limited.Read(buf)
+		if n > 0 {
+			total += uint64(n)
+			if total > uint64(proto.MaxResultLog) {
+				_ = f.Close()
+				return errResultTooLarge
+			}
+			_, _ = h.Write(buf[:n])
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				_ = f.Close()
+				return werr
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = f.Close()
+			return rerr
+		}
+	}
+	if total != wantBytes || hex.EncodeToString(h.Sum(nil)) != wantSHA256 {
+		_ = f.Close()
+		return errResultMismatch
+	}
+	serr := f.Sync()
+	cerr := f.Close()
+	return errors.Join(serr, cerr)
+}
+
+// ParseArtifactDigest validates `sha256:<64 lowercase hex>` and returns the hex part.
+func ParseArtifactDigest(s string) (string, bool) {
+	hexPart, ok := strings.CutPrefix(s, "sha256:")
+	if !ok || !proto.IsLowerHex(hexPart, 64) {
+		return "", false
+	}
+	return hexPart, true
+}
+
+// ResolveArtifactPath resolves `<cas>/objects/sha256/<2>/<hex>` or `<artifacts>/sha256/<2>/<hex>`
+// without following symlinks.
+func ResolveArtifactPath(casDir, artifactsDir, hexStr string) (string, bool) {
+	candidates := make([]string, 0, 2)
+	if casDir != "" {
+		candidates = append(candidates, filepath.Join(casDir, "objects", "sha256", hexStr[:2], hexStr))
+	}
+	if artifactsDir != "" {
+		candidates = append(candidates, filepath.Join(artifactsDir, "sha256", hexStr[:2], hexStr))
+	}
+	for _, p := range candidates {
+		fi, err := os.Lstat(p)
+		if err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+// ServeArtifactFile serves a regular artifact file with 200, single-Range 206, or 416.
+func ServeArtifactFile(w http.ResponseWriter, r *http.Request, path string) bool {
+	fi, err := os.Lstat(path)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fstat, err := f.Stat()
+	if err != nil || !fstat.Mode().IsRegular() {
+		return false
+	}
+	size := fstat.Size()
+
+	w.Header().Set("Cache-Control", "no-store, no-transform")
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Type", "application/octet-stream")
+
+	kind, start, end := parseArtifactRange(r.Header.Get("Range"), size)
+	switch kind {
+	case rangeWhole:
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead && size > 0 {
+			_, _ = io.CopyBuffer(w, io.NewSectionReader(f, 0, size), make([]byte, 64*1024))
+		}
+	case rangePart:
+		length := end - start + 1
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+		w.WriteHeader(http.StatusPartialContent)
+		if r.Method != http.MethodHead {
+			_, _ = io.CopyBuffer(w, io.NewSectionReader(f, start, length), make([]byte, 64*1024))
+		}
+	case rangeUnsatisfiable:
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+	}
+	return true
+}
+
+type rangeKind int
+
+const (
+	rangeWhole rangeKind = iota
+	rangePart
+	rangeUnsatisfiable
+)
+
+func parseArtifactRange(header string, size int64) (rangeKind, int64, int64) {
+	trimmed := strings.TrimSpace(header)
+	spec, ok := strings.CutPrefix(trimmed, "bytes=")
+	if !ok || strings.Contains(spec, ",") {
+		return rangeWhole, 0, 0
+	}
+	first, last, ok := strings.Cut(strings.TrimSpace(spec), "-")
+	if !ok {
+		return rangeWhole, 0, 0
+	}
+	parseNum := func(s string) (int64, bool) {
+		if s == "" || len(s) > 18 {
+			return 0, false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return 0, false
+			}
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		return v, err == nil && v >= 0
+	}
+	if first == "" {
+		suffix, ok := parseNum(last)
+		if !ok {
+			return rangeWhole, 0, 0
+		}
+		if suffix == 0 || size == 0 {
+			return rangeUnsatisfiable, 0, 0
+		}
+		start := size - suffix
+		if start < 0 {
+			start = 0
+		}
+		return rangePart, start, size - 1
+	}
+	start, ok := parseNum(first)
+	if !ok {
+		return rangeWhole, 0, 0
+	}
+	var end int64
+	if last == "" {
+		end = size - 1
+	} else {
+		e, ok := parseNum(last)
+		if !ok {
+			return rangeWhole, 0, 0
+		}
+		end = e
+		if end >= size {
+			end = size - 1
+		}
+	}
+	if start >= size {
+		return rangeUnsatisfiable, 0, 0
+	}
+	if end < start {
+		return rangeWhole, 0, 0
+	}
+	return rangePart, start, end
+}
+
+var (
+	errManifestMissing = errors.New("registry manifest missing")
+	errManifestInvalid = errors.New("registry manifest invalid")
+)
+
+// LoadRegistryManifest reads and validates `<artifactsDir>/registry-manifest.json`
+// and stamps `v: 1` and `server_time_ms`.
+func LoadRegistryManifest(artifactsDir string, nowMs uint64) ([]byte, error) {
+	if artifactsDir == "" {
+		return nil, errManifestMissing
+	}
+	path := filepath.Join(artifactsDir, RegistryManifestFile)
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errManifestMissing
+		}
+		return nil, errManifestInvalid
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, errManifestMissing
+	}
+	if fi.Size() > MaxManifestBytes {
+		return nil, fmt.Errorf("%w: over 1 MiB", errManifestInvalid)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errManifestInvalid, err)
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, MaxManifestBytes+1))
+	if err != nil || len(raw) > MaxManifestBytes {
+		return nil, fmt.Errorf("%w: over 1 MiB", errManifestInvalid)
+	}
+	if err := proto.ValidateJSON(raw); err != nil {
+		return nil, fmt.Errorf("%w: %v", errManifestInvalid, err)
+	}
+
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil || doc == nil {
+		return nil, fmt.Errorf("%w: not an object", errManifestInvalid)
+	}
+	reg, _ := doc["registry"].(string)
+	if !proto.IsLowerHex(reg, 64) {
+		return nil, fmt.Errorf("%w: registry must be 64 lowercase hex", errManifestInvalid)
+	}
+	pack, _ := doc["pack"].(map[string]any)
+	if pack == nil {
+		return nil, fmt.Errorf("%w: missing pack", errManifestInvalid)
+	}
+	digestStr, _ := pack["digest"].(string)
+	if _, ok := ParseArtifactDigest(digestStr); !ok {
+		return nil, fmt.Errorf("%w: invalid pack.digest", errManifestInvalid)
+	}
+	sizeNum, ok := pack["size"].(json.Number)
+	if !ok {
+		return nil, fmt.Errorf("%w: missing pack.size", errManifestInvalid)
+	}
+	if _, err := proto.ParseDecimal(sizeNum.String()); err != nil {
+		return nil, fmt.Errorf("%w: invalid pack.size", errManifestInvalid)
+	}
+
+	doc["v"] = 1
+	doc["server_time_ms"] = nowMs
+	return marshalCompactNoEscape(doc)
+}
+
+var (
+	errCASUploadTooLarge = errors.New("cas upload exceeds cap")
+	errCASDigestMismatch = errors.New("cas upload sha256 or length mismatch")
+)
+
+// WriteCASObject verifies streamed body bytes equal expectedLen and hash to hexStr,
+// syncs a temporary file under `<casDir>/tmp`, and atomically publishes it (mode 0444)
+// to `<casDir>/objects/sha256/<hex[:2]>/<hex>`.
+func WriteCASObject(casDir, hexStr string, expectedLen, maxBytes uint64, body io.Reader) (int64, error) {
+	if casDir == "" {
+		return 0, errors.New("cas directory not configured")
+	}
+	if !proto.IsLowerHex(hexStr, 64) {
+		return 0, errors.New("invalid sha256 digest hex")
+	}
+	if expectedLen > maxBytes {
+		return 0, errCASUploadTooLarge
+	}
+
+	// Ensure canonical spawn-cas directory layout (matching cas.Open and Rust spawn-cas).
+	if _, err := cas.Open(casDir); err != nil {
+		return 0, err
+	}
+	tmpDir := filepath.Join(casDir, "tmp")
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	tmpPath := filepath.Join(tmpDir, fmt.Sprintf("gw-%s-%d-%x.part", hexStr[:12], os.Getpid(), rnd))
+
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	h := sha256.New()
+	buf := make([]byte, 64*1024)
+	limited := io.LimitReader(body, int64(maxBytes)+1)
+	var written uint64
+	for {
+		n, rerr := limited.Read(buf)
+		if n > 0 {
+			written += uint64(n)
+			if written > maxBytes {
+				_ = f.Close()
+				_ = os.Remove(tmpPath)
+				return 0, errCASUploadTooLarge
+			}
+			_, _ = h.Write(buf[:n])
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				_ = f.Close()
+				_ = os.Remove(tmpPath)
+				return 0, werr
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpPath)
+			return 0, rerr
+		}
+	}
+	if written != expectedLen || hex.EncodeToString(h.Sum(nil)) != hexStr {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return 0, errCASDigestMismatch
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, err
+	}
+
+	dstDir := filepath.Join(casDir, "objects", "sha256", hexStr[:2])
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, err
+	}
+	dst := filepath.Join(dstDir, hexStr)
+	if fi, serr := os.Lstat(dst); serr == nil && fi.Mode().IsRegular() && uint64(fi.Size()) == written {
+		_ = os.Remove(tmpPath)
+		return int64(written), nil
+	}
+	if err := os.Chmod(tmpPath, 0o444); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, err
+	}
+	if df, derr := os.Open(dstDir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
+	return int64(written), nil
+}
+
+func marshalCompactNoEscape(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}
