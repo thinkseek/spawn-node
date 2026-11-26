@@ -72,6 +72,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	item6Beats := fs.Int("item6-beats", 1800, "item 6: number of serial soak heartbeats")
 	item6IntervalMs := fs.Int("item6-interval-ms", 2000, "item 6: interval in ms between soak heartbeats")
 	negativeURL := fs.String("negative-url", "https://spawn-relay.fclaude.work", "item 7: negative control URL")
+	originRequestLog := fs.String("origin-request-log", "", "item 3: optional gwstub JSONL request log path to verify literal ':' at origin")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -101,6 +102,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			item6Beats:        *item6Beats,
 			item6IntervalMs:   *item6IntervalMs,
 			negativeURL:       *negativeURL,
+			originRequestLog:  *originRequestLog,
 		}
 		return runProbe(ctx, cfg, stdin, stdout, stderr)
 	}

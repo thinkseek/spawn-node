@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -15,6 +16,7 @@ import (
 	"math"
 	mrand "math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -44,6 +46,7 @@ type probeConfig struct {
 	item6Beats        int
 	item6IntervalMs   int
 	negativeURL       string
+	originRequestLog  string
 }
 
 type probeSummary struct {
@@ -682,8 +685,11 @@ func parseContentRange(v string) (start, end, total int64, err error) {
 	return start, end, total, nil
 }
 
-// Item 3: 10x GET /node/v1/artifacts/sha256:<hex>; origin rejects %3A with 400
-// and logs literal raw_target.
+// Item 3: 10x GET /node/v1/artifacts/sha256:<hex> with Range: bytes=0-0;
+// requires HTTP 206, valid Content-Range: bytes 0-0/<total> with positive
+// total, and exactly 1 body byte on every attempt. When --origin-request-log
+// is provided, also verifies zero %3A entries for the artifact path and at
+// least item3Runs literal /node/v1/artifacts/<digest> hits at the origin.
 func (p *probeRunner) runItem3(ctx context.Context) itemResult {
 	if p.cfg.item3Runs <= 0 {
 		return itemResult{Passed: false, Error: "item3-runs must be > 0"}
@@ -708,25 +714,127 @@ func (p *probeRunner) runItem3(ctx context.Context) itemResult {
 			}
 			continue
 		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2))
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+		if readErr != nil {
 			if firstErr == "" {
-				firstErr = fmt.Sprintf("run %d: status %d (colon percent-encoded?)", i, resp.StatusCode)
+				firstErr = fmt.Sprintf("run %d: read body: %v", i, readErr)
+			}
+			continue
+		}
+		if resp.StatusCode != http.StatusPartialContent {
+			if firstErr == "" {
+				firstErr = fmt.Sprintf("run %d: status %d, want 206", i, resp.StatusCode)
+			}
+			continue
+		}
+		start, end, total, err := parseContentRange(resp.Header.Get("Content-Range"))
+		if err != nil || start != 0 || end != 0 || total <= 0 {
+			if firstErr == "" {
+				firstErr = fmt.Sprintf("run %d: invalid Content-Range %q (want bytes 0-0/<total> with total > 0)", i, resp.Header.Get("Content-Range"))
+			}
+			continue
+		}
+		if len(body) != 1 {
+			if firstErr == "" {
+				firstErr = fmt.Sprintf("run %d: body length %d, want 1", i, len(body))
 			}
 			continue
 		}
 		passed++
 	}
+
+	metrics := map[string]any{
+		"passed":             passed,
+		"total":              p.cfg.item3Runs,
+		"origin_log_checked": false,
+	}
+
+	if p.cfg.originRequestLog != "" {
+		metrics["origin_log_checked"] = true
+		literalHits, encodedHits, logErr := p.verifyOriginRequestLog(p.cfg.originRequestLog, target, p.cfg.item3Runs)
+		metrics["origin_literal_hits"] = literalHits
+		metrics["origin_encoded_colon_hits"] = encodedHits
+		if logErr != nil && firstErr == "" {
+			firstErr = logErr.Error()
+		}
+	}
+
 	ok := passed == p.cfg.item3Runs && firstErr == ""
 	return itemResult{
-		Passed: ok,
-		Error:  firstErr,
-		Metrics: map[string]any{
-			"passed": passed,
-			"total":  p.cfg.item3Runs,
-		},
+		Passed:  ok,
+		Error:   firstErr,
+		Metrics: metrics,
 	}
+}
+
+func (p *probeRunner) verifyOriginRequestLog(path, target string, wantAttempts int) (literalHits, encodedColonHits int, err error) {
+	var prefix string
+	if u, parseErr := url.Parse(p.cfg.gatewayURL); parseErr == nil {
+		prefix = strings.TrimSuffix(u.Path, "/")
+	}
+
+	// On fast loopback, the final request's server-side defer log write may
+	// race the client reading the last body byte by a few microseconds; retry
+	// briefly if literalHits < wantAttempts and no %3A violation was found.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		literalHits, encodedColonHits, err = scanOriginRequestLog(path, prefix, target)
+		if err != nil {
+			return 0, 0, err
+		}
+		if encodedColonHits > 0 {
+			return literalHits, encodedColonHits, fmt.Errorf("origin request log contains %d percent-encoded colon (%%3A) entries for artifact path", encodedColonHits)
+		}
+		if literalHits >= wantAttempts {
+			return literalHits, 0, nil
+		}
+		if time.Now().After(deadline) {
+			return literalHits, 0, fmt.Errorf("origin request log has %d literal %s entries, want at least %d", literalHits, target, wantAttempts)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func scanOriginRequestLog(path, prefix, target string) (literalHits, encodedColonHits int, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, fmt.Errorf("open origin request log: %w", err)
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var e requestLogEntry
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			return 0, 0, fmt.Errorf("origin request log line %d: %w", lineNo, err)
+		}
+		stripped := e.RawTarget
+		if prefix != "" && strings.HasPrefix(stripped, prefix+"/") {
+			stripped = strings.TrimPrefix(stripped, prefix)
+		}
+		if strings.HasPrefix(stripped, "/node/v1/artifacts/") {
+			if strings.Contains(strings.ToLower(e.RawTarget), "%3a") {
+				encodedColonHits++
+				continue
+			}
+			if stripped == target && !strings.Contains(e.RawTarget, "%") {
+				literalHits++
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, 0, fmt.Errorf("read origin request log: %w", err)
+	}
+	return literalHits, encodedColonHits, nil
 }
 
 // Item 4: 10 cycles on a single http.Client (MaxIdleConnsPerHost: 1): signed
@@ -875,9 +983,20 @@ func (p *probeRunner) runItem6(ctx context.Context) itemResult {
 	succeeded := 0
 	failed := 0
 	unsignedRejected := 0
+	soakStart := time.Now()
 	var lastSuccess time.Time
+	var lastBeatFailed bool
 	var maxGap time.Duration
 	gapsOver30s := 0
+
+	recordGap := func(gap time.Duration) {
+		if gap > maxGap {
+			maxGap = gap
+		}
+		if gap > 30*time.Second {
+			gapsOver30s++
+		}
+	}
 
 	for i := 0; i < p.cfg.item6Beats; i++ {
 		if ctx.Err() != nil {
@@ -890,18 +1009,18 @@ func (p *probeRunner) runItem6(ctx context.Context) itemResult {
 			latencies = append(latencies, lat)
 			succeeded++
 			now := time.Now()
-			if !lastSuccess.IsZero() {
-				gap := now.Sub(lastSuccess)
-				if gap > maxGap {
-					maxGap = gap
+			if lastSuccess.IsZero() {
+				if failed > 0 {
+					recordGap(now.Sub(soakStart))
 				}
-				if gap > 30*time.Second {
-					gapsOver30s++
-				}
+			} else {
+				recordGap(now.Sub(lastSuccess))
 			}
 			lastSuccess = now
+			lastBeatFailed = false
 		} else {
 			failed++
+			lastBeatFailed = true
 			if res != nil && (len(res.Header.Values(proto.HeaderPrimaryKey)) == 0 || len(res.Header.Values(proto.HeaderPrimarySig)) == 0) {
 				unsignedRejected++
 			}
@@ -917,6 +1036,15 @@ func (p *probeRunner) runItem6(ctx context.Context) itemResult {
 				}
 			}
 		}
+	}
+
+	soakEnd := time.Now()
+	if lastSuccess.IsZero() {
+		if failed > 0 {
+			recordGap(soakEnd.Sub(soakStart))
+		}
+	} else if lastBeatFailed {
+		recordGap(soakEnd.Sub(lastSuccess))
 	}
 
 	var p50, p99 time.Duration
@@ -951,6 +1079,7 @@ func (p *probeRunner) runItem6(ctx context.Context) itemResult {
 			"succeeded":         succeeded,
 			"failed":            failed,
 			"total":             p.cfg.item6Beats,
+			"interval_ms":       p.cfg.item6IntervalMs,
 			"unsigned_rejected": unsignedRejected,
 			"unsigned_accepted": 0,
 			"p50_ms":            p50.Milliseconds(),
@@ -1018,6 +1147,8 @@ func (p *probeRunner) runItem7(ctx context.Context) itemResult {
 		errMsg = fmt.Sprintf("negative endpoint had %d signed responses accepted (expected 0)", signedAccepted)
 	case httpResponses < attempts:
 		errMsg = fmt.Sprintf("only %d/%d requests received an HTTP response (last transport error: %s)", httpResponses, attempts, lastTransportErr)
+	case http200Rejected != attempts:
+		errMsg = fmt.Sprintf("http_200_rejected=%d, want %d (negative control must reject unsigned HTTP 200 responses)", http200Rejected, attempts)
 	case failures != attempts:
 		errMsg = fmt.Sprintf("failures=%d, want %d", failures, attempts)
 	}

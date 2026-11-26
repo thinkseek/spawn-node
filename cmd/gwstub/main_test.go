@@ -273,3 +273,197 @@ func TestParseSingleByteRange416(t *testing.T) {
 		}
 	}
 }
+
+func TestItem7NegativeControlRequiresHTTP200(t *testing.T) {
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv404.Close()
+
+	srv200 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"v":1,"server_time_ms":1234567890}`))
+	}))
+	defer srv200.Close()
+
+	// 404 server must FAIL item 7 (proves nothing about unsigned HTTP 200 rejection).
+	var out, errBuf bytes.Buffer
+	code := run(context.Background(), []string{
+		"--probe",
+		"--items", "7",
+		"--negative-url", srv404.URL,
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != exitFailure {
+		t.Fatalf("item 7 against 404 server exit=%d, want %d\nstdout:\n%s\nstderr:\n%s", code, exitFailure, out.String(), errBuf.String())
+	}
+	var rep404 probeSummary
+	if err := json.Unmarshal(out.Bytes(), &rep404); err != nil {
+		t.Fatalf("unmarshal 404 report: %v\n%s", err, out.String())
+	}
+	if rep404.Items["7"].Passed {
+		t.Fatalf("item 7 unexpectedly passed against 404 server: %+v", rep404.Items["7"])
+	}
+	if got := rep404.Items["7"].Metrics["http_200_rejected"]; got != float64(0) {
+		t.Errorf("404 server http_200_rejected=%v, want 0", got)
+	}
+
+	// Unsigned HTTP 200 server must PASS item 7 with all 5 200s rejected.
+	out.Reset()
+	errBuf.Reset()
+	code = run(context.Background(), []string{
+		"--probe",
+		"--items", "7",
+		"--negative-url", srv200.URL,
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("item 7 against unsigned 200 server exit=%d, want %d\nstdout:\n%s\nstderr:\n%s", code, exitOK, out.String(), errBuf.String())
+	}
+	var rep200 probeSummary
+	if err := json.Unmarshal(out.Bytes(), &rep200); err != nil {
+		t.Fatalf("unmarshal 200 report: %v\n%s", err, out.String())
+	}
+	if !rep200.Items["7"].Passed {
+		t.Fatalf("item 7 failed against unsigned 200 server: %+v", rep200.Items["7"])
+	}
+	if got := rep200.Items["7"].Metrics["http_200_rejected"]; got != float64(5) {
+		t.Errorf("200 server http_200_rejected=%v, want 5", got)
+	}
+}
+
+func TestItem3Strict206AndOriginRequestLog(t *testing.T) {
+	primarySeedHex := strings.Repeat("44", 32)
+	primaryKey, err := keyFromSeedHex(primarySeedHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primaryPubB64U := proto.B64U(primaryKey.Public().(ed25519.PublicKey))
+	nodeSeedHex := strings.Repeat("55", 32)
+	nodeKey, err := keyFromSeedHex(nodeSeedHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodePubB64U := proto.B64U(nodeKey.Public().(ed25519.PublicKey))
+	fakeDigest := "sha256:" + strings.Repeat("a", 64)
+
+	// 1. Blanket-200 server must FAIL item 3.
+	blanket200 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer blanket200.Close()
+
+	var out, errBuf bytes.Buffer
+	code := run(context.Background(), []string{
+		"--probe",
+		"--items", "3",
+		"--gateway", blanket200.URL,
+		"--primary-pubkey-b64u", primaryPubB64U,
+		"--artifact-digest", fakeDigest,
+		"--node-seed-hex", nodeSeedHex,
+		"--item3-runs", "3",
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != exitFailure {
+		t.Fatalf("item 3 against blanket-200 exit=%d, want %d\nstdout:\n%s\nstderr:\n%s", code, exitFailure, out.String(), errBuf.String())
+	}
+	var repBlanket probeSummary
+	if err := json.Unmarshal(out.Bytes(), &repBlanket); err != nil {
+		t.Fatalf("unmarshal blanket report: %v\n%s", err, out.String())
+	}
+	if repBlanket.Items["3"].Passed {
+		t.Fatalf("item 3 unexpectedly passed against blanket-200 server: %+v", repBlanket.Items["3"])
+	}
+	if got := repBlanket.Items["3"].Metrics["origin_log_checked"]; got != false {
+		t.Errorf("blanket-200 origin_log_checked=%v, want false", got)
+	}
+
+	// 2. Real gwstub with --public-prefix and --origin-request-log must PASS item 3.
+	reqLogPath := filepath.Join(t.TempDir(), "origin-item3.jsonl")
+	sum, stop := startStubServer(t, []string{
+		"--listen", "127.0.0.1:0",
+		"--public-prefix", "/spawn-gw",
+		"--primary-seed-hex", primarySeedHex,
+		"--node-pubkey-b64u", nodePubB64U,
+		"--p3-artifact-bytes", "4096",
+		"--request-log", reqLogPath,
+	})
+	defer stop()
+
+	out.Reset()
+	errBuf.Reset()
+	code = run(context.Background(), []string{
+		"--probe",
+		"--items", "3",
+		"--gateway", "http://" + sum.Listen + "/spawn-gw",
+		"--primary-pubkey-b64u", sum.PrimaryPubkeyB64U,
+		"--artifact-digest", sum.P3ArtifactDigest,
+		"--node-seed-hex", nodeSeedHex,
+		"--item3-runs", "3",
+		"--origin-request-log", reqLogPath,
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("item 3 with --origin-request-log exit=%d, want %d\nstdout:\n%s\nstderr:\n%s", code, exitOK, out.String(), errBuf.String())
+	}
+	var repOK probeSummary
+	if err := json.Unmarshal(out.Bytes(), &repOK); err != nil {
+		t.Fatalf("unmarshal ok report: %v\n%s", err, out.String())
+	}
+	if !repOK.Items["3"].Passed {
+		t.Fatalf("item 3 failed with valid origin log: %+v", repOK.Items["3"])
+	}
+	if got := repOK.Items["3"].Metrics["origin_log_checked"]; got != true {
+		t.Errorf("origin_log_checked=%v, want true", got)
+	}
+	if got := repOK.Items["3"].Metrics["origin_literal_hits"]; got != float64(3) {
+		t.Errorf("origin_literal_hits=%v, want 3", got)
+	}
+
+	// 3. Origin log containing a %3A entry for the artifact path must FAIL item 3.
+	badLogEntry, _ := json.Marshal(requestLogEntry{
+		TsMs:           time.Now().UnixMilli(),
+		Method:         "GET",
+		RawTarget:      "/spawn-gw/node/v1/artifacts/" + strings.Replace(sum.P3ArtifactDigest, ":", "%3A", 1),
+		Status:         http.StatusBadRequest,
+		AcceptEncoding: "identity",
+	})
+	f, err := os.OpenFile(reqLogPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(append(badLogEntry, '\n')); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	out.Reset()
+	errBuf.Reset()
+	code = run(context.Background(), []string{
+		"--probe",
+		"--items", "3",
+		"--gateway", "http://" + sum.Listen + "/spawn-gw",
+		"--primary-pubkey-b64u", sum.PrimaryPubkeyB64U,
+		"--artifact-digest", sum.P3ArtifactDigest,
+		"--node-seed-hex", nodeSeedHex,
+		"--item3-runs", "3",
+		"--origin-request-log", reqLogPath,
+	}, strings.NewReader(""), &out, &errBuf)
+	if code != exitFailure {
+		t.Fatalf("item 3 with %%3A in origin log exit=%d, want %d\nstdout:\n%s\nstderr:\n%s", code, exitFailure, out.String(), errBuf.String())
+	}
+	var repBadLog probeSummary
+	if err := json.Unmarshal(out.Bytes(), &repBadLog); err != nil {
+		t.Fatalf("unmarshal bad log report: %v\n%s", err, out.String())
+	}
+	if repBadLog.Items["3"].Passed {
+		t.Fatalf("item 3 unexpectedly passed when origin log contained %%3A: %+v", repBadLog.Items["3"])
+	}
+	if got := repBadLog.Items["3"].Metrics["origin_log_checked"]; got != true {
+		t.Errorf("origin_log_checked=%v, want true", got)
+	}
+	if got := repBadLog.Items["3"].Metrics["origin_encoded_colon_hits"]; got != float64(1) {
+		t.Errorf("origin_encoded_colon_hits=%v, want 1", got)
+	}
+}
