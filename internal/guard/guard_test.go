@@ -146,23 +146,59 @@ func TestNoListenerOutsideTests(t *testing.T) {
 // worker packages never import front/ or coord/ listener packages directly or
 // transitively.
 func TestWorkerPackagesDoNotImportListeners(t *testing.T) {
+	TestWorkerPackagesDoNotImportFrontOrCoord(t)
+}
+
+// TestWorkerPackagesDoNotImportFrontOrCoord enforces Defense #7 via `go list -deps`
+// across all 17 worker packages: zero direct or transitive dependency on front/,
+// coord/, database/*, or test packages (`testing`, `net/http/httptest`).
+func TestWorkerPackagesDoNotImportFrontOrCoord(t *testing.T) {
 	root := repoRoot(t)
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
 	workerPkgs := []string{
-		"./enroll", "./heartbeat", "./executor", "./cas",
-		"./internal/daemon", "./sandbox", "./result", "./mirror",
-		"./leases", "./identity", "./artifacts", "./proto", "./e2e",
+		"./artifacts",
+		"./cas",
+		"./enroll",
+		"./executor",
+		"./heartbeat",
+		"./identity",
+		"./leases",
+		"./mirror",
+		"./power",
+		"./proto",
+		"./result",
+		"./sandbox",
+		"./spec",
+		"./sync",
+		"./watchdog",
+		"./internal/daemon",
+		"./internal/transport",
 	}
-	cmd := exec.Command(goBin, append([]string{"list", "-deps"}, workerPkgs...)...)
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=-mod=mod")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go list worker deps: %v\n%s", err, out)
-	}
-	for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if dep == module+"/front" || dep == module+"/coord" {
-			t.Errorf("worker dependency graph imports listener package %s", dep)
+	for _, pkg := range workerPkgs {
+		cmd := exec.Command(goBin, "list", "-deps", pkg)
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=-mod=mod")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go list -deps %s: %v\n%s", pkg, err, out)
+		}
+		deps := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if len(deps) == 0 || (len(deps) == 1 && deps[0] == "") {
+			t.Fatalf("go list -deps %s returned empty output", pkg)
+		}
+		for _, dep := range deps {
+			switch {
+			case dep == module+"/front" || strings.HasPrefix(dep, module+"/front/"):
+				t.Errorf("worker package %s transitively imports forbidden listener package %s", pkg, dep)
+			case dep == module+"/coord" || strings.HasPrefix(dep, module+"/coord/"):
+				t.Errorf("worker package %s transitively imports forbidden listener package %s", pkg, dep)
+			case dep == "database" || strings.HasPrefix(dep, "database/"):
+				t.Errorf("worker package %s transitively imports forbidden database package %s", pkg, dep)
+			case dep == "testing" || strings.HasPrefix(dep, "testing/") || dep == "net/http/httptest":
+				t.Errorf("worker package %s transitively imports test-only package %s", pkg, dep)
+			case dep == module+"/internal/fakegw" || dep == module+"/internal/testrepo":
+				t.Errorf("worker package %s transitively imports test helper package %s", pkg, dep)
+			}
 		}
 	}
 }
@@ -203,24 +239,68 @@ func TestFrontZeroDatabaseBoundary(t *testing.T) {
 // TestSystemdUnitsNoSpawnEnv verifies reference systemd templates never reference
 // spawn.env or DATABASE_URL.
 func TestSystemdUnitsNoSpawnEnv(t *testing.T) {
+	TestSystemdUnitsInvariants(t)
+}
+
+// TestSystemdUnitsInvariants audits all deploy/systemd/*.service units for Defense #11
+// memory caps, GOMEMLIMIT, bind-retry configuration, credential delivery, and zero DATABASE_URL.
+func TestSystemdUnitsInvariants(t *testing.T) {
 	root := repoRoot(t)
-	units := []string{
-		"spawn-node-edge.service",
-		"spawn-node-gw.service",
-		"spawn-node-out.service",
+	matches, err := filepath.Glob(filepath.Join(root, "deploy", "systemd", "*.service"))
+	if err != nil {
+		t.Fatalf("glob systemd units: %v", err)
 	}
-	for _, name := range units {
-		p := filepath.Join(root, "deploy", "systemd", name)
+	if len(matches) < 3 {
+		t.Fatalf("expected >= 3 systemd units, found %v", matches)
+	}
+	byName := make(map[string]string, len(matches))
+	for _, p := range matches {
+		name := filepath.Base(p)
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			t.Fatalf("read systemd unit %s: %v", name, err)
 		}
 		text := string(raw)
+		byName[name] = text
 		if strings.Contains(strings.ToLower(text), "spawn.env") {
 			t.Errorf("%s must never reference spawn.env", name)
 		}
 		if strings.Contains(strings.ToUpper(text), "DATABASE_URL") {
 			t.Errorf("%s must never reference DATABASE_URL", name)
 		}
+		if !hasNonEmptyDirective(text, "MemoryMax=") {
+			t.Errorf("%s missing explicit non-empty MemoryMax=", name)
+		}
+		if !hasNonEmptyDirective(text, "Environment=GOMEMLIMIT=") {
+			t.Errorf("%s missing explicit non-empty Environment=GOMEMLIMIT=", name)
+		}
 	}
+	for _, required := range []string{"spawn-node-edge.service", "spawn-node-gw.service", "spawn-node-out.service"} {
+		if _, ok := byName[required]; !ok {
+			t.Fatalf("missing required systemd unit %s", required)
+		}
+	}
+	if edge := byName["spawn-node-edge.service"]; !strings.Contains(edge, "--bind-retry-timeout") {
+		t.Errorf("spawn-node-edge.service must enable --bind-retry-timeout")
+	}
+	if gw := byName["spawn-node-gw.service"]; !strings.Contains(gw, "--bind-retry-timeout") {
+		t.Errorf("spawn-node-gw.service must enable --bind-retry-timeout")
+	}
+	out := byName["spawn-node-out.service"]
+	if !strings.Contains(out, "LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key") {
+		t.Errorf("spawn-node-out.service missing LoadCredential=typesafe.api-key:/run/keep/typesafe.api-key")
+	}
+	if !strings.Contains(out, "RestartPreventExitStatus=243 78") {
+		t.Errorf("spawn-node-out.service missing RestartPreventExitStatus=243 78")
+	}
+}
+
+func hasNonEmptyDirective(unitText, prefix string) bool {
+	for _, line := range strings.Split(unitText, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(trimmed, prefix); ok && strings.TrimSpace(rest) != "" {
+			return true
+		}
+	}
+	return false
 }

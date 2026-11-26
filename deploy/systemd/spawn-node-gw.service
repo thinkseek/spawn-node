@@ -16,7 +16,7 @@ Environment=SPAWN_NODE_GATEWAY_LISTEN=127.0.0.1:18096
 Environment=SPAWN_NODE_GATEWAY_CELLS=c0
 # Optional non-secret overrides (zero direct Postgres credentials in this unit).
 EnvironmentFile=-%h/.config/spawn/node-gw.env
-ExecStart=%h/.local/share/spawn-rsi/bin/spawn-node front --serve node --core-sock %t/spawn/core.sock --node-listen ${SPAWN_NODE_GATEWAY_LISTEN} --node-key-file ${SPAWN_NODE_GATEWAY_KEY_FILE} --cas ${SPAWN_CAS_DIR} --artifacts ${SPAWN_NODE_ARTIFACTS} --results ${SPAWN_NODE_RESULTS} --cells ${SPAWN_NODE_GATEWAY_CELLS}
+ExecStart=%h/.local/share/spawn-rsi/bin/spawn-node front --serve node --core-sock %t/spawn/core.sock --node-listen ${SPAWN_NODE_GATEWAY_LISTEN} --node-key-file ${SPAWN_NODE_GATEWAY_KEY_FILE} --cas ${SPAWN_CAS_DIR} --artifacts ${SPAWN_NODE_ARTIFACTS} --results ${SPAWN_NODE_RESULTS} --cells ${SPAWN_NODE_GATEWAY_CELLS} --bind-retry-timeout 5s
 Restart=always
 RestartSec=3
 

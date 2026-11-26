@@ -11,7 +11,7 @@ Environment=SPAWN_SERVE_ADDRESS=127.0.0.1:8787
 Environment=SPAWN_WEB_DIR=%h/.local/share/spawn-rsi/web
 # Optional host edge settings (must contain zero direct Postgres credentials).
 EnvironmentFile=-%h/.config/spawn/node-edge.env
-ExecStart=%h/.local/share/spawn-rsi/bin/spawn-node front --serve edge --core-sock %t/spawn/core.sock --listen ${SPAWN_SERVE_ADDRESS} --web ${SPAWN_WEB_DIR}
+ExecStart=%h/.local/share/spawn-rsi/bin/spawn-node front --serve edge --core-sock %t/spawn/core.sock --listen ${SPAWN_SERVE_ADDRESS} --web ${SPAWN_WEB_DIR} --bind-retry-timeout 5s
 Restart=always
 RestartSec=3
 

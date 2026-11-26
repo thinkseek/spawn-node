@@ -12,6 +12,9 @@ import (
 // DefaultCacheTTL is the maximum lifetime of L4 shared board/pane answers in `front`.
 const DefaultCacheTTL = time.Second
 
+// DefaultCacheMaxBytes caps total retained L4 API response bytes in memory (Defense #11).
+const DefaultCacheMaxBytes int64 = 32 * 1024 * 1024
+
 // CachedEntry holds one cached HTTP API answer with its weak ETag validator.
 type CachedEntry struct {
 	Status      int
@@ -19,36 +22,73 @@ type CachedEntry struct {
 	ETag        string
 	Body        []byte
 	FetchedAt   time.Time
+	seq         uint64
 }
 
 type cacheSnapshot struct {
-	epoch   uint64
-	entries map[string]*CachedEntry
+	epoch      uint64
+	entries    map[string]*CachedEntry
+	totalBytes int64
 }
 
 // Cache is a D5 lock-free read L4 API answer cache using atomic.Pointer over
-// copy-on-write immutable snapshots.
+// copy-on-write immutable snapshots bounded by a byte budget.
 type Cache struct {
-	ptr     atomic.Pointer[cacheSnapshot]
-	writeMu sync.Mutex
-	ttl     time.Duration
-	now     func() time.Time
+	ptr           atomic.Pointer[cacheSnapshot]
+	writeMu       sync.Mutex
+	ttl           time.Duration
+	maxBytes      int64
+	maxEntryBytes int64
+	seq           uint64
+	now           func() time.Time
 }
 
-// NewCache creates a lock-free read L4 cache with the given TTL (defaulting to 1s).
+// NewCache creates a lock-free read L4 cache with the given TTL (defaulting to 1s)
+// and the default 32 MiB memory cap.
 func NewCache(ttl time.Duration) *Cache {
+	return NewCacheWithMaxBytes(ttl, DefaultCacheMaxBytes)
+}
+
+// NewCacheWithMaxBytes creates a lock-free read L4 cache with configurable TTL and
+// maximum total cached byte budget (defaulting to 1s and 32 MiB when <= 0).
+func NewCacheWithMaxBytes(ttl time.Duration, maxBytes int64) *Cache {
 	if ttl <= 0 {
 		ttl = DefaultCacheTTL
 	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultCacheMaxBytes
+	}
+	maxEntryBytes := maxBytes / 4
+	if maxEntryBytes < 1 {
+		maxEntryBytes = maxBytes
+	}
 	c := &Cache{
-		ttl: ttl,
-		now: time.Now,
+		ttl:           ttl,
+		maxBytes:      maxBytes,
+		maxEntryBytes: maxEntryBytes,
+		now:           time.Now,
 	}
 	c.ptr.Store(&cacheSnapshot{
 		epoch:   0,
 		entries: make(map[string]*CachedEntry),
 	})
 	return c
+}
+
+// MaxBytes returns the configured total cache memory budget in bytes.
+func (c *Cache) MaxBytes() int64 { return c.maxBytes }
+
+// MaxEntryBytes returns the single-entry maximum cacheable size in bytes.
+func (c *Cache) MaxEntryBytes() int64 { return c.maxEntryBytes }
+
+// Bytes returns the current aggregate byte size stored in the latest cache snapshot.
+func (c *Cache) Bytes() int64 { return c.ptr.Load().totalBytes }
+
+// Len returns the number of entries stored in the latest cache snapshot.
+func (c *Cache) Len() int { return len(c.ptr.Load().entries) }
+
+func cachedEntryBytes(key string, entry *CachedEntry) int64 {
+	return int64(len(key) + len(entry.ContentType) + len(entry.ETag) + len(entry.Body))
 }
 
 // Epoch returns the current invalidation epoch for race-free PutIfEpoch fills.
@@ -76,9 +116,14 @@ func (c *Cache) Get(key string, maxAcceptedAge time.Duration) (*CachedEntry, boo
 	return entry, true
 }
 
-// PutIfEpoch inserts entry only if the cache was not invalidated since expectedEpoch.
+// PutIfEpoch inserts entry only if the cache was not invalidated since expectedEpoch,
+// enforcing both single-entry and total-cache memory byte budgets.
 func (c *Cache) PutIfEpoch(key string, entry *CachedEntry, expectedEpoch uint64) {
 	if entry == nil {
+		return
+	}
+	newBytes := cachedEntryBytes(key, entry)
+	if newBytes > c.maxEntryBytes || newBytes > c.maxBytes {
 		return
 	}
 	c.writeMu.Lock()
@@ -89,22 +134,58 @@ func (c *Cache) PutIfEpoch(key string, entry *CachedEntry, expectedEpoch uint64)
 	}
 	nextEntries := make(map[string]*CachedEntry, len(cur.entries)+1)
 	now := c.now()
+	var totalBytes int64
 	for k, v := range cur.entries {
+		if k == key {
+			continue
+		}
 		if now.Sub(v.FetchedAt) <= c.ttl {
 			nextEntries[k] = v
+			totalBytes += cachedEntryBytes(k, v)
 		}
 	}
+	c.seq++
 	nextEntries[key] = &CachedEntry{
 		Status:      entry.Status,
 		ContentType: entry.ContentType,
 		ETag:        entry.ETag,
 		Body:        slices.Clone(entry.Body),
 		FetchedAt:   entry.FetchedAt,
+		seq:         c.seq,
+	}
+	totalBytes += newBytes
+	for totalBytes > c.maxBytes && len(nextEntries) > 0 {
+		victimKey := findOldestCacheEntryKey(nextEntries, key)
+		victim := nextEntries[victimKey]
+		delete(nextEntries, victimKey)
+		totalBytes -= cachedEntryBytes(victimKey, victim)
+	}
+	if totalBytes < 0 {
+		totalBytes = 0
 	}
 	c.ptr.Store(&cacheSnapshot{
-		epoch:   cur.epoch,
-		entries: nextEntries,
+		epoch:      cur.epoch,
+		entries:    nextEntries,
+		totalBytes: totalBytes,
 	})
+}
+
+func findOldestCacheEntryKey(entries map[string]*CachedEntry, preserveKey string) string {
+	var bestKey string
+	var best *CachedEntry
+	allowPreserve := len(entries) == 1
+	for k, v := range entries {
+		if !allowPreserve && k == preserveKey {
+			continue
+		}
+		if best == nil ||
+			v.FetchedAt.Before(best.FetchedAt) ||
+			(v.FetchedAt.Equal(best.FetchedAt) && (v.seq < best.seq || (v.seq == best.seq && k < bestKey))) {
+			bestKey = k
+			best = v
+		}
+	}
+	return bestKey
 }
 
 // Invalidate drops all cached entries atomically and bumps the invalidation epoch.
@@ -113,8 +194,9 @@ func (c *Cache) Invalidate() {
 	defer c.writeMu.Unlock()
 	cur := c.ptr.Load()
 	c.ptr.Store(&cacheSnapshot{
-		epoch:   cur.epoch + 1,
-		entries: make(map[string]*CachedEntry),
+		epoch:      cur.epoch + 1,
+		entries:    make(map[string]*CachedEntry),
+		totalBytes: 0,
 	})
 }
 
