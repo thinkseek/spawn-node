@@ -17,6 +17,8 @@ import (
 const (
 	// StreamRingCapacity is the upstream event ring size (>= 4096 per D3 / Phase 2a).
 	StreamRingCapacity = 4096
+	// DefaultMaxRingBytes caps retained StreamHub ring buffer memory at 32 MiB (Defense #11).
+	DefaultMaxRingBytes int64 = 32 * 1024 * 1024
 	// MaxNDJSONLineBytes caps upstream NDJSON lines at 4 MiB.
 	MaxNDJSONLineBytes = 4 * 1024 * 1024
 	// ClientBufferSize bounds each SSE subscriber channel before slow-consumer drop.
@@ -64,6 +66,8 @@ type StreamHub struct {
 	ring          []RingEvent
 	ringStart     int
 	ringCount     int
+	ringBytes     int64
+	maxRingBytes  int64
 	ringBaseID    uint64
 	lastRingID    uint64
 	tailTruncated bool
@@ -77,19 +81,61 @@ type StreamHub struct {
 	closed        bool
 }
 
-// NewStreamHub creates a StreamHub backed by an empty ring of capacity >= StreamRingCapacity.
+// NewStreamHub creates a StreamHub backed by an empty ring of capacity >= StreamRingCapacity
+// and the default 32 MiB memory byte cap.
 func NewStreamHub(transport *http.Transport, cache *Cache) *StreamHub {
+	return NewStreamHubWithMaxBytes(transport, cache, DefaultMaxRingBytes)
+}
+
+// NewStreamHubWithMaxBytes creates a StreamHub with configurable ring byte budget
+// (defaulting to DefaultMaxRingBytes when <= 0).
+func NewStreamHubWithMaxBytes(transport *http.Transport, cache *Cache, maxRingBytes int64) *StreamHub {
+	if maxRingBytes <= 0 {
+		maxRingBytes = DefaultMaxRingBytes
+	}
 	var client *http.Client
 	if transport != nil {
 		client = &http.Client{Transport: transport}
 	}
 	return &StreamHub{
-		client:      client,
-		cache:       cache,
-		ring:        make([]RingEvent, StreamRingCapacity),
-		readyNotify: make(chan struct{}),
-		subscribers: make(map[*sseSubscriber]struct{}),
+		client:       client,
+		cache:        cache,
+		ring:         make([]RingEvent, StreamRingCapacity),
+		maxRingBytes: maxRingBytes,
+		readyNotify:  make(chan struct{}),
+		subscribers:  make(map[*sseSubscriber]struct{}),
 	}
+}
+
+func ringEventBytes(ev RingEvent) int64 {
+	return int64(len(ev.WireBytes) + len(ev.EventName))
+}
+
+// MaxRingBytes returns the configured byte cap for the stream ring buffer.
+func (h *StreamHub) MaxRingBytes() int64 { return h.maxRingBytes }
+
+// RingBytes returns the aggregate bytes currently retained in the stream ring buffer.
+func (h *StreamHub) RingBytes() int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ringBytes
+}
+
+// RingLen returns the number of events currently retained in the stream ring buffer.
+func (h *StreamHub) RingLen() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ringCount
+}
+
+func (h *StreamHub) clearRingLocked() {
+	for i := 0; i < h.ringCount; i++ {
+		idx := (h.ringStart + i) % len(h.ring)
+		h.ring[idx] = RingEvent{}
+	}
+	h.ringStart = 0
+	h.ringCount = 0
+	h.ringBytes = 0
 }
 
 // Run subscribes upstream to `/ipc/v1/events` until ctx is canceled.
@@ -240,9 +286,12 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 		if h.lastRecorded > 0 && msg.RecordedAtMs < h.lastRecorded {
 			// True stream reset (timestamp went backward): clear ring and broadcast resync.
 			resyncBytes = formatSSEResync("stream_reset", int64(h.latestID), int64(msg.ID))
-			h.ringStart = 0
-			h.ringCount = 0
-			h.ringBaseID = msg.ID - 1
+			h.clearRingLocked()
+			if msg.ID > 0 {
+				h.ringBaseID = msg.ID - 1
+			} else {
+				h.ringBaseID = 0
+			}
 			h.lastRingID = 0
 			h.tailTruncated = false
 		} else if h.ringCount > 0 && msg.ID <= h.lastRingID {
@@ -297,8 +346,7 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 		wire := formatSSEResync(reason, afterID, latest)
 
 		h.mu.Lock()
-		h.ringStart = 0
-		h.ringCount = 0
+		h.clearRingLocked()
 		h.ringBaseID = msg.LatestID
 		h.lastRingID = msg.LatestID
 		h.tailTruncated = false
@@ -333,15 +381,31 @@ func trySendNonBlocking(sub *sseSubscriber, data []byte) bool {
 }
 
 func (h *StreamHub) pushRingLocked(ev RingEvent) {
-	if h.ringCount < len(h.ring) {
-		idx := (h.ringStart + h.ringCount) % len(h.ring)
-		h.ring[idx] = ev
-		h.ringCount++
-	} else {
+	evBytes := ringEventBytes(ev)
+	if h.ringCount == len(h.ring) {
 		evicted := h.ring[h.ringStart]
-		h.ringBaseID = evicted.ID
-		h.ring[h.ringStart] = ev
+		h.ringBytes -= ringEventBytes(evicted)
+		h.ring[h.ringStart] = RingEvent{}
 		h.ringStart = (h.ringStart + 1) % len(h.ring)
+		h.ringCount--
+		h.ringBaseID = evicted.ID
+		h.tailTruncated = true
+	}
+	idx := (h.ringStart + h.ringCount) % len(h.ring)
+	h.ring[idx] = ev
+	h.ringCount++
+	h.ringBytes += evBytes
+	for h.ringCount > 0 && h.ringBytes > h.maxRingBytes {
+		evicted := h.ring[h.ringStart]
+		h.ringBytes -= ringEventBytes(evicted)
+		h.ring[h.ringStart] = RingEvent{}
+		h.ringStart = (h.ringStart + 1) % len(h.ring)
+		h.ringCount--
+		h.ringBaseID = evicted.ID
+		h.tailTruncated = true
+	}
+	if h.ringBytes < 0 {
+		h.ringBytes = 0
 	}
 	h.totalEvents++
 }
@@ -477,7 +541,7 @@ func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent,
 		return nil, "", h.latestID, sub
 	}
 	if h.ringCount == 0 {
-		if c < h.ringBaseID {
+		if c < h.ringBaseID || (h.tailTruncated && c < h.latestID) {
 			return nil, "behind", h.latestID, sub
 		}
 		return nil, "", h.latestID, sub

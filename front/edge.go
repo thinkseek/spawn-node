@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -27,14 +28,24 @@ const MaxIPCBodyBytes = 4 * 1024 * 1024
 // MaxServeTokenLen matches `serve.rs::MAX_TOKEN_LEN`.
 const MaxServeTokenLen = 256
 
+const (
+	// DefaultBindRetryInterval is the polling period on EADDRINUSE during zero-downtime handover.
+	DefaultBindRetryInterval = 50 * time.Millisecond
+	// DefaultBindRetryTimeout is the CLI default window to wait for an exiting listener to release its port.
+	DefaultBindRetryTimeout = 5 * time.Second
+)
+
 // Config configures `spawn-node front --serve edge`.
 type Config struct {
-	CoreSock      string
-	ListenAddr    string
-	WebDir        string
-	ServeToken    string
-	CacheTTL      time.Duration
-	SkipStartPing bool
+	CoreSock         string
+	ListenAddr       string
+	WebDir           string
+	ServeToken       string
+	CacheTTL         time.Duration
+	CacheMaxBytes    int64
+	MaxRingBytes     int64
+	BindRetryTimeout time.Duration
+	SkipStartPing    bool
 }
 
 // CheckZeroDatabaseEnv enforces that this edge process environment contains zero
@@ -121,8 +132,8 @@ func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 			return nil, err
 		}
 	}
-	cache := NewCache(cfg.CacheTTL)
-	stream := NewStreamHub(transport, cache)
+	cache := NewCacheWithMaxBytes(cfg.CacheTTL, cfg.CacheMaxBytes)
+	stream := NewStreamHubWithMaxBytes(transport, cache, cfg.MaxRingBytes)
 
 	target, _ := url.Parse("http://spawn-core")
 	proxy := httputil.NewSingleHostReverseProxy(target)
@@ -380,6 +391,9 @@ func (h *EdgeHandler) serveAPIWrite(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", ct)
 	} else {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	}
+	if allow := resp.Header.Get("Allow"); allow != "" {
+		w.Header().Set("Allow", allow)
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(respBody)
@@ -648,7 +662,7 @@ func ListenAndServe(ctx context.Context, cfg Config) error {
 	}
 	defer handler.Close()
 
-	ln, err := net.Listen("tcp", cfg.ListenAddr)
+	ln, err := listenTCPWithRetry(ctx, cfg.ListenAddr, cfg.BindRetryTimeout)
 	if err != nil {
 		return fmt.Errorf("front: listen %s: %w", cfg.ListenAddr, err)
 	}
@@ -673,6 +687,30 @@ func ListenAndServe(ctx context.Context, cfg Config) error {
 		return nil
 	case err := <-errCh:
 		return err
+	}
+}
+
+func listenTCPWithRetry(ctx context.Context, addr string, timeout time.Duration) (net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err == nil || timeout <= 0 || !errors.Is(err, syscall.EADDRINUSE) {
+		return ln, err
+	}
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(DefaultBindRetryInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+			ln, err = net.Listen("tcp", addr)
+			if err == nil {
+				return ln, nil
+			}
+			if !errors.Is(err, syscall.EADDRINUSE) || !time.Now().Before(deadline) {
+				return nil, err
+			}
+		}
 	}
 }
 

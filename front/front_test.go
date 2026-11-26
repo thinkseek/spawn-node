@@ -3,9 +3,12 @@ package front
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -770,5 +774,371 @@ func TestEdgeServeStaticPWAHeadersAndNoAssetFallback(t *testing.T) {
 	missSW.Body.Close()
 	if missSW.StatusCode != http.StatusNotFound || strings.Contains(string(missSWB), "<html>spawn</html>") {
 		t.Fatalf("missing /sw.js = %d (%s), want 404 without SPA fallback", missSW.StatusCode, missSWB)
+	}
+}
+
+func TestCacheMaxBytesDeterministicEvictionAndOversizedSkip(t *testing.T) {
+	defCache := NewCache(time.Second)
+	if defCache.MaxBytes() != DefaultCacheMaxBytes {
+		t.Fatalf("default MaxBytes = %d, want %d", defCache.MaxBytes(), DefaultCacheMaxBytes)
+	}
+
+	now := time.Unix(1_795_600_000, 0)
+	c := NewCacheWithMaxBytes(10*time.Second, 1024)
+	c.now = func() time.Time { return now }
+	if c.MaxEntryBytes() != 256 {
+		t.Fatalf("MaxEntryBytes = %d, want 256", c.MaxEntryBytes())
+	}
+
+	payload := strings.Repeat("a", 200)
+	for i := 1; i <= 6; i++ {
+		key := fmt.Sprintf("/api/k%d", i)
+		c.PutIfEpoch(key, &CachedEntry{
+			Status:      http.StatusOK,
+			ContentType: "application/json",
+			ETag:        fmt.Sprintf(`W/"%d"`, i),
+			Body:        []byte(payload),
+			FetchedAt:   now.Add(time.Duration(i) * time.Millisecond),
+		}, c.Epoch())
+	}
+	if c.Bytes() > c.MaxBytes() {
+		t.Fatalf("cache bytes %d exceeded MaxBytes %d", c.Bytes(), c.MaxBytes())
+	}
+	if _, ok := c.Get("/api/k1", 10*time.Second); ok {
+		t.Fatal("oldest entry /api/k1 should have been evicted")
+	}
+	if _, ok := c.Get("/api/k2", 10*time.Second); ok {
+		t.Fatal("second oldest entry /api/k2 should have been evicted")
+	}
+	if _, ok := c.Get("/api/k6", 10*time.Second); !ok {
+		t.Fatal("newest entry /api/k6 should remain cached")
+	}
+
+	// Single oversized entry (> maxEntryBytes) must be skipped without evicting retained keys.
+	beforeLen := c.Len()
+	beforeBytes := c.Bytes()
+	c.PutIfEpoch("/api/overview", &CachedEntry{
+		Status:      http.StatusOK,
+		ContentType: "application/json",
+		ETag:        `W/"big"`,
+		Body:        []byte(strings.Repeat("b", 400)),
+		FetchedAt:   now.Add(10 * time.Millisecond),
+	}, c.Epoch())
+	if _, ok := c.Get("/api/overview", 10*time.Second); ok {
+		t.Fatal("oversized entry must not be cached")
+	}
+	if c.Len() != beforeLen || c.Bytes() != beforeBytes {
+		t.Fatalf("oversized skip altered cache state: len=%d bytes=%d, want %d/%d", c.Len(), c.Bytes(), beforeLen, beforeBytes)
+	}
+
+	// EdgeHandler passes through uncacheable oversized upstream responses normally with HTTP 200.
+	sock := shortTempSock(t, "cache-oversized.sock")
+	bigBody := fmt.Sprintf(`{"sessions":[],"pad":%q}`, strings.Repeat("z", 400))
+	var upstreamHits int
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"ready","latest_id":1,"recorded_at_ms":1}`+"\n")
+	})
+	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("ETag", `W/"ov-big"`)
+		_, _ = io.WriteString(w, bigBody)
+	})
+	us := &http.Server{Handler: mux}
+	go func() { _ = us.Serve(ln) }()
+	defer us.Close()
+
+	edge, err := NewEdgeHandler(Config{CoreSock: sock, CacheMaxBytes: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer edge.Close()
+	srv := httptest.NewServer(edge)
+	defer srv.Close()
+
+	for i := 0; i < 2; i++ {
+		resp, err := http.Get(srv.URL + "/api/overview")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(gotBody) != bigBody {
+			t.Fatalf("passthrough #%d status=%d len=%d, want 200/%d", i+1, resp.StatusCode, len(gotBody), len(bigBody))
+		}
+	}
+	if upstreamHits != 2 || edge.Cache().Len() != 0 {
+		t.Fatalf("expected 2 uncached upstream hits and 0 cached entries, got hits=%d len=%d", upstreamHits, edge.Cache().Len())
+	}
+}
+
+func TestStreamHubMaxRingBytesEvictionAndResync(t *testing.T) {
+	defHub := NewStreamHub(nil, nil)
+	if defHub.MaxRingBytes() != DefaultMaxRingBytes {
+		t.Fatalf("default MaxRingBytes = %d, want %d", defHub.MaxRingBytes(), DefaultMaxRingBytes)
+	}
+
+	hub := NewStreamHubWithMaxBytes(nil, nil, 900)
+	hub.IngestMessage(upstreamMsg{Type: "ready", LatestID: 0, RecordedAtMs: 1_795_600_000_000})
+
+	detail := fmt.Sprintf(`{"pad":%q}`, strings.Repeat("x", 180))
+	for i := 1; i <= 6; i++ {
+		hub.IngestMessage(upstreamMsg{
+			Type:         "event",
+			ID:           uint64(i),
+			AgentID:      "builder-1",
+			SessionID:    "session_a",
+			Source:       "hook",
+			EventName:    "TurnCompleted",
+			Detail:       json.RawMessage(detail),
+			RecordedAtMs: 1_795_600_000_000 + int64(i*10),
+		})
+	}
+
+	if hub.RingBytes() > hub.MaxRingBytes() {
+		t.Fatalf("RingBytes = %d exceeded MaxRingBytes %d", hub.RingBytes(), hub.MaxRingBytes())
+	}
+	hub.mu.Lock()
+	ringBaseID := hub.ringBaseID
+	tailTruncated := hub.tailTruncated
+	oldestID := hub.ring[hub.ringStart].ID
+	ringCount := hub.ringCount
+	hub.mu.Unlock()
+	if !tailTruncated || ringBaseID == 0 || ringCount >= 6 {
+		t.Fatalf("expected byte-cap eviction: tailTruncated=%v ringBaseID=%d ringCount=%d", tailTruncated, ringBaseID, ringCount)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(hub.ServeSSE))
+	defer srv.Close()
+
+	// Behind eviction watermark -> clean resync frame (no silent drop).
+	reqBehind, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/stream", nil)
+	reqBehind.Header.Set("Last-Event-ID", "1")
+	respBehind, err := http.DefaultClient.Do(reqBehind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respBehind.Body.Close()
+	rBehind := bufio.NewReader(respBehind.Body)
+	var behindBuf strings.Builder
+	for !strings.Contains(behindBuf.String(), "event: ready") {
+		line, err := rBehind.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		behindBuf.WriteString(line)
+	}
+	if !strings.Contains(behindBuf.String(), "event: resync\n") || !strings.Contains(behindBuf.String(), `"reason":"behind"`) {
+		t.Fatalf("expected behind resync for evicted Last-Event-ID=1, got: %s", behindBuf.String())
+	}
+
+	// Cursor at oldest retained ID replays remaining events without resync.
+	reqCatchup, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/stream", nil)
+	reqCatchup.Header.Set("Last-Event-ID", fmt.Sprintf("%d", oldestID))
+	respCatchup, err := http.DefaultClient.Do(reqCatchup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respCatchup.Body.Close()
+	rCatchup := bufio.NewReader(respCatchup.Body)
+	var catchBuf strings.Builder
+	for !strings.Contains(catchBuf.String(), "event: ready") {
+		line, err := rCatchup.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		catchBuf.WriteString(line)
+	}
+	if strings.Contains(catchBuf.String(), "event: resync") {
+		t.Fatalf("unexpected resync for retained cursor %d: %s", oldestID, catchBuf.String())
+	}
+	if !strings.Contains(catchBuf.String(), "id: 6\n") {
+		t.Fatalf("expected event 6 catch-up from retained cursor %d, got: %s", oldestID, catchBuf.String())
+	}
+
+	// Single event exceeding maxRingBytes is evicted cleanly and advances ringBaseID.
+	giantDetail := fmt.Sprintf(`{"pad":%q}`, strings.Repeat("y", 1200))
+	hub.IngestMessage(upstreamMsg{
+		Type:         "event",
+		ID:           99,
+		AgentID:      "builder-1",
+		SessionID:    "session_a",
+		Source:       "hook",
+		EventName:    "TurnCompleted",
+		Detail:       json.RawMessage(giantDetail),
+		RecordedAtMs: 1_795_600_001_000,
+	})
+	if hub.RingLen() != 0 || hub.RingBytes() != 0 {
+		t.Fatalf("expected giant event to leave ring empty, got len=%d bytes=%d", hub.RingLen(), hub.RingBytes())
+	}
+	reqGiant, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/stream", nil)
+	reqGiant.Header.Set("Last-Event-ID", "6")
+	respGiant, err := http.DefaultClient.Do(reqGiant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respGiant.Body.Close()
+	rGiant := bufio.NewReader(respGiant.Body)
+	var giantBuf strings.Builder
+	for !strings.Contains(giantBuf.String(), "event: ready") {
+		line, err := rGiant.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		giantBuf.WriteString(line)
+	}
+	if !strings.Contains(giantBuf.String(), `"reason":"behind"`) {
+		t.Fatalf("expected behind resync when ring emptied past giant event, got: %s", giantBuf.String())
+	}
+}
+
+func TestListenAndServeBindRetryTakeover(t *testing.T) {
+	sock := shortTempSock(t, "bind-retry.sock")
+	uxLn, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uxLn.Close()
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, `{"type":"ready","latest_id":1,"recorded_at_ms":1}`+"\n")
+	})
+	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_, _ = io.WriteString(w, `{"sessions":[]}`)
+	})
+	mux.HandleFunc("/ipc/v1/node/key", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+	})
+	us := &http.Server{Handler: mux}
+	go func() { _ = us.Serve(uxLn) }()
+	defer us.Close()
+
+	// 1. Pre-occupy TCP port, start Edge ListenAndServe, release after 150ms -> binds cleanly and serves 200.
+	occLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := occLn.Addr().String()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ListenAndServe(ctx, Config{
+			CoreSock:         sock,
+			ListenAddr:       addr,
+			BindRetryTimeout: 2 * time.Second,
+		})
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+	_ = occLn.Close()
+
+	var ok bool
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get("http://" + addr + "/api/overview")
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && string(body) == `{"sessions":[]}` {
+				ok = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !ok {
+		t.Fatalf("edge did not take over %s and serve 200 after release", addr)
+	}
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("ListenAndServe returned unexpected error: %v", err)
+	}
+
+	// 2. Verify bind-retry returns EADDRINUSE when timeout elapses before release.
+	heldLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer heldLn.Close()
+	timeoutErr := ListenAndServe(context.Background(), Config{
+		CoreSock:         sock,
+		ListenAddr:       heldLn.Addr().String(),
+		BindRetryTimeout: 120 * time.Millisecond,
+	})
+	if !errors.Is(timeoutErr, syscall.EADDRINUSE) {
+		t.Fatalf("expected EADDRINUSE after retry timeout, got %v", timeoutErr)
+	}
+
+	// 3. Also verify NodeGW ListenAndServeNodeGW takes over occupied port after 150ms.
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	occGW, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gwAddr := occGW.Addr().String()
+	gwCtx, gwCancel := context.WithCancel(context.Background())
+	defer gwCancel()
+	gwErrCh := make(chan error, 1)
+	go func() {
+		gwErrCh <- ListenAndServeNodeGW(gwCtx, NodeGWConfig{
+			CoreSock:         sock,
+			ListenAddr:       gwAddr,
+			PrimaryKey:       priv,
+			BindRetryTimeout: 2 * time.Second,
+		})
+	}()
+	time.Sleep(150 * time.Millisecond)
+	_ = occGW.Close()
+
+	var gwBound bool
+	gwDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(gwDeadline) {
+		select {
+		case err := <-gwErrCh:
+			t.Fatalf("ListenAndServeNodeGW exited unexpectedly: %v", err)
+		default:
+		}
+		resp, err := http.Get("http://" + gwAddr + "/node/v1/unknown")
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusBadRequest {
+				gwBound = true
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !gwBound {
+		t.Fatalf("node-gw did not take over %s after release", gwAddr)
+	}
+	gwCancel()
+	if err := <-gwErrCh; err != nil {
+		t.Fatalf("ListenAndServeNodeGW returned unexpected error: %v", err)
 	}
 }
