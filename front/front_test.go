@@ -605,3 +605,170 @@ func TestEdgeServeTokenGuardAndNonLoopbackRefusal(t *testing.T) {
 		t.Fatalf("/api/stream with ?token = %d, want 200", sseAuth.StatusCode)
 	}
 }
+
+func TestEdgeServeStaticPWAHeadersAndNoAssetFallback(t *testing.T) {
+	webDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(webDir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"index.html":           "<html>spawn</html>",
+		"sw.js":                `self.addEventListener("fetch", () => {});`,
+		"manifest.webmanifest": `{"name":"Spawn","start_url":"/","display":"standalone"}`,
+		"icon.svg":             `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"></svg>`,
+		"assets/index-abc.js":  `console.log("asset");`,
+	}
+	for rel, body := range files {
+		if err := os.WriteFile(filepath.Join(webDir, rel), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h := &EdgeHandler{webDir: webDir}
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// Exact PWA assets return exact Content-Type, Cache-Control: no-cache, weak ETag, and 304 on If-None-Match.
+	for _, tc := range []struct {
+		reqPath     string
+		wantType    string
+		wantBodySub string
+	}{
+		{"/sw.js", "application/javascript; charset=utf-8", `addEventListener("fetch"`},
+		{"/sw.js?v=2", "application/javascript; charset=utf-8", `addEventListener("fetch"`},
+		{"/manifest.webmanifest", "application/manifest+json", `"start_url":"/"`},
+		{"/icon.svg", "image/svg+xml", `<svg`},
+	} {
+		resp, err := http.Get(srv.URL + tc.reqPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200", tc.reqPath, resp.StatusCode)
+		}
+		if got := resp.Header.Get("Content-Type"); got != tc.wantType {
+			t.Fatalf("GET %s Content-Type = %q, want %q", tc.reqPath, got, tc.wantType)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-cache" {
+			t.Fatalf("GET %s Cache-Control = %q, want no-cache", tc.reqPath, got)
+		}
+		etag := resp.Header.Get("ETag")
+		if !strings.HasPrefix(etag, `W/"`) || !strings.HasSuffix(etag, `"`) {
+			t.Fatalf("GET %s ETag = %q, want weak ETag W/\"...\"", tc.reqPath, etag)
+		}
+		if !strings.Contains(string(b), tc.wantBodySub) || strings.Contains(string(b), "<html>spawn</html>") {
+			t.Fatalf("GET %s body unexpected: %q", tc.reqPath, b)
+		}
+
+		// Conditional requests with exact weak tag, unprefixed tag, comma list, and * -> 304.
+		strongForm := strings.TrimPrefix(etag, "W/")
+		for _, inm := range []string{etag, strongForm, `"other", ` + etag, "*"} {
+			req, _ := http.NewRequest(http.MethodGet, srv.URL+tc.reqPath, nil)
+			req.Header.Set("If-None-Match", inm)
+			cResp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cb, _ := io.ReadAll(cResp.Body)
+			cResp.Body.Close()
+			if cResp.StatusCode != http.StatusNotModified || len(cb) != 0 {
+				t.Fatalf("GET %s If-None-Match=%q = %d (%dB), want 304 empty", tc.reqPath, inm, cResp.StatusCode, len(cb))
+			}
+			if got := cResp.Header.Get("Cache-Control"); got != "no-cache" {
+				t.Fatalf("304 %s Cache-Control = %q, want no-cache", tc.reqPath, got)
+			}
+			if got := cResp.Header.Get("ETag"); got != etag {
+				t.Fatalf("304 %s ETag = %q, want %q", tc.reqPath, got, etag)
+			}
+		}
+
+		// Mismatched If-None-Match returns 200.
+		missReq, _ := http.NewRequest(http.MethodGet, srv.URL+tc.reqPath, nil)
+		missReq.Header.Set("If-None-Match", `W/"0000000000000000"`)
+		missResp, err := http.DefaultClient.Do(missReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		missResp.Body.Close()
+		if missResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s mismatched ETag = %d, want 200", tc.reqPath, missResp.StatusCode)
+		}
+
+		// HEAD returns headers and empty body.
+		headResp, err := http.Head(srv.URL + tc.reqPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hb, _ := io.ReadAll(headResp.Body)
+		headResp.Body.Close()
+		if headResp.StatusCode != http.StatusOK || len(hb) != 0 || headResp.Header.Get("ETag") != etag {
+			t.Fatalf("HEAD %s = %d len=%d etag=%q", tc.reqPath, headResp.StatusCode, len(hb), headResp.Header.Get("ETag"))
+		}
+	}
+
+	// Hashed Vite assets get immutable Cache-Control + text/javascript + weak ETag + 304.
+	assetResp, err := http.Get(srv.URL + "/assets/index-abc.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assetResp.Body.Close()
+	if assetResp.StatusCode != http.StatusOK ||
+		assetResp.Header.Get("Content-Type") != "text/javascript; charset=utf-8" ||
+		assetResp.Header.Get("Cache-Control") != "public, max-age=31536000, immutable" ||
+		!strings.HasPrefix(assetResp.Header.Get("ETag"), `W/"`) {
+		t.Fatalf("asset headers unexpected: status=%d ct=%q cc=%q etag=%q",
+			assetResp.StatusCode, assetResp.Header.Get("Content-Type"), assetResp.Header.Get("Cache-Control"), assetResp.Header.Get("ETag"))
+	}
+
+	// Missing asset/PWA paths MUST return 404 and NEVER fall back to index.html.
+	for _, missingPath := range []string{
+		"/missing.webmanifest",
+		"/assets/sw.js",
+		"/assets/missing.js",
+		"/assets/no-ext",
+		"/assets/",
+		"/sw.js/",
+		"/missing.svg",
+		"/missing.js",
+	} {
+		resp, err := http.Get(srv.URL + missingPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s = %d (%s), want 404", missingPath, resp.StatusCode, b)
+		}
+		if strings.Contains(string(b), "<html>spawn</html>") {
+			t.Fatalf("GET %s fell back to index.html", missingPath)
+		}
+	}
+
+	// Extensionless SPA route still falls back to index.html with no-cache + weak ETag.
+	spaResp, err := http.Get(srv.URL + "/sessions/sess_123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb, _ := io.ReadAll(spaResp.Body)
+	spaResp.Body.Close()
+	if spaResp.StatusCode != http.StatusOK || string(sb) != "<html>spawn</html>" || spaResp.Header.Get("Cache-Control") != "no-cache" || !strings.HasPrefix(spaResp.Header.Get("ETag"), `W/"`) {
+		t.Fatalf("SPA fallback unexpected: status=%d cc=%q etag=%q body=%q", spaResp.StatusCode, spaResp.Header.Get("Cache-Control"), spaResp.Header.Get("ETag"), sb)
+	}
+
+	// Missing PWA file itself returns 404 even when index.html exists.
+	if err := os.Remove(filepath.Join(webDir, "sw.js")); err != nil {
+		t.Fatal(err)
+	}
+	missSW, err := http.Get(srv.URL + "/sw.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	missSWB, _ := io.ReadAll(missSW.Body)
+	missSW.Body.Close()
+	if missSW.StatusCode != http.StatusNotFound || strings.Contains(string(missSWB), "<html>spawn</html>") {
+		t.Fatalf("missing /sw.js = %d (%s), want 404 without SPA fallback", missSW.StatusCode, missSWB)
+	}
+}

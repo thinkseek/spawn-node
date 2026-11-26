@@ -3,6 +3,7 @@ package front
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -445,7 +447,70 @@ func hasEscapingSymlink(rootReal, rel string) bool {
 	return false
 }
 
-func serveStaticFile(w http.ResponseWriter, r *http.Request, resolvedPath string) {
+func pwaContentType(rel string) (string, bool) {
+	switch rel {
+	case "sw.js":
+		return "application/javascript; charset=utf-8", true
+	case "manifest.webmanifest":
+		return "application/manifest+json", true
+	case "icon.svg":
+		return "image/svg+xml", true
+	default:
+		return "", false
+	}
+}
+
+func staticContentType(rel string) string {
+	if ct, ok := pwaContentType(rel); ok {
+		return ct
+	}
+	switch strings.ToLower(filepath.Ext(rel)) {
+	case ".webmanifest":
+		return "application/manifest+json"
+	case ".png":
+		return "image/png"
+	case ".ico":
+		return "image/x-icon"
+	case ".html":
+		return "text/html; charset=utf-8"
+	case ".js":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".json":
+		return "application/json; charset=utf-8"
+	case ".woff2":
+		return "font/woff2"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func staticCacheControl(rel string) string {
+	if strings.HasPrefix(rel, "assets/") {
+		return "public, max-age=31536000, immutable"
+	}
+	return "no-cache"
+}
+
+func weakFileETag(data []byte) string {
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("W/\"%x\"", sum[:8])
+}
+
+func shouldDenySPAFallback(rel string) bool {
+	if rel == "sw.js" || rel == "manifest.webmanifest" || rel == "icon.svg" {
+		return true
+	}
+	if rel == "assets" || strings.HasPrefix(rel, "assets/") {
+		return true
+	}
+	return filepath.Ext(rel) != ""
+}
+
+func serveStaticFile(w http.ResponseWriter, r *http.Request, resolvedPath, rel string) {
 	f, err := os.Open(resolvedPath)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
@@ -457,7 +522,27 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, resolvedPath string
 		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
 		return
 	}
-	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+	data, err := io.ReadAll(f)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+	etag := weakFileETag(data)
+	cc := staticCacheControl(rel)
+	if WeakETagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", cc)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", staticContentType(rel))
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", cc)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
 }
 
 func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
@@ -477,6 +562,7 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	trailingSlash := r.URL.Path != "/" && strings.HasSuffix(r.URL.Path, "/")
 	clean := filepath.Clean("/" + r.URL.Path)
 	rel := strings.TrimPrefix(clean, "/")
 	if rel == "" {
@@ -496,20 +582,33 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		}
 		if fi, statErr := os.Stat(absEval); statErr == nil {
 			if fi.IsDir() {
+				dirRel := "index.html"
+				if rel != "" && rel != "index.html" {
+					dirRel = rel + "/index.html"
+				}
 				dirIdx := filepath.Join(absEval, "index.html")
 				if evalIdx, derr := filepath.EvalSymlinks(dirIdx); derr == nil {
 					if absIdx, aerr := filepath.Abs(evalIdx); aerr == nil && isPathWithin(rootReal, absIdx) {
-						serveStaticFile(w, r, absIdx)
+						serveStaticFile(w, r, absIdx, dirRel)
 						return
 					}
 					writeJSONError(w, http.StatusForbidden, "forbidden", "path escapes web root")
 					return
 				}
 			} else if fi.Mode().IsRegular() {
-				serveStaticFile(w, r, absEval)
+				if trailingSlash {
+					writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+					return
+				}
+				serveStaticFile(w, r, absEval, rel)
 				return
 			}
 		}
+	}
+
+	if shouldDenySPAFallback(rel) {
+		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+		return
 	}
 
 	idxCandidate := filepath.Join(rootReal, "index.html")
@@ -523,7 +622,7 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "forbidden", "index.html escapes web root")
 			return
 		}
-		serveStaticFile(w, r, absIdx)
+		serveStaticFile(w, r, absIdx, "index.html")
 		return
 	}
 	writeJSONError(w, http.StatusNotFound, "not_found", "not found")
