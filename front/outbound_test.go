@@ -3,6 +3,7 @@ package front
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -74,15 +76,27 @@ func TestOutboundUDSBindPermissionsAndPeerCred(t *testing.T) {
 		Timeout: 3 * time.Second,
 	}
 
-	// Same UID succeeds for /out/v1/health and /out/v1/jev/call.
+	// Same UID succeeds for /out/v1/health (GET & HEAD) and /out/v1/jev/call.
 	hr, err := client.Get("http://spawn-out/out/v1/health")
 	if err != nil {
 		t.Fatal(err)
 	}
 	hb, _ := io.ReadAll(hr.Body)
 	hr.Body.Close()
-	if hr.StatusCode != http.StatusOK || !strings.Contains(string(hb), `"jev_configured":true`) {
+	if hr.StatusCode != http.StatusOK || !strings.Contains(string(hb), `"ok":true`) || !strings.Contains(string(hb), `"jev_configured":true`) {
 		t.Fatalf("/out/v1/health = %d %s", hr.StatusCode, hb)
+	}
+	if hr.Header.Get("Content-Length") != strconv.Itoa(len(hb)) {
+		t.Fatalf("/out/v1/health Content-Length = %q, want %d", hr.Header.Get("Content-Length"), len(hb))
+	}
+	hHead, err := client.Head("http://spawn-out/out/v1/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hHeadBody, _ := io.ReadAll(hHead.Body)
+	hHead.Body.Close()
+	if hHead.StatusCode != http.StatusOK || len(hHeadBody) != 0 || hHead.Header.Get("Content-Length") != strconv.Itoa(len(hb)) {
+		t.Fatalf("HEAD /out/v1/health = %d len=%d cl=%q, want 200 len=0 cl=%d", hHead.StatusCode, len(hHeadBody), hHead.Header.Get("Content-Length"), len(hb))
 	}
 
 	jr, err := client.Post("http://spawn-out/out/v1/jev/call", "application/json", strings.NewReader(`{"evidence":"ok"}`))
@@ -100,9 +114,8 @@ func TestOutboundUDSBindPermissionsAndPeerCred(t *testing.T) {
 
 	// Simulate foreign UID failing SO_PEERCRED: connection dropped immediately.
 	client.CloseIdleConnections()
-	origMatch := peerUIDMatch
-	peerUIDMatch = func(_, _ uint32) bool { return false }
-	defer func() { peerUIDMatch = origMatch }()
+	restoreMatch := setPeerUIDMatch(func(_, _ uint32) bool { return false })
+	defer restoreMatch()
 	_, peerErr := client.Get("http://spawn-out/out/v1/health")
 	if peerErr == nil {
 		t.Fatal("expected connection drop when SO_PEERCRED UID mismatches")
@@ -229,5 +242,112 @@ func TestOutboundStrictAllowlistRedactionAndNoOpenProxy(t *testing.T) {
 	}
 	if !strings.Contains(string(eb), "[key]") || !strings.Contains(string(eb), "[redacted]") {
 		t.Fatalf("expected redaction markers in %s", eb)
+	}
+}
+
+func TestOutboundHealthConfiguredUnconfiguredHEADAndMethods(t *testing.T) {
+	// Ensure ambient TYPESAFE_API_KEY / CREDENTIALS_DIRECTORY do not leak into test.
+	t.Setenv("TYPESAFE_API_KEY", "")
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+
+	// 1. Unconfigured (apiKey == "") MUST return 503 Service Unavailable with ok:false & jev_configured:false.
+	unconfHandler, err := NewOutboundHandler(OutboundConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unconfHandler.Close()
+	unconfSrv := httptest.NewServer(unconfHandler)
+	defer unconfSrv.Close()
+
+	resp503, err := http.Get(unconfSrv.URL + "/out/v1/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body503, _ := io.ReadAll(resp503.Body)
+	resp503.Body.Close()
+	if resp503.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("unconfigured GET /out/v1/health status = %d (%s), want 503", resp503.StatusCode, body503)
+	}
+	if resp503.Header.Get("Content-Length") != strconv.Itoa(len(body503)) {
+		t.Fatalf("unconfigured GET Content-Length = %q, want %d", resp503.Header.Get("Content-Length"), len(body503))
+	}
+	var doc503 struct {
+		OK            bool     `json:"ok"`
+		Role          string   `json:"role"`
+		Routes        []string `json:"routes"`
+		JevConfigured bool     `json:"jev_configured"`
+	}
+	if err := json.Unmarshal(body503, &doc503); err != nil {
+		t.Fatalf("unmarshal 503 health: %v (%s)", err, body503)
+	}
+	if doc503.OK || doc503.JevConfigured || doc503.Role != "outbound" {
+		t.Fatalf("unexpected 503 health payload: %+v", doc503)
+	}
+
+	head503, err := http.Head(unconfSrv.URL + "/out/v1/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head503Body, _ := io.ReadAll(head503.Body)
+	head503.Body.Close()
+	if head503.StatusCode != http.StatusServiceUnavailable || len(head503Body) != 0 || head503.Header.Get("Content-Length") != strconv.Itoa(len(body503)) {
+		t.Fatalf("unconfigured HEAD /out/v1/health = %d len=%d cl=%q, want 503 len=0 cl=%d", head503.StatusCode, len(head503Body), head503.Header.Get("Content-Length"), len(body503))
+	}
+
+	// 2. Configured (apiKey != "") returns 200 OK on GET & HEAD without leaking key.
+	const secretKey = "sk-health-unit-secret-001"
+	confHandler, err := NewOutboundHandler(OutboundConfig{JevAPIKey: secretKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer confHandler.Close()
+	confSrv := httptest.NewServer(confHandler)
+	defer confSrv.Close()
+
+	resp200, err := http.Get(confSrv.URL + "/out/v1/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body200, _ := io.ReadAll(resp200.Body)
+	resp200.Body.Close()
+	if resp200.StatusCode != http.StatusOK || strings.Contains(string(body200), secretKey) {
+		t.Fatalf("configured GET /out/v1/health status=%d body=%s", resp200.StatusCode, body200)
+	}
+	if resp200.Header.Get("Content-Length") != strconv.Itoa(len(body200)) {
+		t.Fatalf("configured GET Content-Length = %q, want %d", resp200.Header.Get("Content-Length"), len(body200))
+	}
+	var doc200 struct {
+		OK            bool   `json:"ok"`
+		JevConfigured bool   `json:"jev_configured"`
+		Role          string `json:"role"`
+	}
+	if err := json.Unmarshal(body200, &doc200); err != nil {
+		t.Fatalf("unmarshal 200 health: %v", err)
+	}
+	if !doc200.OK || !doc200.JevConfigured || doc200.Role != "outbound" {
+		t.Fatalf("unexpected 200 health payload: %+v", doc200)
+	}
+
+	head200, err := http.Head(confSrv.URL + "/out/v1/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head200Body, _ := io.ReadAll(head200.Body)
+	head200.Body.Close()
+	if head200.StatusCode != http.StatusOK || len(head200Body) != 0 || head200.Header.Get("Content-Length") != strconv.Itoa(len(body200)) {
+		t.Fatalf("configured HEAD /out/v1/health = %d len=%d cl=%q, want 200 len=0 cl=%d", head200.StatusCode, len(head200Body), head200.Header.Get("Content-Length"), len(body200))
+	}
+
+	// 3. Disallowed methods -> 405 with Allow: GET, HEAD.
+	for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		req, _ := http.NewRequest(m, confSrv.URL+"/out/v1/health", nil)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusMethodNotAllowed || r.Header.Get("Allow") != "GET, HEAD" {
+			t.Fatalf("%s /out/v1/health = %d Allow=%q, want 405 Allow=GET, HEAD", m, r.StatusCode, r.Header.Get("Allow"))
+		}
 	}
 }

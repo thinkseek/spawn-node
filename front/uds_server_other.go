@@ -11,10 +11,31 @@ import (
 	"sync/atomic"
 )
 
-var tmpSockSeq atomic.Uint64
+var (
+	tmpSockSeq     atomic.Uint64
+	peerUIDMatchMu sync.RWMutex
+	peerUIDMatch   = func(peerUID, wantUID uint32) bool {
+		return peerUID == wantUID
+	}
+)
 
-var peerUIDMatch = func(peerUID, wantUID uint32) bool {
-	return peerUID == wantUID
+func matchPeerUID(peerUID, wantUID uint32) bool {
+	peerUIDMatchMu.RLock()
+	fn := peerUIDMatch
+	peerUIDMatchMu.RUnlock()
+	return fn(peerUID, wantUID)
+}
+
+func setPeerUIDMatch(fn func(peerUID, wantUID uint32) bool) func() {
+	peerUIDMatchMu.Lock()
+	prev := peerUIDMatch
+	peerUIDMatch = fn
+	peerUIDMatchMu.Unlock()
+	return func() {
+		peerUIDMatchMu.Lock()
+		peerUIDMatch = prev
+		peerUIDMatchMu.Unlock()
+	}
 }
 
 // BindPrivateUnixSocket creates a mode-0600 UNIX stream listener at sockPath.

@@ -12,12 +12,33 @@ import (
 	"syscall"
 )
 
-var tmpSockSeq atomic.Uint64
+var (
+	tmpSockSeq     atomic.Uint64
+	peerUIDMatchMu sync.RWMutex
+	// peerUIDMatch compares accepted peer UID against effective UID. Tests override
+	// this hook transiently via setPeerUIDMatch to exercise peer-UID rejection deterministically.
+	peerUIDMatch = func(peerUID, wantUID uint32) bool {
+		return peerUID == wantUID
+	}
+)
 
-// peerUIDMatch compares accepted peer UID against effective UID. Tests override
-// this hook transiently to exercise peer-UID rejection deterministically.
-var peerUIDMatch = func(peerUID, wantUID uint32) bool {
-	return peerUID == wantUID
+func matchPeerUID(peerUID, wantUID uint32) bool {
+	peerUIDMatchMu.RLock()
+	fn := peerUIDMatch
+	peerUIDMatchMu.RUnlock()
+	return fn(peerUID, wantUID)
+}
+
+func setPeerUIDMatch(fn func(peerUID, wantUID uint32) bool) func() {
+	peerUIDMatchMu.Lock()
+	prev := peerUIDMatch
+	peerUIDMatch = fn
+	peerUIDMatchMu.Unlock()
+	return func() {
+		peerUIDMatchMu.Lock()
+		peerUIDMatch = prev
+		peerUIDMatchMu.Unlock()
+	}
 }
 
 // BindPrivateUnixSocket atomically publishes a mode-0600 UNIX stream listener
@@ -124,7 +145,7 @@ func verifyPeerCred(conn *net.UnixConn, wantUID uint32) error {
 	if optErr != nil {
 		return optErr
 	}
-	if ucred == nil || !peerUIDMatch(ucred.Uid, wantUID) {
+	if ucred == nil || !matchPeerUID(ucred.Uid, wantUID) {
 		return fmt.Errorf("front: unauthorized unix peer uid")
 	}
 	return nil
