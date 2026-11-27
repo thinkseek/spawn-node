@@ -85,6 +85,84 @@ func TestFrontCLIParsesRolesAndFlags(t *testing.T) {
 	}
 }
 
+func TestFrontEdgeLoadCredentialExit78AndZeroSecretLeak(t *testing.T) {
+	const envSecretCanary = "CANARY_EDGE_ENV_SERVE_TOKEN_DO_NOT_LEAK"
+
+	cases := []struct {
+		name      string
+		extraArgs []string
+		fileBody  *string
+	}{
+		{
+			name:     "empty spawn-serve.token fails closed exit 78",
+			fileBody: strPtr(""),
+		},
+		{
+			name:     "newline-only spawn-serve.token fails closed exit 78",
+			fileBody: strPtr("\n"),
+		},
+		{
+			name:     "whitespace spawn-serve.token fails closed exit 78",
+			fileBody: strPtr("CANARY_BAD SPACE_TOKEN\n"),
+		},
+		{
+			name:     "non-ascii spawn-serve.token fails closed exit 78",
+			fileBody: strPtr("CANARY_NONASCII_£_TOKEN\n"),
+		},
+		{
+			name:      "require-serve-token-credential missing CREDENTIALS_DIRECTORY fails exit 78",
+			extraArgs: []string{"--require-serve-token-credential"},
+			fileBody:  nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SPAWN_SERVE_TOKEN", envSecretCanary)
+			if tc.fileBody != nil {
+				credDir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(credDir, front.EdgeCredentialName), []byte(*tc.fileBody), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("CREDENTIALS_DIRECTORY", credDir)
+			} else {
+				t.Setenv("CREDENTIALS_DIRECTORY", "")
+			}
+
+			sock := filepath.Join(t.TempDir(), "missing.sock")
+			args := append([]string{"front", "--serve", "edge", "--core-sock", sock, "--listen", "127.0.0.1:0"}, tc.extraArgs...)
+			var out, errb bytes.Buffer
+			code := run(args, nil, &out, &errb)
+			if code != front.EdgeCredentialExit {
+				t.Fatalf("code = %d, want %d (stderr=%q)", code, front.EdgeCredentialExit, errb.String())
+			}
+			combined := out.String() + errb.String()
+			if !strings.Contains(combined, front.EdgeCredentialName) {
+				t.Fatalf("expected stderr to mention %s, got %q", front.EdgeCredentialName, combined)
+			}
+			for _, secret := range []string{envSecretCanary, "CANARY_"} {
+				if strings.Contains(combined, secret) {
+					t.Fatalf("leaked secret canary %q in output %q", secret, combined)
+				}
+			}
+		})
+	}
+
+	// Ensure DATABASE_URL still triggers exitFailure (ZeroDatabaseBoundary) even when CREDENTIALS_DIRECTORY is set.
+	credDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(credDir, front.EdgeCredentialName), []byte("valid-edge-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", credDir)
+	t.Setenv("SPAWN_DATABASE_URL", "postgres://redacted")
+	var out, errb bytes.Buffer
+	if code := run([]string{"front", "--serve", "edge", "--core-sock", filepath.Join(t.TempDir(), "c.sock")}, nil, &out, &errb); code != exitFailure || !strings.Contains(errb.String(), "DATABASE_URL") {
+		t.Fatalf("DATABASE_URL refusal = code %d stderr=%q", code, errb.String())
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
 type parsedSystemdUnit struct {
 	envLines   []string
 	directives map[string][]string
