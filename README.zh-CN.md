@@ -1,0 +1,127 @@
+# spawn-node
+
+[English](./README.md) · 简体中文
+
+`spawn-node` 是 [Spawn](https://github.com/thinkseek/spawn) 的 Go 部分：一个静态二进制，在 worker 机器上运行门禁任务，并提供不接触数据库的主机前端（网页 edge、节点网关、出站中继）。只用 Go 标准库（`CGO_ENABLED=0`，无外部模块），从不持有数据库凭据。
+
+## Spawn 生态
+
+| 仓库 | 角色 |
+| --- | --- |
+| [`thinkseek/spawn`](https://github.com/thinkseek/spawn) | Rust 核心：`spawn` CLI、PostgreSQL 事件日志、mission、落地门禁、`spawn serve --ipc` |
+| [`thinkseek/spawn-node`](https://github.com/thinkseek/spawn-node)（本仓库） | Worker 守护进程与主机前端；只经本地 Unix socket 或签名 HTTPS 访问核心 |
+| [`thinkseek/spawn-android`](https://github.com/thinkseek/spawn-android) | Android 客户端，读取经 edge 前端提供的看板 API |
+
+## 架构
+
+```text
+Browser / app ──HTTP───▶ front --serve edge     (127.0.0.1:8787)  ─┐
+Worker nodes  ──HTTPS──▶ front --serve node     (127.0.0.1:18096) ─┼─▶ core.sock ─▶ spawn serve --ipc ─▶ PostgreSQL
+Rust core     ──UDS────▶ front --serve outbound (out.sock) ─▶ allowlisted HTTPS
+Worker node:  spawn-node run ──signed HTTPS──▶ node gateway   (outbound only, no listener)
+E2E peers     ──TCP────▶ spawn-node coord (127.0.0.1:8792, ciphertext-only relay)
+```
+
+只有 Rust 核心（`spawn serve --ipc`）连接 PostgreSQL。每个 Go 角色都经 `core.sock` 或签名节点协议访问它。
+
+## 子命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `enroll` | 用一次性 token 把本机注册到网关，token 来自 `--token-file <path\|->`（从不作为参数）；写入 `0600` 的 Ed25519 `node.key` 并固定主节点公钥。参数：`--gateway`、`--name`、`--cell`（默认 `c0`）、`--spec-file`、`--root` |
+| `run` | Worker 守护进程：发送心跳（附带版本与构建 SHA），同步网关要求的内容，在 Linux 命名空间沙箱中运行门禁任务并上传结果。参数：`--gateway`、`--config`、`--root`。退出码 `78`：已吊销（不要重启）；`76`：另一个进程占用了此身份 |
+| `front --serve <roles>` | 主机前端，可用逗号组合 `edge`（HTTP/SSE `/api/*` 代理、读缓存、可选 `--web` 静态文件）、`node`（签名 `/node/v1/*` 网关与 CAS 制品）和 `outbound`（`out.sock` 上的 `/out/v1/health`、`/out/v1/jev/call`） |
+| `coord` | `spawn-e2e-v2` 加密信封的盲中继（`--listen`，默认 `127.0.0.1:8792`）；从不解密，从不接触数据库 |
+| `version`、`help` | `version` 输出 `spawn-node <版本> <构建 SHA>`；`help` 输出用法 |
+
+另有 `sandbox-init`：守护进程在任务命名空间内重新执行的内部辅助命令，不要直接调用。
+
+## 快速开始
+
+```bash
+CGO_ENABLED=0 go build -trimpath \
+  -ldflags "-s -w -X github.com/thinkseek/spawn-node/internal/buildinfo.BuildSHA=$(git rev-parse HEAD)" \
+  -o spawn-node ./cmd/spawn-node
+./spawn-node version
+
+# Worker：在主节点上，`spawn node enroll-token <name>` 输出一次性 token。
+./spawn-node enroll --gateway https://gw.example --token-file - --name worker-1 < token.txt
+./spawn-node run --gateway https://gw.example --config node.json
+
+# 主节点：先启动 `spawn serve --ipc`，再启动前端。
+./spawn-node front --serve edge,node,outbound \
+  --node-key-file ~/.config/spawn/node-gateway.pk8 --cas <dir> --artifacts <dir> --results <dir>
+```
+
+不带 `-ldflags` 时，`version` 退回到 Go 嵌入的 VCS 版本（如有）。状态默认存放在 `$HOME/.spawn-node`，可用 `--root` 指定。`run --config` 接受可选的 JSON 文件，每个键都可省略：
+
+```json
+{"work_root": "/data/spawn-node",
+ "forbid_readable_paths": ["/data/postgres"],
+ "holds": {"pg": "16"},
+ "labels": ["linux", "x86_64"],
+ "capacities_total": {"gate_sandbox": 4},
+ "tmpfs_budget_mb": 65536}
+```
+
+`sandbox` 取 `namespace`（默认）或 `direct-unsafe`（无隔离，仅用于测试）。已发布的构建通过 `thinkseek/spawn` 中的 `scripts/fleet-build-manifest.sh` 与 `scripts/fleet-sync-node.sh` 分发到节点。
+
+## 安全与隔离
+
+每条规则都由 `internal/guard` 或所属包中的测试强制执行。
+
+- **只用标准库。** `go.mod` 没有依赖，也没有 `go.sum`。在 Linux 上，cgo 构建在编译期即被拒绝，因为沙箱的权能丢弃需要不含 cgo 的运行时。
+- **不访问数据库。** 没有包导入 `database/*` 或 PostgreSQL 驱动；没有 unit 引用 `spawn.env` 或 `DATABASE_URL`；只要设置了任何 `*DATABASE_URL*` 变量，`front` 和 `coord` 就拒绝启动。Worker 包不得导入 `front/` 或 `coord/`。
+- **`core.sock`。** 核心在 `0700` 目录中以 `0600` 绑定它并检查 `SO_PEERCRED`。Go 端每次拨号都重新检查属主、类型与权限，并拒绝符号链接。
+- **`out.sock`。** 同样遵循 `0600` + `SO_PEERCRED`。API key 加载前 `/out/v1/health` 返回 `503`。`/out/v1/jev/call` 只接受发往白名单 URL、大小受限的 JSON `POST`，并在错误中隐去 bearer token。
+- **默认仅回环。** `run` 和 `enroll` 只向外拨号。没有 `SPAWN_SERVE_TOKEN` 时 edge 前端拒绝非回环地址，没有 `SPAWN_COORD_TOKEN` 时 `coord` 同样拒绝。
+
+## 目录结构
+
+| 领域 | 包 |
+| --- | --- |
+| 入口 | `cmd/spawn-node`、`internal/daemon` |
+| 协议与身份 | `proto`、`identity`、`enroll`、`heartbeat`、`power`、`internal/buildinfo`、`internal/transport` |
+| 任务 | `leases`、`spec`、`executor`、`sandbox`、`watchdog`、`result` |
+| 缓存与同步 | `cas`、`artifacts`、`mirror`、`sync`、`internal/untar` |
+| 前端与加密中继 | `front`、`coord`、`e2e` |
+| 测试与守卫 | `internal/guard`、`internal/fakegw`、`internal/testrepo`、`cmd/gwstub` |
+
+## Systemd unit
+
+用户 unit 位于 [`deploy/systemd/`](./deploy/systemd/)，每个都限制内存且不含数据库凭据：
+
+| Unit | 运行 | 内存 |
+| --- | --- | --- |
+| `spawn-node-edge.service` | `front --serve edge`，监听 `127.0.0.1:8787` | `GOMEMLIMIT=256MiB`、`MemoryMax=512M` |
+| `spawn-node-gw.service` | `front --serve node`，监听 `127.0.0.1:18096` | `GOMEMLIMIT=256MiB`、`MemoryMax=512M` |
+| `spawn-node-out.service` | `front --serve outbound`，监听 `%t/spawn/out.sock`；API key 经 `LoadCredential` 提供 | `GOMEMLIMIT=128MiB`、`MemoryMax=256M` |
+
+每个 unit 从 `~/.config/spawn/node-{edge,gw,out}.env` 读取可选覆盖配置。核心一侧随 `thinkseek/spawn` 发布。
+
+## 构建与测试
+
+```bash
+CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test -count=1 ./...     # 全部 27 个包
+```
+
+竞态检测：macOS 上运行 `go test -race -count=1 ./...`。Linux 上 `-race` 需要 cgo，而沙箱拒绝 cgo，因此排除 `sandbox` 及导入它的包：
+
+```bash
+go test -race -count=1 $(CGO_ENABLED=0 go list ./... | grep -Ev '/(sandbox|executor|internal/daemon|cmd/spawn-node)$')
+```
+
+### 跨仓库 fixture
+
+[`testdata/`](./testdata/) 存放与 `thinkseek/spawn` 共享的逐字节 fixture（`node-protocol-v1/`、`spawn-ipc-v1/`、`spawn-e2e-v2/`、`pkcs8-ed25519-v2/`），每个都由 `MANIFEST.sha256` 覆盖。有意的修改须同时落到两个仓库；重新生成：
+
+```bash
+go test ./proto -run TestFixtures -update
+go test ./executor -run TestGateOutcomes -update
+```
+
+## 延伸阅读
+
+- `thinkseek/spawn` 中的[节点协议](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md)与[本地 IPC 契约](https://github.com/thinkseek/spawn/blob/main/docs/spawn-ipc-v1.md)（英文）
+- 在主节点上运行 `spawn node --help`：enroll token、列出节点（每个节点的版本与构建 SHA）、drain、吊销
