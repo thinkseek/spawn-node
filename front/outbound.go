@@ -39,13 +39,14 @@ var bearerRedactRE = regexp.MustCompile(`(?i)bearer\s+\S+`)
 
 // OutboundConfig configures `spawn-node front --serve outbound` (`out.sock`).
 type OutboundConfig struct {
-	OutSock    string
-	JevBaseURL string
-	Allowlist  []string
-	JevKeyFile string
-	JevAPIKey  string
-	Timeout    time.Duration
-	Transport  http.RoundTripper // optional override (tests)
+	OutSock         string
+	JevBaseURL      string
+	Allowlist       []string
+	JevKeyFile      string
+	JevAPIKey       string
+	Timeout         time.Duration
+	ShutdownTimeout time.Duration
+	Transport       http.RoundTripper // optional override (tests)
 }
 
 // OutboundHandler exposes strict named unary RPCs (`/out/v1/health` and
@@ -462,6 +463,9 @@ func ListenAndServeOutbound(ctx context.Context, cfg OutboundConfig) error {
 	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
 		return err
 	}
+	if cfg.ShutdownTimeout < 0 {
+		return fmt.Errorf("outbound: negative shutdown timeout %s", cfg.ShutdownTimeout)
+	}
 	handler, err := NewOutboundHandler(cfg)
 	if err != nil {
 		return err
@@ -481,21 +485,5 @@ func ListenAndServeOutbound(ctx context.Context, cfg OutboundConfig) error {
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	errCh := make(chan error, 1)
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-		close(errCh)
-	}()
-
-	select {
-	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-		return nil
-	case err := <-errCh:
-		return err
-	}
+	return serveGracefully(ctx, "outbound", srv, ln, cfg.ShutdownTimeout, nil)
 }

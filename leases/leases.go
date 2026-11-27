@@ -39,11 +39,19 @@ const SelfFenceMargin = 10 * time.Second
 // exit).
 const SelfFenceGrace = SelfFenceMargin / 2
 
+// DrainAbortGrace bounds the SIGTERM->SIGKILL grace when a worker's drain
+// timeout expires with running jobs still open.
+const DrainAbortGrace = 5 * time.Second
+
 // KillGrace is the SIGTERM→SIGKILL grace for a kill of reason, given the
-// configured grace: a self-fence's never exceeds SelfFenceGrace.
+// configured grace: a self-fence's never exceeds SelfFenceGrace, and a drain
+// timeout abort never exceeds DrainAbortGrace.
 func KillGrace(reason string, configured time.Duration) time.Duration {
 	if reason == KillSelfFenced && configured > SelfFenceGrace {
 		return SelfFenceGrace
+	}
+	if reason == KillDrainTimeout && configured > DrainAbortGrace {
+		return DrainAbortGrace
 	}
 	return configured
 }
@@ -369,9 +377,10 @@ func (m *Manager) PruneGC() {
 
 // Kill reasons a Canceler is told.
 const (
-	KillSelfFenced = "self_fenced" // the node's own deadline passed
-	KillFenced     = "fenced"      // the primary fenced the lease
-	KillRevoked    = "revoked"     // the node was revoked
+	KillSelfFenced   = "self_fenced"   // the node's own deadline passed
+	KillFenced       = "fenced"        // the primary fenced the lease
+	KillRevoked      = "revoked"       // the node was revoked
+	KillDrainTimeout = "drain_timeout" // graceful drain exceeded its deadline
 )
 
 // Canceler is a Job that wants to know why it is being killed, before its
@@ -405,10 +414,18 @@ func (m *Manager) killLocked(l *lease, deleteWork bool, reason string) {
 
 // StopAll kills every running job and waits (a revoked node).
 func (m *Manager) StopAll() {
+	m.StopAllWithReason(KillRevoked)
+}
+
+// StopAllWithReason kills every running job for reason and waits for all
+// process groups and cleanups to finish. Non-revoked aborts delete unfinished
+// result directories so aborted epochs leave zero incomplete directories behind.
+func (m *Manager) StopAllWithReason(reason string) {
+	deleteWork := reason != KillRevoked
 	m.mu.Lock()
 	for _, l := range m.leases {
-		if l.State == Running {
-			m.killLocked(l, false, KillRevoked)
+		if l.State == Running && !l.killing {
+			m.killLocked(l, deleteWork, reason)
 		}
 	}
 	m.mu.Unlock()

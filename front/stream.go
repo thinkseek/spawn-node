@@ -79,6 +79,8 @@ type StreamHub struct {
 	lastRecorded  int64
 	subscribers   map[*sseSubscriber]struct{}
 	closed        bool
+	shutdownCh    chan struct{}
+	shutdownOnce  sync.Once
 }
 
 // NewStreamHub creates a StreamHub backed by an empty ring of capacity >= StreamRingCapacity
@@ -104,6 +106,7 @@ func NewStreamHubWithMaxBytes(transport *http.Transport, cache *Cache, maxRingBy
 		maxRingBytes: maxRingBytes,
 		readyNotify:  make(chan struct{}),
 		subscribers:  make(map[*sseSubscriber]struct{}),
+		shutdownCh:   make(chan struct{}),
 	}
 }
 
@@ -410,6 +413,29 @@ func (h *StreamHub) pushRingLocked(ev RingEvent) {
 	h.totalEvents++
 }
 
+// Shutdown signals active SSE subscribers that the server is draining and closes
+// their channels so HTTP graceful shutdown completes without waiting indefinitely.
+func (h *StreamHub) Shutdown() {
+	if h.shutdownCh != nil {
+		h.shutdownOnce.Do(func() {
+			close(h.shutdownCh)
+		})
+	}
+	h.shutdownSubscribers()
+}
+
+func (h *StreamHub) isShutdown() bool {
+	if h.shutdownCh == nil {
+		return false
+	}
+	select {
+	case <-h.shutdownCh:
+		return true
+	default:
+		return false
+	}
+}
+
 func (h *StreamHub) shutdownSubscribers() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -428,9 +454,19 @@ func (h *StreamHub) shutdownSubscribers() {
 
 // WaitReady waits briefly for initial upstream ready event (used at cold startup).
 func (h *StreamHub) WaitReady(timeout time.Duration) {
+	h.WaitReadyContext(context.Background(), timeout)
+}
+
+// WaitReadyContext waits briefly for initial upstream ready event, returning early
+// if ctx is canceled or the hub begins shutting down.
+func (h *StreamHub) WaitReadyContext(ctx context.Context, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-h.readyNotify:
-	case <-time.After(timeout):
+	case <-h.shutdownCh:
+	case <-ctx.Done():
+	case <-timer.C:
 	}
 }
 
@@ -447,7 +483,11 @@ func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.WaitReady(1500 * time.Millisecond)
+	h.WaitReadyContext(r.Context(), 1500*time.Millisecond)
+	if h.isShutdown() {
+		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "stream hub closed")
+		return
+	}
 
 	replay, resyncReason, latestSnapshot, sub := h.attachSubscriber(cursor, hasCursor)
 	if sub == nil {
@@ -492,10 +532,20 @@ func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-h.shutdownCh:
+			_, _ = w.Write(formatSSEResync("server_shutdown", cursor, -1))
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
 		case msg, ok := <-sub.ch:
 			if !ok {
-				// Slow consumer dropped by publisher: emit resync frame best-effort before closing.
-				_, _ = w.Write(formatSSEResync("slow_consumer", cursor, -1))
+				reason := "slow_consumer"
+				if h.isShutdown() {
+					reason = "server_shutdown"
+				}
+				// Slow consumer dropped by publisher, or server shutdown: emit resync frame best-effort before closing.
+				_, _ = w.Write(formatSSEResync(reason, cursor, -1))
 				if flusher != nil {
 					flusher.Flush()
 				}

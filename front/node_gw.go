@@ -45,6 +45,7 @@ type NodeGWConfig struct {
 	Cells                  []string
 	MaxArtifactUploadBytes uint64
 	BindRetryTimeout       time.Duration
+	ShutdownTimeout        time.Duration
 	Clock                  func() time.Time
 	SkipStartPing          bool
 }
@@ -1526,6 +1527,9 @@ func ListenAndServeNodeGW(ctx context.Context, cfg NodeGWConfig) error {
 	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
 		return err
 	}
+	if cfg.ShutdownTimeout < 0 {
+		return fmt.Errorf("node-gw: negative shutdown timeout %s", cfg.ShutdownTimeout)
+	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:18096"
 	}
@@ -1546,21 +1550,5 @@ func ListenAndServeNodeGW(ctx context.Context, cfg NodeGWConfig) error {
 		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       180 * time.Second,
 	}
-	errCh := make(chan error, 1)
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-		close(errCh)
-	}()
-
-	select {
-	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-		return nil
-	case err := <-errCh:
-		return err
-	}
+	return serveGracefully(ctx, "node", srv, ln, cfg.ShutdownTimeout, nil)
 }

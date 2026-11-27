@@ -427,7 +427,10 @@ func (j *Job) run() {
 		e.cfg.Budget.Release(j.id)
 		e.freeSlot(j.slot)
 		close(j.done)
-		if e.cfg.OnFinished != nil && j.getReason() != leases.KillFenced && j.getReason() != leases.KillSelfFenced {
+		if e.cfg.OnFinished != nil &&
+			j.getReason() != leases.KillFenced &&
+			j.getReason() != leases.KillSelfFenced &&
+			j.getReason() != leases.KillDrainTimeout {
 			e.cfg.OnFinished(proto.JobEpoch{JobID: j.g.JobID, LeaseEpoch: j.g.LeaseEpoch})
 		}
 	}()

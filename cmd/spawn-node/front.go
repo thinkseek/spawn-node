@@ -19,11 +19,13 @@ import (
 func init() {
 	commands["front"] = cmdFront
 	extraUsage = append(extraUsage, `
-  spawn-node front --serve <edge|node|outbound[,...]> [flags]
+  spawn-node front --serve <edge|node|outbound[,...]> [--shutdown-timeout <dur>] [flags]
       Run UDS-backed host frontends with zero DATABASE_URL credentials:
         edge:     HTTP/SSE /api/* proxy over core.sock (--listen 127.0.0.1:8787)
         node:     signed /node/v1/* + CAS artifact server (--node-listen 127.0.0.1:18096)
         outbound: private out.sock unary RPC relay (/out/v1/health, /out/v1/jev/call)
+      SIGTERM/SIGINT shuts listeners down gracefully up to --shutdown-timeout
+      (default 30s, or SPAWN_NODE_SHUTDOWN_TIMEOUT).
 `)
 }
 
@@ -50,6 +52,7 @@ type frontCLIOpts struct {
 	jevTimeout time.Duration
 
 	bindRetryTimeout time.Duration
+	shutdownTimeout  time.Duration
 }
 
 func parseFrontFlags(args []string, stderr io.Writer) ([]string, frontCLIOpts, error) {
@@ -63,6 +66,8 @@ func parseFrontFlags(args []string, stderr io.Writer) ([]string, frontCLIOpts, e
 	fs.StringVar(&opts.webDir, "web", os.Getenv("SPAWN_WEB_DIR"), "optional static web dist directory")
 	fs.BoolVar(&opts.requireServeTokenCred, "require-serve-token-credential", false, "require $CREDENTIALS_DIRECTORY/spawn-serve.token and disallow SPAWN_SERVE_TOKEN fallback")
 	fs.DurationVar(&opts.bindRetryTimeout, "bind-retry-timeout", front.DefaultBindRetryTimeout, "retry TCP bind every 50ms on EADDRINUSE up to this timeout (0 disables)")
+	var shutdownTimeoutFlag string
+	fs.StringVar(&shutdownTimeoutFlag, "shutdown-timeout", "", "graceful HTTP/UDS connection drain timeout (default 30s, or SPAWN_NODE_SHUTDOWN_TIMEOUT)")
 
 	fs.StringVar(&opts.nodeListen, "node-listen", "", "node gateway TCP listen address (default 127.0.0.1:18096)")
 	fs.StringVar(&opts.nodeKey, "node-key-file", os.Getenv("SPAWN_NODE_GATEWAY_KEY_FILE"), "primary Ed25519 PKCS#8 key file")
@@ -87,6 +92,11 @@ func parseFrontFlags(args []string, stderr io.Writer) ([]string, frontCLIOpts, e
 	if opts.bindRetryTimeout < 0 {
 		return nil, opts, errors.New("--bind-retry-timeout must be >= 0")
 	}
+	shutdownTimeout, err := resolvePositiveDuration("shutdown-timeout", shutdownTimeoutFlag, flagWasSet(fs, "shutdown-timeout"), "SPAWN_NODE_SHUTDOWN_TIMEOUT", front.DefaultShutdownTimeout)
+	if err != nil {
+		return nil, opts, err
+	}
+	opts.shutdownTimeout = shutdownTimeout
 	roles, err := front.ParseServeRoles(opts.serveSpec)
 	if err != nil {
 		return nil, opts, err
@@ -189,6 +199,7 @@ func cmdFront(args []string, _ io.Reader, _, stderr io.Writer) int {
 			WebDir:                      opts.webDir,
 			RequireServeTokenCredential: opts.requireServeTokenCred,
 			BindRetryTimeout:            opts.bindRetryTimeout,
+			ShutdownTimeout:             opts.shutdownTimeout,
 		},
 		NodeGW: front.NodeGWConfig{
 			CoreSock:         coreSock,
@@ -200,13 +211,15 @@ func cmdFront(args []string, _ io.Reader, _, stderr io.Writer) int {
 			PublicPrefix:     opts.nodePrefix,
 			Cells:            cells,
 			BindRetryTimeout: opts.bindRetryTimeout,
+			ShutdownTimeout:  opts.shutdownTimeout,
 		},
 		Outbound: front.OutboundConfig{
-			OutSock:    outSock,
-			JevBaseURL: opts.jevBaseURL,
-			Allowlist:  allowlist,
-			JevKeyFile: opts.jevKeyFile,
-			Timeout:    opts.jevTimeout,
+			OutSock:         outSock,
+			JevBaseURL:      opts.jevBaseURL,
+			Allowlist:       allowlist,
+			JevKeyFile:      opts.jevKeyFile,
+			Timeout:         opts.jevTimeout,
+			ShutdownTimeout: opts.shutdownTimeout,
 		},
 	}
 
