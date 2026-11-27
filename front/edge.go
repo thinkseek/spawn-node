@@ -29,6 +29,13 @@ const MaxIPCBodyBytes = 4 * 1024 * 1024
 const MaxServeTokenLen = 256
 
 const (
+	// EdgeCredentialName matches systemd LoadCredential=spawn-serve.token:...
+	EdgeCredentialName = "spawn-serve.token"
+	// EdgeCredentialExit is EX_CONFIG (78) for systemd RestartPreventExitStatus.
+	EdgeCredentialExit = OutboundCredentialExit
+)
+
+const (
 	// DefaultBindRetryInterval is the polling period on EADDRINUSE during zero-downtime handover.
 	DefaultBindRetryInterval = 50 * time.Millisecond
 	// DefaultBindRetryTimeout is the CLI default window to wait for an exiting listener to release its port.
@@ -37,15 +44,28 @@ const (
 
 // Config configures `spawn-node front --serve edge`.
 type Config struct {
-	CoreSock         string
-	ListenAddr       string
-	WebDir           string
-	ServeToken       string
-	CacheTTL         time.Duration
-	CacheMaxBytes    int64
-	MaxRingBytes     int64
-	BindRetryTimeout time.Duration
-	SkipStartPing    bool
+	CoreSock                    string
+	ListenAddr                  string
+	WebDir                      string
+	ServeToken                  string
+	RequireServeTokenCredential bool
+	CacheTTL                    time.Duration
+	CacheMaxBytes               int64
+	MaxRingBytes                int64
+	BindRetryTimeout            time.Duration
+	SkipStartPing               bool
+}
+
+type edgeCredentialError struct {
+	reason string
+}
+
+func (e edgeCredentialError) Error() string {
+	return fmt.Sprintf("front: credential %s: %s", EdgeCredentialName, e.reason)
+}
+
+func (e edgeCredentialError) Unwrap() error {
+	return ErrCredentialConfig
 }
 
 // CheckZeroDatabaseEnv enforces that this edge process environment contains zero
@@ -76,6 +96,81 @@ func ValidateServeToken(token string) error {
 		}
 	}
 	return nil
+}
+
+// LoadServeToken resolves the edge API bearer token without leaking any secret
+// value in errors:
+//  1. When requireCredential is true, CREDENTIALS_DIRECTORY must be set and
+//     `$CREDENTIALS_DIRECTORY/spawn-serve.token` must be a valid non-empty
+//     visible ASCII token (failing closed with ErrCredentialConfig, exit 78,
+//     never falling back to SPAWN_SERVE_TOKEN).
+//  2. When requireCredential is false (transitional compatibility), if
+//     CREDENTIALS_DIRECTORY is non-empty and `$CREDENTIALS_DIRECTORY/spawn-serve.token`
+//     exists (or cannot be stat'd), ONLY that file is read and validated
+//     (failing closed with ErrCredentialConfig on empty/invalid/unreadable file,
+//     never falling back to SPAWN_SERVE_TOKEN).
+//  3. Otherwise (CREDENTIALS_DIRECTORY unset, or spawn-serve.token absent when
+//     requireCredential is false), SPAWN_SERVE_TOKEN is read from environ and
+//     validated.
+func LoadServeToken(environ []string, requireCredential bool) (string, error) {
+	var credDir, envToken string
+	for _, entry := range environ {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "CREDENTIALS_DIRECTORY":
+			credDir = v
+		case "SPAWN_SERVE_TOKEN":
+			envToken = v
+		}
+	}
+	if requireCredential {
+		if credDir == "" {
+			return "", edgeCredentialError{reason: "CREDENTIALS_DIRECTORY is not set"}
+		}
+		return loadEdgeCredentialFromDir(credDir)
+	}
+	if credDir != "" {
+		credPath := filepath.Join(credDir, EdgeCredentialName)
+		_, err := os.Lstat(credPath)
+		switch {
+		case err == nil:
+			return loadEdgeCredentialFromDir(credDir)
+		case !os.IsNotExist(err):
+			return "", edgeCredentialError{reason: "cannot stat credential file"}
+		}
+	}
+	if err := ValidateServeToken(envToken); err != nil {
+		return "", err
+	}
+	return envToken, nil
+}
+
+func loadEdgeCredentialFromDir(credDir string) (string, error) {
+	credPath := filepath.Join(credDir, EdgeCredentialName)
+	raw, err := readCredentialFile(credPath, false)
+	if err != nil {
+		return "", edgeCredentialError{reason: err.Error()}
+	}
+	if err := ValidateServeToken(raw); err != nil {
+		return "", edgeCredentialError{reason: fmt.Sprintf("must contain 1..=%d visible ASCII bytes", MaxServeTokenLen)}
+	}
+	return raw, nil
+}
+
+func resolveServeToken(cfg Config) (string, error) {
+	if cfg.RequireServeTokenCredential {
+		return LoadServeToken(os.Environ(), true)
+	}
+	if cfg.ServeToken != "" {
+		if err := ValidateServeToken(cfg.ServeToken); err != nil {
+			return "", err
+		}
+		return cfg.ServeToken, nil
+	}
+	return LoadServeToken(os.Environ(), false)
 }
 
 // IsLoopbackListenAddr reports whether addr explicitly names a loopback host
@@ -119,7 +214,8 @@ func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
 		return nil, err
 	}
-	if err := ValidateServeToken(cfg.ServeToken); err != nil {
+	serveToken, err := resolveServeToken(cfg)
+	if err != nil {
 		return nil, err
 	}
 	if err := ValidateCoreSocket(cfg.CoreSock); err != nil {
@@ -158,7 +254,7 @@ func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 		stream:     stream,
 		proxy:      proxy,
 		webDir:     cfg.WebDir,
-		serveToken: cfg.ServeToken,
+		serveToken: serveToken,
 		cancel:     cancel,
 	}
 	go stream.Run(ctx)
@@ -668,12 +764,15 @@ func ListenAndServe(ctx context.Context, cfg Config) error {
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:8787"
 	}
-	if err := ValidateServeToken(cfg.ServeToken); err != nil {
+	serveToken, err := resolveServeToken(cfg)
+	if err != nil {
 		return err
 	}
-	if !IsLoopbackListenAddr(cfg.ListenAddr) && cfg.ServeToken == "" {
+	if !IsLoopbackListenAddr(cfg.ListenAddr) && serveToken == "" {
 		return fmt.Errorf("front: refusing to serve edge on non-loopback %s without SPAWN_SERVE_TOKEN", cfg.ListenAddr)
 	}
+	cfg.ServeToken = serveToken
+	cfg.RequireServeTokenCredential = false
 	handler, err := NewEdgeHandler(cfg)
 	if err != nil {
 		return err

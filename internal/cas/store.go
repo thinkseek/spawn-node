@@ -33,8 +33,9 @@ var LayoutDirs = []string{"objects", "chunk-index", "pins", "access", "tmp"}
 
 // Store manages a d6-cas-v1 content-addressed storage directory.
 type Store struct {
-	root string
-	seq  atomic.Uint64
+	root     string
+	readOnly bool
+	seq      atomic.Uint64
 }
 
 // DirStatus describes a layout subdirectory observed during read-only inspection.
@@ -136,6 +137,41 @@ func Open(root string) (*Store, error) {
 		}
 	}
 	return s, nil
+}
+
+// OpenReadOnly opens an existing initialized d6-cas-v1 Store strictly read-only.
+// Missing directories or directories lacking a valid .spawn-cas marker are
+// rejected without creating or modifying any files on disk.
+func OpenReadOnly(root string) (*Store, error) {
+	if strings.TrimSpace(root) == "" {
+		return nil, fmt.Errorf("%w: empty root path", ErrNotCas)
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(absRoot)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return nil, fmt.Errorf("%w: %s", ErrNotPlain, absRoot)
+	}
+	markerPath := filepath.Join(absRoot, MarkerFile)
+	mfi, err := os.Lstat(markerPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("%w: %s missing %s", ErrNotCas, absRoot, MarkerFile)
+		}
+		return nil, err
+	}
+	if mfi.Mode()&os.ModeSymlink != 0 || !mfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", ErrNotPlain, markerPath)
+	}
+	if err := verifyMarkerFile(markerPath); err != nil {
+		return nil, err
+	}
+	return &Store{root: absRoot, readOnly: true}, nil
 }
 
 func ensureMarkerInitialized(absRoot, markerPath string) error {
@@ -420,7 +456,8 @@ func (s *Store) Verify(d Digest) error {
 }
 
 // Read returns the verified bytes of object d. If the stored object fails
-// SHA-256 verification, the corrupt file is deleted and ErrMismatch is returned.
+// SHA-256 verification and the Store is writable, the corrupt file is removed
+// and ErrMismatch is returned; read-only Stores never delete objects.
 func (s *Store) Read(d Digest) ([]byte, error) {
 	f, err := s.OpenObject(d)
 	if err != nil {
@@ -433,7 +470,9 @@ func (s *Store) Read(d Digest) ([]byte, error) {
 	}
 	got := SHA256Of(data)
 	if got != d {
-		_ = removeMissingOK(s.ObjectPath(d))
+		if !s.readOnly {
+			_ = removeMissingOK(s.ObjectPath(d))
+		}
 		return nil, fmt.Errorf("%w: want %s, got %s", ErrMismatch, d, got)
 	}
 	return data, nil
@@ -441,6 +480,9 @@ func (s *Store) Read(d Digest) ([]byte, error) {
 
 // Touch updates or creates the access marker for digest d in namespace.
 func (s *Store) Touch(namespace string, d Digest) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	path, err := s.AccessPath(namespace, d)
 	if err != nil {
 		return err
@@ -469,6 +511,9 @@ func (s *Store) Touch(namespace string, d Digest) error {
 
 // PutBytes stores data under its SHA-256 digest and records access in namespace.
 func (s *Store) PutBytes(namespace string, data []byte) (Digest, error) {
+	if s.readOnly {
+		return Digest{}, ErrReadOnly
+	}
 	if err := checkName("namespace", namespace); err != nil {
 		return Digest{}, err
 	}
@@ -482,6 +527,9 @@ func (s *Store) PutBytes(namespace string, data []byte) (Digest, error) {
 // Put streams r, verifies that its SHA-256 equals want, stores it in objects/
 // mode 0444, and records access in namespace.
 func (s *Store) Put(namespace string, r io.Reader, want Digest) (string, error) {
+	if s.readOnly {
+		return "", ErrReadOnly
+	}
 	if err := checkName("namespace", namespace); err != nil {
 		return "", err
 	}
@@ -537,6 +585,9 @@ func (s *Store) Put(namespace string, r io.Reader, want Digest) (string, error) 
 }
 
 func (s *Store) putHashedBytes(namespace string, data []byte, d Digest) (string, error) {
+	if s.readOnly {
+		return "", ErrReadOnly
+	}
 	if err := checkName("namespace", namespace); err != nil {
 		return "", err
 	}
@@ -560,6 +611,9 @@ func (s *Store) putHashedBytes(namespace string, data []byte, d Digest) (string,
 }
 
 func (s *Store) putChunkIndex(fileID Digest, encoded []byte) (string, error) {
+	if s.readOnly {
+		return "", ErrReadOnly
+	}
 	if len(encoded) > ChunkMax {
 		return "", fmt.Errorf("%w: chunk index %d exceeds %d", ErrTooLarge, len(encoded), ChunkMax)
 	}
@@ -632,6 +686,9 @@ func ensureExistingRegular(path string) error {
 
 // Pin binds name in pins/<name> to digest d under pins/.lock.
 func (s *Store) Pin(name string, d Digest) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	pinPath, err := s.PinPath(name)
 	if err != nil {
 		return err
@@ -698,6 +755,9 @@ func (s *Store) ReadPin(name string) (Digest, error) {
 
 // Unpin removes pins/<name> under pins/.lock, ignoring a missing pin.
 func (s *Store) Unpin(name string) error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
 	pinPath, err := s.PinPath(name)
 	if err != nil {
 		return err

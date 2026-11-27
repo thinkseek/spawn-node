@@ -200,6 +200,9 @@ func DecodeChunkIndex(raw []byte) (*ChunkIndex, error) {
 // PutBlob stores r as a single object if len <= ChunkMax, or FastCDC-chunks it
 // into objects/ plus a canonical spawn-chunks-v1 index under chunk-index/.
 func (s *Store) PutBlob(namespace string, r io.Reader) (StoredBlob, error) {
+	if s.readOnly {
+		return StoredBlob{}, ErrReadOnly
+	}
 	if err := checkName("namespace", namespace); err != nil {
 		return StoredBlob{}, err
 	}
@@ -319,7 +322,9 @@ func (s *Store) StreamBlob(d Digest, w io.Writer) (uint64, error) {
 		var got Digest
 		h.Sum(got.raw[:0])
 		if got != d {
-			_ = removeMissingOK(s.ObjectPath(d))
+			if !s.readOnly {
+				_ = removeMissingOK(s.ObjectPath(d))
+			}
 			return uint64(n), fmt.Errorf("%w: want %s, got %s", ErrMismatch, d, got)
 		}
 		return uint64(n), nil
