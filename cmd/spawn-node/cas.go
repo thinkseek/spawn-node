@@ -20,6 +20,8 @@ func init() {
       Strictly read-only SHA-256 and format verification of CAS objects and chunk indexes.
   spawn-node cas project-oid [--cas <dir>] [--root <dir>] --tree <sha256:...> [--json]
       Project a canonical spawn-tree-v1 digest into its deterministic Git SHA-1 tree OID.
+  spawn-node cas materialize [--cas <dir>] [--root <dir>] --tree <sha256:...> --dest <empty-dir> [--json]
+      Verify and materialize a canonical spawn-tree-v1 snapshot tree into an empty directory read-only from CAS.
 `)
 }
 
@@ -31,7 +33,7 @@ type projectOIDReport struct {
 
 func cmdCAS(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "spawn-node cas: subcommand required (inspect, verify, project-oid)")
+		fmt.Fprintln(stderr, "spawn-node cas: subcommand required (inspect, verify, project-oid, materialize)")
 		return exitUsage
 	}
 	switch args[0] {
@@ -41,8 +43,10 @@ func cmdCAS(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 		return cmdCASVerify(args[1:], stdout, stderr)
 	case "project-oid":
 		return cmdCASProjectOID(args[1:], stdout, stderr)
+	case "materialize":
+		return cmdCASMaterialize(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(stderr, "spawn-node cas: unknown subcommand %q (want inspect, verify, or project-oid)\n", args[0])
+		fmt.Fprintf(stderr, "spawn-node cas: unknown subcommand %q (want inspect, verify, project-oid, or materialize)\n", args[0])
 		return exitUsage
 	}
 }
@@ -242,5 +246,57 @@ func cmdCASProjectOID(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "cas: %s\n", store.Root())
 	fmt.Fprintf(stdout, "tree: %s\n", treeDigest)
 	fmt.Fprintf(stdout, "git_oid: %s\n", oid.Hex())
+	return exitOK
+}
+
+func cmdCASMaterialize(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cas materialize", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	root := fs.String("root", "", "state root (default $HOME/.spawn-node)")
+	casRoot := fs.String("cas", "", "CAS root directory (default <root>/cas)")
+	treeFlag := fs.String("tree", "", "canonical spawn-tree-v1 digest (sha256:<64 hex>)")
+	destFlag := fs.String("dest", "", "empty or new destination directory")
+	asJSON := fs.Bool("json", false, "emit JSON report")
+	if err := fs.Parse(args); err != nil {
+		return exitUsage
+	}
+	if fs.NArg() != 0 || *treeFlag == "" || strings.TrimSpace(*destFlag) == "" {
+		fmt.Fprintln(stderr, "spawn-node cas materialize: --tree <sha256:...> and --dest <empty-dir> are required")
+		return exitUsage
+	}
+	treeDigest, err := d6cas.ParseDigest(*treeFlag)
+	if err != nil {
+		fmt.Fprintln(stderr, "spawn-node cas materialize:", err)
+		return exitUsage
+	}
+	casDir, err := resolveCASDir(*casRoot, *root)
+	if err != nil {
+		fmt.Fprintln(stderr, "spawn-node cas materialize:", err)
+		return exitFailure
+	}
+
+	store, err := d6cas.OpenReadOnly(casDir)
+	if err != nil {
+		fmt.Fprintln(stderr, "spawn-node cas materialize:", err)
+		return exitFailure
+	}
+	rep, err := store.MaterializeTree(treeDigest, *destFlag)
+	if err != nil {
+		fmt.Fprintln(stderr, "spawn-node cas materialize:", err)
+		return exitFailure
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			fmt.Fprintln(stderr, "spawn-node cas materialize:", err)
+			return exitFailure
+		}
+		return exitOK
+	}
+
+	fmt.Fprintf(stdout, "cas materialize: tree=%s dest=%s files=%d dirs=%d symlinks=%d gitlinks=%d bytes=%d\n",
+		rep.Tree, rep.Dest, rep.Files, rep.Dirs, rep.Symlinks, len(rep.Gitlinks), rep.Bytes)
 	return exitOK
 }

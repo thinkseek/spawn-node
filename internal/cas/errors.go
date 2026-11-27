@@ -28,4 +28,8 @@ var (
 	ErrCorruptIndex = errors.New("cas: corrupt chunk index")
 	// ErrReadOnly reports an attempted mutation on a read-only Store handle.
 	ErrReadOnly = errors.New("cas: store opened read-only")
+	// ErrSymlinkEscape reports a materialized symlink whose target escapes or loops outside dest.
+	ErrSymlinkEscape = errors.New("cas: symlink target escapes destination root")
+	// ErrDestNotEmpty reports a non-empty materialization destination directory.
+	ErrDestNotEmpty = errors.New("cas: destination directory is not empty")
 )
