@@ -30,8 +30,10 @@ Only the Rust core (`spawn serve --ipc`) connects to PostgreSQL. Every Go role r
 | --- | --- |
 | `enroll` | Registers this machine with a gateway using a one-time token from `--token-file <path\|->` (never an argument); writes a `0600` Ed25519 `node.key` and pins the primary's public key. Flags: `--gateway`, `--name`, `--cell` (default `c0`), `--spec-file`, `--root` |
 | `run` | Worker daemon: heartbeats (with its version and build SHA), syncs what the gateway asks for, runs gate jobs in a Linux namespace sandbox and uploads results. Flags: `--gateway`, `--config`, `--root`. Exit `78`: revoked (do not restart); exit `76`: another process owns this identity |
-| `front --serve <roles>` | Host fronts, any comma-separated mix of `edge` (HTTP/SSE `/api/*` proxy, read cache, optional `--web` static files), `node` (signed `/node/v1/*` gateway and CAS artifacts) and `outbound` (`/out/v1/health`, `/out/v1/jev/call` on `out.sock`) |
+| `front --serve <roles>` | Host fronts, any comma-separated mix of `edge` (HTTP/SSE `/api/*` proxy, read cache, optional `--web` static files; reads bearer token from `$CREDENTIALS_DIRECTORY/spawn-serve.token` or transitions via `SPAWN_SERVE_TOKEN`, `--require-serve-token-credential`), `node` (signed `/node/v1/*` gateway and CAS artifacts) and `outbound` (`/out/v1/health`, `/out/v1/jev/call` on `out.sock`) |
 | `coord` | Blind relay for `spawn-e2e-v2` encrypted envelopes (`--listen`, default `127.0.0.1:8792`); never decrypts, never touches a database |
+| `status`, `doctor` | Read-only node diagnostics reporting `buildinfo` version/SHA, Go runtime info, namespace/`bwrap` probe, and CAS state (`--root`, `--cas`, `--json`; `doctor --strict` exits `1` when unhealthy); never touches or prints credentials |
+| `cas <subcommand>` | Read-only `d6-cas-v1` CAS tooling (`inspect`, `verify [--digest <sha256:...> \| --all]`, `project-oid --tree <sha256:...>`, `materialize --tree <sha256:...> --dest <empty-dir>`); flags `--cas`, `--root`, `--json`; opens CAS strictly read-only |
 | `version`, `help` | `version` prints `spawn-node <version> <build SHA>`; `help` prints usage |
 
 `sandbox-init` also exists: an internal helper the daemon re-executes inside the job namespace. Do not call it directly.
@@ -74,7 +76,9 @@ Each rule is enforced by a test in `internal/guard` or the package that owns it.
 - **No database access.** No package imports `database/*` or a PostgreSQL driver; no unit references `spawn.env` or `DATABASE_URL`; `front` and `coord` refuse to start if any `*DATABASE_URL*` variable is set. Worker packages may not import `front/` or `coord/`.
 - **`core.sock`.** The core binds it `0600` in a `0700` directory and checks `SO_PEERCRED`. The Go dialer re-checks owner, type and mode on every dial and refuses symlinks.
 - **`out.sock`.** Same `0600` + `SO_PEERCRED` rules. `/out/v1/health` returns `503` until an API key is loaded. `/out/v1/jev/call` accepts bounded JSON `POST`s to allowlisted URLs only and redacts bearer tokens from errors.
-- **Loopback by default.** `run` and `enroll` only dial out. The edge front refuses a non-loopback address without `SPAWN_SERVE_TOKEN`, and `coord` without `SPAWN_COORD_TOKEN`.
+- **Edge credential & fail-closed boundaries.** `spawn-node front --serve edge` reads `$CREDENTIALS_DIRECTORY/spawn-serve.token` (Keep `LoadCredential=spawn-serve.token`, stripping at most one trailing `\n` and requiring `1..=256` visible ASCII bytes); when that file is present/unreadable/invalid—or when `--require-serve-token-credential` is passed—it fails closed with exit `78` without printing any secret or falling back to `SPAWN_SERVE_TOKEN` (transitional env fallback remains active only when `$CREDENTIALS_DIRECTORY/spawn-serve.token` is absent and `--require-serve-token-credential` is unset).
+- **Read-only CAS tooling.** `status`, `doctor`, and `cas <inspect|verify|project-oid|materialize>` never read secrets, never create missing CAS roots, never delete or mutate corrupt objects, and `cas materialize` verifies every chunk/file SHA-256 and rejects symlink escapes before completing.
+- **Loopback by default.** `run` and `enroll` only dial out. The edge front refuses a non-loopback address without `SPAWN_SERVE_TOKEN` / `spawn-serve.token`, and `coord` without `SPAWN_COORD_TOKEN`.
 
 ## Layout
 
@@ -83,7 +87,7 @@ Each rule is enforced by a test in `internal/guard` or the package that owns it.
 | Entry point | `cmd/spawn-node`, `internal/daemon` |
 | Protocol & identity | `proto`, `identity`, `enroll`, `heartbeat`, `power`, `internal/buildinfo`, `internal/transport` |
 | Jobs | `leases`, `spec`, `executor`, `sandbox`, `watchdog`, `result` |
-| Caches & sync | `cas`, `artifacts`, `mirror`, `sync`, `internal/untar` |
+| Caches & sync | `cas`, `internal/cas`, `artifacts`, `mirror`, `sync`, `internal/untar` |
 | Fronts & encrypted relay | `front`, `coord`, `e2e` |
 | Tests & guards | `internal/guard`, `internal/fakegw`, `internal/testrepo`, `cmd/gwstub` |
 
@@ -103,7 +107,7 @@ Each reads optional overrides from `~/.config/spawn/node-{edge,gw,out}.env`. The
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # all 27 packages
+CGO_ENABLED=0 go test -count=1 ./...     # all 28 packages
 ```
 
 Race detector: `go test -race -count=1 ./...` on macOS. On Linux `-race` needs cgo, which the sandbox refuses, so leave out `sandbox` and the packages that import it:
@@ -114,7 +118,7 @@ go test -race -count=1 $(CGO_ENABLED=0 go list ./... | grep -Ev '/(sandbox|execu
 
 ### Cross-repo fixtures
 
-[`testdata/`](./testdata/) holds byte-exact fixtures shared with `thinkseek/spawn` (`node-protocol-v1/`, `spawn-ipc-v1/`, `spawn-e2e-v2/`, `pkcs8-ed25519-v2/`), each covered by `MANIFEST.sha256`. A deliberate change lands in both repos; regenerate with:
+[`testdata/`](./testdata/) holds byte-exact fixtures shared with `thinkseek/spawn` (`node-protocol-v1/`, `spawn-ipc-v1/`, `spawn-e2e-v2/`, `pkcs8-ed25519-v2/`, `d6-cas-v1/`), covered by `MANIFEST.sha256` or `manifest.json`. A deliberate change lands in both repos; regenerate with:
 
 ```bash
 go test ./proto -run TestFixtures -update

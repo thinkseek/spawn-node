@@ -30,8 +30,10 @@ E2E peers     ──TCP────▶ spawn-node coord (127.0.0.1:8792, ciphert
 | --- | --- |
 | `enroll` | 用一次性 token 把本机注册到网关，token 来自 `--token-file <path\|->`（从不作为参数）；写入 `0600` 的 Ed25519 `node.key` 并固定主节点公钥。参数：`--gateway`、`--name`、`--cell`（默认 `c0`）、`--spec-file`、`--root` |
 | `run` | Worker 守护进程：发送心跳（附带版本与构建 SHA），同步网关要求的内容，在 Linux 命名空间沙箱中运行门禁任务并上传结果。参数：`--gateway`、`--config`、`--root`。退出码 `78`：已吊销（不要重启）；`76`：另一个进程占用了此身份 |
-| `front --serve <roles>` | 主机前端，可用逗号组合 `edge`（HTTP/SSE `/api/*` 代理、读缓存、可选 `--web` 静态文件）、`node`（签名 `/node/v1/*` 网关与 CAS 制品）和 `outbound`（`out.sock` 上的 `/out/v1/health`、`/out/v1/jev/call`） |
+| `front --serve <roles>` | 主机前端，可用逗号组合 `edge`（HTTP/SSE `/api/*` 代理、读缓存、可选 `--web` 静态文件；支持读取 `$CREDENTIALS_DIRECTORY/spawn-serve.token` 或过渡回退 `SPAWN_SERVE_TOKEN`，可配 `--require-serve-token-credential`）、`node`（签名 `/node/v1/*` 网关与 CAS 制品）和 `outbound`（`out.sock` 上的 `/out/v1/health`、`/out/v1/jev/call`） |
 | `coord` | `spawn-e2e-v2` 加密信封的盲中继（`--listen`，默认 `127.0.0.1:8792`）；从不解密，从不接触数据库 |
+| `status`、`doctor` | 只读节点诊断：输出 `buildinfo` 版本与 SHA、Go 运行时信息、命名空间 / `bwrap` 能力探测与 CAS 状态（`--root`、`--cas`、`--json`；`doctor --strict` 在不健康时退出码 `1`）；严禁读取或打印凭据 |
+| `cas <subcommand>` | 只读 `d6-cas-v1` CAS 工具（`inspect`、`verify [--digest <sha256:...> \| --all]`、`project-oid --tree <sha256:...>`、`materialize --tree <sha256:...> --dest <empty-dir>`）；支持 `--cas`、`--root`、`--json`；严格以只读方式打开 CAS |
 | `version`、`help` | `version` 输出 `spawn-node <版本> <构建 SHA>`；`help` 输出用法 |
 
 另有 `sandbox-init`：守护进程在任务命名空间内重新执行的内部辅助命令，不要直接调用。
@@ -74,7 +76,9 @@ CGO_ENABLED=0 go build -trimpath \
 - **不访问数据库。** 没有包导入 `database/*` 或 PostgreSQL 驱动；没有 unit 引用 `spawn.env` 或 `DATABASE_URL`；只要设置了任何 `*DATABASE_URL*` 变量，`front` 和 `coord` 就拒绝启动。Worker 包不得导入 `front/` 或 `coord/`。
 - **`core.sock`。** 核心在 `0700` 目录中以 `0600` 绑定它并检查 `SO_PEERCRED`。Go 端每次拨号都重新检查属主、类型与权限，并拒绝符号链接。
 - **`out.sock`。** 同样遵循 `0600` + `SO_PEERCRED`。API key 加载前 `/out/v1/health` 返回 `503`。`/out/v1/jev/call` 只接受发往白名单 URL、大小受限的 JSON `POST`，并在错误中隐去 bearer token。
-- **默认仅回环。** `run` 和 `enroll` 只向外拨号。没有 `SPAWN_SERVE_TOKEN` 时 edge 前端拒绝非回环地址，没有 `SPAWN_COORD_TOKEN` 时 `coord` 同样拒绝。
+- **Edge 凭据与 Fail-Closed 边界。** `spawn-node front --serve edge` 支持从 `$CREDENTIALS_DIRECTORY/spawn-serve.token`（Keep `LoadCredential=spawn-serve.token`，剥除至多 1 个末尾 `\n` 并校验 `1..=256` 可见 ASCII）读取 Bearer Token；只要该凭据文件存在却不可读/空/非法，或启用了 `--require-serve-token-credential` 时缺失/无效，立即以退出码 `78` Fail-Closed 且绝不回显 Secret 或回退到 `SPAWN_SERVE_TOKEN`（仅当未启用 `--require-serve-token-credential` 且文件不存在时保留环境变量过渡兼容）。
+- **只读 CAS 工具约束。** `status`、`doctor` 与 `cas <inspect|verify|project-oid|materialize>` 绝不输出凭据，不创建缺失的 CAS 目录，不在损坏时删改对象；`cas materialize` 逐块核验 SHA-256 摘要并拒绝任何符号链接越界或非空目标目录。
+- **默认仅回环。** `run` 和 `enroll` 只向外拨号。没有 `SPAWN_SERVE_TOKEN` / `spawn-serve.token` 时 edge 前端拒绝非回环地址，没有 `SPAWN_COORD_TOKEN` 时 `coord` 同样拒绝。
 
 ## 目录结构
 
@@ -83,7 +87,7 @@ CGO_ENABLED=0 go build -trimpath \
 | 入口 | `cmd/spawn-node`、`internal/daemon` |
 | 协议与身份 | `proto`、`identity`、`enroll`、`heartbeat`、`power`、`internal/buildinfo`、`internal/transport` |
 | 任务 | `leases`、`spec`、`executor`、`sandbox`、`watchdog`、`result` |
-| 缓存与同步 | `cas`、`artifacts`、`mirror`、`sync`、`internal/untar` |
+| 缓存与同步 | `cas`、`internal/cas`、`artifacts`、`mirror`、`sync`、`internal/untar` |
 | 前端与加密中继 | `front`、`coord`、`e2e` |
 | 测试与守卫 | `internal/guard`、`internal/fakegw`、`internal/testrepo`、`cmd/gwstub` |
 
@@ -103,7 +107,7 @@ CGO_ENABLED=0 go build -trimpath \
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # 全部 27 个包
+CGO_ENABLED=0 go test -count=1 ./...     # 全部 28 个包
 ```
 
 竞态检测：macOS 上运行 `go test -race -count=1 ./...`。Linux 上 `-race` 需要 cgo，而沙箱拒绝 cgo，因此排除 `sandbox` 及导入它的包：
@@ -114,7 +118,7 @@ go test -race -count=1 $(CGO_ENABLED=0 go list ./... | grep -Ev '/(sandbox|execu
 
 ### 跨仓库 fixture
 
-[`testdata/`](./testdata/) 存放与 `thinkseek/spawn` 共享的逐字节 fixture（`node-protocol-v1/`、`spawn-ipc-v1/`、`spawn-e2e-v2/`、`pkcs8-ed25519-v2/`），每个都由 `MANIFEST.sha256` 覆盖。有意的修改须同时落到两个仓库；重新生成：
+[`testdata/`](./testdata/) 存放与 `thinkseek/spawn` 共享的逐字节 fixture（`node-protocol-v1/`、`spawn-ipc-v1/`、`spawn-e2e-v2/`、`pkcs8-ed25519-v2/`、`d6-cas-v1/`），由 `MANIFEST.sha256` 或 `manifest.json` 覆盖。有意的修改须同时落到两个仓库；重新生成：
 
 ```bash
 go test ./proto -run TestFixtures -update

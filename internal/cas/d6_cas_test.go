@@ -821,3 +821,291 @@ func TestPutAndPutBytesRejectNonPlainTarget(t *testing.T) {
 		t.Fatalf("leftover tmp entries after ErrNotPlain: %d", len(tmpEntries))
 	}
 }
+
+func TestMaterializeTreeGoldenParity(t *testing.T) {
+	dir := goldenDir(t)
+	m := loadGoldenManifest(t, dir)
+
+	casDir := filepath.Join(t.TempDir(), "cas")
+	store, err := Open(casDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate the exact golden leaf blobs and trees from testdata/d6-cas-v1.
+	blobs := map[string][]byte{
+		"z content\n":          []byte("z content\n"),
+		"hello\n":              []byte("hello\n"),
+		"world\n":              []byte("world\n"),
+		"a/z.txt":              []byte("a/z.txt"),
+		"#!/bin/sh\necho ok\n": []byte("#!/bin/sh\necho ok\n"),
+	}
+	for _, data := range blobs {
+		if _, err := store.PutBlob(NSBlob, bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	childBin, err := os.ReadFile(filepath.Join(dir, "child_tree.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutBytes(NSTree, childBin); err != nil {
+		t.Fatal(err)
+	}
+	treeBin, err := os.ReadFile(filepath.Join(dir, "tree.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	treeDigest, err := store.PutBytes(NSTree, treeBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if treeDigest.String() != m.TreeBinSHA256 {
+		t.Fatalf("tree digest = %s, want %s", treeDigest, m.TreeBinSHA256)
+	}
+
+	// Also build a tree containing the 4.5M FastCDC chunked golden payload + exec + symlink.
+	seed, err := strconv.ParseUint(m.PRNGSeedHex, 0, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigPayload := splitMix64Bytes(m.PRNGPayloadLen, seed)
+	bigBlob, err := store.PutBlob(NSBlob, bytes.NewReader(bigPayload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	execBytes := []byte("#!/bin/sh\necho materialized\n")
+	execBlob, err := store.PutBlob(NSBlob, bytes.NewReader(execBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	symTarget := []byte("../payload.bin")
+	symBlob, err := store.PutBlob(NSBlob, bytes.NewReader(symTarget))
+	if err != nil {
+		t.Fatal(err)
+	}
+	subTree, err := NewTree([]TreeEntry{
+		NewExecutableEntry([]byte("run.sh"), execBlob.Digest, execBlob.Size),
+		NewSymlinkEntry([]byte("link.bin"), symBlob.Digest, symBlob.Size),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subDigest, err := store.PutTree(subTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigTree, err := NewTree([]TreeEntry{
+		NewFileEntry([]byte("payload.bin"), bigBlob.Digest, bigBlob.Size),
+		NewDirEntry([]byte("bin"), subDigest),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigTreeDigest, err := store.PutTree(bigTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open strictly read-only for all materializations.
+	ro, err := OpenReadOnly(casDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Materialize frozen golden tree.bin into a new destination directory.
+	goldenDest := filepath.Join(t.TempDir(), "golden-worktree")
+	rep, err := ro.MaterializeTree(treeDigest, goldenDest)
+	if err != nil {
+		t.Fatalf("MaterializeTree(golden): %v", err)
+	}
+	if rep.Files != 4 || rep.Dirs != 1 || rep.Symlinks != 1 || len(rep.Gitlinks) != 1 {
+		t.Fatalf("unexpected golden MaterializeReport: %+v", rep)
+	}
+	if rep.Gitlinks[0].Path != "sub" || rep.Gitlinks[0].OID != "112233445566778899aabbccddeeff0012345678" {
+		t.Fatalf("unexpected gitlink report: %+v", rep.Gitlinks)
+	}
+	for rel, want := range map[string]struct {
+		body []byte
+		perm os.FileMode
+	}{
+		filepath.Join("a", "z.txt"): {[]byte("z content\n"), 0o644},
+		"a-file":                    {[]byte("hello\n"), 0o644},
+		"a.file":                    {[]byte("world\n"), 0o644},
+		"run.sh":                    {[]byte("#!/bin/sh\necho ok\n"), 0o755},
+	} {
+		p := filepath.Join(goldenDest, rel)
+		got, err := os.ReadFile(p)
+		if err != nil || !bytes.Equal(got, want.body) {
+			t.Fatalf("file %s content mismatch: err=%v got=%q want=%q", rel, err, got, want.body)
+		}
+		fi, err := os.Lstat(p)
+		if err != nil || fi.Mode().Perm() != want.perm {
+			t.Fatalf("file %s perm = %o, want %o (err=%v)", rel, fi.Mode().Perm(), want.perm, err)
+		}
+	}
+	if target, err := os.Readlink(filepath.Join(goldenDest, "a_file")); err != nil || target != "a/z.txt" {
+		t.Fatalf("symlink a_file = (%q, %v), want \"a/z.txt\"", target, err)
+	}
+
+	// 2. Materialize FastCDC chunked large file tree into a pre-created empty directory.
+	bigDest := t.TempDir()
+	bigRep, err := ro.MaterializeTree(bigTreeDigest, bigDest)
+	if err != nil {
+		t.Fatalf("MaterializeTree(chunked): %v", err)
+	}
+	if bigRep.Bytes != bigBlob.Size+execBlob.Size {
+		t.Fatalf("bigRep.Bytes = %d, want %d", bigRep.Bytes, bigBlob.Size+execBlob.Size)
+	}
+	gotBig, err := os.ReadFile(filepath.Join(bigDest, "payload.bin"))
+	if err != nil || !bytes.Equal(gotBig, bigPayload) {
+		t.Fatalf("materialized chunked payload mismatch: err=%v len=%d", err, len(gotBig))
+	}
+	fi, err := os.Lstat(filepath.Join(bigDest, "bin", "run.sh"))
+	if err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("bin/run.sh perm = %v err=%v, want 0755", fi, err)
+	}
+	if symOut, err := os.Readlink(filepath.Join(bigDest, "bin", "link.bin")); err != nil || symOut != "../payload.bin" {
+		t.Fatalf("bin/link.bin = (%q, %v), want \"../payload.bin\"", symOut, err)
+	}
+
+	// Zero tmp/ writes side effect in CAS.
+	if tmpEntries, err := os.ReadDir(store.TmpDir()); err != nil || len(tmpEntries) != 0 {
+		t.Fatalf("CAS tmp/ modified or unreadable: entries=%d err=%v", len(tmpEntries), err)
+	}
+
+	// 3. Reject non-empty and symlink destinations without altering existing files.
+	if _, err := ro.MaterializeTree(treeDigest, goldenDest); !errors.Is(err, ErrDestNotEmpty) {
+		t.Fatalf("MaterializeTree(non-empty dest) = %v, want ErrDestNotEmpty", err)
+	}
+	symDest := filepath.Join(t.TempDir(), "sym-dest")
+	if err := os.Symlink(t.TempDir(), symDest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ro.MaterializeTree(treeDigest, symDest); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("MaterializeTree(symlink dest) = %v, want ErrNotPlain", err)
+	}
+	if _, err := ro.MaterializeTree(treeDigest, filepath.Join(symDest, "child")); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("MaterializeTree(symlink parent) = %v, want ErrNotPlain", err)
+	}
+
+	// 4. Reject escaping symlinks (direct, nested, chained) and clean up partial outputs.
+	escapeTargets := []struct {
+		name  string
+		build func(t *testing.T) Digest
+	}{
+		{
+			name: "absolute_symlink",
+			build: func(t *testing.T) Digest {
+				tb, _ := store.PutBlob(NSBlob, bytes.NewReader([]byte("/etc/passwd")))
+				tr, _ := NewTree([]TreeEntry{
+					NewFileEntry([]byte("keep.txt"), execBlob.Digest, execBlob.Size),
+					NewSymlinkEntry([]byte("bad"), tb.Digest, tb.Size),
+				})
+				d, _ := store.PutTree(tr)
+				return d
+			},
+		},
+		{
+			name: "relative_parent_escape",
+			build: func(t *testing.T) Digest {
+				tb, _ := store.PutBlob(NSBlob, bytes.NewReader([]byte("../outside")))
+				tr, _ := NewTree([]TreeEntry{NewSymlinkEntry([]byte("bad"), tb.Digest, tb.Size)})
+				d, _ := store.PutTree(tr)
+				return d
+			},
+		},
+		{
+			name: "nested_subdir_escape",
+			build: func(t *testing.T) Digest {
+				tb, _ := store.PutBlob(NSBlob, bytes.NewReader([]byte("a/../../../outside")))
+				sub, _ := NewTree([]TreeEntry{NewSymlinkEntry([]byte("bad"), tb.Digest, tb.Size)})
+				sd, _ := store.PutTree(sub)
+				tr, _ := NewTree([]TreeEntry{NewDirEntry([]byte("sub"), sd)})
+				d, _ := store.PutTree(tr)
+				return d
+			},
+		},
+		{
+			name: "symlink_chain_escape",
+			build: func(t *testing.T) Digest {
+				l1B, _ := store.PutBlob(NSBlob, bytes.NewReader([]byte("..")))
+				l2B, _ := store.PutBlob(NSBlob, bytes.NewReader([]byte("l1/..")))
+				sub, _ := NewTree([]TreeEntry{
+					NewSymlinkEntry([]byte("l1"), l1B.Digest, l1B.Size),
+					NewSymlinkEntry([]byte("l2"), l2B.Digest, l2B.Size),
+				})
+				sd, _ := store.PutTree(sub)
+				tr, _ := NewTree([]TreeEntry{NewDirEntry([]byte("sub"), sd)})
+				d, _ := store.PutTree(tr)
+				return d
+			},
+		},
+	}
+	for _, tc := range escapeTargets {
+		t.Run(tc.name, func(t *testing.T) {
+			d := tc.build(t)
+			dest := filepath.Join(t.TempDir(), "escape-new")
+			if _, err := ro.MaterializeTree(d, dest); !IsErrSymlinkEscape(err) {
+				t.Fatalf("MaterializeTree(%s) = %v, want ErrSymlinkEscape", tc.name, err)
+			}
+			if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+				t.Fatalf("failed escape materialization left %s behind", dest)
+			}
+
+			preEmpty := t.TempDir()
+			if _, err := ro.MaterializeTree(d, preEmpty); !IsErrSymlinkEscape(err) {
+				t.Fatalf("MaterializeTree(%s preEmpty) = %v, want ErrSymlinkEscape", tc.name, err)
+			}
+			if entries, err := os.ReadDir(preEmpty); err != nil || len(entries) != 0 {
+				t.Fatalf("pre-created dest not cleaned after failure: entries=%d err=%v", len(entries), err)
+			}
+		})
+	}
+
+	// 5. Reject malformed raw tree (.git entry) and corrupted chunk without deleting CAS files.
+	sample := SHA256Of([]byte("x"))
+	var badWire bytes.Buffer
+	badWire.WriteString(treeMagic)
+	_ = binary.Write(&badWire, binary.BigEndian, uint32(1))
+	badWire.WriteByte(byte(TreeEntryFile))
+	_ = binary.Write(&badWire, binary.BigEndian, uint16(4))
+	badWire.WriteString(".git")
+	badID := sample.Bytes()
+	badWire.Write(badID[:])
+	_ = binary.Write(&badWire, binary.BigEndian, uint64(1))
+	badTreeDigest, err := store.PutBytes(NSTree, badWire.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ro.MaterializeTree(badTreeDigest, filepath.Join(t.TempDir(), "badtree")); !errors.Is(err, ErrBadFormat) {
+		t.Fatalf("MaterializeTree(.git entry) = %v, want ErrBadFormat", err)
+	}
+
+	idx, err := ro.ReadChunkIndex(bigBlob.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkPath := ro.ObjectPath(idx.Chunks[0].ID)
+	rawChunk, err := os.ReadFile(chunkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawChunk[7] ^= 0x55
+	if err := os.Chmod(chunkPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(chunkPath, rawChunk, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	corruptDest := filepath.Join(t.TempDir(), "corrupt-dest")
+	if _, err := ro.MaterializeTree(bigTreeDigest, corruptDest); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("MaterializeTree(corrupt chunk) = %v, want ErrMismatch", err)
+	}
+	if _, err := os.Lstat(corruptDest); !os.IsNotExist(err) {
+		t.Fatalf("corrupt dest %s not cleaned on failure", corruptDest)
+	}
+	if _, err := os.Lstat(chunkPath); err != nil {
+		t.Fatalf("read-only MaterializeTree deleted corrupt CAS chunk %s", chunkPath)
+	}
+}

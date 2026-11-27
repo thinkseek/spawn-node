@@ -318,6 +318,7 @@ func TestCASUsageHelpAndZeroSecretLeakage(t *testing.T) {
 		{"cas", "verify", "--root", root, "--all"},
 		{"cas", "verify", "--root", root, "--all", "--json"},
 		{"cas", "project-oid", "--root", root, "--tree", d6cas.EmptyTreeDigest().String()},
+		{"cas", "materialize", "--root", root, "--tree", d6cas.EmptyTreeDigest().String(), "--dest", filepath.Join(t.TempDir(), "out")},
 	} {
 		var out, errb bytes.Buffer
 		_ = run(args, nil, &out, &errb)
@@ -341,6 +342,9 @@ func TestCASUsageHelpAndZeroSecretLeakage(t *testing.T) {
 		{"cas", "verify", "--digest", "not-a-digest"},
 		{"cas", "project-oid"},
 		{"cas", "project-oid", "--tree", "bad"},
+		{"cas", "materialize"},
+		{"cas", "materialize", "--tree", d6cas.EmptyTreeDigest().String()},
+		{"cas", "materialize", "--tree", "bad", "--dest", t.TempDir()},
 	} {
 		out.Reset()
 		errb.Reset()
@@ -355,7 +359,74 @@ func TestCASUsageHelpAndZeroSecretLeakage(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "spawn-node cas inspect") ||
 		!strings.Contains(out.String(), "spawn-node cas verify") ||
-		!strings.Contains(out.String(), "spawn-node cas project-oid") {
+		!strings.Contains(out.String(), "spawn-node cas project-oid") ||
+		!strings.Contains(out.String(), "spawn-node cas materialize") {
 		t.Fatalf("--help missing cas subcommands:\n%s", out.String())
+	}
+}
+
+func TestCASMaterializeCLIEndToEnd(t *testing.T) {
+	casDir := filepath.Join(t.TempDir(), "cas")
+	store, err := d6cas.Open(casDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := bytes.Repeat([]byte{0x4b, 0x5c, 0x6d, 0x7e}, (d6cas.ChunkMax+4096)/4)
+	bigBlob, err := store.PutBlob(d6cas.NSBlob, bytes.NewReader(big))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := []byte("#!/bin/sh\nexit 0\n")
+	scriptBlob, err := store.PutBlob(d6cas.NSBlob, bytes.NewReader(script))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := d6cas.NewTree([]d6cas.TreeEntry{
+		d6cas.NewFileEntry([]byte("big.bin"), bigBlob.Digest, bigBlob.Size),
+		d6cas.NewExecutableEntry([]byte("go.sh"), scriptBlob.Digest, scriptBlob.Size),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	treeDigest, err := store.PutTree(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dest := filepath.Join(t.TempDir(), "out")
+	var out, errb bytes.Buffer
+	if code := run([]string{"cas", "materialize", "--cas", casDir, "--tree", treeDigest.String(), "--dest", dest, "--json"}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("cas materialize --json exit=%d stderr=%s", code, errb.String())
+	}
+	var rep d6cas.MaterializeReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal MaterializeReport: %v\n%s", err, out.String())
+	}
+	if rep.Files != 2 || rep.Bytes != bigBlob.Size+scriptBlob.Size {
+		t.Fatalf("unexpected materialize report: %+v", rep)
+	}
+	gotBig, err := os.ReadFile(filepath.Join(dest, "big.bin"))
+	if err != nil || !bytes.Equal(gotBig, big) {
+		t.Fatalf("big.bin mismatch: err=%v len=%d", err, len(gotBig))
+	}
+	fi, err := os.Stat(filepath.Join(dest, "go.sh"))
+	if err != nil || fi.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("go.sh not executable: fi=%v err=%v", fi, err)
+	}
+
+	// Refuses non-empty dest without altering pre-existing file.
+	if code := run([]string{"cas", "materialize", "--cas", casDir, "--tree", treeDigest.String(), "--dest", dest}, nil, &out, &errb); code != exitFailure {
+		t.Fatalf("cas materialize on non-empty dest exit=%d, want %d", code, exitFailure)
+	}
+
+	// Text mode into fresh empty pre-created dir succeeds.
+	emptyDest := t.TempDir()
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"cas", "materialize", "--cas", casDir, "--tree", treeDigest.String(), "--dest", emptyDest}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("cas materialize text exit=%d stderr=%s", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "cas materialize:") || !strings.Contains(out.String(), "files=2") {
+		t.Fatalf("unexpected text output:\n%s", out.String())
 	}
 }
