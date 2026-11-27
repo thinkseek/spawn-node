@@ -66,7 +66,7 @@ Without `-ldflags`, `version` falls back to the VCS revision Go embeds, if any. 
  "tmpfs_budget_mb": 65536}
 ```
 
-`sandbox` is `namespace` (default) or `direct-unsafe` (no isolation; tests only). Published builds are rolled out to nodes with `scripts/fleet-build-manifest.sh` and `scripts/fleet-sync-node.sh` in `thinkseek/spawn`.
+`sandbox` is `namespace` (default) or `direct-unsafe` (no isolation; tests only). Static `linux/amd64` + `linux/arm64` release binaries with verified `SHA256SUMS` can be built via `./scripts/build-release.sh`; published builds are rolled out to nodes with `scripts/fleet-build-manifest.sh` and `scripts/fleet-sync-node.sh` in `thinkseek/spawn`.
 
 ## Security & isolation
 

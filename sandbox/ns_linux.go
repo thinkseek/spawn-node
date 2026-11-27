@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -234,6 +235,11 @@ func RunInit() int {
 	if p, err := assertMasked(plan.Mask); err != nil {
 		return fail(ErrForbidden, "%s (without capabilities): %v", p, err)
 	}
+	// Become subreaper so setsid()/daemonized descendants (e.g., ephemeral PG16
+	// or nested bwrap children) cannot escape reaping via PID 1.
+	if err := enableChildSubreaper(); err != nil && !errors.Is(err, syscall.EINVAL) {
+		return fail(ErrSandbox, "subreaper: %v", err)
+	}
 	// 6. The gate, as a child; then the verdict, before the tmpfs ends.
 	argv0, err := LookPath(plan.Argv[0], plan.Env)
 	if err != nil {
@@ -243,6 +249,7 @@ func RunInit() int {
 	if err != nil {
 		return fail(ErrSandbox, "%v", err)
 	}
+	defer devnull.Close()
 	cmd := &exec.Cmd{
 		Path: argv0, Args: plan.Argv, Env: plan.Env, Dir: plan.Slot,
 		Stdin: devnull, Stdout: os.Stdout, Stderr: os.Stderr,
@@ -255,8 +262,27 @@ func RunInit() int {
 		return fail(ErrSandbox, "start %s: %v", plan.Argv[0], err)
 	}
 	report(Outcome{Started: true})
+	sigDone := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-sigDone:
+				return
+			case sig := <-sigs:
+				if s, ok := sig.(syscall.Signal); ok {
+					_ = cmd.Process.Signal(s)
+					KillProcessTree(os.Getpid(), s)
+				}
+			}
+		}
+	}()
 	werr := cmd.Wait()
+	close(sigDone)
+	signal.Stop(sigs)
 	o := waitOutcome(cmd, werr)
+	// Ensure no setsid()/stray child remains inside the namespace before reading
+	// verdict and dissolving tmpfs.
+	ReapDescendants(os.Getpid(), 2*time.Second)
 	o.Verdict, o.HasVerdict = readVerdict(plan.at(plan.Verdict))
 	report(o)
 	return 0
