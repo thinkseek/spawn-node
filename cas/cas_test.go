@@ -207,3 +207,45 @@ func TestOpenLayoutMatchesD6CASInspect(t *testing.T) {
 		t.Fatalf("expected chunk-index directory in layout: %+v", rep.Layout["chunk-index"])
 	}
 }
+
+func TestOpenRejectsSymlinkMarker(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(target, []byte("spawn-cas v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(root, cas.Marker)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cas.Open(root); err == nil {
+		t.Fatal("cas.Open accepted symlinked .spawn-cas marker")
+	}
+}
+
+func TestGCPreservesD6ChunkedBlobAccessRecord(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cas")
+	st, err := cas.Open(root)
+	if err != nil {
+		t.Fatalf("cas.Open: %v", err)
+	}
+	d6, err := d6cas.Open(root)
+	if err != nil {
+		t.Fatalf("d6cas.Open: %v", err)
+	}
+	payload := bytes.Repeat([]byte("chunk-payload-x-"), (4*1024*1024+32768)/16)
+	blob, err := d6.PutBlob(d6cas.NSBlob, bytes.NewReader(payload))
+	if err != nil || !blob.Chunked {
+		t.Fatalf("PutBlob: %+v err=%v", blob, err)
+	}
+	if _, err := st.GC(cas.DefaultQuotas); err != nil {
+		t.Fatalf("GC: %v", err)
+	}
+	accessRec := filepath.Join(root, "access", d6cas.NSBlob, "sha256", blob.Digest.Hex())
+	if _, err := os.Stat(accessRec); err != nil {
+		t.Fatalf("GC deleted d6-cas-v1 chunked access record %s: %v", accessRec, err)
+	}
+	idxPath := filepath.Join(root, "chunk-index", "sha256", blob.Digest.Hex()[:2], blob.Digest.Hex())
+	if _, err := os.Stat(idxPath); err != nil {
+		t.Fatalf("chunk-index missing: %v", err)
+	}
+}
