@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -278,5 +280,114 @@ func TestCoordSizeRateTTLEnforcementAndSecurityGuards(t *testing.T) {
 	rGone.Body.Close()
 	if rGone.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 on expired channel, got %d", rGone.StatusCode)
+	}
+}
+
+func TestCoordGracefulShutdownDrainsWaitersAndRejectsNew(t *testing.T) {
+	baseG := runtime.NumGoroutine()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- ListenAndServe(ctx, Config{
+			ListenAddr:      addr,
+			ShutdownTimeout: 3 * time.Second,
+			Clock:           time.Now,
+		})
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-serveErr:
+			t.Fatalf("coord exited early: %v", err)
+		default:
+		}
+		if c, err := net.DialTimeout("tcp", addr, 50*time.Millisecond); err == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	newClient := func() *http.Client {
+		return &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	}
+
+	_, p1, _ := ed25519.GenerateKey(rand.Reader)
+	peer1 := e2e.KeyID(p1.Public().(ed25519.PublicKey))
+	pairBody, _ := json.Marshal(map[string]string{"peer_id": peer1})
+	rp, err := newClient().Post("http://"+addr+"/coord/v1/channels/drain-c1/pair", "application/json", bytes.NewReader(pairBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp.Body.Close()
+	if rp.StatusCode != http.StatusOK {
+		t.Fatalf("pair status = %d", rp.StatusCode)
+	}
+
+	// Open a long-poll /recv waiter and an SSE /stream client; shutdown should drain both cleanly.
+	recvDone := make(chan int, 1)
+	go func() {
+		resp, err := newClient().Get(fmt.Sprintf("http://%s/coord/v1/channels/drain-c1/recv?peer=%s&wait_ms=10000", addr, peer1))
+		if err != nil {
+			recvDone <- -1
+			return
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		recvDone <- resp.StatusCode
+	}()
+
+	sseResp, err := newClient().Get(fmt.Sprintf("http://%s/coord/v1/channels/drain-c1/stream?peer=%s", addr, peer1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseDone := make(chan struct{})
+	go func() {
+		_, _ = io.ReadAll(sseResp.Body)
+		_ = sseResp.Body.Close()
+		close(sseDone)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+
+	select {
+	case code := <-recvDone:
+		if code != http.StatusOK {
+			t.Fatalf("long-poll /recv during shutdown = %d, want 200", code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("long-poll /recv did not drain on shutdown")
+	}
+	select {
+	case <-sseDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("coord /stream did not close on shutdown")
+	}
+	if err := <-serveErr; err != nil {
+		t.Fatalf("coord ListenAndServe returned error: %v", err)
+	}
+	if _, err := net.DialTimeout("tcp", addr, 100*time.Millisecond); err == nil {
+		t.Fatal("coord listener still reachable after shutdown")
+	}
+	gDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(gDeadline) {
+		runtime.GC()
+		runtime.Gosched()
+		if runtime.NumGoroutine() <= baseG {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if runtime.NumGoroutine() > baseG {
+		t.Fatalf("goroutine leak after coord shutdown: got %d, baseline %d", runtime.NumGoroutine(), baseG)
 	}
 }

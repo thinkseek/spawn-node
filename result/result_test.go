@@ -2,12 +2,23 @@ package result
 
 import (
 	"bytes"
+	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+
+	"github.com/thinkseek/spawn-node/internal/fakegw"
+	"github.com/thinkseek/spawn-node/internal/transport"
+	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 // The metadata marshals to the golden result.meta.json byte for byte.
@@ -144,5 +155,90 @@ func TestVerdictString(t *testing.T) {
 	}
 	if s := VerdictString([]byte("{}\n"), true); s == nil || *s != "{}\n" {
 		t.Fatal("verdict lost")
+	}
+}
+
+func TestSubmitterFencedEmitsSlotFreeEdge(t *testing.T) {
+	_, nodeKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, primaryKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := fakegw.New(primaryKey)
+	gw.AddNode(nodeKey.Public().(ed25519.PublicKey))
+	gw.OnResult = func(env proto.Envelope, meta, log []byte) fakegw.Reply {
+		return gw.Refusal(409, "lease_fenced")
+	}
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	g, err := transport.ParseGateway(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	mgr, err := leases.Open(dir, filepath.Join(dir, "results"), leases.Options{Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	je := proto.JobEpoch{JobID: "gate-fenced-edge-0001", LeaseEpoch: 2}
+	grant := &proto.Grant{JobID: je.JobID, LeaseEpoch: je.LeaseEpoch, Kind: "gate"}
+	if err := mgr.Add(grant, gw.SignGrant([]byte(`{}`)), "00000000000000018796a5b4c3d2e1f0", nil, time.Now(), 90*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	mgr.MarkFinished(je, 0)
+
+	logBytes := []byte("fenced log\n")
+	zero := 0
+	metaBytes, err := (Meta{
+		JobID: je.JobID, LeaseEpoch: je.LeaseEpoch, ExitCode: &zero, Seconds: 1,
+		LogBytes: int64(len(logBytes)), LogSHA256: proto.SHA256Hex(logBytes),
+	}).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resDir := mgr.ResultDir(je.JobID, je.LeaseEpoch)
+	if err := os.MkdirAll(resDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, MetaFile), metaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(resDir, "log"), logBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var edges []string
+	sub := &Submitter{
+		Gateway: g,
+		Signer:  &fakegw.Signer{Key: nodeKey},
+		Primary: primaryKey.Public().(ed25519.PublicKey),
+		Leases:  mgr,
+		Logf:    t.Logf,
+		Edge: func(e string) {
+			mu.Lock()
+			edges = append(edges, e)
+			mu.Unlock()
+		},
+	}
+	sub.Pass(context.Background())
+
+	if v := gw.Violations(); len(v) != 0 {
+		t.Fatalf("gateway violations: %v", v)
+	}
+	if _, pending := mgr.Snapshot(); len(pending) != 0 {
+		t.Fatalf("pending leases after Fenced = %v, want empty", pending)
+	}
+	mu.Lock()
+	gotEdges := append([]string(nil), edges...)
+	mu.Unlock()
+	if !slices.Contains(gotEdges, proto.EdgeSlotFree) {
+		t.Fatalf("edges = %v, want %q", gotEdges, proto.EdgeSlotFree)
 	}
 }

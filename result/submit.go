@@ -153,6 +153,7 @@ func (s *Submitter) Pass(ctx context.Context) {
 			s.Edge(proto.EdgeCompleted)
 		case Fenced:
 			s.Leases.ResultFenced(je)
+			s.Edge(proto.EdgeSlotFree)
 		}
 	}
 }

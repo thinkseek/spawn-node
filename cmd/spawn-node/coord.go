@@ -31,6 +31,7 @@ func cmdCoord(args []string, _ io.Reader, _, stderr io.Writer) int {
 	chanTTL := fs.Duration("channel-ttl", coord.DefaultChannelTTL, "idle paired channel TTL")
 	ratePerSec := fs.Float64("rate-per-sec", coord.DefaultRatePerSec, "relay token refill rate per second")
 	rateBurst := fs.Float64("rate-burst", coord.DefaultRateBurst, "relay burst capacity per peer/source")
+	shutdownTimeoutFlag := fs.String("shutdown-timeout", "", "graceful HTTP connection drain timeout (default 30s, or SPAWN_NODE_SHUTDOWN_TIMEOUT)")
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
 		if err != nil {
 			return exitUsage
@@ -46,10 +47,15 @@ func cmdCoord(args []string, _ io.Reader, _, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "spawn-node coord: --max-envelope-bytes capped at 4 MiB")
 		return exitUsage
 	}
+	shutdownTimeout, err := resolvePositiveDuration("shutdown-timeout", *shutdownTimeoutFlag, flagWasSet(fs, "shutdown-timeout"), "SPAWN_NODE_SHUTDOWN_TIMEOUT", coord.DefaultShutdownTimeout)
+	if err != nil {
+		fmt.Fprintln(stderr, "spawn-node coord:", err)
+		return exitUsage
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	err := coord.ListenAndServe(ctx, coord.Config{
+	err = coord.ListenAndServe(ctx, coord.Config{
 		ListenAddr:       *listen,
 		CoordToken:       os.Getenv("SPAWN_COORD_TOKEN"),
 		MaxEnvelopeBytes: *maxEnv,
@@ -57,6 +63,7 @@ func cmdCoord(args []string, _ io.Reader, _, stderr io.Writer) int {
 		ChannelTTL:       *chanTTL,
 		RatePerSec:       *ratePerSec,
 		RateBurst:        *rateBurst,
+		ShutdownTimeout:  shutdownTimeout,
 		Clock:            time.Now,
 	})
 	if err != nil {
