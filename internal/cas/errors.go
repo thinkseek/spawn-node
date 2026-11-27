@@ -26,4 +26,6 @@ var (
 	ErrBadGitOid = errors.New("cas: invalid Git OID projection")
 	// ErrCorruptIndex reports a chunk index whose digests or byte totals disagree.
 	ErrCorruptIndex = errors.New("cas: corrupt chunk index")
+	// ErrReadOnly reports an attempted mutation on a read-only Store handle.
+	ErrReadOnly = errors.New("cas: store opened read-only")
 )
