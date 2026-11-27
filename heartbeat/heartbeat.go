@@ -84,6 +84,12 @@ type Config struct {
 	Power             func() *proto.PowerTelemetry
 	PowerPollInterval time.Duration
 
+	// BuildSHA and NodeVersion fill the beat's optional build_sha and
+	// node_version (empty: omitted). New refuses values ValidateHeartbeat
+	// would refuse.
+	BuildSHA    string
+	NodeVersion string
+
 	// Clocks and randomness (tests replace them).
 	WallNow func() time.Time // wall clock for ts_ms; default time.Now
 	Rand    *rand.Rand
@@ -146,6 +152,12 @@ func New(cfg Config) (*Loop, error) {
 	}
 	if cfg.CellID == "" {
 		cfg.CellID = "c0"
+	}
+	if cfg.BuildSHA != "" && !proto.ValidBuildSHA(cfg.BuildSHA) {
+		return nil, errors.New("heartbeat: build sha must be 7-64 lowercase hex digits")
+	}
+	if !proto.ValidNodeVersion(cfg.NodeVersion) {
+		return nil, errors.New("heartbeat: node version must be printable ASCII of at most 64 bytes")
 	}
 	if cfg.WallNow == nil {
 		cfg.WallNow = time.Now
@@ -481,6 +493,7 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(l.Spec()),
 		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: l.cfg.TmpfsTotalMB},
 		LeaseResultsPending: pending, Edge: edge,
+		BuildSHA: l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
 	}
 	if l.cfg.Power != nil {
 		l.mu.Lock()
