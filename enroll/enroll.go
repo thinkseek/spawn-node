@@ -20,12 +20,13 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/identity"
+	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
-// Version is the daemon's version string.
-const Version = "0.1.0"
+// Version is the daemon's version string (see buildinfo.Version).
+const Version = buildinfo.Version
 
 // SpecFile is the spec sent at enrollment, kept in the state directory so
 // the daemon's beats name the same spec_sha256.

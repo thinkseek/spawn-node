@@ -21,6 +21,7 @@ import (
 	"github.com/thinkseek/spawn-node/executor"
 	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/identity"
+	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/power"
@@ -287,6 +288,7 @@ func Run(ctx context.Context, o Options) error {
 		OnAck:      n.Submitter.Notify,
 		Power:      powerProbe, PowerPollInterval: o.PowerPollInterval,
 		Logf: logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
+		BuildSHA: buildinfo.SHA(), NodeVersion: buildinfo.Version,
 	})
 	if err != nil {
 		return err
