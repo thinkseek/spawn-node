@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/cas"
+	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 )
 
 func TestParseDigest(t *testing.T) {
@@ -190,5 +191,19 @@ func TestGCVersionsKeepsCurrentAndPrevious(t *testing.T) {
 	}
 	if got := cas.ReadVersions(dir); strings.Join(got, ",") != "r4,r3,r2,r1" {
 		t.Fatalf("versions %v", got)
+	}
+}
+
+func TestOpenLayoutMatchesD6CASInspect(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cas")
+	if _, err := cas.Open(root); err != nil {
+		t.Fatalf("cas.Open: %v", err)
+	}
+	rep := d6cas.Inspect(root)
+	if !rep.Healthy || !rep.Initialized || !rep.MarkerValid || len(rep.Issues) != 0 {
+		t.Fatalf("expected healthy d6-cas-v1 inspection for cas.Open layout, got %+v", rep)
+	}
+	if !rep.Layout["chunk-index"].IsDir {
+		t.Fatalf("expected chunk-index directory in layout: %+v", rep.Layout["chunk-index"])
 	}
 }

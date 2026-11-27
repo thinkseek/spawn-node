@@ -11,11 +11,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/thinkseek/spawn-node/enroll"
+	"github.com/thinkseek/spawn-node/executor"
+	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
+	"github.com/thinkseek/spawn-node/internal/daemon"
 	"github.com/thinkseek/spawn-node/sandbox"
 )
 
@@ -23,11 +28,12 @@ func init() {
 	commands["doctor"] = cmdDoctor
 	commands["status"] = cmdStatus
 	extraUsage = append(extraUsage, `
-  spawn-node status [--root <dir>] [--cas <dir>] [--json]
-      Read-only summary of buildinfo, sandbox capabilities, and d6-cas-v1 store state.
-  spawn-node doctor [--root <dir>] [--cas <dir>] [--json] [--strict]
-      Read-only diagnostics including bwrap probe and CAS layout checks; exits 1
-      under --strict when unhealthy.
+  spawn-node status [--root <dir>] [--cas <dir>] [--config <file>] [--json]
+      Read-only summary of buildinfo, zero-DB boundary, sandbox capabilities,
+      d6-cas-v1 store state, and optional M2 gate config readiness.
+  spawn-node doctor [--root <dir>] [--cas <dir>] [--config <file>] [--json] [--strict]
+      Read-only diagnostics including bwrap probe, zero-DB check, CAS layout,
+      and M2 gate readiness checks; exits 1 under --strict when unhealthy.
 `)
 }
 
@@ -37,6 +43,11 @@ type buildReport struct {
 	GoVersion string `json:"go_version"`
 	GOOS      string `json:"goos"`
 	GOARCH    string `json:"goarch"`
+}
+
+type zeroDBEnvReport struct {
+	OK            bool     `json:"ok"`
+	ForbiddenVars []string `json:"forbidden_vars,omitempty"`
 }
 
 type bwrapReport struct {
@@ -53,14 +64,52 @@ type sandboxReport struct {
 	Bwrap              bwrapReport `json:"bwrap"`
 }
 
+type toolCheck struct {
+	Found    bool   `json:"found"`
+	Required bool   `json:"required"`
+	Path     string `json:"path,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+type enrolledFilesReport struct {
+	StateDirExists     bool `json:"state_dir_exists"`
+	NodeKeyExists      bool `json:"node_key_exists"`
+	PrimaryPubExists   bool `json:"primary_pub_exists"`
+	EnrolledSpecExists bool `json:"enrolled_spec_exists"`
+}
+
+type gateReadinessReport struct {
+	ConfigPath          string               `json:"config_path"`
+	SandboxMode         string               `json:"sandbox_mode"`
+	WorkRoot            string               `json:"work_root"`
+	WorkRootOK          bool                 `json:"work_root_ok"`
+	GatePGBin           string               `json:"gate_pg_bin"`
+	GatePGOK            bool                 `json:"gate_pg_ok"`
+	GatePGMissing       []string             `json:"gate_pg_missing,omitempty"`
+	Tools               map[string]toolCheck `json:"tools"`
+	ForbidReadableCount int                  `json:"forbid_readable_count"`
+	ForbidReadableOK    bool                 `json:"forbid_readable_ok"`
+	TmpfsBudgetMB       int64                `json:"tmpfs_budget_mb"`
+	GateCapMB           int64                `json:"gate_cap_mb"`
+	MinFreeGB           int64                `json:"min_free_gb"`
+	F4BudgetOK          bool                 `json:"f4_budget_ok"`
+	Enrolled            enrolledFilesReport  `json:"enrolled"`
+	Holds               map[string]string    `json:"holds,omitempty"`
+	CapacitiesTotal     map[string]int64     `json:"capacities_total,omitempty"`
+	Ready               bool                 `json:"ready"`
+	Issues              []string             `json:"issues,omitempty"`
+}
+
 type diagnosticReport struct {
-	Mode           string              `json:"mode"`
-	Root           string              `json:"root"`
-	StateDirExists bool                `json:"state_dir_exists"`
-	Build          buildReport         `json:"build"`
-	Sandbox        sandboxReport       `json:"sandbox"`
-	CAS            d6cas.InspectReport `json:"cas"`
-	Healthy        bool                `json:"healthy"`
+	Mode           string               `json:"mode"`
+	Root           string               `json:"root"`
+	StateDirExists bool                 `json:"state_dir_exists"`
+	ZeroDBEnv      zeroDBEnvReport      `json:"zero_db_env"`
+	Build          buildReport          `json:"build"`
+	Sandbox        sandboxReport        `json:"sandbox"`
+	CAS            d6cas.InspectReport  `json:"cas"`
+	GateReadiness  *gateReadinessReport `json:"gate_readiness,omitempty"`
+	Healthy        bool                 `json:"healthy"`
 }
 
 // probeBwrap is overridden in unit tests for deterministic bwrap scenarios.
@@ -79,6 +128,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 	fs.SetOutput(stderr)
 	root := fs.String("root", "", "state root (default $HOME/.spawn-node)")
 	casRoot := fs.String("cas", "", "CAS root directory (default <root>/cas)")
+	configPath := fs.String("config", "", "optional node config JSON for read-only M2 gate readiness audit")
 	asJSON := fs.Bool("json", false, "emit JSON report")
 	var strict *bool
 	if allowStrict {
@@ -97,6 +147,19 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		fmt.Fprintf(stderr, "spawn-node %s: %v\n", mode, err)
 		return exitFailure
 	}
+	var cfg *daemon.Config
+	var cfgAbs string
+	if *configPath != "" {
+		cfgAbs = *configPath
+		if abs, aerr := filepath.Abs(cfgAbs); aerr == nil {
+			cfgAbs = abs
+		}
+		cfg, err = daemon.LoadConfig(cfgAbs)
+		if err != nil {
+			fmt.Fprintf(stderr, "spawn-node %s: %v\n", mode, err)
+			return exitFailure
+		}
+	}
 	casDir := *casRoot
 	if casDir == "" {
 		casDir = filepath.Join(dir, "cas")
@@ -104,22 +167,45 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		casDir = abs
 	}
 
+	stateDir := filepath.Join(dir, "state")
 	var stateExists bool
-	if stFI, serr := os.Lstat(filepath.Join(dir, "state")); serr == nil && stFI.Mode()&os.ModeSymlink == 0 && stFI.IsDir() {
+	if stFI, serr := os.Lstat(stateDir); serr == nil && stFI.Mode()&os.ModeSymlink == 0 && stFI.IsDir() {
 		stateExists = true
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	forbiddenVars := daemon.ForbiddenDatabaseEnvVars(os.Environ())
+	zeroDB := zeroDBEnvReport{
+		OK:            len(forbiddenVars) == 0,
+		ForbiddenVars: forbiddenVars,
+	}
+
 	nsSupported := sandbox.Supported()
 	bwrapRes := probeBwrap(ctx, mode == "doctor")
+	if !bwrapRes.Found && cfg != nil && cfg.GatePath != "" {
+		if alt := probeBwrapInPath(ctx, mode == "doctor", cfg.GatePath); alt.Found {
+			bwrapRes = alt
+		}
+	}
 	casRes := d6cas.Inspect(casDir)
+
+	var readiness *gateReadinessReport
+	if cfg != nil {
+		readiness = evaluateGateReadiness(cfgAbs, cfg, dir, stateDir, stateExists, nsSupported, bwrapRes)
+	}
+
+	healthy := zeroDB.OK && casRes.Healthy && (nsSupported || bwrapRes.Runnable)
+	if readiness != nil {
+		healthy = healthy && readiness.Ready
+	}
 
 	rep := diagnosticReport{
 		Mode:           mode,
 		Root:           dir,
 		StateDirExists: stateExists,
+		ZeroDBEnv:      zeroDB,
 		Build: buildReport{
 			Version:   buildinfo.Version,
 			BuildSHA:  buildinfo.SHA(),
@@ -131,8 +217,9 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 			NamespaceSupported: nsSupported,
 			Bwrap:              bwrapRes,
 		},
-		CAS:     casRes,
-		Healthy: casRes.Healthy && (nsSupported || bwrapRes.Runnable),
+		CAS:           casRes,
+		GateReadiness: readiness,
+		Healthy:       healthy,
 	}
 
 	if *asJSON {
@@ -152,6 +239,177 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 	return exitOK
 }
 
+func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir string, stateExists, nsSupported bool, bwrapRes bwrapReport) *gateReadinessReport {
+	sandboxMode := cfg.Sandbox
+	if sandboxMode == "" {
+		sandboxMode = "namespace"
+	}
+	workRoot := cfg.WorkRoot
+	if workRoot == "" {
+		workRoot = rootDir
+	}
+	pgBin := cfg.GatePGBin
+	if pgBin == "" {
+		pgBin = executor.DefaultGatePGBin
+	}
+	gateCapMB := cfg.GateCapMB
+	if gateCapMB == 0 {
+		gateCapMB = executor.DefaultGateCapMB
+	}
+	minFreeGB := cfg.MinFreeGB
+	if minFreeGB == 0 {
+		minFreeGB = executor.DefaultMinFreeGB
+	}
+
+	rep := &gateReadinessReport{
+		ConfigPath:          cfgPath,
+		SandboxMode:         sandboxMode,
+		WorkRoot:            workRoot,
+		GatePGBin:           pgBin,
+		Tools:               make(map[string]toolCheck),
+		ForbidReadableCount: len(cfg.ForbidReadablePaths),
+		ForbidReadableOK:    true,
+		TmpfsBudgetMB:       cfg.TmpfsBudgetMB,
+		GateCapMB:           gateCapMB,
+		MinFreeGB:           minFreeGB,
+		Enrolled: enrolledFilesReport{
+			StateDirExists:     stateExists,
+			NodeKeyExists:      plainRegularNonEmpty(filepath.Join(stateDir, identity.KeyFile)),
+			PrimaryPubExists:   plainRegularNonEmpty(filepath.Join(stateDir, identity.PrimaryPubFile)),
+			EnrolledSpecExists: plainRegularNonEmpty(filepath.Join(stateDir, enroll.SpecFile)),
+		},
+	}
+	if len(cfg.Holds) > 0 {
+		rep.Holds = make(map[string]string, len(cfg.Holds))
+		for k, v := range cfg.Holds {
+			rep.Holds[k] = v
+		}
+	}
+	if len(cfg.Capacities) > 0 {
+		rep.CapacitiesTotal = make(map[string]int64, len(cfg.Capacities))
+		for _, kv := range cfg.Capacities {
+			rep.CapacitiesTotal[kv.K] = kv.V
+		}
+	}
+
+	if sandboxMode != "namespace" {
+		rep.Issues = append(rep.Issues, fmt.Sprintf("sandbox mode %q is not isolated namespace mode", sandboxMode))
+	} else if !nsSupported && !bwrapRes.Runnable {
+		rep.Issues = append(rep.Issues, "namespace isolation unavailable")
+	}
+
+	if !filepath.IsAbs(workRoot) || filepath.Clean(workRoot) != workRoot {
+		rep.Issues = append(rep.Issues, fmt.Sprintf("work_root %q must be clean and absolute", workRoot))
+	} else if fi, err := os.Lstat(workRoot); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		rep.Issues = append(rep.Issues, fmt.Sprintf("work_root %q is not an existing plain directory", workRoot))
+	} else {
+		rep.WorkRootOK = true
+	}
+
+	if !filepath.IsAbs(pgBin) {
+		rep.Issues = append(rep.Issues, fmt.Sprintf("gate_pg_bin %q is not absolute", pgBin))
+	} else if fi, err := os.Stat(pgBin); err != nil || !fi.IsDir() {
+		rep.Issues = append(rep.Issues, fmt.Sprintf("gate_pg_bin %q directory missing", pgBin))
+	} else {
+		for _, bin := range []string{"initdb", "pg_ctl", "postgres", "psql", "createdb", "dropdb"} {
+			if !isExecutableFile(filepath.Join(pgBin, bin)) {
+				rep.GatePGMissing = append(rep.GatePGMissing, bin)
+			}
+		}
+		if len(rep.GatePGMissing) == 0 {
+			rep.GatePGOK = true
+		} else {
+			rep.Issues = append(rep.Issues, fmt.Sprintf("gate_pg_bin missing executable(s): %s", strings.Join(rep.GatePGMissing, ", ")))
+		}
+	}
+
+	for _, p := range cfg.ForbidReadablePaths {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+			rep.ForbidReadableOK = false
+			rep.Issues = append(rep.Issues, fmt.Sprintf("invalid forbid_readable_paths entry %q", p))
+		}
+	}
+
+	rep.F4BudgetOK = minFreeGB >= 0 && gateCapMB > 0 && minFreeGB*1024 <= gateCapMB
+	if !rep.F4BudgetOK {
+		rep.Issues = append(rep.Issues, fmt.Sprintf("invalid F4 budget: min_free_gb=%d gate_cap_mb=%d", minFreeGB, gateCapMB))
+	}
+	if cfg.TmpfsBudgetMB > 0 && gateCapMB > cfg.TmpfsBudgetMB {
+		rep.F4BudgetOK = false
+		rep.Issues = append(rep.Issues, fmt.Sprintf("gate_cap_mb=%d exceeds tmpfs_budget_mb=%d", gateCapMB, cfg.TmpfsBudgetMB))
+	}
+
+	if !rep.Enrolled.StateDirExists || !rep.Enrolled.NodeKeyExists || !rep.Enrolled.PrimaryPubExists || !rep.Enrolled.EnrolledSpecExists {
+		rep.Issues = append(rep.Issues, "node enrollment state files incomplete")
+	}
+
+	searchPath := cfg.GatePath
+	if searchPath == "" {
+		searchPath = os.Getenv("PATH")
+	}
+	gitQuery := "git"
+	if cfg.Git != "" {
+		gitQuery = cfg.Git
+	}
+	for _, spec := range []struct {
+		name     string
+		query    string
+		required bool
+	}{
+		{"sh", "sh", true},
+		{"git", gitQuery, true},
+		{"bwrap", "bwrap", true},
+		{"cargo", "cargo", true},
+		{"rustc", "rustc", true},
+		{"rustdoc", "rustdoc", false},
+		{"node", "node", false},
+		{"pnpm", "pnpm", false},
+	} {
+		path, found := lookPathInList(spec.query, searchPath)
+		tc := toolCheck{Found: found, Required: spec.required, Path: path}
+		if !found {
+			tc.Error = fmt.Sprintf("%s not found in gate_path/PATH", spec.query)
+			if spec.required {
+				rep.Issues = append(rep.Issues, tc.Error)
+			}
+		}
+		rep.Tools[spec.name] = tc
+	}
+
+	sort.Strings(rep.Issues)
+	rep.Ready = len(rep.Issues) == 0
+	return rep
+}
+
+func plainRegularNonEmpty(path string) bool {
+	fi, err := os.Lstat(path)
+	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() && fi.Size() > 0
+}
+
+func isExecutableFile(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0
+}
+
+func lookPathInList(name, pathList string) (string, bool) {
+	if strings.Contains(name, "/") {
+		if isExecutableFile(name) {
+			return name, true
+		}
+		return "", false
+	}
+	for _, dir := range filepath.SplitList(pathList) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if isExecutableFile(cand) {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
 func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 	sha := rep.Build.BuildSHA
 	if sha == "" {
@@ -160,6 +418,11 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 	fmt.Fprintf(w, "mode: %s\n", rep.Mode)
 	fmt.Fprintf(w, "healthy: %t\n", rep.Healthy)
 	fmt.Fprintf(w, "root: %s (state_dir_exists=%t)\n", rep.Root, rep.StateDirExists)
+	if rep.ZeroDBEnv.OK {
+		fmt.Fprintln(w, "zero_db_env: ok=true")
+	} else {
+		fmt.Fprintf(w, "zero_db_env: ok=false forbidden_vars=%s\n", strings.Join(rep.ZeroDBEnv.ForbiddenVars, ","))
+	}
 	fmt.Fprintf(w, "build: version=%s sha=%s go=%s os=%s/%s\n",
 		rep.Build.Version, sha, rep.Build.GoVersion, rep.Build.GOOS, rep.Build.GOARCH)
 	fmt.Fprintf(w, "sandbox: namespace_supported=%t bwrap_found=%t",
@@ -183,12 +446,34 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 	if len(rep.CAS.Issues) > 0 {
 		fmt.Fprintf(w, "cas_issues: %s\n", strings.Join(rep.CAS.Issues, "; "))
 	}
+	if rep.GateReadiness != nil {
+		gr := rep.GateReadiness
+		fmt.Fprintf(w, "gate_readiness: ready=%t sandbox=%s work_root_ok=%t gate_pg_ok=%t forbid_readable_ok=%t(%d) f4_budget_ok=%t\n",
+			gr.Ready, gr.SandboxMode, gr.WorkRootOK, gr.GatePGOK, gr.ForbidReadableOK, gr.ForbidReadableCount, gr.F4BudgetOK)
+		if len(gr.Issues) > 0 {
+			fmt.Fprintf(w, "gate_issues: %s\n", strings.Join(gr.Issues, "; "))
+		}
+	}
 }
 
 func defaultProbeBwrap(ctx context.Context, runExecProbe bool) bwrapReport {
-	path, err := exec.LookPath("bwrap")
-	if err != nil {
-		return bwrapReport{Found: false, Error: "bwrap not found in PATH"}
+	return probeBwrapInPath(ctx, runExecProbe, "")
+}
+
+func probeBwrapInPath(ctx context.Context, runExecProbe bool, searchPath string) bwrapReport {
+	var path string
+	if searchPath == "" {
+		var err error
+		path, err = exec.LookPath("bwrap")
+		if err != nil {
+			return bwrapReport{Found: false, Error: "bwrap not found in PATH"}
+		}
+	} else {
+		var ok bool
+		path, ok = lookPathInList("bwrap", searchPath)
+		if !ok {
+			return bwrapReport{Found: false, Error: "bwrap not found in gate_path"}
+		}
 	}
 	rep := bwrapReport{
 		Found: true,
