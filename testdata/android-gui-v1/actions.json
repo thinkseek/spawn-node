@@ -1,0 +1,246 @@
+{
+  "valid": [
+    {
+      "name": "screen_observe",
+      "wire": "{\"action\":\"screen_observe\"}"
+    },
+    {
+      "name": "click_node",
+      "wire": "{\"action\":\"click_node\",\"node_id\":\"0.3\"}"
+    },
+    {
+      "name": "click_xy",
+      "wire": "{\"action\":\"click_xy\",\"x\":800,\"y\":1100}"
+    },
+    {
+      "name": "click_xy_origin",
+      "wire": "{\"action\":\"click_xy\",\"x\":0,\"y\":0}"
+    },
+    {
+      "name": "click_xy_max",
+      "wire": "{\"action\":\"click_xy\",\"x\":65535,\"y\":65535}"
+    },
+    {
+      "name": "input_text",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"alice\"}"
+    },
+    {
+      "name": "input_text_empty_clears",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"\"}"
+    },
+    {
+      "name": "input_text_unescaped_html_and_cjk",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"a<b>&\\\"c\\\"\\n中文\"}"
+    },
+    {
+      "name": "scroll_screen",
+      "wire": "{\"action\":\"scroll\",\"direction\":\"down\"}"
+    },
+    {
+      "name": "scroll_node",
+      "wire": "{\"action\":\"scroll\",\"direction\":\"up\",\"node_id\":\"0.5\"}"
+    },
+    {
+      "name": "scroll_left",
+      "wire": "{\"action\":\"scroll\",\"direction\":\"left\"}"
+    },
+    {
+      "name": "scroll_right",
+      "wire": "{\"action\":\"scroll\",\"direction\":\"right\"}"
+    },
+    {
+      "name": "global_back",
+      "wire": "{\"action\":\"global_action\",\"kind\":\"back\"}"
+    },
+    {
+      "name": "global_home",
+      "wire": "{\"action\":\"global_action\",\"kind\":\"home\"}"
+    },
+    {
+      "name": "global_recents",
+      "wire": "{\"action\":\"global_action\",\"kind\":\"recents\"}"
+    },
+    {
+      "name": "launch_app",
+      "wire": "{\"action\":\"launch_app\",\"package_name\":\"com.example.bank\"}"
+    },
+    {
+      "name": "input_text_line_separators_raw",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"a b c\\b\\f\\u0001😀\"}"
+    }
+  ],
+  "reject": [
+    {
+      "name": "not_an_object",
+      "wire": "[]"
+    },
+    {
+      "name": "empty_object",
+      "wire": "{}"
+    },
+    {
+      "name": "missing_action",
+      "wire": "{\"node_id\":\"0.3\"}"
+    },
+    {
+      "name": "action_not_string",
+      "wire": "{\"action\":1}"
+    },
+    {
+      "name": "action_null",
+      "wire": "{\"action\":null}"
+    },
+    {
+      "name": "unknown_action",
+      "wire": "{\"action\":\"swipe\"}"
+    },
+    {
+      "name": "action_case_sensitive",
+      "wire": "{\"action\":\"CLICK_NODE\",\"node_id\":\"0.3\"}"
+    },
+    {
+      "name": "screen_observe_with_node_id",
+      "wire": "{\"action\":\"screen_observe\",\"node_id\":\"0.3\"}"
+    },
+    {
+      "name": "click_node_missing_node_id",
+      "wire": "{\"action\":\"click_node\"}"
+    },
+    {
+      "name": "click_node_with_xy",
+      "wire": "{\"action\":\"click_node\",\"node_id\":\"0.3\",\"x\":1,\"y\":2}"
+    },
+    {
+      "name": "click_node_empty_id",
+      "wire": "{\"action\":\"click_node\",\"node_id\":\"\"}"
+    },
+    {
+      "name": "click_node_id_with_space",
+      "wire": "{\"action\":\"click_node\",\"node_id\":\"0 3\"}"
+    },
+    {
+      "name": "click_node_id_not_string",
+      "wire": "{\"action\":\"click_node\",\"node_id\":3}"
+    },
+    {
+      "name": "click_xy_missing_y",
+      "wire": "{\"action\":\"click_xy\",\"x\":1}"
+    },
+    {
+      "name": "click_xy_float",
+      "wire": "{\"action\":\"click_xy\",\"x\":1.5,\"y\":2}"
+    },
+    {
+      "name": "click_xy_exponent",
+      "wire": "{\"action\":\"click_xy\",\"x\":1e2,\"y\":2}"
+    },
+    {
+      "name": "click_xy_string_number",
+      "wire": "{\"action\":\"click_xy\",\"x\":\"1\",\"y\":2}"
+    },
+    {
+      "name": "click_xy_negative",
+      "wire": "{\"action\":\"click_xy\",\"x\":-1,\"y\":2}"
+    },
+    {
+      "name": "click_xy_over_max",
+      "wire": "{\"action\":\"click_xy\",\"x\":65536,\"y\":2}"
+    },
+    {
+      "name": "click_xy_with_node_id",
+      "wire": "{\"action\":\"click_xy\",\"x\":1,\"y\":2,\"node_id\":\"0.3\"}"
+    },
+    {
+      "name": "input_text_missing_text",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\"}"
+    },
+    {
+      "name": "input_text_null_text",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":null}"
+    },
+    {
+      "name": "input_text_with_direction",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"x\",\"direction\":\"up\"}"
+    },
+    {
+      "name": "input_text_with_is_password",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"x\",\"is_password\":false}"
+    },
+    {
+      "name": "input_text_too_long",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字\"}"
+    },
+    {
+      "name": "scroll_missing_direction",
+      "wire": "{\"action\":\"scroll\"}"
+    },
+    {
+      "name": "scroll_bad_direction",
+      "wire": "{\"action\":\"scroll\",\"direction\":\"diagonal\"}"
+    },
+    {
+      "name": "scroll_empty_node_id",
+      "wire": "{\"action\":\"scroll\",\"direction\":\"up\",\"node_id\":\"\"}"
+    },
+    {
+      "name": "scroll_with_kind",
+      "wire": "{\"action\":\"scroll\",\"direction\":\"up\",\"kind\":\"back\"}"
+    },
+    {
+      "name": "global_action_bad_kind",
+      "wire": "{\"action\":\"global_action\",\"kind\":\"power\"}"
+    },
+    {
+      "name": "global_action_with_package",
+      "wire": "{\"action\":\"global_action\",\"kind\":\"home\",\"package_name\":\"com.example.bank\"}"
+    },
+    {
+      "name": "launch_app_single_segment",
+      "wire": "{\"action\":\"launch_app\",\"package_name\":\"settings\"}"
+    },
+    {
+      "name": "launch_app_empty_segment",
+      "wire": "{\"action\":\"launch_app\",\"package_name\":\"com..bank\"}"
+    },
+    {
+      "name": "launch_app_digit_segment",
+      "wire": "{\"action\":\"launch_app\",\"package_name\":\"com.1bank\"}"
+    },
+    {
+      "name": "duplicate_field",
+      "wire": "{\"action\":\"click_node\",\"node_id\":\"0.3\",\"node_id\":\"0.4\"}"
+    },
+    {
+      "name": "duplicate_discriminator",
+      "wire": "{\"action\":\"click_node\",\"action\":\"launch_app\",\"node_id\":\"0.3\"}"
+    },
+    {
+      "name": "trailing_data",
+      "wire": "{\"action\":\"screen_observe\"} {}"
+    },
+    {
+      "name": "lone_high_surrogate",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"\\ud800\"}"
+    },
+    {
+      "name": "lone_low_surrogate",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"\\udc00\"}"
+    },
+    {
+      "name": "high_surrogate_then_ascii",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"\\ud800\\u0041\"}"
+    },
+    {
+      "name": "high_surrogate_at_end",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"x\\ud83d\"}"
+    },
+    {
+      "name": "surrogate_in_key",
+      "wire": "{\"action\":\"screen_observe\",\"\\udc00\":1}"
+    },
+    {
+      "name": "negative_zero",
+      "wire": "{\"action\":\"click_xy\",\"x\":-0,\"y\":0}"
+    }
+  ]
+}
