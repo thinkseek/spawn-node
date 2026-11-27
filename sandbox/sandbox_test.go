@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 )
 
 func TestPlanValidate(t *testing.T) {
@@ -18,6 +20,10 @@ func TestPlanValidate(t *testing.T) {
 		{Slot: "w/g00", Argv: []string{"sh"}, Verdict: "o/v"},
 		{Slot: "/w/g00", Argv: []string{"sh"}, Verdict: "../v"},
 		{Slot: "/w/g00", Argv: []string{"sh"}, Verdict: "o/v", Binds: []Bind{{Src: "/x", Dst: "c/../../etc"}}},
+		{Slot: "/w/g00", Argv: []string{"sh"}, Verdict: "o/v", Materialize: []Materialize{{CASRoot: "rel/cas", Tree: "sha256:" + strings.Repeat("a", 64), Dst: "c"}}},
+		{Slot: "/w/g00", Argv: []string{"sh"}, Verdict: "o/v", Materialize: []Materialize{{CASRoot: "/", Tree: "sha256:" + strings.Repeat("a", 64), Dst: "c"}}},
+		{Slot: "/w/g00", Argv: []string{"sh"}, Verdict: "o/v", Materialize: []Materialize{{CASRoot: "/cas", Tree: "bad-digest", Dst: "c"}}},
+		{Slot: "/w/g00", Argv: []string{"sh"}, Verdict: "o/v", Materialize: []Materialize{{CASRoot: "/cas", Tree: "sha256:" + strings.Repeat("a", 64), Dst: "../escape"}}},
 		{Slot: "/w/g00", Argv: []string{"sh"}, Verdict: "o/v", Mask: []string{"/"}},
 		{Slot: "/w/g00", Argv: []string{"sh"}, Verdict: "o/v", Mask: []string{"rel"}},
 		{Slot: "/w/g00", Verdict: "o/v"},
@@ -97,5 +103,114 @@ func TestLookPathUsesJobPath(t *testing.T) {
 	}
 	if _, err := LookPath("tool", []string{"PATH=/nonexistent"}); err == nil {
 		t.Fatal("found outside the job's PATH")
+	}
+}
+
+func buildTestCASTree(t *testing.T, casDir string) (treeDigest d6cas.Digest, blobDigest d6cas.Digest) {
+	t.Helper()
+	st, err := d6cas.Open(casDir)
+	if err != nil {
+		t.Fatalf("d6cas.Open: %v", err)
+	}
+	big := bytes.Repeat([]byte("chunked-payload-"), (4*1024*1024+16384)/16)
+	bigBlob, err := st.PutBlob(d6cas.NSBlob, bytes.NewReader(big))
+	if err != nil {
+		t.Fatalf("PutBlob(big): %v", err)
+	}
+	scriptBody := []byte("#!/bin/sh\nset -eu\ntest -f c/data/big.bin\ntest \"$(readlink c/link.sh)\" = \"run.sh\"\necho mat-ok\nprintf '{\"v\":1,\"verdict\":\"accepted\"}\\n' > o/verdict\n")
+	scriptBlob, err := st.PutBlob(d6cas.NSBlob, bytes.NewReader(scriptBody))
+	if err != nil {
+		t.Fatalf("PutBlob(script): %v", err)
+	}
+	symTarget := []byte("run.sh")
+	symBlob, err := st.PutBlob(d6cas.NSBlob, bytes.NewReader(symTarget))
+	if err != nil {
+		t.Fatalf("PutBlob(sym): %v", err)
+	}
+	subTree, err := d6cas.NewTree([]d6cas.TreeEntry{
+		d6cas.NewFileEntry([]byte("big.bin"), bigBlob.Digest, uint64(len(big))),
+	})
+	if err != nil {
+		t.Fatalf("NewTree(sub): %v", err)
+	}
+	subDigest, err := st.PutTree(subTree)
+	if err != nil {
+		t.Fatalf("PutTree(sub): %v", err)
+	}
+	rootTree, err := d6cas.NewTree([]d6cas.TreeEntry{
+		d6cas.NewDirEntry([]byte("data"), subDigest),
+		d6cas.NewSymlinkEntry([]byte("link.sh"), symBlob.Digest, uint64(len(symTarget))),
+		d6cas.NewExecutableEntry([]byte("run.sh"), scriptBlob.Digest, uint64(len(scriptBody))),
+	})
+	if err != nil {
+		t.Fatalf("NewTree(root): %v", err)
+	}
+	rootDigest, err := st.PutTree(rootTree)
+	if err != nil {
+		t.Fatalf("PutTree(root): %v", err)
+	}
+	return rootDigest, scriptBlob.Digest
+}
+
+func TestDirectMaterializesCASTreeAndFailsClosedOnCorrupt(t *testing.T) {
+	casDir := filepath.Join(t.TempDir(), "cas")
+	treeDigest, scriptDigest := buildTestCASTree(t, casDir)
+
+	slot := filepath.Join(t.TempDir(), "g00")
+	plan := &Plan{
+		Slot:        slot,
+		Mkdirs:      []string{"c", "o", "t"},
+		Materialize: []Materialize{{CASRoot: casDir, Tree: treeDigest.String(), Dst: "c"}},
+		Argv:        []string{filepath.Join(slot, "c", "run.sh")},
+		Env:         []string{"PATH=" + os.Getenv("PATH")},
+		Verdict:     "o/verdict",
+	}
+	var out, errb bytes.Buffer
+	p, err := Direct{}.Start(context.Background(), plan, &out, &errb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-p.Done()
+	o := p.Outcome()
+	if o.WrapperError != "" || o.ExitCode == nil || *o.ExitCode != 0 || out.String() != "mat-ok\n" || string(o.Verdict) != "{\"v\":1,\"verdict\":\"accepted\"}\n" {
+		t.Fatalf("unexpected outcome=%+v stdout=%q stderr=%q", o, out.String(), errb.String())
+	}
+	if ents, err := os.ReadDir(filepath.Join(casDir, "tmp")); err != nil || len(ents) != 0 {
+		t.Fatalf("CAS tmp/ mutated: ents=%v err=%v", ents, err)
+	}
+
+	// Corrupt a CAS object; Direct must fail closed with ErrPopulate without removing/mutating CAS.
+	stRO, err := d6cas.OpenReadOnly(casDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objPath := stRO.ObjectPath(scriptDigest)
+	if err := os.Chmod(objPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(objPath, []byte("tampered"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	slot2 := filepath.Join(t.TempDir(), "g01")
+	plan2 := &Plan{
+		Slot:        slot2,
+		Mkdirs:      []string{"c", "o", "t"},
+		Materialize: []Materialize{{CASRoot: casDir, Tree: treeDigest.String(), Dst: "c"}},
+		Argv:        []string{filepath.Join(slot2, "c", "run.sh")},
+		Env:         []string{"PATH=" + os.Getenv("PATH")},
+		Verdict:     "o/verdict",
+	}
+	out.Reset()
+	errb.Reset()
+	p2, err := Direct{}.Start(context.Background(), plan2, &out, &errb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-p2.Done()
+	if o2 := p2.Outcome(); o2.WrapperError != ErrPopulate || o2.Started {
+		t.Fatalf("expected ErrPopulate on tampered CAS object, got %+v", o2)
+	}
+	if _, err := os.Lstat(objPath); err != nil {
+		t.Fatalf("read-only materialize should not delete tampered object: %v", err)
 	}
 }

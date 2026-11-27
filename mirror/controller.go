@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/thinkseek/spawn-node/cas"
+	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/untar"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -39,36 +40,34 @@ func ValidRelDir(p string) bool {
 	return true
 }
 
-// Controller is an unpacked, verified controller pack.
+// Controller is an unpacked or materialized, verified controller snapshot.
 type Controller struct {
-	Dir             string // controllers/<hex>: read-only
+	Dir             string // controllers/<hex> or tree-<hex>: read-only
 	ScenariosSHA256 string // tree_sha256_v1 of Dir/<scenarios>
-	LockSHA256      string // sha256 of web/package-lock.json, "" if absent
+	LockFile        string // "package-lock.json" or "pnpm-lock.yaml", "" if absent
+	LockSHA256      string // sha256 of web/<LockFile>, "" if absent
 }
 
-// PrepareController unpacks the controller pack at packPath (already
-// verified against its digest) into cacheRoot/<hex> once, made read-only,
-// and recomputes scenarios_sha256 over <scenariosDir> with the algorithm of
-// integrate/inputs.rs (tree_sha256_v1). want, when not empty, must match.
-func PrepareController(packPath string, digest cas.Digest, cacheRoot, scenariosDir, want string) (*Controller, error) {
-	if !ValidRelDir(scenariosDir) {
-		return nil, fmt.Errorf("controller pack: scenarios directory %q", scenariosDir)
+func detectWebLock(dir string) (string, string) {
+	for _, name := range []string{"package-lock.json", "pnpm-lock.yaml"} {
+		if b, err := os.ReadFile(filepath.Join(dir, "web", name)); err == nil {
+			return name, proto.SHA256Hex(b)
+		}
 	}
-	dir := filepath.Join(cacheRoot, digest.Hex)
+	return "", ""
+}
+
+func prepareControllerDir(cacheRoot, cacheKey, label string, populate func(staging string) error) (string, error) {
+	dir := filepath.Join(cacheRoot, cacheKey)
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		if err := os.MkdirAll(cacheRoot, 0o700); err != nil {
-			return nil, err
+			return "", err
 		}
 		staging, err := os.MkdirTemp(cacheRoot, ".staging-")
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		f, err := os.Open(packPath)
-		if err != nil {
-			return nil, err
-		}
-		err = untar.Extract(f, staging, untar.Options{MaxBytes: 1 << 30})
-		f.Close()
+		err = populate(staging)
 		if err == nil {
 			// Rename first: a read-only directory cannot be moved.
 			err = os.Rename(staging, dir)
@@ -79,20 +78,69 @@ func PrepareController(packPath string, digest cas.Digest, cacheRoot, scenariosD
 		if err != nil {
 			cas.RemoveTree(staging)
 			if _, serr := os.Stat(dir); serr != nil {
-				return nil, fmt.Errorf("controller pack: %w", err)
+				return "", fmt.Errorf("%s: %w", label, err)
 			}
 		}
 	}
+	return dir, nil
+}
+
+func finishController(dir, label, scenariosDir, want string) (*Controller, error) {
 	got, err := proto.TreeSHA256V1(filepath.Join(dir, filepath.FromSlash(scenariosDir)), false)
 	if err != nil {
-		return nil, fmt.Errorf("controller pack: %w", err)
+		return nil, fmt.Errorf("%s: %w", label, err)
 	}
 	if want != "" && got != want {
 		return nil, &ScenariosMismatchError{Want: want, Got: got}
 	}
-	c := &Controller{Dir: dir, ScenariosSHA256: got}
-	if b, err := os.ReadFile(filepath.Join(dir, "web", "package-lock.json")); err == nil {
-		c.LockSHA256 = proto.SHA256Hex(b)
+	lockFile, lockSHA := detectWebLock(dir)
+	return &Controller{
+		Dir:             dir,
+		ScenariosSHA256: got,
+		LockFile:        lockFile,
+		LockSHA256:      lockSHA,
+	}, nil
+}
+
+// PrepareController unpacks the controller pack at packPath (already
+// verified against its digest) into cacheRoot/<hex> once, made read-only,
+// and recomputes scenarios_sha256 over <scenariosDir> with the algorithm of
+// integrate/inputs.rs (tree_sha256_v1). want, when not empty, must match.
+func PrepareController(packPath string, digest cas.Digest, cacheRoot, scenariosDir, want string) (*Controller, error) {
+	if !ValidRelDir(scenariosDir) {
+		return nil, fmt.Errorf("controller pack: scenarios directory %q", scenariosDir)
 	}
-	return c, nil
+	dir, err := prepareControllerDir(cacheRoot, digest.Hex, "controller pack", func(staging string) error {
+		f, err := os.Open(packPath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return untar.Extract(f, staging, untar.Options{MaxBytes: 1 << 30})
+	})
+	if err != nil {
+		return nil, err
+	}
+	return finishController(dir, "controller pack", scenariosDir, want)
+}
+
+// PrepareControllerFromTree materializes a d6-cas-v1 spawn-tree-v1 digest from
+// casRoot (opened strictly read-only) into cacheRoot/tree-<hex> once, makes
+// it read-only, and verifies scenarios_sha256 over <scenariosDir>.
+func PrepareControllerFromTree(casRoot string, treeDigest d6cas.Digest, cacheRoot, scenariosDir, want string) (*Controller, error) {
+	if !ValidRelDir(scenariosDir) {
+		return nil, fmt.Errorf("controller tree: scenarios directory %q", scenariosDir)
+	}
+	dir, err := prepareControllerDir(cacheRoot, "tree-"+treeDigest.Hex(), "controller tree", func(staging string) error {
+		store, err := d6cas.OpenReadOnly(casRoot)
+		if err != nil {
+			return err
+		}
+		_, err = store.MaterializeTree(treeDigest, staging)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return finishController(dir, "controller tree", scenariosDir, want)
 }

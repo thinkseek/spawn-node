@@ -126,3 +126,46 @@ func TestNamespaceMaskNotADirectory(t *testing.T) {
 		t.Fatalf("%+v %q", o, out.String())
 	}
 }
+
+func TestNamespaceMaterializeTree(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	casDir := filepath.Join(root, "cas")
+	treeDigest, _ := buildTestCASTree(t, casDir)
+
+	slot := filepath.Join(root, "w", "g02")
+	secret := filepath.Join(root, "secret")
+	for _, d := range []string{slot, secret} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(secret, "node.key"), []byte("secret"), 0o600)
+
+	plan := &Plan{
+		Slot:        slot,
+		TmpfsMB:     64,
+		Mask:        []string{secret},
+		Mkdirs:      []string{"c", "o", "t"},
+		Materialize: []Materialize{{CASRoot: casDir, Tree: treeDigest.String(), Dst: "c"}},
+		Argv:        []string{"sh", "-c", "cat \"$SECRET/node.key\" 2>/dev/null && exit 9; exec \"" + filepath.Join(slot, "c", "run.sh") + "\""},
+		Env:         []string{"PATH=" + os.Getenv("PATH"), "SECRET=" + secret},
+		Verdict:     "o/verdict",
+	}
+	exe, _ := os.Executable()
+	var out, errb bytes.Buffer
+	p, err := Namespace{Exe: exe}.Start(context.Background(), plan, &out, &errb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(30 * time.Second):
+		t.Fatal("helper hung")
+	}
+	o := p.Outcome()
+	if o.WrapperError != "" || o.ExitCode == nil || *o.ExitCode != 0 || out.String() != "mat-ok\n" || string(o.Verdict) != "{\"v\":1,\"verdict\":\"accepted\"}\n" {
+		t.Fatalf("unexpected namespace outcome=%+v stdout=%q stderr=%q", o, out.String(), errb.String())
+	}
+	if ents, _ := os.ReadDir(slot); len(ents) != 0 {
+		t.Fatalf("slot not empty on host: %v", ents)
+	}
+}

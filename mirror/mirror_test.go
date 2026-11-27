@@ -1,16 +1,20 @@
 package mirror_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/cas"
+	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/testrepo"
 	"github.com/thinkseek/spawn-node/mirror"
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 // A cold node unbundles the baseline then the delta; a warm one needs the
@@ -132,5 +136,92 @@ func TestControllerScenariosSHA256(t *testing.T) {
 	}
 	if _, err := mirror.PrepareController(store.Path(d), d, cache, "../x", ""); err == nil {
 		t.Fatal("scenarios dir outside the pack accepted")
+	}
+}
+
+func buildCASTreeFromFiles(t *testing.T, casDir string, files map[string]testrepo.File) d6cas.Digest {
+	t.Helper()
+	st, err := d6cas.Open(casDir)
+	if err != nil {
+		t.Fatalf("d6cas.Open: %v", err)
+	}
+	type node struct {
+		dirs  map[string]*node
+		files map[string]testrepo.File
+	}
+	root := &node{dirs: map[string]*node{}, files: map[string]testrepo.File{}}
+	for p, f := range files {
+		parts := strings.Split(p, "/")
+		cur := root
+		for _, dir := range parts[:len(parts)-1] {
+			if cur.dirs[dir] == nil {
+				cur.dirs[dir] = &node{dirs: map[string]*node{}, files: map[string]testrepo.File{}}
+			}
+			cur = cur.dirs[dir]
+		}
+		cur.files[parts[len(parts)-1]] = f
+	}
+	var writeNode func(*node) d6cas.Digest
+	writeNode = func(n *node) d6cas.Digest {
+		var entries []d6cas.TreeEntry
+		for name, sub := range n.dirs {
+			entries = append(entries, d6cas.NewDirEntry([]byte(name), writeNode(sub)))
+		}
+		names := make([]string, 0, len(n.files))
+		for name := range n.files {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			f := n.files[name]
+			b, err := st.PutBlob(d6cas.NSBlob, bytes.NewReader([]byte(f.Body)))
+			if err != nil {
+				t.Fatalf("PutBlob(%s): %v", name, err)
+			}
+			if f.Exec {
+				entries = append(entries, d6cas.NewExecutableEntry([]byte(name), b.Digest, uint64(len(f.Body))))
+			} else {
+				entries = append(entries, d6cas.NewFileEntry([]byte(name), b.Digest, uint64(len(f.Body))))
+			}
+		}
+		tree, err := d6cas.NewTree(entries)
+		if err != nil {
+			t.Fatalf("NewTree: %v", err)
+		}
+		td, err := st.PutTree(tree)
+		if err != nil {
+			t.Fatalf("PutTree: %v", err)
+		}
+		return td
+	}
+	return writeNode(root)
+}
+
+func TestPrepareControllerFromTreeAndPnpmLock(t *testing.T) {
+	files, err := testrepo.FixtureTree("../testdata/node-protocol-v1", "rsi/scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files["scripts/rsi/gate.sh"] = testrepo.File{Body: "exit 0\n", Exec: true}
+	const pnpmLock = "lockfileVersion: '9.0'\n"
+	files["web/pnpm-lock.yaml"] = testrepo.File{Body: pnpmLock}
+
+	casDir := t.TempDir()
+	treeDigest := buildCASTreeFromFiles(t, casDir, files)
+	const golden = "191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707"
+	cache := t.TempDir()
+	t.Cleanup(func() { cas.RemoveTree(cache) })
+
+	c, err := mirror.PrepareControllerFromTree(casDir, treeDigest, cache, "rsi/scenarios", golden)
+	if err != nil {
+		t.Fatalf("PrepareControllerFromTree: %v", err)
+	}
+	if c.ScenariosSHA256 != golden || c.LockFile != "pnpm-lock.yaml" || c.LockSHA256 != proto.SHA256Hex([]byte(pnpmLock)) {
+		t.Fatalf("unexpected controller: %+v", c)
+	}
+	_, err = mirror.PrepareControllerFromTree(casDir, treeDigest, cache, "rsi/scenarios", strings.Repeat("0", 64))
+	var mm *mirror.ScenariosMismatchError
+	if !errors.As(err, &mm) || mm.Got != golden {
+		t.Fatalf("expected ScenariosMismatchError, got %v", err)
 	}
 }

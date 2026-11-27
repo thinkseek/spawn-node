@@ -7,12 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 )
+
+func strconvQuote(s string) string { return strconv.Quote(s) }
 
 func TestStatusAndDoctorMissingCASStayReadOnly(t *testing.T) {
 	root := t.TempDir()
@@ -137,7 +140,13 @@ func TestDoctorAndStatusNeverLeakSecrets(t *testing.T) {
 	}
 	t.Setenv("SPAWN_SERVE_TOKEN", envTokenCanary)
 	t.Setenv("SPAWN_DATABASE_URL", envDBCanary)
+	t.Setenv("PGPASSWORD", envDBCanary)
 	t.Setenv("TYPESAFE_API_KEY", envTypesafeCanary)
+
+	cfgPath := filepath.Join(root, "node.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"work_root":`+strconvQuote(root)+`,"holds":{"pg":"16"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	canaries := []string{keyCanary, tokCanary, envTokenCanary, envDBCanary, envTypesafeCanary}
 	for _, args := range [][]string{
@@ -145,6 +154,7 @@ func TestDoctorAndStatusNeverLeakSecrets(t *testing.T) {
 		{"status", "--root", root, "--json"},
 		{"doctor", "--root", root},
 		{"doctor", "--root", root, "--json"},
+		{"doctor", "--root", root, "--config", cfgPath, "--json"},
 	} {
 		var out, errb bytes.Buffer
 		_ = run(args, nil, &out, &errb)
@@ -152,6 +162,15 @@ func TestDoctorAndStatusNeverLeakSecrets(t *testing.T) {
 		for _, c := range canaries {
 			if strings.Contains(combined, c) {
 				t.Fatalf("command %v leaked secret canary %q in output:\n%s", args, c, combined)
+			}
+		}
+		if args[0] == "doctor" && args[len(args)-1] == "--json" {
+			var rep diagnosticReport
+			if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+				t.Fatalf("unmarshal %v: %v", args, err)
+			}
+			if rep.ZeroDBEnv.OK || len(rep.ZeroDBEnv.ForbiddenVars) != 2 || rep.Healthy {
+				t.Fatalf("expected unhealthy zero_db_env listing var names only, got %+v", rep.ZeroDBEnv)
 			}
 		}
 	}
@@ -212,4 +231,108 @@ func TestStatusAndDoctorUsageAndRealBwrapProbe(t *testing.T) {
 			t.Fatalf("expected Found=false, Probed=false, Error!=empty: %+v", noBwrap.Sandbox.Bwrap)
 		}
 	})
+}
+
+func makeStubExec(t *testing.T, dir, name string) {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	body := "#!/bin/sh\nexit 0\n"
+	if name == "bwrap" {
+		body = "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo \"bubblewrap stub\"; exit 0; fi\nexit 0\n"
+	}
+	if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDoctorConfigM2ReadinessHealthyAndUnhealthy(t *testing.T) {
+	root := t.TempDir()
+	workRoot := filepath.Join(root, "work")
+	if err := os.MkdirAll(workRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d6cas.Open(filepath.Join(root, "cas")); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"node.key", "primary.pub", "spec.json"} {
+		if err := os.WriteFile(filepath.Join(stateDir, f), []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pgBin := filepath.Join(root, "pgbin")
+	if err := os.MkdirAll(pgBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []string{"initdb", "pg_ctl", "postgres", "psql", "createdb", "dropdb"} {
+		makeStubExec(t, pgBin, b)
+	}
+	gateBin := filepath.Join(root, "gatebin")
+	if err := os.MkdirAll(gateBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"sh", "git", "bwrap", "cargo", "rustc", "rustdoc", "node", "pnpm"} {
+		makeStubExec(t, gateBin, tool)
+	}
+
+	// Empty ambient PATH ensures bwrap & tools resolve cleanly via config gate_path.
+	t.Setenv("PATH", "")
+
+	cfg := map[string]any{
+		"work_root":             workRoot,
+		"forbid_readable_paths": []string{filepath.Join(root, "pgdata")},
+		"gate_pg_bin":           pgBin,
+		"gate_path":             gateBin,
+		"holds":                 map[string]string{"pg": "16"},
+		"capacities_total":      map[string]int64{"gate_sandbox": 2},
+		"tmpfs_budget_mb":       65536,
+		"sandbox":               "namespace",
+	}
+	cfgBytes, _ := json.Marshal(cfg)
+	cfgPath := filepath.Join(root, "config.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	if code := run([]string{"doctor", "--root", root, "--config", cfgPath, "--json", "--strict"}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("healthy config doctor --strict exit=%d stderr=%s out=%s", code, errb.String(), out.String())
+	}
+	var rep diagnosticReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Healthy || !rep.ZeroDBEnv.OK || rep.GateReadiness == nil || !rep.GateReadiness.Ready {
+		t.Fatalf("expected ready healthy report: %+v", rep)
+	}
+	if !rep.GateReadiness.GatePGOK || !rep.GateReadiness.WorkRootOK || !rep.GateReadiness.ForbidReadableOK || !rep.GateReadiness.F4BudgetOK {
+		t.Fatalf("unexpected readiness flags: %+v", rep.GateReadiness)
+	}
+	if !rep.GateReadiness.Tools["cargo"].Found || !rep.GateReadiness.Tools["pnpm"].Found || !rep.Sandbox.Bwrap.Runnable {
+		t.Fatalf("unexpected tool checks: %+v bwrap=%+v", rep.GateReadiness.Tools, rep.Sandbox.Bwrap)
+	}
+
+	// Remove psql & break F4 + forbid_readable_paths -> doctor --strict fails.
+	_ = os.Remove(filepath.Join(pgBin, "psql"))
+	cfg["forbid_readable_paths"] = []string{"relative/path"}
+	cfg["min_free_gb"] = 128
+	badBytes, _ := json.Marshal(cfg)
+	if err := os.WriteFile(cfgPath, badBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"doctor", "--root", root, "--config", cfgPath, "--json", "--strict"}, nil, &out, &errb); code != exitFailure {
+		t.Fatalf("unhealthy config doctor --strict = %d, want %d\nout=%s", code, exitFailure, out.String())
+	}
+	var badRep diagnosticReport
+	if err := json.Unmarshal(out.Bytes(), &badRep); err != nil {
+		t.Fatal(err)
+	}
+	if badRep.Healthy || badRep.GateReadiness == nil || badRep.GateReadiness.Ready || badRep.GateReadiness.GatePGOK || badRep.GateReadiness.ForbidReadableOK || badRep.GateReadiness.F4BudgetOK {
+		t.Fatalf("expected unhealthy readiness report: %+v", badRep.GateReadiness)
+	}
 }

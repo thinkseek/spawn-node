@@ -51,7 +51,7 @@ type Store struct {
 
 // Open creates the layout under root (0700) if needed.
 func Open(root string) (*Store, error) {
-	for _, d := range []string{"objects", "pins", "access", "tmp"} {
+	for _, d := range []string{"objects", "chunk-index", "pins", "access", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
 			return nil, err
 		}
