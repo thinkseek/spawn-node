@@ -78,7 +78,7 @@ CGO_ENABLED=0 go build -trimpath \
 - **`out.sock`。** 同样遵循 `0600` + `SO_PEERCRED`。API key 加载前 `/out/v1/health` 返回 `503`。`/out/v1/jev/call` 只接受发往白名单 URL、大小受限的 JSON `POST`，并在错误中隐去 bearer token。
 - **Edge 凭据与 Fail-Closed 边界。** `spawn-node front --serve edge` 支持从 `$CREDENTIALS_DIRECTORY/spawn-serve.token`（Keep `LoadCredential=spawn-serve.token`，剥除至多 1 个末尾 `\n` 并校验 `1..=256` 可见 ASCII）读取 Bearer Token；只要该凭据文件存在却不可读/空/非法，或启用了 `--require-serve-token-credential` 时缺失/无效，立即以退出码 `78` Fail-Closed 且绝不回显 Secret 或回退到 `SPAWN_SERVE_TOKEN`（仅当未启用 `--require-serve-token-credential` 且文件不存在时保留环境变量过渡兼容）。
 - **只读 CAS 工具约束。** `status`、`doctor` 与 `cas <inspect|verify|project-oid|materialize>` 绝不输出凭据，不创建缺失的 CAS 目录，不在损坏时删改对象；`cas materialize` 逐块核验 SHA-256 摘要并拒绝任何符号链接越界或非空目标目录。
-- **`android_gui` 默认关闭。** 在设置 `PolicyEnabled` 之前，`device` 拒绝一切动作（nil 策略即关闭，也就是急停开关）。在任何策略下，向密码字段 `input_text` 与作用于 Spawn 应用自身的动作一律拒绝，没有包名的节点须二次确认；基线策略还要求系统包与 `delete`、`transfer` 等关键字经人工二次确认。点击会检查实际承受点击的节点（最近的可点击祖先）的整棵子树，因此包裹“Delete account”标签的列表行同样会被拦截。密码节点的文本只以 `[REDACTED]` 写出和保存。
+- **`android_gui` 默认关闭。** 在设置 `PolicyEnabled` 之前，`device` 拒绝一切动作（nil 策略即关闭，也就是急停开关）。在任何策略下，向密码字段 `input_text` 与作用于 Spawn 应用自身的动作一律拒绝，没有包名的节点须二次确认；基线策略还要求系统包与 `delete`、`transfer` 等关键字经人工二次确认。点击落在其下最上层的可点击节点上，并检查该节点的整棵子树以及所有与其边界重叠的节点，因此包裹“Delete account”标签的列表行、扁平布局中的兄弟标签、覆盖在按钮上的徽章都会被拦截。Spawn 应用处于前台时，除 `screen_observe` 外的一切动作均被拒绝。密码节点的文本只以 `[REDACTED]` 写出和保存。
 - **默认仅回环。** `run` 和 `enroll` 只向外拨号。没有 `SPAWN_SERVE_TOKEN` / `spawn-serve.token` 时 edge 前端拒绝非回环地址，没有 `SPAWN_COORD_TOKEN` 时 `coord` 同样拒绝。
 
 ## 目录结构
