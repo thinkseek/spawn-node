@@ -16,6 +16,7 @@ import (
 
 	"github.com/thinkseek/spawn-node/enroll"
 	"github.com/thinkseek/spawn-node/identity"
+	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	"github.com/thinkseek/spawn-node/internal/transport"
 )
 
@@ -58,7 +59,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "enroll":
 		return cmdEnroll(args[1:], stdin, stdout, stderr)
 	case "version", "--version":
-		fmt.Fprintln(stdout, "spawn-node", enroll.Version)
+		if sha := buildinfo.SHA(); sha != "" {
+			fmt.Fprintln(stdout, "spawn-node", enroll.Version, sha)
+		} else {
+			fmt.Fprintln(stdout, "spawn-node", enroll.Version)
+		}
 		return exitOK
 	case "help", "-h", "--help":
 		usage(stdout)

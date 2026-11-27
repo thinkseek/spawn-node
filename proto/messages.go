@@ -136,6 +136,12 @@ type Heartbeat struct {
 	MemAvailableMB      *int64          `json:"mem_available_mb,omitempty"`
 	Power               *PowerTelemetry `json:"power,omitempty"`
 	Edge                string          `json:"edge"`
+	// BuildSHA is the commit the daemon was built at (7-64 lowercase hex);
+	// omitted when unknown, so v1 beats without it stay byte-identical.
+	BuildSHA string `json:"build_sha,omitempty"`
+	// NodeVersion is the daemon's version string (printable ASCII, at most
+	// MaxNodeVersionLen bytes); omitted when unknown.
+	NodeVersion string `json:"node_version,omitempty"`
 }
 
 // Marshal encodes the beat compactly, without HTML escaping, with empty
