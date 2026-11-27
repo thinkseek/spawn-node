@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"strconv"
+	"unicode/utf8"
 )
 
 // ErrInvalid wraps every rejection at the parse or marshal boundary.
@@ -16,8 +18,11 @@ func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalid, fmt.Sprintf(format, args...))
 }
 
-// marshal writes compact JSON without HTML escaping, so Go and Kotlin
-// (kotlinx.serialization) produce the same bytes for the same value.
+// marshal writes the canonical encoding: compact JSON whose strings escape
+// only `"`, `\`, and the C0 controls (\b \f \n \r \t, the others as
+// \u00xx in lowercase hex); everything else, `<>&`, U+007F and U+2028/U+2029
+// included, is raw UTF-8. That is kotlinx.serialization's encoding, so Go
+// and Kotlin write the same bytes for the same value.
 func marshal(v any) ([]byte, error) {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
@@ -25,7 +30,89 @@ func marshal(v any) ([]byte, error) {
 	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
-	return bytes.TrimSuffix(b.Bytes(), []byte{'\n'}), nil
+	return rawLineSeparators(bytes.TrimSuffix(b.Bytes(), []byte{'\n'})), nil
+}
+
+// rawLineSeparators turns encoding/json's \u2028 and \u2029 escapes back into
+// the raw characters. Escapes are read in pairs, so the `\\` of an escaped
+// backslash is never taken for the start of one.
+func rawLineSeparators(b []byte) []byte {
+	if !bytes.Contains(b, []byte(`\u202`)) {
+		return b
+	}
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' || i+1 == len(b) {
+			out = append(out, b[i])
+			continue
+		}
+		if b[i+1] == 'u' && i+5 < len(b) && string(b[i+2:i+5]) == "202" && (b[i+5] == '8' || b[i+5] == '9') {
+			out = utf8.AppendRune(out, 0x2020+rune(b[i+5]-'0'))
+			i += 5
+			continue
+		}
+		out = append(out, b[i], b[i+1])
+		i++
+	}
+	return out
+}
+
+// checkText refuses input that is not UTF-8 or that escapes a lone UTF-16
+// surrogate (encoding/json would turn either into U+FFFD silently).
+// Backslashes only occur inside strings in JSON the decoder accepts, so the
+// scan needs no string state; anything else malformed the decoder refuses.
+func checkText(b []byte) error {
+	if !utf8.Valid(b) {
+		return invalid("input is not UTF-8")
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' {
+			continue
+		}
+		i++
+		if i == len(b) || b[i] != 'u' {
+			continue
+		}
+		r, ok := hex4(b, i+1)
+		if !ok {
+			continue
+		}
+		i += 4
+		switch {
+		case 0xDC00 <= r && r <= 0xDFFF:
+			return invalid("lone surrogate escape \\u%04x", r)
+		case 0xD800 <= r && r <= 0xDBFF:
+			lo, ok := rune(0), false
+			if i+6 < len(b) && b[i+1] == '\\' && b[i+2] == 'u' {
+				lo, ok = hex4(b, i+3)
+			}
+			if !ok || lo < 0xDC00 || lo > 0xDFFF {
+				return invalid("lone surrogate escape \\u%04x", r)
+			}
+			i += 6
+		}
+	}
+	return nil
+}
+
+func hex4(b []byte, at int) (rune, bool) {
+	if at+4 > len(b) {
+		return 0, false
+	}
+	var r rune
+	for _, c := range b[at : at+4] {
+		switch {
+		case '0' <= c && c <= '9':
+			r = r<<4 | rune(c-'0')
+		case 'a' <= c && c <= 'f':
+			r = r<<4 | rune(c-'a'+10)
+		case 'A' <= c && c <= 'F':
+			r = r<<4 | rune(c-'A'+10)
+		default:
+			return 0, false
+		}
+	}
+	return r, true
 }
 
 // object is one JSON object read strictly: duplicate keys, null values and
@@ -33,6 +120,9 @@ func marshal(v any) ([]byte, error) {
 type object map[string]json.RawMessage
 
 func readObject(b []byte) (object, error) {
+	if err := checkText(b); err != nil {
+		return nil, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
 		return nil, invalid("want a JSON object")
@@ -96,12 +186,15 @@ func (o object) str(k string) (string, error) {
 }
 
 func (o object) integer(k string) (int, error) {
-	var n int64
-	if err := json.Unmarshal(o[k], &n); err != nil {
-		return 0, invalid("key %q: want an integer", k)
-	}
-	if n < -1<<31 || n > 1<<31-1 {
-		return 0, invalid("key %q: out of range", k)
+	return integer(k, string(o[k]))
+}
+
+// integer reads a JSON number that is a 32-bit integer in canonical form:
+// no fraction, no exponent, no "-0".
+func integer(k, raw string) (int, error) {
+	n, err := strconv.ParseInt(raw, 10, 32)
+	if err != nil || raw == "-0" {
+		return 0, invalid("key %q: want a 32-bit integer, got %.32s", k, raw)
 	}
 	return int(n), nil
 }

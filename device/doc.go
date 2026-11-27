@@ -10,13 +10,19 @@
 //	Policy       = PolicyDisabled | PolicyEnabled
 //	UiNode       = id × class × package × … × children (password text redacted)
 //
-// Every type parses strictly at the boundary and marshals canonically
-// (fixed key order, no HTML escaping). testdata/android-gui-v1 holds the
+// Every type parses strictly at the boundary (UTF-8 only, no lone
+// surrogate escape, no duplicate or unknown key, no null, canonical
+// integers) and marshals canonically (fixed key order; strings escape only
+// `"`, `\` and C0 controls, so `<>&` and U+2028/U+2029 are raw, as
+// kotlinx.serialization writes them). testdata/android-gui-v1 holds the
 // golden vectors both languages must reproduce byte for byte.
 //
-// Safe by default: a nil Policy denies everything, input_text into a
-// password field is always denied, and the controller app itself is off
-// limits under the baseline policy.
+// Safe by default: a nil Policy denies everything. Under every policy,
+// input_text into a password field and any action on the controller app
+// (ControllerPackage) are denied, and a node with no package needs
+// confirmation. EvaluateAction resolves the action against the screen tree
+// itself and, for a click, checks the whole subtree of the node that
+// receives it.
 package device
 
 import "slices"
