@@ -1,0 +1,648 @@
+package cas
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"sync"
+	"syscall"
+	"testing"
+)
+
+type goldenManifest struct {
+	V                 int    `json:"v"`
+	PRNGSeedHex       string `json:"prng_seed_hex"`
+	PRNGPayloadLen    int    `json:"prng_payload_len"`
+	PRNGPayloadSHA256 string `json:"prng_payload_sha256"`
+	FastCDCGear0Hex   string `json:"fastcdc_gear_0_hex"`
+	FastCDCGear255Hex string `json:"fastcdc_gear_255_hex"`
+	Chunks            []struct {
+		SHA256 string `json:"sha256"`
+		Len    uint32 `json:"len"`
+	} `json:"chunks"`
+	ChunksBinSHA256      string `json:"chunks_bin_sha256"`
+	ChildTreeBinSHA256   string `json:"child_tree_bin_sha256"`
+	TreeBinSHA256        string `json:"tree_bin_sha256"`
+	SnapshotBinSHA256    string `json:"snapshot_bin_sha256"`
+	ParentSnapshotSHA256 string `json:"parent_snapshot_sha256"`
+	ParentSnapshotGitOID string `json:"parent_snapshot_git_oid"`
+	ChildTreeGitOID      string `json:"child_tree_git_oid"`
+	TreeGitOID           string `json:"tree_git_oid"`
+	SnapshotGitOID       string `json:"snapshot_git_oid"`
+	OversizedDummyDigest string `json:"oversized_dummy_digest"`
+	OversizedSize        uint64 `json:"oversized_size"`
+	PointerBinSHA256     string `json:"pointer_bin_sha256"`
+	PointerGitOID        string `json:"pointer_git_oid"`
+}
+
+func splitMix64Bytes(length int, seed uint64) []byte {
+	out := make([]byte, 0, ((length+7)/8)*8)
+	x := seed
+	var buf [8]byte
+	for len(out) < length {
+		x += 0x9e3779b97f4a7c15
+		z := (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+		z ^= z >> 31
+		binary.LittleEndian.PutUint64(buf[:], z)
+		out = append(out, buf[:]...)
+	}
+	return out[:length]
+}
+
+func goldenDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.Abs(filepath.Join("..", "..", "testdata", "d6-cas-v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func loadGoldenManifest(t *testing.T, dir string) goldenManifest {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest.json: %v", err)
+	}
+	var m goldenManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("unmarshal manifest.json: %v", err)
+	}
+	return m
+}
+
+func TestGoldenD6CasV1Parity(t *testing.T) {
+	dir := goldenDir(t)
+	m := loadGoldenManifest(t, dir)
+	if m.V != 1 {
+		t.Fatalf("manifest v = %d, want 1", m.V)
+	}
+
+	store, err := Open(filepath.Join(t.TempDir(), "cas"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// 1. FastCDC v1 gear table and SplitMix64 chunks.bin byte parity.
+	gear := FastCDCGearTable()
+	if got := fmt.Sprintf("%016x", gear[0]); got != m.FastCDCGear0Hex {
+		t.Fatalf("gear[0] = %s, want %s", got, m.FastCDCGear0Hex)
+	}
+	if got := fmt.Sprintf("%016x", gear[255]); got != m.FastCDCGear255Hex {
+		t.Fatalf("gear[255] = %s, want %s", got, m.FastCDCGear255Hex)
+	}
+
+	seed, err := strconv.ParseUint(m.PRNGSeedHex, 0, 64)
+	if err != nil {
+		t.Fatalf("parse seed %q: %v", m.PRNGSeedHex, err)
+	}
+	payload := splitMix64Bytes(m.PRNGPayloadLen, seed)
+	payloadDigest := SHA256Of(payload)
+	if payloadDigest.String() != m.PRNGPayloadSHA256 {
+		t.Fatalf("prng payload sha256 = %s, want %s", payloadDigest, m.PRNGPayloadSHA256)
+	}
+
+	firstCut := NextChunkLen(payload[:ChunkMax])
+	stored, err := store.PutBlob(NSBlob, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("PutBlob(payload): %v", err)
+	}
+	if !stored.Chunked || stored.Digest != payloadDigest || stored.ChunkCount != len(m.Chunks) {
+		t.Fatalf("stored = %+v, want chunked=true digest=%s count=%d", stored, payloadDigest, len(m.Chunks))
+	}
+
+	idx, err := store.ReadChunkIndex(stored.Digest)
+	if err != nil {
+		t.Fatalf("ReadChunkIndex: %v", err)
+	}
+	if idx.Chunks[0].Len != uint32(firstCut) {
+		t.Fatalf("chunk[0].len = %d, want %d", idx.Chunks[0].Len, firstCut)
+	}
+	for i, wantChunk := range m.Chunks {
+		if idx.Chunks[i].ID.String() != wantChunk.SHA256 || idx.Chunks[i].Len != wantChunk.Len {
+			t.Fatalf("chunk[%d] = %+v, want %+v", i, idx.Chunks[i], wantChunk)
+		}
+	}
+
+	encodedChunks, err := idx.Encode()
+	if err != nil {
+		t.Fatalf("ChunkIndex.Encode: %v", err)
+	}
+	expectedChunks, err := os.ReadFile(filepath.Join(dir, "chunks.bin"))
+	if err != nil {
+		t.Fatalf("read chunks.bin: %v", err)
+	}
+	if !bytes.Equal(encodedChunks, expectedChunks) {
+		t.Fatalf("encoded chunks.bin (%dB) != golden chunks.bin (%dB)", len(encodedChunks), len(expectedChunks))
+	}
+	if got := SHA256Of(encodedChunks).String(); got != m.ChunksBinSHA256 {
+		t.Fatalf("chunks.bin sha256 = %s, want %s", got, m.ChunksBinSHA256)
+	}
+	decodedChunks, err := DecodeChunkIndex(expectedChunks)
+	if err != nil {
+		t.Fatalf("DecodeChunkIndex(chunks.bin): %v", err)
+	}
+	if decodedChunks.FileID != idx.FileID || decodedChunks.FileSize != idx.FileSize || !slices.Equal(decodedChunks.Chunks, idx.Chunks) {
+		t.Fatalf("decoded chunks mismatch: %+v vs %+v", decodedChunks, idx)
+	}
+	roundTrip, err := store.ReadBlob(stored.Digest)
+	if err != nil || !bytes.Equal(roundTrip, payload) {
+		t.Fatalf("ReadBlob round-trip failed: err=%v len=%d", err, len(roundTrip))
+	}
+
+	// 2. child_tree.bin, tree.bin, snapshot.bin end-to-end byte & Git OID parity.
+	zBlob, err := store.PutBlob(NSBlob, bytes.NewReader([]byte("z content\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aFile, err := store.PutBlob(NSBlob, bytes.NewReader([]byte("hello\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dotFile, err := store.PutBlob(NSBlob, bytes.NewReader([]byte("world\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sym, err := store.PutBlob(NSBlob, bytes.NewReader([]byte("a/z.txt")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runSh, err := store.PutBlob(NSBlob, bytes.NewReader([]byte("#!/bin/sh\necho ok\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	childTree, err := NewTree([]TreeEntry{
+		NewFileEntry([]byte("z.txt"), zBlob.Digest, 10),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedChild, err := childTree.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedChild, err := os.ReadFile(filepath.Join(dir, "child_tree.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encodedChild, expectedChild) {
+		t.Fatalf("encoded child_tree != golden child_tree.bin")
+	}
+	decodedChild, err := DecodeTree(expectedChild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childDigest, err := store.PutTree(decodedChild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if childDigest.String() != m.ChildTreeBinSHA256 {
+		t.Fatalf("child_tree sha256 = %s, want %s", childDigest, m.ChildTreeBinSHA256)
+	}
+
+	gitlinkRaw, err := hex.DecodeString("112233445566778899aabbccddeeff0012345678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitlinkEntry, err := NewGitlinkEntry([]byte("sub"), gitlinkRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootTree, err := NewTree([]TreeEntry{
+		NewExecutableEntry([]byte("run.sh"), runSh.Digest, 18),
+		NewSymlinkEntry([]byte("a_file"), sym.Digest, 7),
+		NewFileEntry([]byte("a-file"), aFile.Digest, 6),
+		NewDirEntry([]byte("a"), childDigest),
+		gitlinkEntry,
+		NewFileEntry([]byte("a.file"), dotFile.Digest, 6),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedRoot, err := rootTree.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedRoot, err := os.ReadFile(filepath.Join(dir, "tree.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encodedRoot, expectedRoot) {
+		t.Fatalf("encoded root tree != golden tree.bin")
+	}
+	if _, err := DecodeTree(expectedRoot); err != nil {
+		t.Fatalf("DecodeTree(tree.bin): %v", err)
+	}
+	rootDigest, err := store.PutTree(rootTree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rootDigest.String() != m.TreeBinSHA256 {
+		t.Fatalf("tree.bin sha256 = %s, want %s", rootDigest, m.TreeBinSHA256)
+	}
+
+	expectedSnap, err := os.ReadFile(filepath.Join(dir, "snapshot.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := DecodeSnapshot(expectedSnap)
+	if err != nil {
+		t.Fatalf("DecodeSnapshot(snapshot.bin): %v", err)
+	}
+	encodedSnap, err := snap.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(encodedSnap, expectedSnap) {
+		t.Fatalf("encoded snapshot != golden snapshot.bin")
+	}
+	if snapDigest := SHA256Of(encodedSnap).String(); snapDigest != m.SnapshotBinSHA256 {
+		t.Fatalf("snapshot.bin sha256 = %s, want %s", snapDigest, m.SnapshotBinSHA256)
+	}
+	storedSnapDigest, err := store.PutSnapshot(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if readSnap, err := store.ReadSnapshot(storedSnapDigest); err != nil || readSnap.Tree != snap.Tree || !slices.Equal(readSnap.Parents, snap.Parents) || !bytes.Equal(readSnap.CommitBody, snap.CommitBody) {
+		t.Fatalf("ReadSnapshot mismatch: err=%v got=%+v", err, readSnap)
+	}
+
+	// 3. Git OID projection parity.
+	cache := NewGitOidCache()
+	childOID, err := store.ProjectTreeOID(childDigest, cache)
+	if err != nil {
+		t.Fatalf("ProjectTreeOID(child): %v", err)
+	}
+	if childOID.Hex() != m.ChildTreeGitOID {
+		t.Fatalf("child_tree git oid = %s, want %s", childOID.Hex(), m.ChildTreeGitOID)
+	}
+	treeOID, err := store.ProjectTreeOID(rootDigest, cache)
+	if err != nil {
+		t.Fatalf("ProjectTreeOID(root): %v", err)
+	}
+	if treeOID.Hex() != m.TreeGitOID {
+		t.Fatalf("tree git oid = %s, want %s", treeOID.Hex(), m.TreeGitOID)
+	}
+	parentOID, err := ParseGitOid(m.ParentSnapshotGitOID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapOID, err := store.ProjectSnapshotOID(snap, []GitOid{parentOID}, cache)
+	if err != nil {
+		t.Fatalf("ProjectSnapshotOID: %v", err)
+	}
+	if snapOID.Hex() != m.SnapshotGitOID {
+		t.Fatalf("snapshot git oid = %s, want %s", snapOID.Hex(), m.SnapshotGitOID)
+	}
+
+	// 4. pointer-100mib.bin parity (without storing 100 MiB object on disk).
+	oversizedDigest, err := ParseDigest(m.OversizedDummyDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.OversizedSize <= GitPointerThreshold {
+		t.Fatalf("oversized_size %d <= threshold %d", m.OversizedSize, GitPointerThreshold)
+	}
+	pointerBytes := GitPointerBytes(oversizedDigest, m.OversizedSize)
+	expectedPointer, err := os.ReadFile(filepath.Join(dir, "pointer-100mib.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(pointerBytes, expectedPointer) {
+		t.Fatalf("GitPointerBytes != golden pointer-100mib.bin")
+	}
+	if got := SHA256Of(pointerBytes).String(); got != m.PointerBinSHA256 {
+		t.Fatalf("pointer sha256 = %s, want %s", got, m.PointerBinSHA256)
+	}
+	parsedPtrDigest, parsedPtrSize, err := ParsePointerBytes(expectedPointer)
+	if err != nil || parsedPtrDigest != oversizedDigest || parsedPtrSize != m.OversizedSize {
+		t.Fatalf("ParsePointerBytes: err=%v digest=%s size=%d", err, parsedPtrDigest, parsedPtrSize)
+	}
+	projectedPtrOID, err := store.ProjectBlobOID(oversizedDigest, m.OversizedSize, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projectedPtrOID.Hex() != m.PointerGitOID {
+		t.Fatalf("pointer git oid = %s, want %s", projectedPtrOID.Hex(), m.PointerGitOID)
+	}
+	if GitBlobOIDOfBytes(pointerBytes).Hex() != m.PointerGitOID {
+		t.Fatalf("GitBlobOIDOfBytes(pointer) mismatch")
+	}
+}
+
+func TestFastCDCBoundariesAndCorruptionRecovery(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "cas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty blob.
+	emptyRes, err := store.PutBlob(NSBlob, bytes.NewReader(nil))
+	if err != nil || emptyRes.Chunked || emptyRes.Size != 0 {
+		t.Fatalf("empty blob: %+v err=%v", emptyRes, err)
+	}
+	if !store.HasBlob(emptyRes.Digest) {
+		t.Fatal("HasBlob(empty) = false")
+	}
+
+	// Exact 4 MiB stored as single unchunked object.
+	exact4M := splitMix64Bytes(ChunkMax, 0x1111)
+	res4M, err := store.PutBlob(NSBlob, bytes.NewReader(exact4M))
+	if err != nil || res4M.Chunked || res4M.ChunkCount != 1 {
+		t.Fatalf("4M blob: %+v err=%v", res4M, err)
+	}
+	if !store.Has(res4M.Digest) || store.HasChunkIndex(res4M.Digest) {
+		t.Fatal("exact 4M blob should live in objects/, not chunk-index/")
+	}
+
+	// ChunkMax + 1 triggers FastCDC chunking + chunk-index.
+	over4M := splitMix64Bytes(ChunkMax+1, 0x2222)
+	resOver, err := store.PutBlob(NSBlob, bytes.NewReader(over4M))
+	if err != nil || !resOver.Chunked || resOver.ChunkCount < 2 {
+		t.Fatalf("4M+1 blob: %+v err=%v", resOver, err)
+	}
+	if store.Has(resOver.Digest) || !store.HasChunkIndex(resOver.Digest) || !store.HasBlob(resOver.Digest) {
+		t.Fatal("chunked blob placement mismatch")
+	}
+	gotOver, err := store.ReadBlob(resOver.Digest)
+	if err != nil || !bytes.Equal(gotOver, over4M) {
+		t.Fatalf("ReadBlob(4M+1): err=%v len=%d", err, len(gotOver))
+	}
+
+	// Corrupt one chunk and verify Verify/StreamBlob removes corrupt chunk and fails.
+	idx, err := store.ReadChunkIndex(resOver.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badChunkPath := store.ObjectPath(idx.Chunks[0].ID)
+	rawChunk, err := os.ReadFile(badChunkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawChunk[13] ^= 0xff
+	if err := os.Chmod(badChunkPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badChunkPath, rawChunk, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Verify(idx.Chunks[0].ID); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("Verify corrupt chunk: err=%v, want ErrMismatch", err)
+	}
+	if _, err := os.Stat(badChunkPath); err != nil {
+		t.Fatalf("Verify should not delete corrupt file: %v", err)
+	}
+	if _, err := store.StreamBlob(resOver.Digest, io.Discard); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("StreamBlob corrupt chunk: err=%v, want ErrMismatch", err)
+	}
+	if _, err := os.Stat(badChunkPath); !os.IsNotExist(err) {
+		t.Fatalf("corrupt chunk should have been removed after failed Read/StreamBlob")
+	}
+}
+
+func TestStoreLayoutSymlinkAndValidationEdgeCases(t *testing.T) {
+	// Non-empty directory without .spawn-cas is rejected.
+	nonCas := t.TempDir()
+	if err := os.WriteFile(filepath.Join(nonCas, "stray.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(nonCas); !errors.Is(err, ErrNotCas) {
+		t.Fatalf("Open(non-empty non-cas) = %v, want ErrNotCas", err)
+	}
+	insp := Inspect(nonCas)
+	if insp.Initialized || insp.Healthy || len(insp.Issues) == 0 {
+		t.Fatalf("Inspect(non-empty non-cas) = %+v", insp)
+	}
+
+	// Missing directory inspect must stay read-only and NOT create directory.
+	missingRoot := filepath.Join(t.TempDir(), "does-not-exist")
+	missingInsp := Inspect(missingRoot)
+	if missingInsp.Exists || missingInsp.Initialized || missingInsp.Healthy {
+		t.Fatalf("Inspect(missing) = %+v", missingInsp)
+	}
+	if _, err := os.Lstat(missingRoot); !os.IsNotExist(err) {
+		t.Fatalf("Inspect created missing directory %s", missingRoot)
+	}
+
+	// Open clean store, test permissions, pins, symlinks, and FIFO rejection.
+	casDir := filepath.Join(t.TempDir(), "cas")
+	store, err := Open(casDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range LayoutDirs {
+		fi, err := os.Stat(filepath.Join(casDir, sub))
+		if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("layout dir %s: fi=%v err=%v", sub, fi, err)
+		}
+	}
+
+	d, err := store.PutBytes(NSBlob, []byte("hello cas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	objInfo, err := os.Stat(store.ObjectPath(d))
+	if err != nil || objInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("object mode = %v err=%v, want 0444", objInfo.Mode().Perm(), err)
+	}
+	if err := store.Pin("release_v1", d); err != nil {
+		t.Fatalf("Pin: %v", err)
+	}
+	pinned, err := store.ReadPin("release_v1")
+	if err != nil || pinned != d {
+		t.Fatalf("ReadPin: %v %s", err, pinned)
+	}
+
+	// Inspect healthy initialized store accurately without mutating state.
+	healthyInsp := Inspect(casDir)
+	if !healthyInsp.Initialized || !healthyInsp.MarkerValid || !healthyInsp.Healthy || healthyInsp.ObjectCount != 1 || healthyInsp.PinCount != 1 {
+		t.Fatalf("healthy Inspect = %+v", healthyInsp)
+	}
+
+	// Unpin removes pin cleanly.
+	if err := store.Unpin("release_v1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadPin("release_v1"); !os.IsNotExist(err) {
+		t.Fatalf("ReadPin after Unpin = %v, want NotExist", err)
+	}
+
+	// Symlink at object path is refused.
+	fakeDigest := SHA256Of([]byte("symlinked"))
+	if _, err := store.objectShardDir(fakeDigest); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(targetFile, []byte("symlinked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetFile, store.ObjectPath(fakeDigest)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.OpenObject(fakeDigest); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("OpenObject(symlink) = %v, want ErrNotPlain", err)
+	}
+
+	// Named FIFO at object path is refused without blocking.
+	fifoDigest := SHA256Of([]byte("fifo"))
+	if _, err := store.objectShardDir(fifoDigest); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(store.ObjectPath(fifoDigest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.OpenObject(fifoDigest); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("OpenObject(fifo) = %v, want ErrNotPlain", err)
+	}
+
+	// Bad digest formats.
+	for _, bad := range []string{
+		"",
+		"blake3:" + d.Hex(),
+		d.Hex(),
+		"sha256:" + string(bytes.Repeat([]byte{'A'}, 64)),
+		"sha256:" + d.Hex()[:63],
+		"sha256:" + d.Hex() + "0",
+	} {
+		if _, err := ParseDigest(bad); !errors.Is(err, ErrBadDigest) {
+			t.Errorf("ParseDigest(%q) = %v, want ErrBadDigest", bad, err)
+		}
+	}
+
+	// Bad pin/namespace names.
+	for _, badName := range []string{"", ".lock", ".", "..", "a/b", "a b"} {
+		if _, err := store.PinPath(badName); !errors.Is(err, ErrBadName) {
+			t.Errorf("PinPath(%q) = %v, want ErrBadName", badName, err)
+		}
+	}
+}
+
+func TestMerkleAndSnapshotValidationRejections(t *testing.T) {
+	sample := SHA256Of([]byte("sample"))
+	for _, badName := range [][]byte{
+		{},
+		[]byte("."),
+		[]byte(".."),
+		[]byte("a/b"),
+		[]byte("a\x00b"),
+		[]byte(".git"),
+		[]byte(".GIT"),
+		[]byte(".git."),
+		[]byte(".Git "),
+	} {
+		tree := Tree{Entries: []TreeEntry{NewFileEntry(badName, sample, 1)}}
+		if _, err := tree.Encode(); !errors.Is(err, ErrBadFormat) {
+			t.Errorf("Tree.Encode(%q) = %v, want ErrBadFormat", badName, err)
+		}
+	}
+
+	// Unsorted entries fail Encode & DecodeTree.
+	unsorted := Tree{Entries: []TreeEntry{
+		NewFileEntry([]byte("b"), sample, 1),
+		NewFileEntry([]byte("a"), sample, 1),
+	}}
+	if _, err := unsorted.Encode(); !errors.Is(err, ErrBadFormat) {
+		t.Fatalf("unsorted Encode = %v, want ErrBadFormat", err)
+	}
+
+	// Empty Dir or non-zero Dir size rejected.
+	if _, err := (&Tree{Entries: []TreeEntry{NewDirEntry([]byte("d"), EmptyTreeDigest())}}).Encode(); !errors.Is(err, ErrBadFormat) {
+		t.Fatalf("empty dir entry allowed: %v", err)
+	}
+	if _, err := (&Tree{Entries: []TreeEntry{{Kind: TreeEntryDir, Name: []byte("d"), ID: sample.Bytes(), Size: 1}}}).Encode(); !errors.Is(err, ErrBadFormat) {
+		t.Fatalf("non-zero dir size allowed: %v", err)
+	}
+
+	// Gitlink validation.
+	if _, err := NewGitlinkEntry([]byte("sub"), make([]byte, 19)); !errors.Is(err, ErrBadFormat) {
+		t.Fatalf("19-byte gitlink allowed: %v", err)
+	}
+	var badPad [sha256.Size]byte
+	badPad[31] = 1
+	if _, err := (&Tree{Entries: []TreeEntry{{Kind: TreeEntryGitlink, Name: []byte("sub"), ID: badPad, Size: 20}}}).Encode(); !errors.Is(err, ErrBadFormat) {
+		t.Fatalf("non-zero padded gitlink allowed: %v", err)
+	}
+
+	// Snapshot rejections.
+	leadingZero := fmt.Sprintf("spawn-snapshot-v1\ntree %s\ncommit 01\na", sample)
+	if _, err := DecodeSnapshot([]byte(leadingZero)); !errors.Is(err, ErrBadFormat) {
+		t.Fatalf("leading zero snapshot allowed: %v", err)
+	}
+	badLen := fmt.Sprintf("spawn-snapshot-v1\ntree %s\ncommit 2\na", sample)
+	if _, err := DecodeSnapshot([]byte(badLen)); !errors.Is(err, ErrBadFormat) {
+		t.Fatalf("wrong commit len allowed: %v", err)
+	}
+}
+
+func TestStoreConcurrentAccessRaceFree(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "cas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := splitMix64Bytes(ChunkMax+4096, 0xabcdef)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			res, err := store.PutBlob(NSBlob, bytes.NewReader(payload))
+			if err != nil {
+				errs <- err
+				return
+			}
+			got, err := store.ReadBlob(res.Digest)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !bytes.Equal(got, payload) {
+				errs <- fmt.Errorf("goroutine %d payload mismatch", id)
+				return
+			}
+			pinName := fmt.Sprintf("pin_%d", id)
+			if err := store.Pin(pinName, res.Digest); err != nil {
+				errs <- err
+				return
+			}
+			if _, err := store.ReadPin(pinName); err != nil {
+				errs <- err
+				return
+			}
+			tree, err := NewTree([]TreeEntry{NewFileEntry([]byte("blob.bin"), res.Digest, res.Size)})
+			if err != nil {
+				errs <- err
+				return
+			}
+			td, err := store.PutTree(tree)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if _, err := store.ProjectTreeOID(td, nil); err != nil {
+				errs <- err
+				return
+			}
+			_ = Inspect(store.Root())
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
