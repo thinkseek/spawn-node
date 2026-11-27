@@ -330,12 +330,14 @@ func (j *Job) kill(reason string) {
 		if pid <= 1 {
 			return // still fetching: the context stops it
 		}
+		sandbox.KillProcessTree(pid, syscall.SIGTERM)
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 		select {
 		case <-j.done:
 			return
 		case <-time.After(leases.KillGrace(reason, j.e.cfg.Grace)):
 		}
+		sandbox.KillProcessTree(pid, syscall.SIGKILL)
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}()
 }
@@ -344,18 +346,35 @@ func (j *Job) kill(reason string) {
 // be gone (its members reaped by their parent or init).
 const groupGoneWait = 2 * time.Second
 
-// killGroup SIGKILLs whatever is left of the job's process group once its
-// leader has exited, and waits (bounded) until no member is left.
+// killGroup SIGKILLs whatever is left of the job's process group and any
+// detached descendant tree once its leader has exited, waiting (bounded) until
+// no member remains.
 func (j *Job) killGroup() {
 	pgid := j.Pgid()
 	if pgid <= 1 {
 		return // never init's group or "every process"
 	}
-	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil {
-		return // ESRCH: the group is already empty
+	descendants := sandbox.KillProcessTree(pgid, syscall.SIGKILL)
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && len(descendants) == 0 {
+		return // ESRCH: the group and descendant tree are already empty
 	}
 	deadline := time.Now().Add(groupGoneWait)
-	for syscall.Kill(-pgid, 0) == nil {
+	for {
+		groupAlive := syscall.Kill(-pgid, 0) == nil
+		descAlive := false
+		for _, p := range descendants {
+			if p > 1 && syscall.Kill(p, 0) == nil {
+				_ = syscall.Kill(p, syscall.SIGKILL)
+				descAlive = true
+			}
+		}
+		if more := sandbox.KillProcessTree(pgid, syscall.SIGKILL); len(more) > 0 {
+			descendants = more
+			descAlive = true
+		}
+		if !groupAlive && !descAlive {
+			return
+		}
 		if time.Now().After(deadline) {
 			j.logf("process group %d still has members %v after SIGKILL", pgid, groupGoneWait)
 			return
@@ -459,6 +478,8 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	// Pins first: nothing this job names can be collected while it holds it.
 	roles := map[string]proto.ArtifactURL{}
 	var digests []cas.Digest
+	var treeDigest d6cas.Digest
+	hasControllerPack := false
 	for _, a := range g.ArtifactURLs {
 		d, err := cas.ParseDigest(a.Digest)
 		if err != nil {
@@ -466,6 +487,26 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		digests = append(digests, d)
 		roles[a.Role] = a
+		if a.Role == "controller_pack" {
+			hasControllerPack = true
+		}
+	}
+	if !hasControllerPack {
+		if in.ControllerTree == "" {
+			return nil, wrap(result.WrapInputsMissing, errors.New("no controller_pack or controller_tree"))
+		}
+		td, err := d6cas.ParseDigest(in.ControllerTree)
+		if err != nil {
+			return nil, wrap(result.WrapInputsMissing, fmt.Errorf("inputs: controller_tree malformed: %v", err))
+		}
+		treeDigest = td
+		digests = append(digests, cas.MustDigest(treeDigest.String()))
+	} else if in.ControllerTree != "" {
+		td, err := d6cas.ParseDigest(in.ControllerTree)
+		if err != nil {
+			return nil, wrap(result.WrapInputsMissing, fmt.Errorf("inputs: controller_tree malformed: %v", err))
+		}
+		treeDigest = td
 	}
 	if err := e.cfg.Store.Pin(PinOwnerLease, j.id, digests); err != nil {
 		return nil, wrap(result.WrapFetchFailed, err)
@@ -483,17 +524,6 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 			return nil, wrap(code, fmt.Errorf("%s: %v", role, err))
 		}
 		paths[role] = p
-	}
-	var treeDigest d6cas.Digest
-	if paths["controller_pack"] == "" {
-		if in.ControllerTree == "" {
-			return nil, wrap(result.WrapInputsMissing, errors.New("no controller_pack or controller_tree"))
-		}
-		td, err := d6cas.ParseDigest(in.ControllerTree)
-		if err != nil {
-			return nil, wrap(result.WrapInputsMissing, fmt.Errorf("inputs: controller_tree malformed: %v", err))
-		}
-		treeDigest = td
 	}
 	// The mirror: a cold node's baseline first, then the delta.
 	m, err := e.Mirror(ctx, in.Repo)
@@ -660,6 +690,9 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		if envm[k] != "" {
 			envv = append(envv, k+"="+envm[k])
 		}
+	}
+	if err := sandbox.CheckZeroDatabaseEnv(envv); err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
 	}
 	plan := &sandbox.Plan{
 		Slot: slotDir, TmpfsMB: e.cfg.GateCapMB,

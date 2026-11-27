@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/thinkseek/spawn-node/cas"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
@@ -58,29 +59,40 @@ func detectWebLock(dir string) (string, string) {
 }
 
 func prepareControllerDir(cacheRoot, cacheKey, label string, populate func(staging string) error) (string, error) {
+	if err := os.MkdirAll(cacheRoot, 0o700); err != nil {
+		return "", err
+	}
+	lock, err := os.OpenFile(filepath.Join(cacheRoot, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return "", err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return "", err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
 	dir := filepath.Join(cacheRoot, cacheKey)
-	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-		if err := os.MkdirAll(cacheRoot, 0o700); err != nil {
-			return "", err
-		}
-		staging, err := os.MkdirTemp(cacheRoot, ".staging-")
-		if err != nil {
-			return "", err
-		}
-		err = populate(staging)
+	if _, err := os.Stat(dir); err == nil {
+		return dir, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	staging, err := os.MkdirTemp(cacheRoot, ".staging-")
+	if err != nil {
+		return "", err
+	}
+	err = populate(staging)
+	if err == nil {
+		// Rename first: a read-only directory cannot be moved.
+		err = os.Rename(staging, dir)
 		if err == nil {
-			// Rename first: a read-only directory cannot be moved.
-			err = os.Rename(staging, dir)
-			if err == nil {
-				err = cas.MakeReadOnly(dir)
-			}
+			err = cas.MakeReadOnly(dir)
 		}
-		if err != nil {
-			cas.RemoveTree(staging)
-			if _, serr := os.Stat(dir); serr != nil {
-				return "", fmt.Errorf("%s: %w", label, err)
-			}
-		}
+	}
+	if err != nil {
+		cas.RemoveTree(staging)
+		return "", fmt.Errorf("%s: %w", label, err)
 	}
 	return dir, nil
 }

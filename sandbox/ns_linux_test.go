@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -167,5 +168,58 @@ func TestNamespaceMaterializeTree(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(slot); len(ents) != 0 {
 		t.Fatalf("slot not empty on host: %v", ents)
+	}
+}
+
+func TestNamespaceReapsSetsidDescendantOnExit(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	slot := filepath.Join(root, "w", "g03")
+	pidDir := filepath.Join(root, "pids")
+	for _, d := range []string{slot, pidDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pidFile := filepath.Join(pidDir, "detached.pid")
+	script := `setsid sleep 300 </dev/null >/dev/null 2>&1 &
+echo $! > "` + pidFile + `"
+printf '{"v":1,"verdict":"accepted"}\n' > o/verdict
+exit 0
+`
+	plan := &Plan{
+		Slot:    slot,
+		TmpfsMB: 32,
+		Mkdirs:  []string{"o", "t"},
+		Argv:    []string{"sh", "-c", script},
+		Env:     []string{"PATH=/usr/bin:/bin"},
+		Verdict: "o/verdict",
+	}
+	exe, _ := os.Executable()
+	var out, errb bytes.Buffer
+	p, err := Namespace{Exe: exe}.Start(context.Background(), plan, &out, &errb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(30 * time.Second):
+		t.Fatal("helper hung")
+	}
+	o := p.Outcome()
+	if o.WrapperError != "" || o.ExitCode == nil || *o.ExitCode != 0 {
+		t.Fatalf("unexpected outcome: %+v stderr=%s", o, errb.String())
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read detached pid: %v", err)
+	}
+	dpid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || dpid <= 1 {
+		t.Fatalf("invalid detached pid %q: %v", string(raw), err)
+	}
+	if syscall.Kill(dpid, 0) == nil {
+		_ = syscall.Kill(dpid, syscall.SIGKILL)
+		t.Fatalf("setsid descendant %d survived sandbox helper exit", dpid)
 	}
 }

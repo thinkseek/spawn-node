@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
@@ -212,5 +213,56 @@ func TestDirectMaterializesCASTreeAndFailsClosedOnCorrupt(t *testing.T) {
 	}
 	if _, err := os.Lstat(objPath); err != nil {
 		t.Fatalf("read-only materialize should not delete tampered object: %v", err)
+	}
+}
+
+func TestPlanValidateRejectsDatabaseEnv(t *testing.T) {
+	const canary = "postgres://user:SECRET_CANARY_42@127.0.0.1/spawn"
+	for _, key := range []string{"DATABASE_URL", "SPAWN_DATABASE_URL", "PGPASSWORD", "PGPASSFILE"} {
+		p := Plan{
+			Slot:    "/w/g00",
+			Argv:    []string{"sh"},
+			Verdict: "o/v",
+			Env:     []string{"PATH=/usr/bin:/bin", key + "=" + canary},
+		}
+		err := p.Validate()
+		if err == nil || !strings.Contains(err.Error(), key) {
+			t.Fatalf("%s: want error naming %s, got %v", key, key, err)
+		}
+		if strings.Contains(err.Error(), canary) {
+			t.Fatalf("%s: error leaked value: %v", key, err)
+		}
+	}
+	ok := Plan{
+		Slot:    "/w/g00",
+		Argv:    []string{"sh"},
+		Verdict: "o/v",
+		Env:     []string{"PATH=/usr/bin:/bin", "SPAWN_GATE_PG_BIN=/data00/spawn-toolchain/bin-m2-pg", "SPAWN_GATE_PG_IMAGE=postgres:16-alpine"},
+	}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("valid worker env rejected: %v", err)
+	}
+}
+
+func TestReadVerdictRejectsSymlinkAndFIFO(t *testing.T) {
+	dir := t.TempDir()
+	hostFile := filepath.Join(dir, "secret.txt")
+	if err := os.WriteFile(hostFile, []byte("secret-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sym := filepath.Join(dir, "sym.verdict")
+	if err := os.Symlink(hostFile, sym); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := readVerdict(sym); ok || len(b) != 0 {
+		t.Fatalf("symlink verdict should be rejected, got (%q, %v)", b, ok)
+	}
+
+	fifo := filepath.Join(dir, "fifo.verdict")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := readVerdict(fifo); ok || len(b) != 0 {
+		t.Fatalf("FIFO verdict should be rejected without blocking, got (%q, %v)", b, ok)
 	}
 }

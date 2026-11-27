@@ -115,6 +115,9 @@ func (p *Plan) Validate() error {
 	if !filepath.IsAbs(p.Slot) || filepath.Clean(p.Slot) != p.Slot {
 		return fmt.Errorf("plan: slot %q", p.Slot)
 	}
+	if err := CheckZeroDatabaseEnv(p.Env); err != nil {
+		return err
+	}
 	rel := []string{p.Verdict}
 	rel = append(rel, p.Mkdirs...)
 	for _, u := range p.Untar {
@@ -293,9 +296,26 @@ func LookPath(name string, env []string) (string, error) {
 	return "", fmt.Errorf("%s: not found in the job's PATH", name)
 }
 
-// readVerdict reads at most MaxVerdict+1 bytes of the verdict file.
+// CheckZeroDatabaseEnv rejects database credential variables (*DATABASE_URL*,
+// PGPASSWORD, PGPASSFILE) in job environments without ever printing values.
+func CheckZeroDatabaseEnv(env []string) error {
+	for _, entry := range env {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if strings.Contains(upper, "DATABASE_URL") || upper == "PGPASSWORD" || upper == "PGPASSFILE" {
+			return fmt.Errorf("plan: forbidden database environment variable %q", k)
+		}
+	}
+	return nil
+}
+
+// readVerdict reads at most MaxVerdict+1 bytes from a plain regular verdict file
+// without following symlinks or blocking on special files.
 func readVerdict(path string) ([]byte, bool) {
-	f, err := os.Open(path)
+	f, err := openVerdictRegular(path)
 	if err != nil {
 		return nil, false
 	}

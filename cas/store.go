@@ -57,10 +57,18 @@ func Open(root string) (*Store, error) {
 		}
 	}
 	m := filepath.Join(root, Marker)
-	if _, err := os.Stat(m); errors.Is(err, os.ErrNotExist) {
+	fi, err := os.Lstat(m)
+	switch {
+	case err == nil:
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("cas: %s is not a plain regular file", m)
+		}
+	case errors.Is(err, os.ErrNotExist):
 		if err := os.WriteFile(m, []byte("spawn-cas v1\n"), 0o600); err != nil {
 			return nil, err
 		}
+	default:
+		return nil, err
 	}
 	return &Store{Root: root, Now: time.Now}, nil
 }
@@ -83,6 +91,14 @@ func (s *Store) PartialPath(d Digest) string {
 func (s *Store) Has(d Digest) bool {
 	fi, err := os.Stat(s.Path(d))
 	return err == nil && fi.Mode().IsRegular()
+}
+
+func (s *Store) hasChunkIndex(d Digest) bool {
+	if len(d.Hex) < 2 {
+		return false
+	}
+	fi, err := os.Lstat(filepath.Join(s.Root, "chunk-index", d.Algo, d.Hex[:2], d.Hex))
+	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular()
 }
 
 // Verify re-hashes the stored object.
@@ -351,6 +367,10 @@ func (s *Store) evict(quotas map[string]int64, rep *GCReport) error {
 			}
 			ofi, err := os.Stat(s.Path(dg))
 			if err != nil {
+				if s.hasChunkIndex(dg) {
+					// d6-cas-v1 chunked blobs keep chunks via chunk-index/<d> rather than objects/<d>.
+					return nil
+				}
 				os.Remove(p) // the object is gone: its record names nothing
 				return nil
 			}
