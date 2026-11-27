@@ -31,8 +31,9 @@ type frontCLIOpts struct {
 	serveSpec string
 	coreSock  string
 
-	edgeListen string
-	webDir     string
+	edgeListen            string
+	webDir                string
+	requireServeTokenCred bool
 
 	nodeListen string
 	nodeKey    string
@@ -60,6 +61,7 @@ func parseFrontFlags(args []string, stderr io.Writer) ([]string, frontCLIOpts, e
 	fs.StringVar(&opts.coreSock, "core-sock", "", "UNIX socket path (default $XDG_RUNTIME_DIR/spawn/core.sock)")
 	fs.StringVar(&opts.edgeListen, "listen", "", "edge TCP listen address (default 127.0.0.1:8787)")
 	fs.StringVar(&opts.webDir, "web", os.Getenv("SPAWN_WEB_DIR"), "optional static web dist directory")
+	fs.BoolVar(&opts.requireServeTokenCred, "require-serve-token-credential", false, "require $CREDENTIALS_DIRECTORY/spawn-serve.token and disallow SPAWN_SERVE_TOKEN fallback")
 	fs.DurationVar(&opts.bindRetryTimeout, "bind-retry-timeout", front.DefaultBindRetryTimeout, "retry TCP bind every 50ms on EADDRINUSE up to this timeout (0 disables)")
 
 	fs.StringVar(&opts.nodeListen, "node-listen", "", "node gateway TCP listen address (default 127.0.0.1:18096)")
@@ -182,11 +184,11 @@ func cmdFront(args []string, _ io.Reader, _, stderr io.Writer) int {
 	svcCfg := front.FrontServicesConfig{
 		Roles: roles,
 		Edge: front.Config{
-			CoreSock:         coreSock,
-			ListenAddr:       edgeListen,
-			WebDir:           opts.webDir,
-			ServeToken:       os.Getenv("SPAWN_SERVE_TOKEN"),
-			BindRetryTimeout: opts.bindRetryTimeout,
+			CoreSock:                    coreSock,
+			ListenAddr:                  edgeListen,
+			WebDir:                      opts.webDir,
+			RequireServeTokenCredential: opts.requireServeTokenCred,
+			BindRetryTimeout:            opts.bindRetryTimeout,
 		},
 		NodeGW: front.NodeGWConfig{
 			CoreSock:         coreSock,
