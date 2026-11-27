@@ -63,6 +63,10 @@
     {
       "name": "launch_app",
       "wire": "{\"action\":\"launch_app\",\"package_name\":\"com.example.bank\"}"
+    },
+    {
+      "name": "input_text_line_separators_raw",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"a b c\\b\\f\\u0001😀\"}"
     }
   ],
   "reject": [
@@ -213,6 +217,30 @@
     {
       "name": "trailing_data",
       "wire": "{\"action\":\"screen_observe\"} {}"
+    },
+    {
+      "name": "lone_high_surrogate",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"\\ud800\"}"
+    },
+    {
+      "name": "lone_low_surrogate",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"\\udc00\"}"
+    },
+    {
+      "name": "high_surrogate_then_ascii",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"\\ud800\\u0041\"}"
+    },
+    {
+      "name": "high_surrogate_at_end",
+      "wire": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"x\\ud83d\"}"
+    },
+    {
+      "name": "surrogate_in_key",
+      "wire": "{\"action\":\"screen_observe\",\"\\udc00\":1}"
+    },
+    {
+      "name": "negative_zero",
+      "wire": "{\"action\":\"click_xy\",\"x\":-0,\"y\":0}"
     }
   ]
 }

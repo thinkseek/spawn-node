@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"strconv"
 )
 
 // Redacted replaces the text of every password node, empty or not, so the
@@ -24,105 +25,86 @@ const (
 // package as anything but Redacted. MarshalJSON writes Redacted and
 // UnmarshalJSON stores Redacted, whatever the Text field or the input held.
 type UiNode struct {
-	ID          string   `json:"id"`
-	Class       string   `json:"class"`
-	Package     string   `json:"package"`
-	ResourceID  string   `json:"resource_id"`
-	Text        string   `json:"text"`
-	Description string   `json:"description"`
-	Bounds      Bounds   `json:"bounds"`
-	IsPassword  bool     `json:"is_password"`
-	Clickable   bool     `json:"clickable"`
-	Editable    bool     `json:"editable"`
-	Scrollable  bool     `json:"scrollable"`
-	Children    []UiNode `json:"children"`
+	ID          string
+	Class       string
+	Package     string
+	ResourceID  string
+	Text        string
+	Description string
+	Bounds      Bounds
+	IsPassword  bool
+	Clickable   bool
+	Editable    bool
+	Scrollable  bool
+	Children    []UiNode
 }
 
-// Bounds is a screen rectangle, right and bottom exclusive.
+// Bounds is a screen rectangle, right and bottom exclusive. Coordinates may
+// be negative (a node partly off screen).
 type Bounds struct {
-	Left   int `json:"left"`
-	Top    int `json:"top"`
-	Right  int `json:"right"`
-	Bottom int `json:"bottom"`
+	Left, Top, Right, Bottom int
 }
 
 func (b Bounds) contains(x, y int) bool {
 	return b.Left <= x && x < b.Right && b.Top <= y && y < b.Bottom
 }
 
-// uiNodeWire has UiNode's fields and no methods.
-type uiNodeWire UiNode
+// The wire keys, in canonical order.
+var (
+	uiNodeKeys = []string{
+		"id", "class", "package", "resource_id", "text", "description",
+		"bounds", "is_password", "clickable", "editable", "scrollable", "children",
+	}
+	boundsKeys = []string{"left", "top", "right", "bottom"}
+)
 
-var uiNodeKeys = []string{
-	"id", "class", "package", "resource_id", "text", "description",
-	"bounds", "is_password", "clickable", "editable", "scrollable", "children",
-}
-
-// MarshalJSON writes the node with its password text redacted.
+// MarshalJSON writes the canonical encoding of the node and its subtree,
+// password text redacted, in one linear pass.
 func (n UiNode) MarshalJSON() ([]byte, error) {
-	w := uiNodeWire(n)
-	if w.IsPassword {
-		w.Text = Redacted
-	}
-	if w.Children == nil {
-		w.Children = []UiNode{}
-	}
-	return marshal(w)
+	return appendNode(nil, &n)
 }
 
-// UnmarshalJSON reads one node strictly (every key present, no other key)
-// and redacts a password node's text before storing it.
-// Untrusted input goes through ParseUiTree, which bounds size and depth
-// first; UnmarshalJSON alone rescans each subtree.
+// UnmarshalJSON is ParseUiTree: every node decoded from JSON satisfies the
+// tree's limits and invariants, its password text already redacted.
 func (n *UiNode) UnmarshalJSON(b []byte) error {
-	o, err := readObject(b)
+	root, err := ParseUiTree(b)
 	if err != nil {
 		return err
 	}
-	if err := o.keys(uiNodeKeys, nil); err != nil {
-		return err
-	}
-	bo, err := readObject(o["bounds"])
-	if err != nil {
-		return err
-	}
-	if err := bo.keys([]string{"left", "top", "right", "bottom"}, nil); err != nil {
-		return invalid("bounds: %v", err)
-	}
-	var w uiNodeWire
-	if err := json.Unmarshal(b, &w); err != nil {
-		return invalid("ui node: %v", err)
-	}
-	if w.IsPassword {
-		w.Text = Redacted
-	}
-	if w.Children == nil {
-		w.Children = []UiNode{}
-	}
-	*n = UiNode(w)
+	*n = root
 	return nil
 }
 
-// SerializeUiTree writes the canonical, redacted encoding of a tree.
+// SerializeUiTree checks the tree's invariants and writes its canonical,
+// redacted encoding.
 func SerializeUiTree(root UiNode) ([]byte, error) {
 	if err := checkTree(root); err != nil {
 		return nil, err
 	}
-	return marshal(root)
+	return appendNode(nil, &root)
 }
 
-// ParseUiTree reads a tree from the device and checks the tree limits, node
-// ids (valid and unique) and bounds.
+// ParseUiTree reads a tree from the device in one streaming pass: strict
+// keys (all present, none other, no duplicate, no null), canonical
+// integers, UTF-8 text, and the tree limits enforced as it reads, so the
+// cost is linear in the input. Node ids must be valid and unique, and
+// bounds not inverted.
 func ParseUiTree(b []byte) (UiNode, error) {
 	if len(b) > MaxTreeBytes {
 		return UiNode{}, invalid("ui tree is %d bytes, max %d", len(b), MaxTreeBytes)
 	}
-	if err := checkNesting(b); err != nil {
+	if err := checkText(b); err != nil {
 		return UiNode{}, err
 	}
-	var root UiNode
-	if err := json.Unmarshal(b, &root); err != nil {
-		return UiNode{}, invalid("ui tree: %v", err)
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	p := treeParser{dec: dec}
+	root, err := p.node(1)
+	if err != nil {
+		return UiNode{}, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return UiNode{}, invalid("trailing data after the ui tree")
 	}
 	if err := checkTree(root); err != nil {
 		return UiNode{}, err
@@ -130,36 +112,234 @@ func ParseUiTree(b []byte) (UiNode, error) {
 	return root, nil
 }
 
-// checkNesting refuses a tree deeper than MaxTreeDepth in one linear pass,
-// before UnmarshalJSON (which rescans each node's subtree) can go quadratic.
-// A node at depth d nests 2d levels: its object, its ancestors' objects and
-// children arrays, and its bounds.
-func checkNesting(b []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(b))
-	depth := 0
-	for {
-		t, err := dec.Token()
-		if err == io.EOF {
-			return nil
-		}
+type treeParser struct {
+	dec   *json.Decoder
+	nodes int
+}
+
+func (p *treeParser) token() (json.Token, error) {
+	t, err := p.dec.Token()
+	if err != nil {
+		return nil, invalid("ui tree: %v", err)
+	}
+	return t, nil
+}
+
+func (p *treeParser) delim(want json.Delim) error {
+	t, err := p.token()
+	if err != nil {
+		return err
+	}
+	if t != want {
+		return invalid("ui tree: want %v, got %v", want, t)
+	}
+	return nil
+}
+
+// object reads one object whose keys are exactly keys, calling field for
+// each value in input order.
+func (p *treeParser) object(keys []string, field func(key string) error) error {
+	if err := p.delim('{'); err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(keys))
+	for p.dec.More() {
+		t, err := p.token()
 		if err != nil {
-			return invalid("ui tree: %v", err)
+			return err
 		}
-		switch t {
-		case json.Delim('{'), json.Delim('['):
-			if depth++; depth > 2*MaxTreeDepth {
-				return invalid("ui tree deeper than %d", MaxTreeDepth)
-			}
-		case json.Delim('}'), json.Delim(']'):
-			depth--
+		k := t.(string)
+		if seen[k] {
+			return invalid("duplicate key %q", k)
+		}
+		seen[k] = true
+		if err := field(k); err != nil {
+			return err
 		}
 	}
+	if err := p.delim('}'); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if !seen[k] {
+			return invalid("missing key %q", k)
+		}
+	}
+	return nil
+}
+
+func (p *treeParser) str(k string) (string, error) {
+	t, err := p.token()
+	if err != nil {
+		return "", err
+	}
+	s, ok := t.(string)
+	if !ok {
+		return "", invalid("key %q: want a string", k)
+	}
+	return s, nil
+}
+
+func (p *treeParser) boolean(k string) (bool, error) {
+	t, err := p.token()
+	if err != nil {
+		return false, err
+	}
+	v, ok := t.(bool)
+	if !ok {
+		return false, invalid("key %q: want a boolean", k)
+	}
+	return v, nil
+}
+
+func (p *treeParser) integer(k string) (int, error) {
+	t, err := p.token()
+	if err != nil {
+		return 0, err
+	}
+	n, ok := t.(json.Number)
+	if !ok {
+		return 0, invalid("key %q: want an integer", k)
+	}
+	return integer(k, string(n))
+}
+
+func (p *treeParser) node(depth int) (UiNode, error) {
+	if depth > MaxTreeDepth {
+		return UiNode{}, invalid("ui tree deeper than %d", MaxTreeDepth)
+	}
+	if p.nodes++; p.nodes > MaxTreeNodes {
+		return UiNode{}, invalid("ui tree has more than %d nodes", MaxTreeNodes)
+	}
+	var n UiNode
+	err := p.object(uiNodeKeys, func(k string) (err error) {
+		switch k {
+		case "id":
+			n.ID, err = p.str(k)
+		case "class":
+			n.Class, err = p.str(k)
+		case "package":
+			n.Package, err = p.str(k)
+		case "resource_id":
+			n.ResourceID, err = p.str(k)
+		case "text":
+			n.Text, err = p.str(k)
+		case "description":
+			n.Description, err = p.str(k)
+		case "bounds":
+			n.Bounds, err = p.bounds()
+		case "is_password":
+			n.IsPassword, err = p.boolean(k)
+		case "clickable":
+			n.Clickable, err = p.boolean(k)
+		case "editable":
+			n.Editable, err = p.boolean(k)
+		case "scrollable":
+			n.Scrollable, err = p.boolean(k)
+		case "children":
+			n.Children, err = p.children(depth)
+		default:
+			err = invalid("unexpected key %q", k)
+		}
+		return err
+	})
+	if err != nil {
+		return UiNode{}, err
+	}
+	if n.IsPassword {
+		n.Text = Redacted
+	}
+	return n, nil
+}
+
+func (p *treeParser) bounds() (Bounds, error) {
+	var b Bounds
+	err := p.object(boundsKeys, func(k string) (err error) {
+		switch k {
+		case "left":
+			b.Left, err = p.integer(k)
+		case "top":
+			b.Top, err = p.integer(k)
+		case "right":
+			b.Right, err = p.integer(k)
+		case "bottom":
+			b.Bottom, err = p.integer(k)
+		default:
+			err = invalid("bounds: unexpected key %q", k)
+		}
+		return err
+	})
+	return b, err
+}
+
+func (p *treeParser) children(depth int) ([]UiNode, error) {
+	if err := p.delim('['); err != nil {
+		return nil, err
+	}
+	children := []UiNode{}
+	for p.dec.More() {
+		c, err := p.node(depth + 1)
+		if err != nil {
+			return nil, err
+		}
+		children = append(children, c)
+	}
+	return children, p.delim(']')
+}
+
+// appendNode writes n's canonical encoding: keys in uiNodeKeys order,
+// strings through marshal, password text as Redacted.
+func appendNode(b []byte, n *UiNode) ([]byte, error) {
+	text := n.Text
+	if n.IsPassword {
+		text = Redacted
+	}
+	strs := []string{n.ID, n.Class, n.Package, n.ResourceID, text, n.Description}
+	b = append(b, '{')
+	for i, s := range strs {
+		enc, err := marshal(s)
+		if err != nil {
+			return nil, err
+		}
+		b = append(b, '"')
+		b = append(b, uiNodeKeys[i]...)
+		b = append(b, `":`...)
+		b = append(b, enc...)
+		b = append(b, ',')
+	}
+	b = append(b, `"bounds":{"left":`...)
+	b = strconv.AppendInt(b, int64(n.Bounds.Left), 10)
+	b = append(b, `,"top":`...)
+	b = strconv.AppendInt(b, int64(n.Bounds.Top), 10)
+	b = append(b, `,"right":`...)
+	b = strconv.AppendInt(b, int64(n.Bounds.Right), 10)
+	b = append(b, `,"bottom":`...)
+	b = strconv.AppendInt(b, int64(n.Bounds.Bottom), 10)
+	b = append(b, `},"is_password":`...)
+	b = strconv.AppendBool(b, n.IsPassword)
+	b = append(b, `,"clickable":`...)
+	b = strconv.AppendBool(b, n.Clickable)
+	b = append(b, `,"editable":`...)
+	b = strconv.AppendBool(b, n.Editable)
+	b = append(b, `,"scrollable":`...)
+	b = strconv.AppendBool(b, n.Scrollable)
+	b = append(b, `,"children":[`...)
+	for i := range n.Children {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		var err error
+		if b, err = appendNode(b, &n.Children[i]); err != nil {
+			return nil, err
+		}
+	}
+	return append(b, "]}"...), nil
 }
 
 func checkTree(root UiNode) error {
 	seen := map[string]bool{}
-	var walk func(n UiNode, depth int) error
-	walk = func(n UiNode, depth int) error {
+	var walk func(n *UiNode, depth int) error
+	walk = func(n *UiNode, depth int) error {
 		if depth > MaxTreeDepth {
 			return invalid("ui tree deeper than %d", MaxTreeDepth)
 		}
@@ -176,62 +356,53 @@ func checkTree(root UiNode) error {
 		if n.Bounds.Left > n.Bounds.Right || n.Bounds.Top > n.Bounds.Bottom {
 			return invalid("node %q: inverted bounds", n.ID)
 		}
-		for _, c := range n.Children {
-			if err := walk(c, depth+1); err != nil {
+		for i := range n.Children {
+			if err := walk(&n.Children[i], depth+1); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return walk(root, 1)
+	return walk(&root, 1)
 }
 
-// ResolveTarget returns the node an action acts on in tree: the node named
-// by node_id, or for click_xy the topmost deepest node containing the point.
-// It returns nil when the action has no target node or the target is not on
-// the screen; EvaluateAction decides what nil means for each action.
-func ResolveTarget(tree *UiNode, a DeviceAction) *UiNode {
-	if tree == nil {
-		return nil
-	}
-	switch a := a.(type) {
-	case ClickNode:
-		return findNode(tree, a.NodeID)
-	case InputText:
-		return findNode(tree, a.NodeID)
-	case Scroll:
-		if a.NodeID == "" {
-			return nil
-		}
-		return findNode(tree, a.NodeID)
-	case ClickXY:
-		return hitTest(tree, a.X, a.Y)
-	}
-	return nil
-}
-
-func findNode(n *UiNode, id string) *UiNode {
+// pathTo returns the nodes from the root down to the node with this id, or
+// nil when it is not in the tree.
+func pathTo(n *UiNode, id string) []*UiNode {
 	if n.ID == id {
-		return n
+		return []*UiNode{n}
 	}
 	for i := range n.Children {
-		if f := findNode(&n.Children[i], id); f != nil {
-			return f
+		if p := pathTo(&n.Children[i], id); p != nil {
+			return append([]*UiNode{n}, p...)
 		}
 	}
 	return nil
 }
 
-// hitTest returns the deepest node containing (x, y), preferring later
-// siblings (drawn on top).
-func hitTest(n *UiNode, x, y int) *UiNode {
+// pathAt returns the nodes from the root down to the deepest node containing
+// (x, y), preferring later siblings (drawn on top), or nil when the root
+// does not contain it.
+func pathAt(n *UiNode, x, y int) []*UiNode {
 	if !n.Bounds.contains(x, y) {
 		return nil
 	}
 	for i := len(n.Children) - 1; i >= 0; i-- {
-		if h := hitTest(&n.Children[i], x, y); h != nil {
-			return h
+		if p := pathAt(&n.Children[i], x, y); p != nil {
+			return append([]*UiNode{n}, p...)
 		}
 	}
-	return n
+	return []*UiNode{n}
+}
+
+// clickReceiver is the node a click on the last node of path lands on: the
+// nearest clickable ancestor-or-self, or the node itself when none is
+// clickable.
+func clickReceiver(path []*UiNode) *UiNode {
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i].Clickable {
+			return path[i]
+		}
+	}
+	return path[len(path)-1]
 }

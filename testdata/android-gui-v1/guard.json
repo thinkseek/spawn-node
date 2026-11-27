@@ -2,169 +2,283 @@
   "tree": "ui_tree.canonical.json",
   "policies": {
     "baseline": "policy.baseline.json",
-    "disabled": "policy.disabled.json"
+    "disabled": "policy.disabled.json",
+    "empty": "policy.empty.json",
+    "long_keyword": "policy.long_keyword.json"
   },
   "cases": [
     {
       "name": "disabled_denies_observe",
       "policy": "disabled",
       "action": "{\"action\":\"screen_observe\"}",
-      "target": "",
+      "receiver": "",
       "verdict": "{\"verdict\":\"deny\",\"reason\":\"android_gui is disabled\"}"
     },
     {
       "name": "disabled_denies_input",
       "policy": "disabled",
       "action": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"alice\"}",
-      "target": "0.1",
+      "receiver": "0.1",
       "verdict": "{\"verdict\":\"deny\",\"reason\":\"android_gui is disabled\"}"
     },
     {
       "name": "observe",
       "policy": "baseline",
       "action": "{\"action\":\"screen_observe\"}",
-      "target": "",
+      "receiver": "",
       "verdict": "{\"verdict\":\"allow\"}"
     },
     {
       "name": "global_back",
       "policy": "baseline",
       "action": "{\"action\":\"global_action\",\"kind\":\"back\"}",
-      "target": "",
+      "receiver": "",
       "verdict": "{\"verdict\":\"allow\"}"
     },
     {
       "name": "scroll_screen",
       "policy": "baseline",
       "action": "{\"action\":\"scroll\",\"direction\":\"down\"}",
-      "target": "",
+      "receiver": "",
       "verdict": "{\"verdict\":\"allow\"}"
     },
     {
       "name": "scroll_node",
       "policy": "baseline",
       "action": "{\"action\":\"scroll\",\"direction\":\"up\",\"node_id\":\"0.5\"}",
-      "target": "0.5",
+      "receiver": "0.5",
+      "verdict": "{\"verdict\":\"allow\"}"
+    },
+    {
+      "name": "scroll_ignores_keywords",
+      "policy": "baseline",
+      "action": "{\"action\":\"scroll\",\"direction\":\"up\",\"node_id\":\"0.9\"}",
+      "receiver": "0.9",
       "verdict": "{\"verdict\":\"allow\"}"
     },
     {
       "name": "click_login",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.3\"}",
-      "target": "0.3",
+      "receiver": "0.3",
       "verdict": "{\"verdict\":\"allow\"}"
     },
     {
       "name": "click_delete_keyword",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.4\"}",
-      "target": "0.4",
+      "receiver": "0.4",
       "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.4\\\"\"}"
     },
     {
       "name": "click_stale_node",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"9.9\"}",
-      "target": "",
+      "receiver": "",
       "verdict": "{\"verdict\":\"deny\",\"reason\":\"node \\\"9.9\\\" is not on the current screen\"}"
     },
     {
       "name": "input_user",
       "policy": "baseline",
       "action": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"alice\"}",
-      "target": "0.1",
+      "receiver": "0.1",
       "verdict": "{\"verdict\":\"allow\"}"
     },
     {
       "name": "input_password_denied",
       "policy": "baseline",
       "action": "{\"action\":\"input_text\",\"node_id\":\"0.2\",\"text\":\"hunter2\"}",
-      "target": "0.2",
+      "receiver": "0.2",
       "verdict": "{\"verdict\":\"deny\",\"reason\":\"input_text into a password field\"}"
     },
     {
       "name": "input_empty_pin_denied",
       "policy": "baseline",
       "action": "{\"action\":\"input_text\",\"node_id\":\"0.6\",\"text\":\"\"}",
-      "target": "0.6",
+      "receiver": "0.6",
       "verdict": "{\"verdict\":\"deny\",\"reason\":\"input_text into a password field\"}"
     },
     {
       "name": "click_password_field",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.2\"}",
-      "target": "0.2",
+      "receiver": "0.2",
       "verdict": "{\"verdict\":\"allow\"}"
     },
     {
       "name": "click_xy_nested_text",
       "policy": "baseline",
       "action": "{\"action\":\"click_xy\",\"x\":800,\"y\":1100}",
-      "target": "0.5.0",
+      "receiver": "0.5.0",
       "verdict": "{\"verdict\":\"allow\"}"
     },
     {
       "name": "click_xy_delete",
       "policy": "baseline",
       "action": "{\"action\":\"click_xy\",\"x\":800,\"y\":900}",
-      "target": "0.4",
+      "receiver": "0.4",
       "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.4\\\"\"}"
     },
     {
-      "name": "click_xy_root",
+      "name": "click_xy_root_scans_whole_screen",
       "policy": "baseline",
-      "action": "{\"action\":\"click_xy\",\"x\":800,\"y\":2400}",
-      "target": "0",
-      "verdict": "{\"verdict\":\"allow\"}"
+      "action": "{\"action\":\"click_xy\",\"x\":1200,\"y\":2500}",
+      "receiver": "0",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
     },
     {
       "name": "click_xy_off_tree",
       "policy": "baseline",
       "action": "{\"action\":\"click_xy\",\"x\":1700,\"y\":100}",
-      "target": "",
+      "receiver": "",
       "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"click_xy (1700,100) hits no known node\"}"
     },
     {
       "name": "click_systemui",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.7\"}",
-      "target": "0.7",
+      "receiver": "0.7",
       "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"package com.android.systemui needs confirmation\"}"
     },
     {
       "name": "click_controller_denied",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.8\"}",
-      "target": "0.8",
-      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is denied\"}"
+      "receiver": "0.8",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
     },
     {
       "name": "click_xy_controller_denied",
       "policy": "baseline",
       "action": "{\"action\":\"click_xy\",\"x\":10,\"y\":2100}",
-      "target": "0.8",
-      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is denied\"}"
+      "receiver": "0.8",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
     },
     {
       "name": "launch_settings",
       "policy": "baseline",
       "action": "{\"action\":\"launch_app\",\"package_name\":\"com.android.settings\"}",
-      "target": "",
+      "receiver": "",
       "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"package com.android.settings needs confirmation\"}"
     },
     {
       "name": "launch_controller_denied",
       "policy": "baseline",
       "action": "{\"action\":\"launch_app\",\"package_name\":\"dev.spawn.android\"}",
-      "target": "",
-      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is denied\"}"
+      "receiver": "",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
     },
     {
       "name": "launch_bank",
       "policy": "baseline",
       "action": "{\"action\":\"launch_app\",\"package_name\":\"com.example.bank\"}",
-      "target": "",
+      "receiver": "",
       "verdict": "{\"verdict\":\"allow\"}"
+    },
+    {
+      "name": "click_row_wrapping_delete_label",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.9\"}",
+      "receiver": "0.9",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.9.0\\\"\"}"
+    },
+    {
+      "name": "click_row_label",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.9.0\"}",
+      "receiver": "0.9",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.9.0\\\"\"}"
+    },
+    {
+      "name": "click_row_icon",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.9.1\"}",
+      "receiver": "0.9",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.9.0\\\"\"}"
+    },
+    {
+      "name": "click_xy_row_padding",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_xy\",\"x\":50,\"y\":2300}",
+      "receiver": "0.9",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.9.0\\\"\"}"
+    },
+    {
+      "name": "click_xy_row_icon",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_xy\",\"x\":1450,\"y\":2300}",
+      "receiver": "0.9",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.9.0\\\"\"}"
+    },
+    {
+      "name": "empty_click_controller_denied",
+      "policy": "empty",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.8\"}",
+      "receiver": "0.8",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
+    },
+    {
+      "name": "empty_click_xy_controller_denied",
+      "policy": "empty",
+      "action": "{\"action\":\"click_xy\",\"x\":10,\"y\":2100}",
+      "receiver": "0.8",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
+    },
+    {
+      "name": "empty_launch_controller_denied",
+      "policy": "empty",
+      "action": "{\"action\":\"launch_app\",\"package_name\":\"dev.spawn.android\"}",
+      "receiver": "",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
+    },
+    {
+      "name": "empty_input_password_denied",
+      "policy": "empty",
+      "action": "{\"action\":\"input_text\",\"node_id\":\"0.2\",\"text\":\"x\"}",
+      "receiver": "0.2",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"input_text into a password field\"}"
+    },
+    {
+      "name": "empty_click_delete_allowed",
+      "policy": "empty",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.4\"}",
+      "receiver": "0.4",
+      "verdict": "{\"verdict\":\"allow\"}"
+    },
+    {
+      "name": "empty_launch_settings_allowed",
+      "policy": "empty",
+      "action": "{\"action\":\"launch_app\",\"package_name\":\"com.android.settings\"}",
+      "receiver": "",
+      "verdict": "{\"verdict\":\"allow\"}"
+    },
+    {
+      "name": "click_no_package",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.10\"}",
+      "receiver": "0.10",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"node \\\"0.10\\\" has no package\"}"
+    },
+    {
+      "name": "empty_click_no_package",
+      "policy": "empty",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.10\"}",
+      "receiver": "0.10",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"node \\\"0.10\\\" has no package\"}"
+    },
+    {
+      "name": "long_keyword_reason_cut",
+      "policy": "long_keyword",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.11\"}",
+      "receiver": "0.11",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删除确认删\"}"
+    },
+    {
+      "name": "baseline_cjk_keyword",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.11\"}",
+      "receiver": "0.11",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"删除\\\" on node \\\"0.11\\\"\"}"
     }
   ]
 }
