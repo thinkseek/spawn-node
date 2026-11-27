@@ -646,3 +646,178 @@ func TestStoreConcurrentAccessRaceFree(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenConcurrentInitSameEmptyDir(t *testing.T) {
+	for _, precreate := range []bool{false, true} {
+		name := "nonexistent_dir"
+		if precreate {
+			name = "empty_dir"
+		}
+		t.Run(name, func(t *testing.T) {
+			casDir := filepath.Join(t.TempDir(), "cas")
+			if precreate {
+				if err := os.MkdirAll(casDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const workers = 24
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			errs := make(chan error, workers)
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					_, err := Open(casDir)
+					errs <- err
+				}()
+			}
+			close(start)
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				if err != nil {
+					t.Fatalf("concurrent Open() failed: %v", err)
+				}
+			}
+
+			raw, err := os.ReadFile(filepath.Join(casDir, MarkerFile))
+			if err != nil || string(raw) != markerContent {
+				t.Fatalf("marker contents = %q err=%v, want %q", raw, err, markerContent)
+			}
+			entries, err := os.ReadDir(casDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if len(e.Name()) >= len(markerTempPrefix) && e.Name()[:len(markerTempPrefix)] == markerTempPrefix {
+					t.Fatalf("leftover temp marker file: %s", e.Name())
+				}
+			}
+			insp := Inspect(casDir)
+			if !insp.Initialized || !insp.MarkerValid || !insp.Healthy {
+				t.Fatalf("Inspect after concurrent Open = %+v", insp)
+			}
+		})
+	}
+}
+
+func TestStreamBlobRejectsSymlinkObjectAndChunkIndex(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "cas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(target, []byte("outside content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink at ObjectPath(d) must return ErrNotPlain, not os.ErrNotExist.
+	dObj := SHA256Of([]byte("symlink-obj"))
+	if _, err := store.objectShardDir(dObj); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, store.ObjectPath(dObj)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StreamBlob(dObj, io.Discard); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("StreamBlob(symlink object) = %v, want ErrNotPlain", err)
+	}
+
+	// FIFO at ObjectPath(d) must return ErrNotPlain without blocking.
+	dFIFO := SHA256Of([]byte("fifo-obj"))
+	if _, err := store.objectShardDir(dFIFO); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(store.ObjectPath(dFIFO), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StreamBlob(dFIFO, io.Discard); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("StreamBlob(fifo object) = %v, want ErrNotPlain", err)
+	}
+
+	// Missing object + symlink at ChunkIndexPath(d) must return ErrNotPlain.
+	dIdx := SHA256Of([]byte("symlink-idx"))
+	if _, err := store.chunkIndexShardDir(dIdx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, store.ChunkIndexPath(dIdx)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StreamBlob(dIdx, io.Discard); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("StreamBlob(symlink chunk-index) = %v, want ErrNotPlain", err)
+	}
+}
+
+func TestPutAndPutBytesRejectNonPlainTarget(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "cas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// PutBytes against symlink target.
+	p1 := []byte("putbytes-symlink")
+	d1 := SHA256Of(p1)
+	if _, err := store.objectShardDir(d1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, store.ObjectPath(d1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutBytes(NSBlob, p1); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("PutBytes(symlink target) = %v, want ErrNotPlain", err)
+	}
+
+	// PutBytes against directory target.
+	p2 := []byte("putbytes-dir")
+	d2 := SHA256Of(p2)
+	if _, err := store.objectShardDir(d2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(store.ObjectPath(d2), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.PutBytes(NSBlob, p2); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("PutBytes(dir target) = %v, want ErrNotPlain", err)
+	}
+
+	// Put against symlink target.
+	p3 := []byte("put-symlink")
+	d3 := SHA256Of(p3)
+	if _, err := store.objectShardDir(d3); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, store.ObjectPath(d3)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(NSBlob, bytes.NewReader(p3), d3); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("Put(symlink target) = %v, want ErrNotPlain", err)
+	}
+
+	// Put against directory target.
+	p4 := []byte("put-dir")
+	d4 := SHA256Of(p4)
+	if _, err := store.objectShardDir(d4); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(store.ObjectPath(d4), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(NSBlob, bytes.NewReader(p4), d4); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("Put(dir target) = %v, want ErrNotPlain", err)
+	}
+
+	// No staged temp files should remain in tmp/.
+	tmpEntries, err := os.ReadDir(store.TmpDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tmpEntries) != 0 {
+		t.Fatalf("leftover tmp entries after ErrNotPlain: %d", len(tmpEntries))
+	}
+}

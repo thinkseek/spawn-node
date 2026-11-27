@@ -308,11 +308,8 @@ func (s *Store) ReadChunkIndex(fileID Digest) (*ChunkIndex, error) {
 
 // StreamBlob streams the verified content of blob d (single object or chunked) into w.
 func (s *Store) StreamBlob(d Digest, w io.Writer) (uint64, error) {
-	if s.Has(d) {
-		f, err := s.OpenObject(d)
-		if err != nil {
-			return 0, err
-		}
+	f, err := s.OpenObject(d)
+	if err == nil {
 		defer f.Close()
 		h := sha256.New()
 		n, err := io.Copy(io.MultiWriter(w, h), f)
@@ -327,37 +324,36 @@ func (s *Store) StreamBlob(d Digest, w io.Writer) (uint64, error) {
 		}
 		return uint64(n), nil
 	}
-
-	if s.HasChunkIndex(d) {
-		idx, err := s.ReadChunkIndex(d)
-		if err != nil {
-			return 0, err
-		}
-		h := sha256.New()
-		var written uint64
-		for _, c := range idx.Chunks {
-			chunkBytes, err := s.Read(c.ID)
-			if err != nil {
-				return written, err
-			}
-			if uint64(len(chunkBytes)) != uint64(c.Len) {
-				return written, fmt.Errorf("%w: chunk %s len %d != index len %d", ErrCorruptIndex, c.ID, len(chunkBytes), c.Len)
-			}
-			_, _ = h.Write(chunkBytes)
-			if _, err := w.Write(chunkBytes); err != nil {
-				return written, err
-			}
-			written += uint64(len(chunkBytes))
-		}
-		var got Digest
-		h.Sum(got.raw[:0])
-		if written != idx.FileSize || got != d {
-			return written, fmt.Errorf("%w: reconstructed %s (%d bytes) != %s (%d bytes)", ErrCorruptIndex, got, written, d, idx.FileSize)
-		}
-		return written, nil
+	if !os.IsNotExist(err) {
+		return 0, err
 	}
 
-	return 0, &os.PathError{Op: "open", Path: s.ObjectPath(d), Err: os.ErrNotExist}
+	idx, err := s.ReadChunkIndex(d)
+	if err != nil {
+		return 0, err
+	}
+	h := sha256.New()
+	var written uint64
+	for _, c := range idx.Chunks {
+		chunkBytes, err := s.Read(c.ID)
+		if err != nil {
+			return written, err
+		}
+		if uint64(len(chunkBytes)) != uint64(c.Len) {
+			return written, fmt.Errorf("%w: chunk %s len %d != index len %d", ErrCorruptIndex, c.ID, len(chunkBytes), c.Len)
+		}
+		_, _ = h.Write(chunkBytes)
+		if _, err := w.Write(chunkBytes); err != nil {
+			return written, err
+		}
+		written += uint64(len(chunkBytes))
+	}
+	var got Digest
+	h.Sum(got.raw[:0])
+	if written != idx.FileSize || got != d {
+		return written, fmt.Errorf("%w: reconstructed %s (%d bytes) != %s (%d bytes)", ErrCorruptIndex, got, written, d, idx.FileSize)
+	}
+	return written, nil
 }
 
 // ReadBlob reads and verifies the full bytes of blob d (single object or chunked).

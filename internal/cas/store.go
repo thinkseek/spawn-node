@@ -14,9 +14,10 @@ import (
 
 const (
 	// MarkerFile marks an initialized d6-cas-v1 root directory.
-	MarkerFile    = ".spawn-cas"
-	markerContent = "spawn-cas v1\n"
-	lockFileName  = ".lock"
+	MarkerFile       = ".spawn-cas"
+	markerTempPrefix = ".spawn-cas.tmp-"
+	markerContent    = "spawn-cas v1\n"
+	lockFileName     = ".lock"
 
 	// Canonical CAS namespaces.
 	NSBlob      = "blob"
@@ -24,6 +25,8 @@ const (
 	NSArtifacts = "artifacts"
 	NSBaseCache = "base-cache"
 )
+
+var markerInitSeq atomic.Uint64
 
 // LayoutDirs lists the top-level subdirectories under a d6-cas-v1 CAS root.
 var LayoutDirs = []string{"objects", "chunk-index", "pins", "access", "tmp"}
@@ -123,27 +126,7 @@ func Open(root string) (*Store, error) {
 	}
 
 	markerPath := filepath.Join(absRoot, MarkerFile)
-	markerFI, err := os.Lstat(markerPath)
-	switch {
-	case err == nil:
-		if markerFI.Mode()&os.ModeSymlink != 0 || !markerFI.Mode().IsRegular() {
-			return nil, fmt.Errorf("%w: %s", ErrNotPlain, markerPath)
-		}
-		if err := verifyMarkerFile(markerPath); err != nil {
-			return nil, err
-		}
-	case os.IsNotExist(err):
-		entries, rerr := os.ReadDir(absRoot)
-		if rerr != nil {
-			return nil, rerr
-		}
-		if len(entries) != 0 {
-			return nil, fmt.Errorf("%w: %s has no %s and is not empty", ErrNotCas, absRoot, MarkerFile)
-		}
-		if err := writeMarkerFile(markerPath); err != nil {
-			return nil, err
-		}
-	default:
+	if err := ensureMarkerInitialized(absRoot, markerPath); err != nil {
 		return nil, err
 	}
 
@@ -153,6 +136,55 @@ func Open(root string) (*Store, error) {
 		}
 	}
 	return s, nil
+}
+
+func ensureMarkerInitialized(absRoot, markerPath string) error {
+	const maxAttempts = 200
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		markerFI, err := os.Lstat(markerPath)
+		switch {
+		case err == nil:
+			if markerFI.Mode()&os.ModeSymlink != 0 || !markerFI.Mode().IsRegular() {
+				return fmt.Errorf("%w: %s", ErrNotPlain, markerPath)
+			}
+			return verifyMarkerFile(markerPath)
+		case !os.IsNotExist(err):
+			return err
+		}
+
+		entries, rerr := os.ReadDir(absRoot)
+		if rerr != nil {
+			return rerr
+		}
+		if len(entries) == 0 {
+			return writeMarkerFile(absRoot, markerPath)
+		}
+
+		sawMarker := false
+		sawNonTemp := false
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == MarkerFile {
+				sawMarker = true
+				break
+			}
+			if !strings.HasPrefix(name, markerTempPrefix) {
+				sawNonTemp = true
+			}
+		}
+		if sawMarker {
+			continue
+		}
+		if sawNonTemp {
+			if _, merr := os.Lstat(markerPath); merr == nil {
+				continue
+			}
+			return fmt.Errorf("%w: %s has no %s and is not empty", ErrNotCas, absRoot, MarkerFile)
+		}
+		// Only transient markerTempPrefix files from concurrent Open() calls exist; wait briefly.
+		time.Sleep(2 * time.Millisecond)
+	}
+	return fmt.Errorf("%w: %s has no %s and is not empty", ErrNotCas, absRoot, MarkerFile)
 }
 
 func verifyMarkerFile(path string) error {
@@ -171,25 +203,69 @@ func verifyMarkerFile(path string) error {
 	return nil
 }
 
-func writeMarkerFile(path string) error {
-	f, err := createExclusiveNoFollow(path, 0o444)
-	if err != nil {
-		if os.IsExist(err) {
-			return verifyMarkerFile(path)
+func writeMarkerFile(absRoot, markerPath string) error {
+	pid := strconv.Itoa(os.Getpid())
+	var (
+		f       *os.File
+		tmpPath string
+		err     error
+	)
+	for {
+		n := markerInitSeq.Add(1)
+		tmpPath = filepath.Join(absRoot, markerTempPrefix+pid+"-"+strconv.FormatUint(n, 10))
+		f, err = createExclusiveNoFollow(tmpPath, 0o600)
+		if err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return err
 		}
+		break
+	}
+	defer func() {
+		_ = removeMissingOK(tmpPath)
+	}()
+
+	if _, err := io.WriteString(f, markerContent); err != nil {
+		_ = f.Close()
 		return err
 	}
-	_, werr := io.WriteString(f, markerContent)
-	cerr := f.Close()
-	if werr != nil {
-		_ = os.Remove(path)
-		return werr
+	if err := f.Chmod(0o444); err != nil {
+		_ = f.Close()
+		return err
 	}
-	if cerr != nil {
-		_ = os.Remove(path)
-		return cerr
+	if err := f.Close(); err != nil {
+		return err
 	}
-	return nil
+
+	if err := os.Link(tmpPath, markerPath); err != nil {
+		if os.IsExist(err) {
+			return checkAndVerifyMarker(markerPath)
+		}
+		if _, lerr := os.Lstat(markerPath); lerr == nil {
+			return checkAndVerifyMarker(markerPath)
+		} else if !os.IsNotExist(lerr) {
+			return lerr
+		}
+		if rerr := os.Rename(tmpPath, markerPath); rerr != nil {
+			if _, lerr := os.Lstat(markerPath); lerr == nil {
+				return checkAndVerifyMarker(markerPath)
+			}
+			return rerr
+		}
+	}
+	return checkAndVerifyMarker(markerPath)
+}
+
+func checkAndVerifyMarker(markerPath string) error {
+	fi, err := os.Lstat(markerPath)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s", ErrNotPlain, markerPath)
+	}
+	return verifyMarkerFile(markerPath)
 }
 
 func ensurePlainDir(path string, perm os.FileMode) error {
@@ -528,11 +604,30 @@ func (s *Store) stageAndPublish(prefix string, data []byte, target string, ensur
 
 func publishFile(staged, target string) error {
 	err := os.Link(staged, target)
-	if err == nil || os.IsExist(err) {
+	if err == nil {
 		return nil
 	}
+	if os.IsExist(err) {
+		return ensureExistingRegular(target)
+	}
 	// Fallback when the underlying filesystem does not support hard links.
+	if _, lerr := os.Lstat(target); lerr == nil {
+		return ensureExistingRegular(target)
+	} else if !os.IsNotExist(lerr) {
+		return lerr
+	}
 	return os.Rename(staged, target)
+}
+
+func ensureExistingRegular(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s", ErrNotPlain, path)
+	}
+	return nil
 }
 
 // Pin binds name in pins/<name> to digest d under pins/.lock.
