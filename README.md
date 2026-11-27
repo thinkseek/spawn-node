@@ -106,9 +106,9 @@ JSON, every key optional. On N252:
 Build the full workspace and release binary (requires `CGO_ENABLED=0` on Linux):
 
     CGO_ENABLED=0 go build ./...
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" ./cmd/spawn-node
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X github.com/thinkseek/spawn-node/internal/buildinfo.BuildSHA=$(git rev-parse HEAD)" ./cmd/spawn-node
 
-Run static vet and the full pure-Go test suite across all 26 packages (including `./sandbox`, `./executor`, `./internal/daemon`, `./cmd/spawn-node`, and `./internal/guard`):
+Run static vet and the full pure-Go test suite across all 27 packages (including `./sandbox`, `./executor`, `./internal/daemon`, `./cmd/spawn-node`, and `./internal/guard`):
 
     CGO_ENABLED=0 go vet ./...
     CGO_ENABLED=0 go test -count=1 ./...

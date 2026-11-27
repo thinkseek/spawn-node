@@ -86,6 +86,33 @@ func IsLowerHex(s string, n int) bool {
 	return true
 }
 
+// Build identity bounds for the optional heartbeat build_sha/node_version.
+const (
+	MinBuildSHALen    = 7
+	MaxBuildSHALen    = 64
+	MaxNodeVersionLen = 64
+)
+
+// ValidBuildSHA reports whether s is a commit id of 7 to 64 lowercase hex
+// digits (an abbreviated or full SHA-1 or SHA-256 object name).
+func ValidBuildSHA(s string) bool {
+	return len(s) >= MinBuildSHALen && len(s) <= MaxBuildSHALen && IsLowerHex(s, len(s))
+}
+
+// ValidNodeVersion reports whether s is at most MaxNodeVersionLen bytes of
+// printable ASCII (0x20-0x7e). The empty string is valid (field omitted).
+func ValidNodeVersion(s string) bool {
+	if len(s) > MaxNodeVersionLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 var b64u = base64.RawURLEncoding.Strict()
 
 // B64U encodes as URL-safe base64 without padding.
@@ -228,7 +255,8 @@ func ValidatePower(p *PowerTelemetry) error {
 	return nil
 }
 
-// ValidateHeartbeat validates required fields, digests, job IDs, and power bounds.
+// ValidateHeartbeat validates required fields, digests, job IDs, power
+// bounds, and the optional build_sha/node_version.
 func ValidateHeartbeat(hb Heartbeat) error {
 	if hb.V != 1 || hb.CellID == "" || !IsLowerHex(hb.SpecSHA256, 64) {
 		return errors.New("heartbeat: invalid v, cell_id, or spec_sha256")
@@ -258,6 +286,12 @@ func ValidateHeartbeat(hb Heartbeat) error {
 		if !ValidJobID(p.JobID) {
 			return errors.New("heartbeat: invalid pending job_id")
 		}
+	}
+	if hb.BuildSHA != "" && !ValidBuildSHA(hb.BuildSHA) {
+		return errors.New("heartbeat: build_sha must be 7-64 lowercase hex digits")
+	}
+	if !ValidNodeVersion(hb.NodeVersion) {
+		return fmt.Errorf("heartbeat: node_version must be printable ASCII of at most %d bytes", MaxNodeVersionLen)
 	}
 	return ValidatePower(hb.Power)
 }

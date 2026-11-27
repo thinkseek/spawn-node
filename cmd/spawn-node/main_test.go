@@ -11,6 +11,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 
+	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -82,5 +83,22 @@ func TestRunExitsOnRevokedAfterEnroll(t *testing.T) {
 	}
 	if v := gw.Violations(); len(v) != 0 {
 		t.Fatal(v)
+	}
+}
+
+func TestVersionPrintsVersionAndBuildSHA(t *testing.T) {
+	var out, errb bytes.Buffer
+	if code := run([]string{"version"}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("version: code %d, %q", code, errb.String())
+	}
+	f := strings.Fields(out.String())
+	if len(f) < 2 || f[0] != "spawn-node" || f[1] != buildinfo.Version {
+		t.Fatalf("version output %q", out.String())
+	}
+	if len(f) == 3 && !proto.ValidBuildSHA(f[2]) {
+		t.Fatalf("version printed an invalid build sha %q", f[2])
+	}
+	if len(f) > 3 {
+		t.Fatalf("version output %q", out.String())
 	}
 }
