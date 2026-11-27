@@ -17,12 +17,16 @@
 // kotlinx.serialization writes them). testdata/android-gui-v1 holds the
 // golden vectors both languages must reproduce byte for byte.
 //
-// Safe by default: a nil Policy denies everything. Under every policy,
-// input_text into a password field and any action on the controller app
-// (ControllerPackage) are denied, and a node with no package needs
+// Safe by default: a nil Policy denies everything, and so does an invalid
+// policy, action or tree. Under every enabled policy, input_text into a
+// password field is denied; every action on the controller app
+// (ControllerPackage) is denied: while it is in the foreground every action
+// but screen_observe, and any action whose receiver, receiver's ancestor,
+// or checked node is the controller's; and a node with no package needs
 // confirmation. EvaluateAction resolves the action against the screen tree
-// itself and, for a click, checks the whole subtree of the node that
-// receives it.
+// itself: a click lands on the topmost clickable node, and the receiver's
+// subtree plus every node drawn over or beside it (overlapping its bounds)
+// is checked. Keywords fold ASCII letters only.
 package device
 
 import "slices"

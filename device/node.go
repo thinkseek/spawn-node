@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"strconv"
+	"unicode/utf8"
 )
 
 // Redacted replaces the text of every password node, empty or not, so the
@@ -49,6 +50,12 @@ func (b Bounds) contains(x, y int) bool {
 	return b.Left <= x && x < b.Right && b.Top <= y && y < b.Bottom
 }
 
+// overlaps reports whether b and o share an area greater than zero
+// (rectangles that only touch do not).
+func (b Bounds) overlaps(o Bounds) bool {
+	return max(b.Left, o.Left) < min(b.Right, o.Right) && max(b.Top, o.Top) < min(b.Bottom, o.Bottom)
+}
+
 // The wire keys, in canonical order.
 var (
 	uiNodeKeys = []string{
@@ -58,10 +65,10 @@ var (
 	boundsKeys = []string{"left", "top", "right", "bottom"}
 )
 
-// MarshalJSON writes the canonical encoding of the node and its subtree,
-// password text redacted, in one linear pass.
+// MarshalJSON is SerializeUiTree: a tree that breaks an invariant is
+// refused, never written.
 func (n UiNode) MarshalJSON() ([]byte, error) {
-	return appendNode(nil, &n)
+	return SerializeUiTree(n)
 }
 
 // UnmarshalJSON is ParseUiTree: every node decoded from JSON satisfies the
@@ -75,8 +82,9 @@ func (n *UiNode) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// SerializeUiTree checks the tree's invariants and writes its canonical,
-// redacted encoding.
+// SerializeUiTree checks the tree's invariants (the limits, valid unique
+// ids, bounds not inverted, every string UTF-8) and writes its canonical,
+// redacted encoding in one linear pass.
 func SerializeUiTree(root UiNode) ([]byte, error) {
 	if err := checkTree(root); err != nil {
 		return nil, err
@@ -356,6 +364,11 @@ func checkTree(root UiNode) error {
 		if n.Bounds.Left > n.Bounds.Right || n.Bounds.Top > n.Bounds.Bottom {
 			return invalid("node %q: inverted bounds", n.ID)
 		}
+		for _, s := range []string{n.Class, n.Package, n.ResourceID, n.Text, n.Description} {
+			if !utf8.ValidString(s) {
+				return invalid("node %q: a string is not UTF-8", n.ID)
+			}
+		}
 		for i := range n.Children {
 			if err := walk(&n.Children[i], depth+1); err != nil {
 				return err
@@ -395,14 +408,34 @@ func pathAt(n *UiNode, x, y int) []*UiNode {
 	return []*UiNode{n}
 }
 
-// clickReceiver is the node a click on the last node of path lands on: the
-// nearest clickable ancestor-or-self, or the node itself when none is
-// clickable.
-func clickReceiver(path []*UiNode) *UiNode {
-	for i := len(path) - 1; i >= 0; i-- {
-		if path[i].Clickable {
-			return path[i]
+// clickablePathAt returns the path to the topmost clickable node under
+// (x, y): children are tried last to first (later siblings are drawn on
+// top), and a branch with no clickable node under the point passes the
+// touch on to the earlier siblings, then to the node itself. nil when no
+// clickable node is under the point.
+func clickablePathAt(n *UiNode, x, y int) []*UiNode {
+	if !n.Bounds.contains(x, y) {
+		return nil
+	}
+	for i := len(n.Children) - 1; i >= 0; i-- {
+		if p := clickablePathAt(&n.Children[i], x, y); p != nil {
+			return append([]*UiNode{n}, p...)
 		}
 	}
-	return path[len(path)-1]
+	if n.Clickable {
+		return []*UiNode{n}
+	}
+	return nil
+}
+
+// clickReceiver cuts path at the node a click on its last node lands on:
+// the nearest clickable ancestor-or-self, or the last node when none is
+// clickable. nil stays nil.
+func clickReceiver(path []*UiNode) []*UiNode {
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i].Clickable {
+			return path[:i+1]
+		}
+	}
+	return path
 }

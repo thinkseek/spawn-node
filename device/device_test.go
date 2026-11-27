@@ -116,7 +116,10 @@ var uiTreeInput = `{"id":"0","class":"android.widget.FrameLayout","package":"com
 	`{"id":"0.9.0","class":"android.widget.TextView","package":"com.example.bank","resource_id":"","text":"Delete Account","description":"","bounds":{"left":100,"top":2250,"right":800,"bottom":2350},"is_password":false,"clickable":false,"editable":false,"scrollable":false,"children":[]},` +
 	`{"id":"0.9.1","class":"android.widget.ImageView","package":"com.example.bank","resource_id":"","text":"","description":"","bounds":{"left":1400,"top":2250,"right":1500,"bottom":2350},"is_password":false,"clickable":false,"editable":false,"scrollable":false,"children":[]}]},` +
 	`{"id":"0.10","class":"android.widget.Button","package":"","resource_id":"","text":"OK","description":"","bounds":{"left":0,"top":2400,"right":400,"bottom":2480},"is_password":false,"clickable":true,"editable":false,"scrollable":false,"children":[]},` +
-	`{"id":"0.11","class":"android.widget.TextView","package":"com.example.bank","resource_id":"","text":"` + longText + `","description":"","bounds":{"left":400,"top":2400,"right":800,"bottom":2480},"is_password":false,"clickable":true,"editable":false,"scrollable":false,"children":[]}]}`
+	`{"id":"0.11","class":"android.widget.TextView","package":"com.example.bank","resource_id":"","text":"` + longText + `","description":"","bounds":{"left":400,"top":2400,"right":800,"bottom":2480},"is_password":false,"clickable":true,"editable":false,"scrollable":false,"children":[]},` +
+	`{"id":"0.12","class":"android.widget.Button","package":"com.example.bank","resource_id":"","text":"ΣΤΑΣΗ","description":"","bounds":{"left":0,"top":2480,"right":400,"bottom":2560},"is_password":false,"clickable":true,"editable":false,"scrollable":false,"children":[]},` +
+	`{"id":"0.13","class":"android.widget.FrameLayout","package":"dev.spawn.android","resource_id":"","text":"","description":"","bounds":{"left":800,"top":2400,"right":1200,"bottom":2560},"is_password":false,"clickable":false,"editable":false,"scrollable":false,"children":[` +
+	`{"id":"0.13.0","class":"android.widget.Button","package":"com.example.bank","resource_id":"","text":"Continue","description":"","bounds":{"left":800,"top":2400,"right":1200,"bottom":2560},"is_password":false,"clickable":true,"editable":false,"scrollable":false,"children":[]}]}]}`
 
 // longKeyword is a 504-byte keyword; a reason quoting it passes
 // MaxReasonBytes and is cut on a character boundary.
@@ -125,53 +128,78 @@ var longKeyword = strings.Repeat("确认删除", 42)
 var longText = strings.Repeat("确认删除", 45) + "!"
 
 // guardCases: the expected verdict of each, written by hand, against the
-// canonical tree. receiver is the node rule 7 picks ("" for none).
+// named tree (testTrees). receiver is the node rule 7 picks ("" for none).
 var guardCases = []struct {
-	name, policy, action, receiver, verdict string
+	name, tree, policy, action, receiver, verdict string
 }{
-	{"disabled_denies_observe", "disabled", `{"action":"screen_observe"}`, "", `{"verdict":"deny","reason":"android_gui is disabled"}`},
-	{"disabled_denies_input", "disabled", `{"action":"input_text","node_id":"0.1","text":"alice"}`, "0.1", `{"verdict":"deny","reason":"android_gui is disabled"}`},
-	{"observe", "baseline", `{"action":"screen_observe"}`, "", `{"verdict":"allow"}`},
-	{"global_back", "baseline", `{"action":"global_action","kind":"back"}`, "", `{"verdict":"allow"}`},
-	{"scroll_screen", "baseline", `{"action":"scroll","direction":"down"}`, "", `{"verdict":"allow"}`},
-	{"scroll_node", "baseline", `{"action":"scroll","direction":"up","node_id":"0.5"}`, "0.5", `{"verdict":"allow"}`},
-	{"scroll_ignores_keywords", "baseline", `{"action":"scroll","direction":"up","node_id":"0.9"}`, "0.9", `{"verdict":"allow"}`},
-	{"click_login", "baseline", `{"action":"click_node","node_id":"0.3"}`, "0.3", `{"verdict":"allow"}`},
-	{"click_delete_keyword", "baseline", `{"action":"click_node","node_id":"0.4"}`, "0.4", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.4\""}`},
-	{"click_stale_node", "baseline", `{"action":"click_node","node_id":"9.9"}`, "", `{"verdict":"deny","reason":"node \"9.9\" is not on the current screen"}`},
-	{"input_user", "baseline", `{"action":"input_text","node_id":"0.1","text":"alice"}`, "0.1", `{"verdict":"allow"}`},
-	{"input_password_denied", "baseline", `{"action":"input_text","node_id":"0.2","text":"hunter2"}`, "0.2", `{"verdict":"deny","reason":"input_text into a password field"}`},
-	{"input_empty_pin_denied", "baseline", `{"action":"input_text","node_id":"0.6","text":""}`, "0.6", `{"verdict":"deny","reason":"input_text into a password field"}`},
-	{"click_password_field", "baseline", `{"action":"click_node","node_id":"0.2"}`, "0.2", `{"verdict":"allow"}`},
-	{"click_xy_nested_text", "baseline", `{"action":"click_xy","x":800,"y":1100}`, "0.5.0", `{"verdict":"allow"}`},
-	{"click_xy_delete", "baseline", `{"action":"click_xy","x":800,"y":900}`, "0.4", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.4\""}`},
-	{"click_xy_root_scans_whole_screen", "baseline", `{"action":"click_xy","x":1200,"y":2500}`, "0", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
-	{"click_xy_off_tree", "baseline", `{"action":"click_xy","x":1700,"y":100}`, "", `{"verdict":"require_confirmation","reason":"click_xy (1700,100) hits no known node"}`},
-	{"click_systemui", "baseline", `{"action":"click_node","node_id":"0.7"}`, "0.7", `{"verdict":"require_confirmation","reason":"package com.android.systemui needs confirmation"}`},
-	{"click_controller_denied", "baseline", `{"action":"click_node","node_id":"0.8"}`, "0.8", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
-	{"click_xy_controller_denied", "baseline", `{"action":"click_xy","x":10,"y":2100}`, "0.8", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
-	{"launch_settings", "baseline", `{"action":"launch_app","package_name":"com.android.settings"}`, "", `{"verdict":"require_confirmation","reason":"package com.android.settings needs confirmation"}`},
-	{"launch_controller_denied", "baseline", `{"action":"launch_app","package_name":"dev.spawn.android"}`, "", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
-	{"launch_bank", "baseline", `{"action":"launch_app","package_name":"com.example.bank"}`, "", `{"verdict":"allow"}`},
+	{"disabled_denies_observe", "main", "disabled", `{"action":"screen_observe"}`, "", `{"verdict":"deny","reason":"android_gui is disabled"}`},
+	{"disabled_denies_input", "main", "disabled", `{"action":"input_text","node_id":"0.1","text":"alice"}`, "0.1", `{"verdict":"deny","reason":"android_gui is disabled"}`},
+	{"observe", "main", "baseline", `{"action":"screen_observe"}`, "", `{"verdict":"allow"}`},
+	{"global_back", "main", "baseline", `{"action":"global_action","kind":"back"}`, "", `{"verdict":"allow"}`},
+	{"scroll_screen", "main", "baseline", `{"action":"scroll","direction":"down"}`, "", `{"verdict":"allow"}`},
+	{"scroll_node", "main", "baseline", `{"action":"scroll","direction":"up","node_id":"0.5"}`, "0.5", `{"verdict":"allow"}`},
+	{"scroll_ignores_keywords", "main", "baseline", `{"action":"scroll","direction":"up","node_id":"0.9"}`, "0.9", `{"verdict":"allow"}`},
+	{"click_login", "main", "baseline", `{"action":"click_node","node_id":"0.3"}`, "0.3", `{"verdict":"allow"}`},
+	{"click_delete_keyword", "main", "baseline", `{"action":"click_node","node_id":"0.4"}`, "0.4", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.4\""}`},
+	{"click_stale_node", "main", "baseline", `{"action":"click_node","node_id":"9.9"}`, "", `{"verdict":"deny","reason":"node \"9.9\" is not on the current screen"}`},
+	{"input_user", "main", "baseline", `{"action":"input_text","node_id":"0.1","text":"alice"}`, "0.1", `{"verdict":"allow"}`},
+	{"input_password_denied", "main", "baseline", `{"action":"input_text","node_id":"0.2","text":"hunter2"}`, "0.2", `{"verdict":"deny","reason":"input_text into a password field"}`},
+	{"input_empty_pin_denied", "main", "baseline", `{"action":"input_text","node_id":"0.6","text":""}`, "0.6", `{"verdict":"deny","reason":"input_text into a password field"}`},
+	{"click_password_field", "main", "baseline", `{"action":"click_node","node_id":"0.2"}`, "0.2", `{"verdict":"allow"}`},
+	{"click_xy_nested_text", "main", "baseline", `{"action":"click_xy","x":800,"y":1100}`, "0.5.0", `{"verdict":"allow"}`},
+	{"click_xy_delete", "main", "baseline", `{"action":"click_xy","x":800,"y":900}`, "0.4", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.4\""}`},
+	{"click_xy_root_scans_whole_screen", "main", "baseline", `{"action":"click_xy","x":1500,"y":2500}`, "0", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	{"click_xy_off_tree", "main", "baseline", `{"action":"click_xy","x":1700,"y":100}`, "", `{"verdict":"require_confirmation","reason":"click_xy (1700,100) hits no known node"}`},
+	{"click_systemui", "main", "baseline", `{"action":"click_node","node_id":"0.7"}`, "0.7", `{"verdict":"require_confirmation","reason":"package com.android.systemui needs confirmation"}`},
+	{"click_controller_denied", "main", "baseline", `{"action":"click_node","node_id":"0.8"}`, "0.8", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	{"click_xy_controller_denied", "main", "baseline", `{"action":"click_xy","x":10,"y":2100}`, "0.8", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	{"launch_settings", "main", "baseline", `{"action":"launch_app","package_name":"com.android.settings"}`, "", `{"verdict":"require_confirmation","reason":"package com.android.settings needs confirmation"}`},
+	{"launch_controller_denied", "main", "baseline", `{"action":"launch_app","package_name":"dev.spawn.android"}`, "", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	{"launch_bank", "main", "baseline", `{"action":"launch_app","package_name":"com.example.bank"}`, "", `{"verdict":"allow"}`},
 	// B1: a clickable row wrapping a "Delete Account" label and an icon.
-	{"click_row_wrapping_delete_label", "baseline", `{"action":"click_node","node_id":"0.9"}`, "0.9", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.9.0\""}`},
-	{"click_row_label", "baseline", `{"action":"click_node","node_id":"0.9.0"}`, "0.9", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.9.0\""}`},
-	{"click_row_icon", "baseline", `{"action":"click_node","node_id":"0.9.1"}`, "0.9", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.9.0\""}`},
-	{"click_xy_row_padding", "baseline", `{"action":"click_xy","x":50,"y":2300}`, "0.9", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.9.0\""}`},
-	{"click_xy_row_icon", "baseline", `{"action":"click_xy","x":1450,"y":2300}`, "0.9", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.9.0\""}`},
+	{"click_row_wrapping_delete_label", "main", "baseline", `{"action":"click_node","node_id":"0.9"}`, "0.9", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.9.0\""}`},
+	{"click_row_label", "main", "baseline", `{"action":"click_node","node_id":"0.9.0"}`, "0.9", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.9.0\""}`},
+	{"click_row_icon", "main", "baseline", `{"action":"click_node","node_id":"0.9.1"}`, "0.9", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.9.0\""}`},
+	{"click_xy_row_padding", "main", "baseline", `{"action":"click_xy","x":50,"y":2300}`, "0.9", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.9.0\""}`},
+	{"click_xy_row_icon", "main", "baseline", `{"action":"click_xy","x":1450,"y":2300}`, "0.9", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.9.0\""}`},
 	// B2: the controller is denied even under an enabled policy with empty lists.
-	{"empty_click_controller_denied", "empty", `{"action":"click_node","node_id":"0.8"}`, "0.8", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
-	{"empty_click_xy_controller_denied", "empty", `{"action":"click_xy","x":10,"y":2100}`, "0.8", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
-	{"empty_launch_controller_denied", "empty", `{"action":"launch_app","package_name":"dev.spawn.android"}`, "", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
-	{"empty_input_password_denied", "empty", `{"action":"input_text","node_id":"0.2","text":"x"}`, "0.2", `{"verdict":"deny","reason":"input_text into a password field"}`},
-	{"empty_click_delete_allowed", "empty", `{"action":"click_node","node_id":"0.4"}`, "0.4", `{"verdict":"allow"}`},
-	{"empty_launch_settings_allowed", "empty", `{"action":"launch_app","package_name":"com.android.settings"}`, "", `{"verdict":"allow"}`},
+	{"empty_click_controller_denied", "main", "empty", `{"action":"click_node","node_id":"0.8"}`, "0.8", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	{"empty_click_xy_controller_denied", "main", "empty", `{"action":"click_xy","x":10,"y":2100}`, "0.8", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	{"empty_launch_controller_denied", "main", "empty", `{"action":"launch_app","package_name":"dev.spawn.android"}`, "", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	{"empty_input_password_denied", "main", "empty", `{"action":"input_text","node_id":"0.2","text":"x"}`, "0.2", `{"verdict":"deny","reason":"input_text into a password field"}`},
+	{"empty_click_delete_allowed", "main", "empty", `{"action":"click_node","node_id":"0.4"}`, "0.4", `{"verdict":"allow"}`},
+	{"empty_launch_settings_allowed", "main", "empty", `{"action":"launch_app","package_name":"com.android.settings"}`, "", `{"verdict":"allow"}`},
 	// N4: a node with no package needs confirmation under every policy.
-	{"click_no_package", "baseline", `{"action":"click_node","node_id":"0.10"}`, "0.10", `{"verdict":"require_confirmation","reason":"node \"0.10\" has no package"}`},
-	{"empty_click_no_package", "empty", `{"action":"click_node","node_id":"0.10"}`, "0.10", `{"verdict":"require_confirmation","reason":"node \"0.10\" has no package"}`},
+	{"click_no_package", "main", "baseline", `{"action":"click_node","node_id":"0.10"}`, "0.10", `{"verdict":"require_confirmation","reason":"node \"0.10\" has no package"}`},
+	{"empty_click_no_package", "main", "empty", `{"action":"click_node","node_id":"0.10"}`, "0.10", `{"verdict":"require_confirmation","reason":"node \"0.10\" has no package"}`},
 	// N1: a reason quoting a 504-byte keyword is cut to 510 bytes, on a character boundary.
-	{"long_keyword_reason_cut", "long_keyword", `{"action":"click_node","node_id":"0.11"}`, "0.11", `{"verdict":"require_confirmation","reason":"keyword \"` + strings.Repeat("确认删除", 41) + `确认删"}`},
-	{"baseline_cjk_keyword", "baseline", `{"action":"click_node","node_id":"0.11"}`, "0.11", `{"verdict":"require_confirmation","reason":"keyword \"删除\" on node \"0.11\""}`},
+	{"long_keyword_reason_cut", "main", "long_keyword", `{"action":"click_node","node_id":"0.11"}`, "0.11", `{"verdict":"require_confirmation","reason":"keyword \"` + strings.Repeat("确认删除", 41) + `确认删"}`},
+	{"baseline_cjk_keyword", "main", "baseline", `{"action":"click_node","node_id":"0.11"}`, "0.11", `{"verdict":"require_confirmation","reason":"keyword \"删除\" on node \"0.11\""}`},
+	// R1 case A: a flat row (ConstraintLayout): a textless clickable
+	// background and its sibling label "Delete Account".
+	{"sibling_label_click_background", "sibling_label", "baseline", `{"action":"click_node","node_id":"0.0.0"}`, "0.0.0", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.0.1\""}`},
+	{"sibling_label_click_xy_padding", "sibling_label", "baseline", `{"action":"click_xy","x":900,"y":200}`, "0.0.0", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.0.1\""}`},
+	{"sibling_label_click_xy_label", "sibling_label", "baseline", `{"action":"click_xy","x":100,"y":180}`, "0.0.0", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.0.1\""}`},
+	{"sibling_label_click_label_node", "sibling_label", "baseline", `{"action":"click_node","node_id":"0.0.1"}`, "0.0.1", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.0.1\""}`},
+	{"sibling_label_touching_row_allowed", "sibling_label", "baseline", `{"action":"click_node","node_id":"0.1"}`, "0.1", `{"verdict":"allow"}`},
+	// R1 case B: a clickable "Delete Account" button under a non-clickable
+	// "New" badge drawn on top of it.
+	{"badge_click_xy_badge", "badge_overlay", "baseline", `{"action":"click_xy","x":950,"y":120}`, "0.0.0", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.0.0\""}`},
+	{"badge_click_xy_button", "badge_overlay", "baseline", `{"action":"click_xy","x":500,"y":200}`, "0.0.0", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.0.0\""}`},
+	{"badge_click_badge_node", "badge_overlay", "baseline", `{"action":"click_node","node_id":"0.0.1"}`, "0.0.1", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.0.0\""}`},
+	{"badge_click_xy_neighbour_allowed", "badge_overlay", "baseline", `{"action":"click_xy","x":950,"y":400}`, "0.1", `{"verdict":"allow"}`},
+	// The controller in the foreground: every action but screen_observe is
+	// denied, under every enabled policy.
+	{"controller_screen_observe_allowed", "controller_screen", "empty", `{"action":"screen_observe"}`, "", `{"verdict":"allow"}`},
+	{"controller_screen_back_denied", "controller_screen", "empty", `{"action":"global_action","kind":"back"}`, "", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	{"controller_screen_scroll_denied", "controller_screen", "empty", `{"action":"scroll","direction":"down"}`, "", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	{"controller_screen_launch_denied", "controller_screen", "empty", `{"action":"launch_app","package_name":"com.example.bank"}`, "", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	{"controller_screen_click_other_package_denied", "controller_screen", "empty", `{"action":"click_node","node_id":"0.1"}`, "0.1", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	// An ancestor of the receiver in the controller's package.
+	{"controller_ancestor_denied", "main", "empty", `{"action":"click_node","node_id":"0.13.0"}`, "0.13.0", `{"verdict":"deny","reason":"package dev.spawn.android is the Spawn controller"}`},
+	// Keywords fold A-Z only: "ΣΤΑΣΗ" does not hold "σ".
+	{"ascii_fold_only", "main", "ascii_fold", `{"action":"click_node","node_id":"0.12"}`, "0.12", `{"verdict":"allow"}`},
+	{"ascii_fold_uppercase_ascii", "main", "baseline", `{"action":"click_node","node_id":"0.4"}`, "0.4", `{"verdict":"require_confirmation","reason":"keyword \"delete\" on node \"0.4\""}`},
 }
 
 type wireCase struct {
@@ -181,6 +209,7 @@ type wireCase struct {
 
 type guardVector struct {
 	Name   string `json:"name"`
+	Tree   string `json:"tree"`
 	Policy string `json:"policy"`
 	Action string `json:"action"`
 	// Receiver is the node rule 7 of EvaluateAction picks, "" for none.
@@ -195,7 +224,60 @@ func testPolicies() map[string]Policy {
 		"disabled":     PolicyDisabled{},
 		"empty":        PolicyEnabled{},
 		"long_keyword": PolicyEnabled{ConfirmKeywords: []string{longKeyword}},
+		"ascii_fold":   PolicyEnabled{ConfirmKeywords: []string{"σ"}},
 	}
+}
+
+// node is a test node; clickable or not, with no children.
+func node(id, pkg, text string, clickable bool, b Bounds) UiNode {
+	return UiNode{ID: id, Class: "android.view.View", Package: pkg, Text: text, Bounds: b, Clickable: clickable, Children: []UiNode{}}
+}
+
+// testTrees are the trees the guard vectors name: the main tree, and the
+// small layouts of the sibling cases and the controller screen.
+func testTrees(t *testing.T) map[string]UiNode {
+	t.Helper()
+	main, err := ParseUiTree([]byte(uiTreeInput))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const app = "com.example.app"
+	screen := Bounds{0, 0, 1080, 2340}
+	row := Bounds{0, 100, 1080, 300}
+	settings := node("0.1", app, "Settings", true, Bounds{0, 300, 1080, 500})
+	wrap := func(pkg string, children ...UiNode) UiNode {
+		root := node("0", pkg, "", false, screen)
+		root.Children = children
+		return root
+	}
+	group := func(children ...UiNode) UiNode {
+		g := node("0.0", app, "", false, row)
+		g.Children = children
+		return g
+	}
+	return map[string]UiNode{
+		"main": main,
+		"sibling_label": wrap(app, group(
+			node("0.0.0", app, "", true, row),
+			node("0.0.1", app, "Delete Account", false, Bounds{40, 150, 500, 220}),
+		), settings),
+		"badge_overlay": wrap(app, group(
+			node("0.0.0", app, "Delete Account", true, row),
+			node("0.0.1", app, "New", false, Bounds{900, 100, 1080, 160}),
+		), settings),
+		"controller_screen": wrap(ControllerPackage,
+			node("0.0", ControllerPackage, "Approve", true, row),
+			node("0.1", app, "Embedded", true, Bounds{0, 300, 1080, 500}),
+		),
+	}
+}
+
+// receiverID is the id of the node rule 7 picks, "" for none.
+func receiverID(a DeviceAction, tree *UiNode) string {
+	if p := receiverPath(a, tree); p != nil {
+		return p[len(p)-1].ID
+	}
+	return ""
 }
 
 func indent(t *testing.T, v any) []byte {
@@ -225,13 +307,25 @@ func materialize(t *testing.T) map[string][]byte {
 		acts.Reject = append(acts.Reject, wireCase{c.name, c.wire})
 	}
 	var guard struct {
-		Tree     string            `json:"tree"`
+		Trees    map[string]string `json:"trees"`
 		Policies map[string]string `json:"policies"`
 		Cases    []guardVector     `json:"cases"`
 	}
-	guard.Tree = "ui_tree.canonical.json"
+	guard.Trees = map[string]string{}
 	guard.Policies = map[string]string{}
 	files := map[string][]byte{}
+	for name, tree := range testTrees(t) {
+		file := "ui_tree." + name + ".json"
+		if name == "main" {
+			file = "ui_tree.canonical.json"
+		}
+		guard.Trees[name] = file
+		b, err := SerializeUiTree(tree)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[file] = append(b, '\n')
+	}
 	for name, p := range testPolicies() {
 		file := "policy." + name + ".json"
 		guard.Policies[name] = file
@@ -242,21 +336,12 @@ func materialize(t *testing.T) map[string][]byte {
 		files[file] = append(b, '\n')
 	}
 	for _, c := range guardCases {
-		guard.Cases = append(guard.Cases, guardVector{c.name, c.policy, c.action, c.receiver, c.verdict})
-	}
-	root, err := ParseUiTree([]byte(uiTreeInput))
-	if err != nil {
-		t.Fatal(err)
-	}
-	canonical, err := SerializeUiTree(root)
-	if err != nil {
-		t.Fatal(err)
+		guard.Cases = append(guard.Cases, guardVector{c.name, c.tree, c.policy, c.action, c.receiver, c.verdict})
 	}
 	files["actions.json"] = indent(t, acts)
 	files["action.invalid_utf8.bin"] = []byte(invalidUTF8Action)
 	files["guard.json"] = indent(t, guard)
 	files["ui_tree.input.json"] = []byte(uiTreeInput + "\n")
-	files["ui_tree.canonical.json"] = append(canonical, '\n')
 	return files
 }
 
@@ -449,24 +534,20 @@ func TestParseUiTreeRejects(t *testing.T) {
 }
 
 func TestGuardVectors(t *testing.T) {
-	root, err := ParseUiTree([]byte(uiTreeInput))
-	if err != nil {
-		t.Fatal(err)
-	}
-	policies := testPolicies()
+	trees, policies := testTrees(t), testPolicies()
 	for _, c := range guardCases {
 		a, err := ParseDeviceAction([]byte(c.action))
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		got := ""
-		if r := receiver(a, &root); r != nil {
-			got = r.ID
+		tree, ok := trees[c.tree]
+		if !ok {
+			t.Fatalf("%s: no tree %q", c.name, c.tree)
 		}
-		if got != c.receiver {
+		if got := receiverID(a, &tree); got != c.receiver {
 			t.Errorf("%s: receiver %q, want %q", c.name, got, c.receiver)
 		}
-		v := EvaluateAction(policies[c.policy], a, &root)
+		v := EvaluateAction(policies[c.policy], a, &tree)
 		b, err := v.MarshalJSON()
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
@@ -674,14 +755,23 @@ func TestPolicyWire(t *testing.T) {
 func TestReceiver(t *testing.T) {
 	box := Bounds{0, 0, 100, 100}
 	tree := UiNode{ID: "r", Bounds: box, Children: []UiNode{{ID: "under", Bounds: box}, {ID: "over", Bounds: box}}}
-	if got := receiver(ClickXY{X: 50, Y: 50}, &tree); got == nil || got.ID != "over" {
-		t.Errorf("hit %#v, want the later sibling", got)
+	if got := receiverID(ClickXY{X: 50, Y: 50}, &tree); got != "over" {
+		t.Errorf("hit %q, want the later sibling", got)
 	}
-	if got := receiver(ClickXY{X: 100, Y: 50}, &tree); got != nil {
-		t.Errorf("right edge is exclusive, hit %#v", got)
+	if got := receiverID(ClickXY{X: 100, Y: 50}, &tree); got != "" {
+		t.Errorf("right edge is exclusive, hit %q", got)
 	}
-	if got := receiver(ClickNode{NodeID: "r"}, nil); got != nil {
-		t.Errorf("nil tree resolved %#v", got)
+	if got := receiverID(ClickNode{NodeID: "r"}, nil); got != "" {
+		t.Errorf("nil tree resolved %q", got)
+	}
+	// A clickable earlier sibling under a non-clickable later one (a badge)
+	// takes the touch; with nothing clickable, the deepest topmost node.
+	badge := UiNode{ID: "r", Bounds: box, Children: []UiNode{{ID: "button", Clickable: true, Bounds: box}, {ID: "badge", Bounds: box}}}
+	if got := receiverID(ClickXY{X: 5, Y: 5}, &badge); got != "button" {
+		t.Errorf("badge over a button: receiver %q, want button", got)
+	}
+	if got := receiverID(ClickXY{X: 5, Y: 5}, &tree); got != "over" {
+		t.Errorf("nothing clickable: receiver %q, want over", got)
 	}
 	// The nearest clickable ancestor receives a click; input_text and
 	// scroll act on the named node itself.
@@ -690,8 +780,62 @@ func TestReceiver(t *testing.T) {
 		ClickNode{NodeID: "c"}: "b", ClickXY{X: 1, Y: 1}: "b", ClickNode{NodeID: "b"}: "b", ClickNode{NodeID: "a"}: "a",
 		InputText{NodeID: "c"}: "c", Scroll{Direction: DirectionUp, NodeID: "c"}: "c",
 	} {
-		if got := receiver(a, &deep); got == nil || got.ID != want {
-			t.Errorf("%#v: receiver %#v, want %s", a, got, want)
+		if got := receiverID(a, &deep); got != want {
+			t.Errorf("%#v: receiver %q, want %s", a, got, want)
+		}
+	}
+}
+
+// TestGuardRefusesInvalidInputs: a policy or tree a parser would refuse is
+// denied like an invalid action, never evaluated.
+func TestGuardRefusesInvalidInputs(t *testing.T) {
+	tree := &UiNode{ID: "0", Package: "a.b", Text: "Delete Account", Clickable: true, Bounds: Bounds{0, 0, 10, 10}}
+	for _, p := range []PolicyEnabled{
+		{ConfirmKeywords: []string{"Delete"}},
+		{ConfirmKeywords: []string{""}},
+		{ConfirmKeywords: []string{"\xff"}},
+		{DenyPackages: []string{"not a package"}},
+	} {
+		if v := EvaluateAction(p, ClickNode{NodeID: "0"}, tree); v != (Deny{Reason: "invalid policy"}) {
+			t.Errorf("policy %#v: %#v", p, v)
+		}
+	}
+	badTrees := []*UiNode{
+		{ID: "0", Package: "a.b", Text: "\xff", Clickable: true},
+		{ID: "0", Children: []UiNode{{ID: "0"}}},
+		{ID: "0", Bounds: Bounds{10, 0, 0, 10}},
+		{ID: ""},
+	}
+	for _, bad := range badTrees {
+		if v := EvaluateAction(BaselinePolicy(), ScreenObserve{}, bad); v != (Deny{Reason: "invalid ui tree"}) {
+			t.Errorf("tree %#v: %#v", bad, v)
+		}
+		if b, err := SerializeUiTree(*bad); !errors.Is(err, ErrInvalid) {
+			t.Errorf("serialized invalid tree %#v as %s", bad, b)
+		}
+		if b, err := json.Marshal(bad); err == nil {
+			t.Errorf("json.Marshal wrote invalid tree %#v as %s", bad, b)
+		}
+	}
+	if _, err := (Deny{Reason: "\xff"}).MarshalJSON(); !errors.Is(err, ErrInvalid) {
+		t.Errorf("verdict with an invalid UTF-8 reason: %v", err)
+	}
+}
+
+func TestASCIILower(t *testing.T) {
+	for in, want := range map[string]string{"DELETE Account": "delete account", "İ": "İ", "ΣΤΑΣΗ": "ΣΤΑΣΗ", "Straße": "straße", "": ""} {
+		if got := asciiLower(in); got != want {
+			t.Errorf("asciiLower(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestOverlapIsPositiveArea: rectangles that only touch do not overlap.
+func TestOverlapIsPositiveArea(t *testing.T) {
+	a := Bounds{0, 0, 10, 10}
+	for b, want := range map[Bounds]bool{{10, 0, 20, 10}: false, {0, 10, 10, 20}: false, {9, 9, 20, 20}: true, {2, 2, 3, 3}: true, {5, 5, 5, 8}: false} {
+		if got := a.overlaps(b); got != want {
+			t.Errorf("%v overlaps %v = %v, want %v", a, b, got, want)
 		}
 	}
 }

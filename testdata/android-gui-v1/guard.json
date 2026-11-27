@@ -1,6 +1,12 @@
 {
-  "tree": "ui_tree.canonical.json",
+  "trees": {
+    "badge_overlay": "ui_tree.badge_overlay.json",
+    "controller_screen": "ui_tree.controller_screen.json",
+    "main": "ui_tree.canonical.json",
+    "sibling_label": "ui_tree.sibling_label.json"
+  },
   "policies": {
+    "ascii_fold": "policy.ascii_fold.json",
     "baseline": "policy.baseline.json",
     "disabled": "policy.disabled.json",
     "empty": "policy.empty.json",
@@ -9,6 +15,7 @@
   "cases": [
     {
       "name": "disabled_denies_observe",
+      "tree": "main",
       "policy": "disabled",
       "action": "{\"action\":\"screen_observe\"}",
       "receiver": "",
@@ -16,6 +23,7 @@
     },
     {
       "name": "disabled_denies_input",
+      "tree": "main",
       "policy": "disabled",
       "action": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"alice\"}",
       "receiver": "0.1",
@@ -23,6 +31,7 @@
     },
     {
       "name": "observe",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"screen_observe\"}",
       "receiver": "",
@@ -30,6 +39,7 @@
     },
     {
       "name": "global_back",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"global_action\",\"kind\":\"back\"}",
       "receiver": "",
@@ -37,6 +47,7 @@
     },
     {
       "name": "scroll_screen",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"scroll\",\"direction\":\"down\"}",
       "receiver": "",
@@ -44,6 +55,7 @@
     },
     {
       "name": "scroll_node",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"scroll\",\"direction\":\"up\",\"node_id\":\"0.5\"}",
       "receiver": "0.5",
@@ -51,6 +63,7 @@
     },
     {
       "name": "scroll_ignores_keywords",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"scroll\",\"direction\":\"up\",\"node_id\":\"0.9\"}",
       "receiver": "0.9",
@@ -58,6 +71,7 @@
     },
     {
       "name": "click_login",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.3\"}",
       "receiver": "0.3",
@@ -65,6 +79,7 @@
     },
     {
       "name": "click_delete_keyword",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.4\"}",
       "receiver": "0.4",
@@ -72,6 +87,7 @@
     },
     {
       "name": "click_stale_node",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"9.9\"}",
       "receiver": "",
@@ -79,6 +95,7 @@
     },
     {
       "name": "input_user",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"input_text\",\"node_id\":\"0.1\",\"text\":\"alice\"}",
       "receiver": "0.1",
@@ -86,6 +103,7 @@
     },
     {
       "name": "input_password_denied",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"input_text\",\"node_id\":\"0.2\",\"text\":\"hunter2\"}",
       "receiver": "0.2",
@@ -93,6 +111,7 @@
     },
     {
       "name": "input_empty_pin_denied",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"input_text\",\"node_id\":\"0.6\",\"text\":\"\"}",
       "receiver": "0.6",
@@ -100,6 +119,7 @@
     },
     {
       "name": "click_password_field",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.2\"}",
       "receiver": "0.2",
@@ -107,6 +127,7 @@
     },
     {
       "name": "click_xy_nested_text",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_xy\",\"x\":800,\"y\":1100}",
       "receiver": "0.5.0",
@@ -114,6 +135,7 @@
     },
     {
       "name": "click_xy_delete",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_xy\",\"x\":800,\"y\":900}",
       "receiver": "0.4",
@@ -121,13 +143,15 @@
     },
     {
       "name": "click_xy_root_scans_whole_screen",
+      "tree": "main",
       "policy": "baseline",
-      "action": "{\"action\":\"click_xy\",\"x\":1200,\"y\":2500}",
+      "action": "{\"action\":\"click_xy\",\"x\":1500,\"y\":2500}",
       "receiver": "0",
       "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
     },
     {
       "name": "click_xy_off_tree",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_xy\",\"x\":1700,\"y\":100}",
       "receiver": "",
@@ -135,6 +159,7 @@
     },
     {
       "name": "click_systemui",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.7\"}",
       "receiver": "0.7",
@@ -142,6 +167,7 @@
     },
     {
       "name": "click_controller_denied",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.8\"}",
       "receiver": "0.8",
@@ -149,6 +175,7 @@
     },
     {
       "name": "click_xy_controller_denied",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_xy\",\"x\":10,\"y\":2100}",
       "receiver": "0.8",
@@ -156,6 +183,7 @@
     },
     {
       "name": "launch_settings",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"launch_app\",\"package_name\":\"com.android.settings\"}",
       "receiver": "",
@@ -163,6 +191,7 @@
     },
     {
       "name": "launch_controller_denied",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"launch_app\",\"package_name\":\"dev.spawn.android\"}",
       "receiver": "",
@@ -170,6 +199,7 @@
     },
     {
       "name": "launch_bank",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"launch_app\",\"package_name\":\"com.example.bank\"}",
       "receiver": "",
@@ -177,6 +207,7 @@
     },
     {
       "name": "click_row_wrapping_delete_label",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.9\"}",
       "receiver": "0.9",
@@ -184,6 +215,7 @@
     },
     {
       "name": "click_row_label",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.9.0\"}",
       "receiver": "0.9",
@@ -191,6 +223,7 @@
     },
     {
       "name": "click_row_icon",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.9.1\"}",
       "receiver": "0.9",
@@ -198,6 +231,7 @@
     },
     {
       "name": "click_xy_row_padding",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_xy\",\"x\":50,\"y\":2300}",
       "receiver": "0.9",
@@ -205,6 +239,7 @@
     },
     {
       "name": "click_xy_row_icon",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_xy\",\"x\":1450,\"y\":2300}",
       "receiver": "0.9",
@@ -212,6 +247,7 @@
     },
     {
       "name": "empty_click_controller_denied",
+      "tree": "main",
       "policy": "empty",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.8\"}",
       "receiver": "0.8",
@@ -219,6 +255,7 @@
     },
     {
       "name": "empty_click_xy_controller_denied",
+      "tree": "main",
       "policy": "empty",
       "action": "{\"action\":\"click_xy\",\"x\":10,\"y\":2100}",
       "receiver": "0.8",
@@ -226,6 +263,7 @@
     },
     {
       "name": "empty_launch_controller_denied",
+      "tree": "main",
       "policy": "empty",
       "action": "{\"action\":\"launch_app\",\"package_name\":\"dev.spawn.android\"}",
       "receiver": "",
@@ -233,6 +271,7 @@
     },
     {
       "name": "empty_input_password_denied",
+      "tree": "main",
       "policy": "empty",
       "action": "{\"action\":\"input_text\",\"node_id\":\"0.2\",\"text\":\"x\"}",
       "receiver": "0.2",
@@ -240,6 +279,7 @@
     },
     {
       "name": "empty_click_delete_allowed",
+      "tree": "main",
       "policy": "empty",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.4\"}",
       "receiver": "0.4",
@@ -247,6 +287,7 @@
     },
     {
       "name": "empty_launch_settings_allowed",
+      "tree": "main",
       "policy": "empty",
       "action": "{\"action\":\"launch_app\",\"package_name\":\"com.android.settings\"}",
       "receiver": "",
@@ -254,6 +295,7 @@
     },
     {
       "name": "click_no_package",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.10\"}",
       "receiver": "0.10",
@@ -261,6 +303,7 @@
     },
     {
       "name": "empty_click_no_package",
+      "tree": "main",
       "policy": "empty",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.10\"}",
       "receiver": "0.10",
@@ -268,6 +311,7 @@
     },
     {
       "name": "long_keyword_reason_cut",
+      "tree": "main",
       "policy": "long_keyword",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.11\"}",
       "receiver": "0.11",
@@ -275,10 +319,147 @@
     },
     {
       "name": "baseline_cjk_keyword",
+      "tree": "main",
       "policy": "baseline",
       "action": "{\"action\":\"click_node\",\"node_id\":\"0.11\"}",
       "receiver": "0.11",
       "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"删除\\\" on node \\\"0.11\\\"\"}"
+    },
+    {
+      "name": "sibling_label_click_background",
+      "tree": "sibling_label",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.0.0\"}",
+      "receiver": "0.0.0",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.0.1\\\"\"}"
+    },
+    {
+      "name": "sibling_label_click_xy_padding",
+      "tree": "sibling_label",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_xy\",\"x\":900,\"y\":200}",
+      "receiver": "0.0.0",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.0.1\\\"\"}"
+    },
+    {
+      "name": "sibling_label_click_xy_label",
+      "tree": "sibling_label",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_xy\",\"x\":100,\"y\":180}",
+      "receiver": "0.0.0",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.0.1\\\"\"}"
+    },
+    {
+      "name": "sibling_label_click_label_node",
+      "tree": "sibling_label",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.0.1\"}",
+      "receiver": "0.0.1",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.0.1\\\"\"}"
+    },
+    {
+      "name": "sibling_label_touching_row_allowed",
+      "tree": "sibling_label",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.1\"}",
+      "receiver": "0.1",
+      "verdict": "{\"verdict\":\"allow\"}"
+    },
+    {
+      "name": "badge_click_xy_badge",
+      "tree": "badge_overlay",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_xy\",\"x\":950,\"y\":120}",
+      "receiver": "0.0.0",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.0.0\\\"\"}"
+    },
+    {
+      "name": "badge_click_xy_button",
+      "tree": "badge_overlay",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_xy\",\"x\":500,\"y\":200}",
+      "receiver": "0.0.0",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.0.0\\\"\"}"
+    },
+    {
+      "name": "badge_click_badge_node",
+      "tree": "badge_overlay",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.0.1\"}",
+      "receiver": "0.0.1",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.0.0\\\"\"}"
+    },
+    {
+      "name": "badge_click_xy_neighbour_allowed",
+      "tree": "badge_overlay",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_xy\",\"x\":950,\"y\":400}",
+      "receiver": "0.1",
+      "verdict": "{\"verdict\":\"allow\"}"
+    },
+    {
+      "name": "controller_screen_observe_allowed",
+      "tree": "controller_screen",
+      "policy": "empty",
+      "action": "{\"action\":\"screen_observe\"}",
+      "receiver": "",
+      "verdict": "{\"verdict\":\"allow\"}"
+    },
+    {
+      "name": "controller_screen_back_denied",
+      "tree": "controller_screen",
+      "policy": "empty",
+      "action": "{\"action\":\"global_action\",\"kind\":\"back\"}",
+      "receiver": "",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
+    },
+    {
+      "name": "controller_screen_scroll_denied",
+      "tree": "controller_screen",
+      "policy": "empty",
+      "action": "{\"action\":\"scroll\",\"direction\":\"down\"}",
+      "receiver": "",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
+    },
+    {
+      "name": "controller_screen_launch_denied",
+      "tree": "controller_screen",
+      "policy": "empty",
+      "action": "{\"action\":\"launch_app\",\"package_name\":\"com.example.bank\"}",
+      "receiver": "",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
+    },
+    {
+      "name": "controller_screen_click_other_package_denied",
+      "tree": "controller_screen",
+      "policy": "empty",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.1\"}",
+      "receiver": "0.1",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
+    },
+    {
+      "name": "controller_ancestor_denied",
+      "tree": "main",
+      "policy": "empty",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.13.0\"}",
+      "receiver": "0.13.0",
+      "verdict": "{\"verdict\":\"deny\",\"reason\":\"package dev.spawn.android is the Spawn controller\"}"
+    },
+    {
+      "name": "ascii_fold_only",
+      "tree": "main",
+      "policy": "ascii_fold",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.12\"}",
+      "receiver": "0.12",
+      "verdict": "{\"verdict\":\"allow\"}"
+    },
+    {
+      "name": "ascii_fold_uppercase_ascii",
+      "tree": "main",
+      "policy": "baseline",
+      "action": "{\"action\":\"click_node\",\"node_id\":\"0.4\"}",
+      "receiver": "0.4",
+      "verdict": "{\"verdict\":\"require_confirmation\",\"reason\":\"keyword \\\"delete\\\" on node \\\"0.4\\\"\"}"
     }
   ]
 }
