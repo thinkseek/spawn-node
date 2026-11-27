@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/cas"
@@ -223,5 +224,67 @@ func TestPrepareControllerFromTreeAndPnpmLock(t *testing.T) {
 	var mm *mirror.ScenariosMismatchError
 	if !errors.As(err, &mm) || mm.Got != golden {
 		t.Fatalf("expected ScenariosMismatchError, got %v", err)
+	}
+}
+
+func TestPrepareControllerFromTreeConcurrent(t *testing.T) {
+	files, err := testrepo.FixtureTree("../testdata/node-protocol-v1", "rsi/scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files["scripts/rsi/gate.sh"] = testrepo.File{Body: "exit 0\n", Exec: true}
+	casDir := t.TempDir()
+	treeDigest := buildCASTreeFromFiles(t, casDir, files)
+	const golden = "191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707"
+	cache := t.TempDir()
+	t.Cleanup(func() { cas.RemoveTree(cache) })
+
+	const workers = 8
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, perr := mirror.PrepareControllerFromTree(casDir, treeDigest, cache, "rsi/scenarios", golden)
+			if perr == nil && c.ScenariosSHA256 != golden {
+				perr = errors.New("unexpected scenarios hash")
+			}
+			errs <- perr
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for perr := range errs {
+		if perr != nil {
+			t.Fatalf("concurrent PrepareControllerFromTree failed: %v", perr)
+		}
+	}
+}
+
+func TestGitEnvExcludesDatabaseVars(t *testing.T) {
+	const dbCanary = "postgres://user:SECRET_CANARY@127.0.0.1/spawn"
+	t.Setenv("SPAWN_DATABASE_URL", dbCanary)
+	t.Setenv("DATABASE_URL", dbCanary)
+	t.Setenv("PGPASSWORD", "SECRET_PASS")
+	t.Setenv("PGPASSFILE", "/tmp/pgpass")
+
+	tmp := t.TempDir()
+	fakeGit := filepath.Join(tmp, "git")
+	envDump := filepath.Join(tmp, "env.txt")
+	script := "#!/bin/sh\nenv > \"" + envDump + "\"\n"
+	if err := os.WriteFile(fakeGit, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := &mirror.Mirror{Dir: tmp, Git: fakeGit}
+	_ = m.Has(context.Background(), strings.Repeat("a", 40))
+	raw, err := os.ReadFile(envDump)
+	if err != nil {
+		t.Fatalf("expected fake git to dump env: %v", err)
+	}
+	for _, bad := range []string{"DATABASE_URL", "PGPASSWORD", "PGPASSFILE", "SECRET_CANARY", "SECRET_PASS"} {
+		if strings.Contains(string(raw), bad) {
+			t.Fatalf("git subprocess env leaked %q:\n%s", bad, raw)
+		}
 	}
 }

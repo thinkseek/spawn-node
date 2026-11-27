@@ -66,7 +66,7 @@ CGO_ENABLED=0 go build -trimpath \
  "tmpfs_budget_mb": 65536}
 ```
 
-`sandbox` 取 `namespace`（默认）或 `direct-unsafe`（无隔离，仅用于测试）。已发布的构建通过 `thinkseek/spawn` 中的 `scripts/fleet-build-manifest.sh` 与 `scripts/fleet-sync-node.sh` 分发到节点。
+`sandbox` 取 `namespace`（默认）或 `direct-unsafe`（无隔离，仅用于测试）。可通过 `./scripts/build-release.sh` 一键编译带完整 `SHA256SUMS` 校验文件的 `linux/amd64` + `linux/arm64` 静态二进制；已发布的构建通过 `thinkseek/spawn` 中的 `scripts/fleet-build-manifest.sh` 与 `scripts/fleet-sync-node.sh` 分发到节点。
 
 ## 安全与隔离
 
