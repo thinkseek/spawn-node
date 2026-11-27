@@ -78,6 +78,7 @@ Each rule is enforced by a test in `internal/guard` or the package that owns it.
 - **`out.sock`.** Same `0600` + `SO_PEERCRED` rules. `/out/v1/health` returns `503` until an API key is loaded. `/out/v1/jev/call` accepts bounded JSON `POST`s to allowlisted URLs only and redacts bearer tokens from errors.
 - **Edge credential & fail-closed boundaries.** `spawn-node front --serve edge` reads `$CREDENTIALS_DIRECTORY/spawn-serve.token` (Keep `LoadCredential=spawn-serve.token`, stripping at most one trailing `\n` and requiring `1..=256` visible ASCII bytes); when that file is present/unreadable/invalid—or when `--require-serve-token-credential` is passed—it fails closed with exit `78` without printing any secret or falling back to `SPAWN_SERVE_TOKEN` (transitional env fallback remains active only when `$CREDENTIALS_DIRECTORY/spawn-serve.token` is absent and `--require-serve-token-credential` is unset).
 - **Read-only CAS tooling.** `status`, `doctor`, and `cas <inspect|verify|project-oid|materialize>` never read secrets, never create missing CAS roots, never delete or mutate corrupt objects, and `cas materialize` verifies every chunk/file SHA-256 and rejects symlink escapes before completing.
+- **`android_gui` is off by default.** `device` denies every action until a `PolicyEnabled` is set (a nil policy is disabled, the kill switch). Under every policy it denies `input_text` into a password field and any action on the Spawn app itself, and holds a node with no package for confirmation. The baseline policy also holds system packages and keywords such as `delete` or `transfer` for human confirmation. A click lands on the topmost clickable node under it and is checked over that node's subtree and every node overlapping its bounds, so a row wrapping a "Delete account" label, a sibling label in a flat layout and a badge over a button are all caught. While the Spawn app is in the foreground every action but `screen_observe` is denied. A password node's text is written and stored only as `[REDACTED]`.
 - **Loopback by default.** `run` and `enroll` only dial out. The edge front refuses a non-loopback address without `SPAWN_SERVE_TOKEN` / `spawn-serve.token`, and `coord` without `SPAWN_COORD_TOKEN`.
 
 ## Layout
@@ -89,6 +90,7 @@ Each rule is enforced by a test in `internal/guard` or the package that owns it.
 | Jobs | `leases`, `spec`, `executor`, `sandbox`, `watchdog`, `result` |
 | Caches & sync | `cas`, `internal/cas`, `artifacts`, `mirror`, `sync`, `internal/untar` |
 | Fronts & encrypted relay | `front`, `coord`, `e2e` |
+| Device tool-use | `device` (`android_gui` protocol v1) |
 | Tests & guards | `internal/guard`, `internal/fakegw`, `internal/testrepo`, `cmd/gwstub` |
 
 ## Systemd units
@@ -107,7 +109,7 @@ Each reads optional overrides from `~/.config/spawn/node-{edge,gw,out}.env`. The
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # all 28 packages
+CGO_ENABLED=0 go test -count=1 ./...     # all 29 packages
 ```
 
 Race detector: `go test -race -count=1 ./...` on macOS. On Linux `-race` needs cgo, which the sandbox refuses, so leave out `sandbox` and the packages that import it:
@@ -118,11 +120,12 @@ go test -race -count=1 $(CGO_ENABLED=0 go list ./... | grep -Ev '/(sandbox|execu
 
 ### Cross-repo fixtures
 
-[`testdata/`](./testdata/) holds byte-exact fixtures shared with `thinkseek/spawn` (`node-protocol-v1/`, `spawn-ipc-v1/`, `spawn-e2e-v2/`, `pkcs8-ed25519-v2/`, `d6-cas-v1/`), covered by `MANIFEST.sha256` or `manifest.json`. A deliberate change lands in both repos; regenerate with:
+[`testdata/`](./testdata/) holds byte-exact fixtures shared with `thinkseek/spawn` (`node-protocol-v1/`, `spawn-ipc-v1/`, `spawn-e2e-v2/`, `pkcs8-ed25519-v2/`, `d6-cas-v1/`) and with `thinkseek/spawn-android` (`android-gui-v1/`: actions, UI tree redaction, guard verdicts, baseline policy), covered by `MANIFEST.sha256` or `manifest.json`. A deliberate change lands in both repos; regenerate with:
 
 ```bash
 go test ./proto -run TestFixtures -update
 go test ./executor -run TestGateOutcomes -update
+go test ./device -run TestGoldenVectors -update
 ```
 
 ## Further reading

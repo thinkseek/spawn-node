@@ -150,7 +150,7 @@ func TestWorkerPackagesDoNotImportListeners(t *testing.T) {
 }
 
 // TestWorkerPackagesDoNotImportFrontOrCoord enforces Defense #7 via `go list -deps`
-// across all 17 worker packages: zero direct or transitive dependency on front/,
+// across all 18 worker packages: zero direct or transitive dependency on front/,
 // coord/, database/*, or test packages (`testing`, `net/http/httptest`).
 func TestWorkerPackagesDoNotImportFrontOrCoord(t *testing.T) {
 	root := repoRoot(t)
@@ -158,6 +158,7 @@ func TestWorkerPackagesDoNotImportFrontOrCoord(t *testing.T) {
 	workerPkgs := []string{
 		"./artifacts",
 		"./cas",
+		"./device",
 		"./enroll",
 		"./executor",
 		"./heartbeat",
