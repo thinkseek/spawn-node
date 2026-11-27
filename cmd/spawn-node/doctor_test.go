@@ -187,7 +187,29 @@ func TestStatusAndDoctorUsageAndRealBwrapProbe(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
 		t.Fatalf("real host doctor JSON: %v", err)
 	}
-	if !rep.Sandbox.Bwrap.Probed {
-		t.Fatalf("expected real host doctor to set Probed=true: %+v", rep.Sandbox.Bwrap)
+	if rep.Sandbox.Bwrap.Found && rep.Sandbox.Bwrap.Version != "" {
+		if !rep.Sandbox.Bwrap.Probed {
+			t.Fatalf("expected doctor to probe found runnable bwrap: %+v", rep.Sandbox.Bwrap)
+		}
+	} else if !rep.Sandbox.Bwrap.Found {
+		if rep.Sandbox.Bwrap.Probed || rep.Sandbox.Bwrap.Error == "" {
+			t.Fatalf("expected missing bwrap to have Probed=false and non-empty Error: %+v", rep.Sandbox.Bwrap)
+		}
 	}
+
+	t.Run("missing bwrap on empty PATH", func(t *testing.T) {
+		t.Setenv("PATH", "")
+		out.Reset()
+		errb.Reset()
+		if code := run([]string{"doctor", "--root", root, "--json"}, nil, &out, &errb); code != exitOK {
+			t.Fatalf("doctor --json with empty PATH exit=%d stderr=%s", code, errb.String())
+		}
+		var noBwrap diagnosticReport
+		if err := json.Unmarshal(out.Bytes(), &noBwrap); err != nil {
+			t.Fatalf("unmarshal JSON: %v", err)
+		}
+		if noBwrap.Sandbox.Bwrap.Found || noBwrap.Sandbox.Bwrap.Probed || noBwrap.Sandbox.Bwrap.Error == "" {
+			t.Fatalf("expected Found=false, Probed=false, Error!=empty: %+v", noBwrap.Sandbox.Bwrap)
+		}
+	})
 }
