@@ -429,3 +429,44 @@ func TestResultLeaseFenced(t *testing.T) {
 		t.Fatal("a fenced result was sent again")
 	}
 }
+
+func TestWorkerZeroDatabaseBoundary(t *testing.T) {
+	if err := CheckZeroDatabaseEnv([]string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/tmp",
+		"SPAWN_GATE_PG_BIN=/data00/spawn-toolchain/bin-m2-pg",
+		"SPAWN_GATE_PG_IMAGE=postgres:16-alpine",
+		"RUSTUP_HOME=/data00/spawn-toolchain/rustup",
+	}); err != nil {
+		t.Fatalf("clean worker env rejected: %v", err)
+	}
+
+	const canary = "postgres://user:SUPER_SECRET_DB_CANARY_999@127.0.0.1/spawn"
+	for _, key := range []string{"SPAWN_DATABASE_URL", "DATABASE_URL", "PGPASSWORD", "PGPASSFILE"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, canary)
+			err := CheckZeroDatabaseEnv(os.Environ())
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("expected error naming %s, got %v", key, err)
+			}
+			if strings.Contains(err.Error(), canary) {
+				t.Fatalf("CheckZeroDatabaseEnv leaked secret value: %v", err)
+			}
+
+			n := newNode(t)
+			st, oerr := identity.Open(filepath.Join(n.root, "state"))
+			if oerr != nil {
+				t.Fatal(oerr)
+			}
+			defer st.Close()
+			runErr := Run(context.Background(), Options{Gateway: n.g, Root: n.root, State: st, Config: n.cfg})
+			code, ok := ExitCode(runErr)
+			if !ok || code != 78 {
+				t.Fatalf("daemon.Run with %s returned (%d, %v, %v), want exit 78", key, code, ok, runErr)
+			}
+			if strings.Contains(runErr.Error(), canary) {
+				t.Fatalf("daemon.Run leaked secret value: %v", runErr)
+			}
+		})
+	}
+}

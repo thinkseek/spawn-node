@@ -45,6 +45,7 @@ import (
 	"strings"
 	"sync"
 
+	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/untar"
 	"github.com/thinkseek/spawn-node/mirror"
 )
@@ -71,6 +72,14 @@ type Untar struct {
 	Dst string `json:"dst"`
 }
 
+// Materialize unpacks a verified d6-cas-v1 spawn-tree-v1 digest from
+// CASRoot (opened strictly read-only) into Dst (relative to the slot).
+type Materialize struct {
+	CASRoot string `json:"cas_root"`
+	Tree    string `json:"tree"`
+	Dst     string `json:"dst"`
+}
+
 // Clone is the job's restricted clone of the mirror.
 type Clone struct {
 	Git    string            `json:"git"`
@@ -87,17 +96,18 @@ type Bind struct {
 
 // Plan is everything the helper does, decided by the daemon.
 type Plan struct {
-	Slot    string   `json:"slot"`     // absolute mount point
-	TmpfsMB int64    `json:"tmpfs_mb"` // the outer tmpfs cap
-	Mask    []string `json:"mask"`     // ro000 + assertion
-	Mkdirs  []string `json:"mkdirs"`   // relative to the slot
-	Untar   []Untar  `json:"untar"`
-	Clone   *Clone   `json:"clone,omitempty"`
-	Binds   []Bind   `json:"binds"`
-	Argv    []string `json:"argv"`
-	Env     []string `json:"env"`
-	Dir     string   `json:"dir"`     // relative to the slot; "" is the slot
-	Verdict string   `json:"verdict"` // relative to the slot
+	Slot        string        `json:"slot"`     // absolute mount point
+	TmpfsMB     int64         `json:"tmpfs_mb"` // the outer tmpfs cap
+	Mask        []string      `json:"mask"`     // ro000 + assertion
+	Mkdirs      []string      `json:"mkdirs"`   // relative to the slot
+	Untar       []Untar       `json:"untar"`
+	Materialize []Materialize `json:"materialize,omitempty"`
+	Clone       *Clone        `json:"clone,omitempty"`
+	Binds       []Bind        `json:"binds"`
+	Argv        []string      `json:"argv"`
+	Env         []string      `json:"env"`
+	Dir         string        `json:"dir"`     // relative to the slot; "" is the slot
+	Verdict     string        `json:"verdict"` // relative to the slot
 }
 
 // Validate checks the plan's shape (all relative paths stay in the slot).
@@ -109,6 +119,15 @@ func (p *Plan) Validate() error {
 	rel = append(rel, p.Mkdirs...)
 	for _, u := range p.Untar {
 		rel = append(rel, u.Dst)
+	}
+	for _, m := range p.Materialize {
+		if !filepath.IsAbs(m.CASRoot) || filepath.Clean(m.CASRoot) != m.CASRoot || m.CASRoot == "/" {
+			return fmt.Errorf("plan: cas_root %q", m.CASRoot)
+		}
+		if _, err := d6cas.ParseDigest(m.Tree); err != nil {
+			return fmt.Errorf("plan: tree %q: %w", m.Tree, err)
+		}
+		rel = append(rel, m.Dst)
 	}
 	for _, b := range p.Binds {
 		rel = append(rel, b.Dst)
@@ -216,6 +235,26 @@ func populate(ctx context.Context, p *Plan) error {
 		err = untar.Extract(f, dst, untar.Options{MaxBytes: 1 << 30})
 		f.Close()
 		if err != nil {
+			return err
+		}
+	}
+	for _, mat := range p.Materialize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		treeDigest, err := d6cas.ParseDigest(mat.Tree)
+		if err != nil {
+			return err
+		}
+		store, err := d6cas.OpenReadOnly(mat.CASRoot)
+		if err != nil {
+			return err
+		}
+		dst := p.at(mat.Dst)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return err
+		}
+		if _, err := store.MaterializeTree(treeDigest, dst); err != nil {
 			return err
 		}
 	}

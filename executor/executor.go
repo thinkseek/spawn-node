@@ -25,6 +25,7 @@ import (
 	"github.com/thinkseek/spawn-node/artifacts"
 	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/heartbeat"
+	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/mirror"
 	"github.com/thinkseek/spawn-node/proto"
@@ -375,6 +376,7 @@ type inputs struct {
 	Base            string  `json:"base"`
 	Candidate       string  `json:"candidate"`
 	Controller      string  `json:"controller"`
+	ControllerTree  string  `json:"controller_tree,omitempty"`
 	ScenariosSHA256 string  `json:"scenarios_sha256"`
 	Scenario        *string `json:"scenario"`
 	ScenariosDir    string  `json:"scenarios_dir"`
@@ -482,8 +484,16 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		paths[role] = p
 	}
+	var treeDigest d6cas.Digest
 	if paths["controller_pack"] == "" {
-		return nil, wrap(result.WrapInputsMissing, errors.New("no controller_pack"))
+		if in.ControllerTree == "" {
+			return nil, wrap(result.WrapInputsMissing, errors.New("no controller_pack or controller_tree"))
+		}
+		td, err := d6cas.ParseDigest(in.ControllerTree)
+		if err != nil {
+			return nil, wrap(result.WrapInputsMissing, fmt.Errorf("inputs: controller_tree malformed: %v", err))
+		}
+		treeDigest = td
 	}
 	// The mirror: a cold node's baseline first, then the delta.
 	m, err := e.Mirror(ctx, in.Repo)
@@ -527,9 +537,19 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 			_ = e.cfg.Store.Unpin(PinOwnerWarm, b)
 		}
 	}
-	// The controller pack, and the node's own scenarios_sha256.
-	cd := cas.MustDigest(roles["controller_pack"].Digest)
-	ctl, err := mirror.PrepareController(paths["controller_pack"], cd, filepath.Join(e.cfg.Root, "controllers"), in.ScenariosDir, in.ScenariosSHA256)
+	// The controller pack (or d6-cas-v1 controller_tree), and the node's own scenarios_sha256.
+	var ctl *mirror.Controller
+	var untar []sandbox.Untar
+	var materialize []sandbox.Materialize
+	controllersDir := filepath.Join(e.cfg.Root, "controllers")
+	if paths["controller_pack"] != "" {
+		cd := cas.MustDigest(roles["controller_pack"].Digest)
+		ctl, err = mirror.PrepareController(paths["controller_pack"], cd, controllersDir, in.ScenariosDir, in.ScenariosSHA256)
+		untar = []sandbox.Untar{{Src: paths["controller_pack"], Dst: "c"}}
+	} else {
+		ctl, err = mirror.PrepareControllerFromTree(e.cfg.Store.Root, treeDigest, controllersDir, in.ScenariosDir, in.ScenariosSHA256)
+		materialize = []sandbox.Materialize{{CASRoot: e.cfg.Store.Root, Tree: treeDigest.String(), Dst: "c"}}
+	}
 	sc := ""
 	if ctl != nil {
 		sc = ctl.ScenariosSHA256
@@ -544,10 +564,10 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		return nil, wrap(result.WrapInputsMissing, err)
 	}
-	if ctl.LockSHA256 != "" {
+	if ctl.LockSHA256 != "" && ctl.LockFile != "" {
 		// The lockfile is the content-addressed web_lock: a later
 		// web sync finds it here instead of fetching it.
-		if b, err := os.ReadFile(filepath.Join(ctl.Dir, "web", "package-lock.json")); err == nil {
+		if b, err := os.ReadFile(filepath.Join(ctl.Dir, "web", ctl.LockFile)); err == nil {
 			_, _ = e.cfg.Store.PutBytes(cas.NSArtifacts, b)
 		}
 	}
@@ -643,11 +663,12 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	}
 	plan := &sandbox.Plan{
 		Slot: slotDir, TmpfsMB: e.cfg.GateCapMB,
-		Mask:   append(append([]string(nil), e.cfg.ForbidReadable...), e.cfg.StateDir),
-		Mkdirs: []string{"c", "t", "o"},
-		Untar:  []sandbox.Untar{{Src: paths["controller_pack"], Dst: "c"}},
-		Clone:  &sandbox.Clone{Git: e.cfg.Git, Mirror: m.Dir, Dst: "r.git", Heads: map[string]string{"base": in.Base, "candidate": in.Candidate}},
-		Argv:   argv, Env: envv, Verdict: "o/verdict",
+		Mask:        append(append([]string(nil), e.cfg.ForbidReadable...), e.cfg.StateDir),
+		Mkdirs:      []string{"c", "t", "o"},
+		Untar:       untar,
+		Materialize: materialize,
+		Clone:       &sandbox.Clone{Git: e.cfg.Git, Mirror: m.Dir, Dst: "r.git", Heads: map[string]string{"base": in.Base, "candidate": in.Candidate}},
+		Argv:        argv, Env: envv, Verdict: "o/verdict",
 	}
 	if e.cfg.StateDir == "" {
 		plan.Mask = plan.Mask[:len(plan.Mask)-1]

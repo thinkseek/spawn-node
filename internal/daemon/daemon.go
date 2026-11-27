@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -167,9 +168,44 @@ func tierOf(s *spec.Spec, c *Config) string {
 	return "tmpfs-bwrap"
 }
 
+// ForbiddenDatabaseEnvVars returns sorted names of environment variables in
+// environ that carry database URLs or PostgreSQL credentials (*DATABASE_URL*,
+// PGPASSWORD, PGPASSFILE). Values are never inspected or returned.
+func ForbiddenDatabaseEnvVars(environ []string) []string {
+	var found []string
+	seen := map[string]bool{}
+	for _, entry := range environ {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if strings.Contains(upper, "DATABASE_URL") || upper == "PGPASSWORD" || upper == "PGPASSFILE" {
+			if !seen[k] {
+				seen[k] = true
+				found = append(found, k)
+			}
+		}
+	}
+	sort.Strings(found)
+	return found
+}
+
+// CheckZeroDatabaseEnv enforces that worker processes hold zero database
+// credential environment variables without revealing any variable values.
+func CheckZeroDatabaseEnv(environ []string) error {
+	if vars := ForbiddenDatabaseEnvVars(environ); len(vars) > 0 {
+		return fmt.Errorf("daemon: forbidden database environment variable(s) %s in worker process", strings.Join(vars, ", "))
+	}
+	return nil
+}
+
 // Run beats until ctx ends or the protocol demands an exit
 // (*heartbeat.ExitError).
 func Run(ctx context.Context, o Options) error {
+	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
+		return &heartbeat.ExitError{Code: 78, Reason: err.Error()}
+	}
 	logf := o.Logf
 	if logf == nil {
 		logf = func(string, ...any) {}

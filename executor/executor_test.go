@@ -1,14 +1,17 @@
 package executor
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/heartbeat"
+	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/testrepo"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -265,5 +268,140 @@ func TestFloorOverCap(t *testing.T) {
 	h.wait(j.(*Job))
 	if meta, _ := h.read(g); !strings.Contains(meta, `"wrapper_error":"floor_over_cap"`) {
 		t.Fatal(meta)
+	}
+}
+
+func buildTestControllerTree(t *testing.T, casDir string, files map[string]testrepo.File) d6cas.Digest {
+	t.Helper()
+	st, err := d6cas.Open(casDir)
+	if err != nil {
+		t.Fatalf("d6cas.Open: %v", err)
+	}
+	type node struct {
+		dirs  map[string]*node
+		files map[string]testrepo.File
+	}
+	root := &node{dirs: map[string]*node{}, files: map[string]testrepo.File{}}
+	for p, f := range files {
+		parts := strings.Split(p, "/")
+		cur := root
+		for _, dir := range parts[:len(parts)-1] {
+			if cur.dirs[dir] == nil {
+				cur.dirs[dir] = &node{dirs: map[string]*node{}, files: map[string]testrepo.File{}}
+			}
+			cur = cur.dirs[dir]
+		}
+		cur.files[parts[len(parts)-1]] = f
+	}
+	var writeNode func(*node) d6cas.Digest
+	writeNode = func(n *node) d6cas.Digest {
+		var entries []d6cas.TreeEntry
+		for name, sub := range n.dirs {
+			entries = append(entries, d6cas.NewDirEntry([]byte(name), writeNode(sub)))
+		}
+		names := make([]string, 0, len(n.files))
+		for name := range n.files {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			f := n.files[name]
+			b, err := st.PutBlob(d6cas.NSBlob, bytes.NewReader([]byte(f.Body)))
+			if err != nil {
+				t.Fatalf("PutBlob(%s): %v", name, err)
+			}
+			if f.Exec {
+				entries = append(entries, d6cas.NewExecutableEntry([]byte(name), b.Digest, uint64(len(f.Body))))
+			} else {
+				entries = append(entries, d6cas.NewFileEntry([]byte(name), b.Digest, uint64(len(f.Body))))
+			}
+		}
+		tree, err := d6cas.NewTree(entries)
+		if err != nil {
+			t.Fatalf("NewTree: %v", err)
+		}
+		td, err := st.PutTree(tree)
+		if err != nil {
+			t.Fatalf("PutTree: %v", err)
+		}
+		return td
+	}
+	return writeNode(root)
+}
+
+func TestGateShadowWithCASControllerTree(t *testing.T) {
+	h := newHarness(t)
+	files, err := testrepo.FixtureTree(fixtureDir, "rsi/scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files["scripts/rsi/gate.sh"] = testrepo.File{
+		Body: "#!/bin/sh\nset -eu\ntest -f c/web/pnpm-lock.yaml\ncase \"$0\" in /*) ;; *) exit 99 ;; esac\ncase \"$4\" in /*) ;; *) exit 99 ;; esac\nprintf '{\"v\":1,\"verdict\":\"accepted\",\"base\":\"%s\",\"candidate\":\"%s\"}\\n' \"$2\" \"$3\" >\"$SPAWN_GATE_VERDICT\"\n",
+		Exec: true,
+	}
+	files["web/pnpm-lock.yaml"] = testrepo.File{Body: "lockfileVersion: '9.0'\n"}
+	treeDigest := buildTestControllerTree(t, h.exec.cfg.Store.Root, files)
+
+	makeTreeGrant := func(epoch uint64, treeStr, wantScenarios string) *proto.Grant {
+		in, _ := json.Marshal(map[string]any{
+			"repo":             "spawn",
+			"base":             h.repo.Base,
+			"candidate":        h.repo.Candidate,
+			"controller":       controllerID,
+			"controller_tree":  treeStr,
+			"scenarios_sha256": wantScenarios,
+			"scenario":         nil,
+		})
+		return &proto.Grant{
+			V: 1, JobID: jobID, LeaseEpoch: epoch, Kind: "gate_shadow", Attempt: 1,
+			Cost: map[string]int64{"gate_sandbox": 1, "tmpfs_mb": 20480}, TimeoutS: 60, Inputs: in,
+			Env:          map[string]string{"SPAWN_GATE_JOBS": "8", "LANG": "C.UTF-8"},
+			Requires:     map[string]string{"pg": "16"},
+			ArtifactURLs: []proto.ArtifactURL{h.delta, h.baseline},
+		}
+	}
+
+	g := makeTreeGrant(1, treeDigest.String(), goldenScenario)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	meta, log := h.read(g)
+	var decoded struct {
+		ExitCode     *int    `json:"exit_code"`
+		VerdictRaw   *string `json:"verdict_raw"`
+		WrapperError string  `json:"wrapper_error"`
+		Inputs       struct {
+			ScenariosSHA256 string `json:"scenarios_sha256"`
+		} `json:"inputs"`
+	}
+	if err := json.Unmarshal([]byte(meta), &decoded); err != nil {
+		t.Fatalf("unmarshal meta %s: %v", meta, err)
+	}
+	if decoded.ExitCode == nil || *decoded.ExitCode != 0 || decoded.WrapperError != "" || decoded.VerdictRaw == nil || !strings.Contains(*decoded.VerdictRaw, "accepted") || decoded.Inputs.ScenariosSHA256 != goldenScenario {
+		t.Fatalf("unexpected gate_shadow meta=%s log=%s", meta, log)
+	}
+
+	// Mismatched scenarios_sha256 fails closed cleanly.
+	gMM := makeTreeGrant(2, treeDigest.String(), strings.Repeat("0", 64))
+	jMM, err := h.exec.Start(gMM, h.dir(gMM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(jMM.(*Job))
+	if mMM, _ := h.read(gMM); !strings.Contains(mMM, `"wrapper_error":"scenarios_mismatch"`) {
+		t.Fatalf("expected scenarios_mismatch, got %s", mMM)
+	}
+
+	// Malformed controller_tree fails with inputs_missing.
+	gBad := makeTreeGrant(3, "not-a-digest", goldenScenario)
+	jBad, err := h.exec.Start(gBad, h.dir(gBad))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(jBad.(*Job))
+	if mBad, _ := h.read(gBad); !strings.Contains(mBad, `"wrapper_error":"inputs_missing"`) {
+		t.Fatalf("expected inputs_missing, got %s", mBad)
 	}
 }
