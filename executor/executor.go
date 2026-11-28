@@ -26,6 +26,7 @@ import (
 	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/heartbeat"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
+	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/mirror"
 	"github.com/thinkseek/spawn-node/proto"
@@ -77,8 +78,18 @@ type Config struct {
 	Grace time.Duration
 	Now   func() time.Time
 	Logf  func(format string, a ...any)
+	// IncludeTelemetryInMeta embeds result.Telemetry inside meta.json. Left false
+	// by default so strict meta fixture tests remain untouched; daemon sets true.
+	IncludeTelemetryInMeta bool
 	// OnFinished is called when a job's result directory is complete.
 	OnFinished func(je proto.JobEpoch)
+}
+
+// ExecutorTelemetry aggregates work-time and CAS dedup metrics across finished jobs.
+type ExecutorTelemetry struct {
+	JobsCompleted int64 `json:"jobs_completed"`
+	TotalWallMs   int64 `json:"total_wall_ms"`
+	transport.Counters
 }
 
 // Executor implements heartbeat.Runner.
@@ -90,10 +101,18 @@ type Executor struct {
 	mirrors map[string]*mirror.Mirror
 	inUseR  map[string]int
 	inUseW  map[string]int
+	tel     ExecutorTelemetry
 
 	// beforeRelease (tests) runs just before a job's budget and slot
 	// return.
 	beforeRelease func(j *Job)
+}
+
+// TelemetrySnapshot returns a snapshot of finished-job telemetry accumulated by Executor.
+func (e *Executor) TelemetrySnapshot() ExecutorTelemetry {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.tel
 }
 
 // New checks the configuration.
@@ -272,6 +291,14 @@ type Job struct {
 	reason string // why the node killed it: fenced, self_fenced, revoked, timed_out, tmpfs_budget_exceeded
 	code   int
 	phase  string
+	tel    result.Telemetry
+}
+
+// Telemetry returns a copy of this job's recorded work-time and CAS/gateway telemetry.
+func (j *Job) Telemetry() result.Telemetry {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.tel
 }
 
 // Pgid is the sandbox's group (0 while fetching).
@@ -517,7 +544,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	*cleanups = append(*cleanups, func() { _ = e.cfg.Store.Unpin(PinOwnerLease, j.id) })
 	paths := map[string]string{}
 	for _, role := range sortedRoles(roles) {
-		p, err := e.cfg.Fetcher.Fetch(ctx, cas.NSArtifacts, roles[role])
+		fs, err := e.cfg.Fetcher.FetchWithStats(ctx, cas.NSArtifacts, roles[role])
 		if err != nil {
 			code := result.WrapFetchFailed
 			var ae *artifacts.Error
@@ -526,7 +553,23 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 			}
 			return nil, wrap(code, fmt.Errorf("%s: %v", role, err))
 		}
-		paths[role] = p
+		paths[role] = fs.Path
+		j.mu.Lock()
+		if fs.CacheHit {
+			j.tel.CASHits++
+			j.tel.BytesDeduped += fs.Bytes
+		} else {
+			j.tel.CASMisses++
+			j.tel.BytesFetched += fs.Bytes
+		}
+		j.tel.TransientRefusals += fs.TransientRefusals
+		j.tel.Gateway502 += fs.Gateway502
+		j.tel.Gateway503 += fs.Gateway503
+		if fs.BackoffMs > 0 {
+			j.tel.BackoffEvents++
+			j.tel.TotalBackoffMs += fs.BackoffMs
+		}
+		j.mu.Unlock()
 	}
 	// The mirror: a cold node's baseline first, then the delta.
 	m, err := e.Mirror(ctx, in.Repo)
@@ -850,7 +893,31 @@ func (j *Job) finishWith(meta result.Meta, code string, o *sandbox.Outcome, info
 	meta.WrapperError = code
 	meta.TimedOut = reason == "timed_out"
 	meta.SelfFenced = reason == leases.KillSelfFenced
-	meta.Seconds = int64(j.e.cfg.Now().Sub(j.started) / time.Second)
+	elapsed := j.e.cfg.Now().Sub(j.started)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	meta.Seconds = int64(elapsed / time.Second)
+	wallMs := elapsed.Milliseconds()
+	j.mu.Lock()
+	j.tel.WallMs = wallMs
+	jobTel := j.tel
+	j.mu.Unlock()
+	if err := result.WriteTelemetry(j.dir, jobTel); err != nil {
+		j.logf("telemetry: %v", err)
+	}
+	if j.e.cfg.IncludeTelemetryInMeta {
+		telCopy := jobTel
+		meta.Telemetry = &telCopy
+	}
+	j.e.mu.Lock()
+	j.e.tel.JobsCompleted++
+	j.e.tel.TotalWallMs += jobTel.WallMs
+	j.e.tel.CASHits += jobTel.CASHits
+	j.e.tel.CASMisses += jobTel.CASMisses
+	j.e.tel.BytesFetched += jobTel.BytesFetched
+	j.e.tel.BytesDeduped += jobTel.BytesDeduped
+	j.e.mu.Unlock()
 	if o != nil && o.Started {
 		// The gate ran: its status (or signal) is a fact even when the
 		// node killed it; a verdict only when the node did not (no

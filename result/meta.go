@@ -54,22 +54,23 @@ type Env struct {
 // golden fixture result.meta.json). The four trailing fields are omitted
 // when empty, which is how the fixture carries them.
 type Meta struct {
-	V            int     `json:"v"`
-	JobID        string  `json:"job_id"`
-	LeaseEpoch   uint64  `json:"lease_epoch"`
-	ExitCode     *int    `json:"exit_code"`
-	Signal       *int    `json:"signal"`
-	TimedOut     bool    `json:"timed_out"`
-	SelfFenced   bool    `json:"self_fenced"`
-	Seconds      int64   `json:"seconds"`
-	VerdictRaw   *string `json:"verdict_raw"`
-	StdoutBytes  int64   `json:"stdout_bytes"`
-	LogBytes     int64   `json:"log_bytes"`
-	LogSHA256    string  `json:"log_sha256"`
-	Truncated    bool    `json:"truncated,omitempty"`
-	Inputs       *Inputs `json:"inputs,omitempty"`
-	Env          *Env    `json:"env,omitempty"`
-	WrapperError string  `json:"wrapper_error,omitempty"`
+	V            int        `json:"v"`
+	JobID        string     `json:"job_id"`
+	LeaseEpoch   uint64     `json:"lease_epoch"`
+	ExitCode     *int       `json:"exit_code"`
+	Signal       *int       `json:"signal"`
+	TimedOut     bool       `json:"timed_out"`
+	SelfFenced   bool       `json:"self_fenced"`
+	Seconds      int64      `json:"seconds"`
+	VerdictRaw   *string    `json:"verdict_raw"`
+	StdoutBytes  int64      `json:"stdout_bytes"`
+	LogBytes     int64      `json:"log_bytes"`
+	LogSHA256    string     `json:"log_sha256"`
+	Truncated    bool       `json:"truncated,omitempty"`
+	Inputs       *Inputs    `json:"inputs,omitempty"`
+	Env          *Env       `json:"env,omitempty"`
+	WrapperError string     `json:"wrapper_error,omitempty"`
+	Telemetry    *Telemetry `json:"telemetry,omitempty"`
 }
 
 // Marshal is the single metadata line (no newline): compact, no HTML

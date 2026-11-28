@@ -2,6 +2,7 @@ package cas
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,6 +19,22 @@ import (
 
 // Marker is the store's marker file (the existing CAS_MARKER).
 const Marker = ".spawn-cas"
+
+const markerContent = "spawn-cas v1\n"
+
+// Sentinel errors for fail-closed CAS path and file-type validation.
+var (
+	ErrNotPlain   = errors.New("cas: symlink or non-regular file refused")
+	ErrPathEscape = errors.New("cas: path escapes store root")
+)
+
+// PutResult reports the stored object location and deduplication outcome.
+type PutResult struct {
+	Path    string
+	Digest  Digest
+	Size    int64
+	Deduped bool
+}
 
 // Namespaces of the node's store and their LRU quotas (section 10.3).
 const (
@@ -49,28 +66,133 @@ type Store struct {
 	afterPinned func()
 }
 
+func isValidDigestLayout(d Digest) bool {
+	return (d.Algo == SHA256 || d.Algo == BLAKE3) && len(d.Hex) == 64
+}
+
+func ensurePlainDir(path string, perm os.FileMode) error {
+	fi, err := os.Lstat(path)
+	if err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("%w: %s", ErrNotPlain, path)
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(path)
+	if parent != path {
+		if err := ensurePlainDir(parent, perm); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(path, perm); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	fi, err = os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("%w: %s", ErrNotPlain, path)
+	}
+	return nil
+}
+
+func verifyNoSymlinkUnderRoot(root, target string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return err
+	}
+	rfi, err := os.Lstat(absRoot)
+	if err != nil {
+		return err
+	}
+	if rfi.Mode()&os.ModeSymlink != 0 || !rfi.IsDir() {
+		return fmt.Errorf("%w: %s", ErrNotPlain, absRoot)
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrPathEscape, err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("%w: %s", ErrPathEscape, target)
+	}
+	if rel == "." {
+		return nil
+	}
+	cur := absRoot
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s", ErrNotPlain, cur)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // Open creates the layout under root (0700) if needed.
 func Open(root string) (*Store, error) {
+	if strings.TrimSpace(root) == "" {
+		return nil, fmt.Errorf("%w: empty store root", ErrPathEscape)
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := os.Lstat(absRoot); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return nil, fmt.Errorf("%w: %s", ErrNotPlain, absRoot)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	} else if err := os.MkdirAll(absRoot, 0o700); err != nil {
+		return nil, err
+	}
 	for _, d := range []string{"objects", "chunk-index", "pins", "access", "tmp"} {
-		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+		if err := ensurePlainDir(filepath.Join(absRoot, d), 0o700); err != nil {
 			return nil, err
 		}
 	}
-	m := filepath.Join(root, Marker)
+	m := filepath.Join(absRoot, Marker)
 	fi, err := os.Lstat(m)
 	switch {
 	case err == nil:
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			return nil, fmt.Errorf("cas: %s is not a plain regular file", m)
 		}
+		f, err := openRegularNoFollow(m)
+		if err != nil {
+			return nil, err
+		}
+		b, rerr := io.ReadAll(io.LimitReader(f, int64(len(markerContent)+1)))
+		_ = f.Close()
+		if rerr != nil {
+			return nil, rerr
+		}
+		if !bytes.Equal(b, []byte(markerContent)) {
+			return nil, fmt.Errorf("cas: %s has unexpected marker content", m)
+		}
 	case errors.Is(err, os.ErrNotExist):
-		if err := os.WriteFile(m, []byte("spawn-cas v1\n"), 0o600); err != nil {
+		if err := os.WriteFile(m, []byte(markerContent), 0o600); err != nil {
 			return nil, err
 		}
 	default:
 		return nil, err
 	}
-	return &Store{Root: root, Now: time.Now}, nil
+	return &Store{Root: absRoot, Now: time.Now}, nil
 }
 
 // Path is where the object d lives (whether or not it exists).
@@ -87,10 +209,18 @@ func (s *Store) PartialPath(d Digest) string {
 	return filepath.Join(s.Root, "tmp", d.Algo+"-"+d.Hex+".part")
 }
 
-// Has reports whether the object exists (not that it verifies).
+// Has reports whether the object exists as a plain regular file under the store
+// without following symlinks.
 func (s *Store) Has(d Digest) bool {
-	fi, err := os.Stat(s.Path(d))
-	return err == nil && fi.Mode().IsRegular()
+	if !isValidDigestLayout(d) {
+		return false
+	}
+	p := s.Path(d)
+	if err := verifyNoSymlinkUnderRoot(s.Root, p); err != nil {
+		return false
+	}
+	fi, err := os.Lstat(p)
+	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular()
 }
 
 func (s *Store) hasChunkIndex(d Digest) bool {
@@ -101,108 +231,243 @@ func (s *Store) hasChunkIndex(d Digest) bool {
 	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular()
 }
 
-// Verify re-hashes the stored object.
+// OpenObject opens an existing stored object read-only using O_NOFOLLOW and
+// verifying no path component under Root is a symlink.
+func (s *Store) OpenObject(d Digest) (*os.File, error) {
+	if !isValidDigestLayout(d) {
+		return nil, fmt.Errorf("%w: invalid digest %q", ErrPathEscape, d.String())
+	}
+	p := s.Path(d)
+	if err := verifyNoSymlinkUnderRoot(s.Root, p); err != nil {
+		return nil, err
+	}
+	return openRegularNoFollow(p)
+}
+
+// Verify re-hashes the stored object opened with O_NOFOLLOW.
 func (s *Store) Verify(d Digest) error {
-	f, err := os.Open(s.Path(d))
+	f, err := s.OpenObject(d)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	return verifyReader(f, d)
+	_, err = verifyReader(f, d)
+	return err
 }
 
-func verifyReader(r io.Reader, d Digest) error {
+func verifyReader(r io.Reader, d Digest) (int64, error) {
 	h, err := d.NewHash()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := io.CopyBuffer(h, r, make([]byte, 64<<10)); err != nil {
-		return err
+	n, err := io.CopyBuffer(h, r, make([]byte, 64<<10))
+	if err != nil {
+		return n, err
 	}
 	if got := hex.EncodeToString(h.Sum(nil)); got != d.Hex {
-		return &MismatchError{Want: d, Got: got}
+		return n, &MismatchError{Want: d, Got: got}
 	}
-	return nil
+	return n, nil
 }
 
 // Touch records a use of d in namespace ns (the LRU clock is the store's,
-// not atime).
+// not atime), refusing symlinks under access/.
 func (s *Store) Touch(ns string, d Digest) error {
 	if !nameRE.MatchString(ns) {
 		return fmt.Errorf("cas: namespace %q", ns)
 	}
+	if !isValidDigestLayout(d) {
+		return fmt.Errorf("cas: digest %q", d.String())
+	}
 	p := s.accessPath(ns, d)
+	if err := verifyNoSymlinkUnderRoot(s.Root, p); err != nil {
+		return err
+	}
+	if err := ensurePlainDir(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	f, err := openTouchNoFollow(p)
+	if err != nil {
+		return err
+	}
+	if cerr := f.Close(); cerr != nil {
+		return cerr
+	}
 	now := s.Now()
-	if err := os.Chtimes(p, now, now); err == nil {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(p, nil, 0o600); err != nil {
-		return err
-	}
 	return os.Chtimes(p, now, now)
 }
 
 // TempFile creates a file in tmp/.
 func (s *Store) TempFile(pattern string) (*os.File, error) {
-	return os.CreateTemp(filepath.Join(s.Root, "tmp"), pattern)
+	tmpDir := filepath.Join(s.Root, "tmp")
+	if err := ensurePlainDir(tmpDir, 0o700); err != nil {
+		return nil, err
+	}
+	return os.CreateTemp(tmpDir, pattern)
+}
+
+func (s *Store) verifyTmpPath(tmpPath string) error {
+	tmpRoot := filepath.Join(s.Root, "tmp")
+	absTmpRoot, err := filepath.Abs(tmpRoot)
+	if err != nil {
+		return err
+	}
+	absTmp, err := filepath.Abs(tmpPath)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(absTmpRoot, absTmp)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrPathEscape, err)
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("%w: tmp file %s outside %s", ErrPathEscape, tmpPath, absTmpRoot)
+	}
+	return verifyNoSymlinkUnderRoot(s.Root, absTmp)
 }
 
 // Commit verifies the file at tmpPath against want and moves it into
 // objects/ (mode 0444, rename, no fsync), recording a use in ns. A file that
 // does not hash to want is removed and a *MismatchError returned.
 func (s *Store) Commit(ns, tmpPath string, want Digest) (string, error) {
-	f, err := os.Open(tmpPath)
-	if err != nil {
-		return "", err
+	res, err := s.CommitWithStats(ns, tmpPath, want)
+	return res.Path, err
+}
+
+// CommitWithStats verifies tmpPath against want with O_NOFOLLOW, deduplicates
+// if already stored validly on disk, and records access in ns.
+func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, error) {
+	if !nameRE.MatchString(ns) {
+		return PutResult{}, fmt.Errorf("cas: namespace %q", ns)
 	}
-	err = verifyReader(f, want)
-	f.Close()
+	if !isValidDigestLayout(want) {
+		return PutResult{}, fmt.Errorf("cas: invalid digest %q", want.String())
+	}
+	if err := s.verifyTmpPath(tmpPath); err != nil {
+		return PutResult{}, err
+	}
+	f, err := openRegularNoFollow(tmpPath)
 	if err != nil {
-		os.Remove(tmpPath)
-		return "", err
+		return PutResult{}, err
+	}
+	fClosed := false
+	closeF := func() {
+		if !fClosed {
+			fClosed = true
+			_ = f.Close()
+		}
+	}
+	defer closeF()
+
+	n, verr := verifyReader(f, want)
+	if verr != nil {
+		closeF()
+		_ = os.Remove(tmpPath)
+		return PutResult{}, verr
 	}
 	dst := s.Path(want)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return "", err
+	if err := verifyNoSymlinkUnderRoot(s.Root, dst); err != nil {
+		return PutResult{}, err
 	}
-	if err := os.Chmod(tmpPath, 0o444); err != nil {
-		return "", err
+	if err := ensurePlainDir(filepath.Dir(dst), 0o700); err != nil {
+		return PutResult{}, err
 	}
+	if existing, err := openRegularNoFollow(dst); err == nil {
+		existingSize, exErr := verifyReader(existing, want)
+		_ = existing.Close()
+		if exErr == nil {
+			closeF()
+			_ = os.Remove(tmpPath)
+			if terr := s.Touch(ns, want); terr != nil {
+				return PutResult{}, terr
+			}
+			return PutResult{Path: dst, Digest: want, Size: existingSize, Deduped: true}, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return PutResult{}, err
+	}
+	if err := f.Chmod(0o444); err != nil {
+		return PutResult{}, err
+	}
+	fStat, err := f.Stat()
+	if err != nil {
+		return PutResult{}, err
+	}
+	if err := verifyNoSymlinkUnderRoot(s.Root, tmpPath); err != nil {
+		return PutResult{}, err
+	}
+	tmpLfi, err := os.Lstat(tmpPath)
+	if err != nil {
+		return PutResult{}, err
+	}
+	if tmpLfi.Mode()&os.ModeSymlink != 0 || !tmpLfi.Mode().IsRegular() || !os.SameFile(fStat, tmpLfi) {
+		return PutResult{}, fmt.Errorf("%w: %s", ErrNotPlain, tmpPath)
+	}
+	if err := verifyNoSymlinkUnderRoot(s.Root, dst); err != nil {
+		return PutResult{}, err
+	}
+	if dstLfi, err := os.Lstat(dst); err == nil {
+		if dstLfi.Mode()&os.ModeSymlink != 0 || !dstLfi.Mode().IsRegular() {
+			return PutResult{}, fmt.Errorf("%w: %s", ErrNotPlain, dst)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return PutResult{}, err
+	}
+	closeF()
 	if err := os.Rename(tmpPath, dst); err != nil {
-		return "", err
+		return PutResult{}, err
 	}
-	return dst, s.Touch(ns, want)
+	if err := s.Touch(ns, want); err != nil {
+		return PutResult{}, err
+	}
+	return PutResult{Path: dst, Digest: want, Size: n, Deduped: false}, nil
 }
 
 // Put stores the bytes of r under want, verifying them on the way in.
 func (s *Store) Put(ns string, r io.Reader, want Digest) (string, error) {
+	res, err := s.PutWithStats(ns, r, want)
+	return res.Path, err
+}
+
+// PutWithStats stores r under want and reports byte count and deduplication hit.
+func (s *Store) PutWithStats(ns string, r io.Reader, want Digest) (PutResult, error) {
 	if _, err := want.NewHash(); err != nil {
-		return "", err
+		return PutResult{}, err
+	}
+	if !nameRE.MatchString(ns) {
+		return PutResult{}, fmt.Errorf("cas: namespace %q", ns)
 	}
 	if s.Has(want) {
-		return s.Path(want), s.Touch(ns, want)
+		if fi, err := os.Lstat(s.Path(want)); err == nil && fi.Mode().IsRegular() {
+			if err := s.Touch(ns, want); err != nil {
+				return PutResult{}, err
+			}
+			return PutResult{Path: s.Path(want), Digest: want, Size: fi.Size(), Deduped: true}, nil
+		}
 	}
 	f, err := s.TempFile("put-*")
 	if err != nil {
-		return "", err
+		return PutResult{}, err
 	}
 	_, werr := io.CopyBuffer(f, r, make([]byte, 64<<10))
 	cerr := f.Close()
 	if werr != nil || cerr != nil {
-		os.Remove(f.Name())
-		return "", errors.Join(werr, cerr)
+		_ = os.Remove(f.Name())
+		return PutResult{}, errors.Join(werr, cerr)
 	}
-	return s.Commit(ns, f.Name(), want)
+	return s.CommitWithStats(ns, f.Name(), want)
 }
 
 // PutBytes stores b under its sha256 digest.
 func (s *Store) PutBytes(ns string, b []byte) (Digest, error) {
+	res, err := s.PutBytesWithStats(ns, b)
+	return res.Digest, err
+}
+
+// PutBytesWithStats stores b under its sha256 digest and reports PutResult.
+func (s *Store) PutBytesWithStats(ns string, b []byte) (PutResult, error) {
 	d := SHA256Of(b)
-	_, err := s.Put(ns, strings.NewReader(string(b)), d)
-	return d, err
+	return s.PutWithStats(ns, bytes.NewReader(b), d)
 }
 
 // Pin writes pins/<owner>/<name>: one digest per line (tmp + rename). It

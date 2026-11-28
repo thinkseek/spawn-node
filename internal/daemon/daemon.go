@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thinkseek/spawn-node/artifacts"
@@ -131,6 +132,8 @@ type Options struct {
 	// Drain and DrainTimeout coordinate graceful epoch drain on signals/tests.
 	Drain        <-chan struct{}
 	DrainTimeout time.Duration
+	// TelemetryFlushInterval rate-limits background telemetry.json writes (zero: defaultTelemetryFlushInterval).
+	TelemetryFlushInterval time.Duration
 	// Ready is called once everything is assembled.
 	Ready func(*Node)
 }
@@ -140,6 +143,7 @@ type Node struct {
 	Loop      *heartbeat.Loop
 	Leases    *leases.Manager
 	Store     *cas.Store
+	Fetcher   *artifacts.Fetcher
 	Syncer    *nodesync.Syncer
 	Executor  *executor.Executor
 	Submitter *result.Submitter
@@ -147,11 +151,16 @@ type Node struct {
 	Watchdog  *watchdog.Watchdog
 	base      *spec.Spec
 	results   string
+	stateDir  string
 
-	syncWG   sync.WaitGroup
-	syncMu   sync.Mutex
-	syncing  bool
-	syncErrs int
+	telemetryMu     sync.Mutex
+	telemetryNotify chan struct{}
+	telemetryDirty  atomic.Bool
+	telemetryWrites atomic.Int64
+	syncWG          sync.WaitGroup
+	syncMu          sync.Mutex
+	syncing         bool
+	syncErrs        int
 }
 
 // BaseSpec merges the configuration over the enrolled spec.
@@ -273,7 +282,7 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	n := &Node{Store: store, base: base, results: filepath.Join(o.Root, "results")}
+	n := &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir}
 	launcher := o.Launcher
 	if launcher == nil {
 		switch c.Sandbox {
@@ -297,7 +306,13 @@ func Run(ctx context.Context, o Options) error {
 			logf("watchdog: %v", err)
 		}
 	}
-	n.Submitter = &result.Submitter{Gateway: o.Gateway, Primary: primary, Logf: logf}
+	n.telemetryNotify = make(chan struct{}, 1)
+	n.Submitter = &result.Submitter{
+		Gateway:     o.Gateway,
+		Primary:     primary,
+		Logf:        logf,
+		OnTelemetry: n.MarkTelemetryDirty,
+	}
 	n.Leases, err = leases.Open(st.Dir, n.results, leases.Options{
 		Edge: func(e string) {
 			if n.Loop != nil {
@@ -315,7 +330,16 @@ func Run(ctx context.Context, o Options) error {
 	defer n.Leases.Close()
 	n.Submitter.Leases = n.Leases
 
-	fetcher := &artifacts.Fetcher{Store: store, Gateway: o.Gateway, Primary: primary, HTTPS: o.HTTPS, Logf: logf, Sleep: o.FetchSleep}
+	fetcher := &artifacts.Fetcher{
+		Store:       store,
+		Gateway:     o.Gateway,
+		Primary:     primary,
+		HTTPS:       o.HTTPS,
+		Logf:        logf,
+		Sleep:       o.FetchSleep,
+		OnTelemetry: n.MarkTelemetryDirty,
+	}
+	n.Fetcher = fetcher
 	n.Syncer, err = nodesync.New(nodesync.Config{
 		Root: o.Root, Store: store, Fetcher: fetcher, Static: base.HoldsMap(),
 		WebInstall: c.WebInstall, ToolchainInstall: c.ToolchainInstall, Logf: logf,
@@ -336,9 +360,11 @@ func Run(ctx context.Context, o Options) error {
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir,
 		Path: c.GatePath, Home: home, RustupHome: c.RustupHome, GatePGBin: c.GatePGBin,
 		GateCapMB: c.GateCapMB, MinFreeGB: c.MinFreeGB,
-		Env:  result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
-		Logf: logf,
+		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
+		Logf:                   logf,
+		IncludeTelemetryInMeta: true,
 		OnFinished: func(proto.JobEpoch) {
+			n.MarkTelemetryDirty()
 			n.Submitter.Notify()
 		},
 	})
@@ -363,6 +389,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	bg, stopBG := context.WithCancel(ctx)
 	var wg sync.WaitGroup
+	defer func() { _ = n.PersistTelemetry() }()
 	defer func() { stopBG(); wg.Wait(); n.syncWG.Wait() }()
 
 	n.Loop, err = heartbeat.New(heartbeat.Config{
@@ -374,9 +401,10 @@ func Run(ctx context.Context, o Options) error {
 			}
 			n.needSync(bg, need, logf)
 		},
-		WarmBases: n.Executor.WarmBases,
-		OnAck:     n.Submitter.Notify,
-		Power:     powerProbe, PowerPollInterval: o.PowerPollInterval,
+		WarmBases:   n.Executor.WarmBases,
+		OnAck:       n.Submitter.Notify,
+		OnTelemetry: n.MarkTelemetryDirty,
+		Power:       powerProbe, PowerPollInterval: o.PowerPollInterval,
 		Logf: logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
 		DrainTimeout: drainTimeout, Drain: o.Drain,
 		BuildSHA: buildinfo.SHA(), NodeVersion: buildinfo.Version,
@@ -390,12 +418,14 @@ func Run(ctx context.Context, o Options) error {
 	if err := n.refreshSpec(); err != nil {
 		return err
 	}
+	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(3)
+	wg.Add(4)
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
 	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
 	go func() { defer wg.Done(); n.gcLoop(bg, logf) }()
+	go func() { defer wg.Done(); n.telemetryLoop(bg, o.TelemetryFlushInterval) }()
 	if o.Ready != nil {
 		o.Ready(n)
 	}

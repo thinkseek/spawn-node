@@ -101,15 +101,16 @@ type gateReadinessReport struct {
 }
 
 type diagnosticReport struct {
-	Mode           string               `json:"mode"`
-	Root           string               `json:"root"`
-	StateDirExists bool                 `json:"state_dir_exists"`
-	ZeroDBEnv      zeroDBEnvReport      `json:"zero_db_env"`
-	Build          buildReport          `json:"build"`
-	Sandbox        sandboxReport        `json:"sandbox"`
-	CAS            d6cas.InspectReport  `json:"cas"`
-	GateReadiness  *gateReadinessReport `json:"gate_readiness,omitempty"`
-	Healthy        bool                 `json:"healthy"`
+	Mode           string                `json:"mode"`
+	Root           string                `json:"root"`
+	StateDirExists bool                  `json:"state_dir_exists"`
+	ZeroDBEnv      zeroDBEnvReport       `json:"zero_db_env"`
+	Build          buildReport           `json:"build"`
+	Sandbox        sandboxReport         `json:"sandbox"`
+	CAS            d6cas.InspectReport   `json:"cas"`
+	Telemetry      *daemon.NodeTelemetry `json:"telemetry,omitempty"`
+	GateReadiness  *gateReadinessReport  `json:"gate_readiness,omitempty"`
+	Healthy        bool                  `json:"healthy"`
 }
 
 // probeBwrap is overridden in unit tests for deterministic bwrap scenarios.
@@ -191,6 +192,13 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 	}
 	casRes := d6cas.Inspect(casDir)
 
+	var tel *daemon.NodeTelemetry
+	if stateExists {
+		if t, terr := daemon.ReadNodeTelemetry(dir); terr == nil && t != nil {
+			tel = t
+		}
+	}
+
 	var readiness *gateReadinessReport
 	if cfg != nil {
 		readiness = evaluateGateReadiness(cfgAbs, cfg, dir, stateDir, stateExists, nsSupported, bwrapRes)
@@ -218,6 +226,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 			Bwrap:              bwrapRes,
 		},
 		CAS:           casRes,
+		Telemetry:     tel,
 		GateReadiness: readiness,
 		Healthy:       healthy,
 	}
@@ -445,6 +454,13 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 		rep.CAS.ObjectCount, rep.CAS.ChunkIndexCount, rep.CAS.PinCount, rep.CAS.TmpCount)
 	if len(rep.CAS.Issues) > 0 {
 		fmt.Fprintf(w, "cas_issues: %s\n", strings.Join(rep.CAS.Issues, "; "))
+	}
+	if rep.Telemetry != nil {
+		t := rep.Telemetry
+		fmt.Fprintf(w, "telemetry: jobs=%d wall_ms=%d cas_hits=%d cas_misses=%d bytes_fetched=%d bytes_deduped=%d transient_5xx=%d(502=%d,503=%d) transport_errs=%d unsigned=%d backoffs=%d backoff_ms=%d consecutive_502_503=%d\n",
+			t.JobsCompleted, t.TotalWallMs, t.CASHits, t.CASMisses, t.BytesFetched, t.BytesDeduped,
+			t.TransientRefusals, t.Gateway502, t.Gateway503, t.TransportErrors, t.UnsignedAnswers,
+			t.BackoffEvents, t.TotalBackoffMs, t.Consecutive502503)
 	}
 	if rep.GateReadiness != nil {
 		gr := rep.GateReadiness
