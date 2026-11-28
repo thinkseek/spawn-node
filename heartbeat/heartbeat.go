@@ -105,6 +105,12 @@ type Config struct {
 	// (default 500 ms).
 	EdgeSpacing time.Duration
 	Timeout     time.Duration // per request (default 10 s)
+	// TransientBackoff configures bounded jittered exponential backoff for
+	// transient refusals (502/503, transport errors, unsigned answers, signed
+	// backoff refusals). Zero selects DefaultTransientBackoffPolicy().
+	TransientBackoff BackoffPolicy
+	// OnTelemetry is called after refusal or backoff counters change (must not block).
+	OnTelemetry func()
 	Logf        func(format string, a ...any)
 }
 
@@ -120,6 +126,7 @@ type Snapshot struct {
 	GrantsPaused bool
 	Drain        bool
 	LastEdge     string
+	Refusals     RefusalTelemetry
 }
 
 // Loop is the beat loop of one process (one boot).
@@ -130,28 +137,30 @@ type Loop struct {
 	exitCh    chan struct{}
 	exitOnce  sync.Once
 
-	mu              sync.Mutex
-	seq             uint64
-	offsetMs        int64
-	failures        int
-	nextBeat        time.Duration
-	leaseTTL        time.Duration
-	beatsSent       int
-	signed          int
-	grantsPaused    bool
-	drain           bool
-	drainBeatSent   bool
-	specPending     bool
-	lastEdge        string
-	lastSent        time.Time
-	pendingEdge     string
-	edgeCh          chan struct{}
-	spec            []byte
-	specChanged     bool
-	lastPower       *proto.PowerTelemetry
-	hasLastPower    bool
-	pendingPower    *proto.PowerTelemetry
-	hasPendingPower bool
+	mu                sync.Mutex
+	seq               uint64
+	offsetMs          int64
+	failures          int
+	transientFailures int
+	nextBeat          time.Duration
+	leaseTTL          time.Duration
+	beatsSent         int
+	signed            int
+	grantsPaused      bool
+	drain             bool
+	drainBeatSent     bool
+	specPending       bool
+	lastEdge          string
+	lastSent          time.Time
+	pendingEdge       string
+	edgeCh            chan struct{}
+	spec              []byte
+	specChanged       bool
+	lastPower         *proto.PowerTelemetry
+	hasLastPower      bool
+	pendingPower      *proto.PowerTelemetry
+	hasPendingPower   bool
+	refusals          RefusalTelemetry
 }
 
 // New builds a loop; Run starts it.
@@ -188,6 +197,11 @@ func New(cfg Config) (*Loop, error) {
 	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = RequestTimeout
+	}
+	if cfg.TransientBackoff == (BackoffPolicy{}) {
+		cfg.TransientBackoff = DefaultTransientBackoffPolicy()
+	} else if err := cfg.TransientBackoff.Validate(); err != nil {
+		return nil, fmt.Errorf("heartbeat: transient backoff: %w", err)
 	}
 	if cfg.Power != nil && cfg.PowerPollInterval <= 0 {
 		cfg.PowerPollInterval = 5 * time.Second
@@ -287,6 +301,49 @@ func (l *Loop) Snapshot() Snapshot {
 		GrantsPaused: l.grantsPaused,
 		Drain:        l.drain,
 		LastEdge:     l.lastEdge,
+		Refusals:     l.refusals,
+	}
+}
+
+func (l *Loop) recordRefusal(class RefusalClass) {
+	if class == RefusalNone {
+		return
+	}
+	l.mu.Lock()
+	switch class {
+	case RefusalGatewayBadGateway:
+		l.refusals.Gateway502++
+		l.refusals.Transient5xx++
+	case RefusalGatewayUnavailable:
+		l.refusals.Gateway503++
+		l.refusals.Transient5xx++
+	case RefusalTransport:
+		l.refusals.TransportErrors++
+	case RefusalUnsignedAnswer:
+		l.refusals.UnsignedAnswers++
+	case RefusalSignedBackoff:
+		l.refusals.SignedBackoffs++
+	case RefusalLocalSkip:
+		l.refusals.LocalSkips++
+	}
+	l.mu.Unlock()
+	if l.cfg.OnTelemetry != nil {
+		l.cfg.OnTelemetry()
+	}
+}
+
+func (l *Loop) recordBackoff(d time.Duration) {
+	ms := d.Milliseconds()
+	if d > 0 && ms == 0 {
+		ms = 1
+	}
+	l.mu.Lock()
+	l.refusals.BackoffEvents++
+	l.refusals.TotalBackoffMs += ms
+	l.refusals.LastBackoffMs = ms
+	l.mu.Unlock()
+	if l.cfg.OnTelemetry != nil {
+		l.cfg.OnTelemetry()
 	}
 }
 
@@ -334,9 +391,11 @@ const (
 )
 
 type outcome struct {
-	kind outcomeKind
-	code int // exit code for exitNow
-	err  error
+	kind   outcomeKind
+	code   int // exit code for exitNow
+	class  RefusalClass
+	status int
+	err    error
 }
 
 // ExitError is Run's error for an exit the protocol demands.
@@ -477,6 +536,14 @@ func (l *Loop) Run(ctx context.Context) error {
 			l.mu.Lock()
 			l.failures++
 			n := l.failures - 1
+			tN := n
+			if out.class.IsGatewayTransientHTTP() {
+				tN = l.transientFailures
+				l.transientFailures++
+				l.refusals.Consecutive502503++
+			} else {
+				l.refusals.Consecutive502503 = 0
+			}
 			l.mu.Unlock()
 			if out.err != nil {
 				l.cfg.Logf("heartbeat: %v", out.err)
@@ -484,10 +551,16 @@ func (l *Loop) Run(ctx context.Context) error {
 			if ctx.Err() != nil || stepCtx.Err() != nil {
 				return handleStepDone()
 			}
-			backoff := Backoff(n, l.cfg.Rand)
+			var backoff time.Duration
+			if out.class.IsTransient() {
+				backoff = l.cfg.TransientBackoff.Delay(tN, l.cfg.Rand)
+			} else {
+				backoff = Backoff(n, l.cfg.Rand)
+			}
 			if mode == exitWhenDrained {
 				backoff = min(backoff, 2*time.Second)
 			}
+			l.recordBackoff(backoff)
 			// Edges do not cut a backoff short: a failing gateway is not
 			// stampeded by a burst of local events. A drain trigger wakes
 			// immediately so idle workers exit or busy drains start the clock.
@@ -751,22 +824,30 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 func (l *Loop) send(ctx context.Context, method, target string, body []byte) (*proto.SignedRequest, *transport.Result, *proto.Ack, *outcome) {
 	req, err := l.NewRequest(method, target, body)
 	if err != nil {
-		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("build %s: %w", target, err)}
+		l.recordRefusal(RefusalTransport)
+		return nil, nil, nil, &outcome{kind: failure, class: RefusalTransport, err: fmt.Errorf("build %s: %w", target, err)}
 	}
 	res, err := l.cfg.Gateway.Do(ctx, req, l.cfg.Timeout, proto.MaxResponseBody)
 	if err != nil {
-		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("%s: %w", target, err)}
+		l.recordRefusal(RefusalTransport)
+		return nil, nil, nil, &outcome{kind: failure, class: RefusalTransport, err: fmt.Errorf("%s: %w", target, err)}
 	}
 	if res.Truncated {
-		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("%s: answer over cap; believed nothing", target)}
+		l.recordRefusal(RefusalUnsignedAnswer)
+		return nil, nil, nil, &outcome{kind: failure, class: RefusalUnsignedAnswer, status: res.Status, err: fmt.Errorf("%s: answer over cap; believed nothing", target)}
 	}
 	st, err := proto.VerifyResponse(l.cfg.Primary, req.Envelope, res.Status, res.Header, res.Body)
 	if err != nil {
-		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("%s: status %d, %v; believed nothing", target, res.Status, err)}
+		// Fail-closed: nothing in an unsigned response changes lease/grant/clock/seq state.
+		// HTTP 502/503 status only classifies transient gateway backoff and telemetry.
+		class := classifyUnsignedHTTPStatus(res.Status)
+		l.recordRefusal(class)
+		return nil, nil, nil, &outcome{kind: failure, class: class, status: res.Status, err: fmt.Errorf("%s: status %d, %v; believed nothing", target, res.Status, err)}
 	}
 	var ack proto.Ack
 	if err := json.Unmarshal(res.Body, &ack); err != nil {
-		return nil, nil, nil, &outcome{kind: failure, err: fmt.Errorf("%s: signed answer does not parse: %v", target, err)}
+		l.recordRefusal(RefusalUnsignedAnswer)
+		return nil, nil, nil, &outcome{kind: failure, class: RefusalUnsignedAnswer, status: res.Status, err: fmt.Errorf("%s: signed answer does not parse: %v", target, err)}
 	}
 	ack.ServerTimeMs = st
 	l.mu.Lock()
@@ -802,7 +883,9 @@ func (l *Loop) refusal(target string, status int, ack *proto.Ack, rawBody []byte
 	case status == 409 && ack.Error == "beat_first":
 		return outcome{kind: retryNow, err: errors.New("beat_first")}
 	}
-	return outcome{kind: failure, err: fmt.Errorf("%s: signed refusal %d %s", target, status, ack.Error)}
+	class := classifySignedFailureHTTPStatus(status)
+	l.recordRefusal(class)
+	return outcome{kind: failure, class: class, status: status, err: fmt.Errorf("%s: signed refusal %d %s", target, status, ack.Error)}
 }
 
 // beat sends one heartbeat and applies a signed answer.
@@ -810,13 +893,14 @@ func (l *Loop) beat(ctx context.Context, edge string) outcome {
 	wasDraining := l.isDraining()
 	body, fits, err := l.BuildBeat(edge)
 	if err != nil {
-		return outcome{kind: failure, err: err}
+		return outcome{kind: failure, class: RefusalLocalSkip, err: err}
 	}
 	l.mu.Lock()
 	l.grantsPaused = !fits
 	l.mu.Unlock()
 	if !fits {
-		return outcome{kind: localSkip, err: errors.New("beat over 4 KiB even without phase and elapsed_s: refused locally, grants paused")}
+		l.recordRefusal(RefusalLocalSkip)
+		return outcome{kind: localSkip, class: RefusalLocalSkip, err: errors.New("beat over 4 KiB even without phase and elapsed_s: refused locally, grants paused")}
 	}
 	sent := time.Now() // monotonic: the self-fence deadline counts from here
 	l.mu.Lock()
@@ -835,6 +919,8 @@ func (l *Loop) beat(ctx context.Context, edge string) outcome {
 	}
 	l.mu.Lock()
 	l.failures = 0
+	l.transientFailures = 0
+	l.refusals.Consecutive502503 = 0
 	l.mu.Unlock()
 	if len(ack.NeedSync) > 0 && l.cfg.OnNeedSync != nil && !l.isDraining() {
 		l.cfg.OnNeedSync(ack.NeedSync)

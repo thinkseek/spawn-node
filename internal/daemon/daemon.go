@@ -140,6 +140,7 @@ type Node struct {
 	Loop      *heartbeat.Loop
 	Leases    *leases.Manager
 	Store     *cas.Store
+	Fetcher   *artifacts.Fetcher
 	Syncer    *nodesync.Syncer
 	Executor  *executor.Executor
 	Submitter *result.Submitter
@@ -147,11 +148,13 @@ type Node struct {
 	Watchdog  *watchdog.Watchdog
 	base      *spec.Spec
 	results   string
+	stateDir  string
 
-	syncWG   sync.WaitGroup
-	syncMu   sync.Mutex
-	syncing  bool
-	syncErrs int
+	telemetryMu sync.Mutex
+	syncWG      sync.WaitGroup
+	syncMu      sync.Mutex
+	syncing     bool
+	syncErrs    int
 }
 
 // BaseSpec merges the configuration over the enrolled spec.
@@ -273,7 +276,7 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	n := &Node{Store: store, base: base, results: filepath.Join(o.Root, "results")}
+	n := &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir}
 	launcher := o.Launcher
 	if launcher == nil {
 		switch c.Sandbox {
@@ -297,7 +300,12 @@ func Run(ctx context.Context, o Options) error {
 			logf("watchdog: %v", err)
 		}
 	}
-	n.Submitter = &result.Submitter{Gateway: o.Gateway, Primary: primary, Logf: logf}
+	n.Submitter = &result.Submitter{
+		Gateway:     o.Gateway,
+		Primary:     primary,
+		Logf:        logf,
+		OnTelemetry: func() { _ = n.PersistTelemetry() },
+	}
 	n.Leases, err = leases.Open(st.Dir, n.results, leases.Options{
 		Edge: func(e string) {
 			if n.Loop != nil {
@@ -315,7 +323,16 @@ func Run(ctx context.Context, o Options) error {
 	defer n.Leases.Close()
 	n.Submitter.Leases = n.Leases
 
-	fetcher := &artifacts.Fetcher{Store: store, Gateway: o.Gateway, Primary: primary, HTTPS: o.HTTPS, Logf: logf, Sleep: o.FetchSleep}
+	fetcher := &artifacts.Fetcher{
+		Store:       store,
+		Gateway:     o.Gateway,
+		Primary:     primary,
+		HTTPS:       o.HTTPS,
+		Logf:        logf,
+		Sleep:       o.FetchSleep,
+		OnTelemetry: func() { _ = n.PersistTelemetry() },
+	}
+	n.Fetcher = fetcher
 	n.Syncer, err = nodesync.New(nodesync.Config{
 		Root: o.Root, Store: store, Fetcher: fetcher, Static: base.HoldsMap(),
 		WebInstall: c.WebInstall, ToolchainInstall: c.ToolchainInstall, Logf: logf,
@@ -336,9 +353,11 @@ func Run(ctx context.Context, o Options) error {
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir,
 		Path: c.GatePath, Home: home, RustupHome: c.RustupHome, GatePGBin: c.GatePGBin,
 		GateCapMB: c.GateCapMB, MinFreeGB: c.MinFreeGB,
-		Env:  result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
-		Logf: logf,
+		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
+		Logf:                   logf,
+		IncludeTelemetryInMeta: true,
 		OnFinished: func(proto.JobEpoch) {
+			_ = n.PersistTelemetry()
 			n.Submitter.Notify()
 		},
 	})
@@ -363,6 +382,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	bg, stopBG := context.WithCancel(ctx)
 	var wg sync.WaitGroup
+	defer func() { _ = n.PersistTelemetry() }()
 	defer func() { stopBG(); wg.Wait(); n.syncWG.Wait() }()
 
 	n.Loop, err = heartbeat.New(heartbeat.Config{
@@ -374,9 +394,10 @@ func Run(ctx context.Context, o Options) error {
 			}
 			n.needSync(bg, need, logf)
 		},
-		WarmBases: n.Executor.WarmBases,
-		OnAck:     n.Submitter.Notify,
-		Power:     powerProbe, PowerPollInterval: o.PowerPollInterval,
+		WarmBases:   n.Executor.WarmBases,
+		OnAck:       n.Submitter.Notify,
+		OnTelemetry: func() { _ = n.PersistTelemetry() },
+		Power:       powerProbe, PowerPollInterval: o.PowerPollInterval,
 		Logf: logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
 		DrainTimeout: drainTimeout, Drain: o.Drain,
 		BuildSHA: buildinfo.SHA(), NodeVersion: buildinfo.Version,
@@ -390,6 +411,7 @@ func Run(ctx context.Context, o Options) error {
 	if err := n.refreshSpec(); err != nil {
 		return err
 	}
+	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
 	wg.Add(3)
