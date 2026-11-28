@@ -350,9 +350,18 @@ func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, err
 	if err != nil {
 		return PutResult{}, err
 	}
+	fClosed := false
+	closeF := func() {
+		if !fClosed {
+			fClosed = true
+			_ = f.Close()
+		}
+	}
+	defer closeF()
+
 	n, verr := verifyReader(f, want)
-	_ = f.Close()
 	if verr != nil {
+		closeF()
 		_ = os.Remove(tmpPath)
 		return PutResult{}, verr
 	}
@@ -367,16 +376,44 @@ func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, err
 		existingSize, exErr := verifyReader(existing, want)
 		_ = existing.Close()
 		if exErr == nil {
+			closeF()
 			_ = os.Remove(tmpPath)
 			if terr := s.Touch(ns, want); terr != nil {
 				return PutResult{}, terr
 			}
 			return PutResult{Path: dst, Digest: want, Size: existingSize, Deduped: true}, nil
 		}
-	}
-	if err := os.Chmod(tmpPath, 0o444); err != nil {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return PutResult{}, err
 	}
+	if err := f.Chmod(0o444); err != nil {
+		return PutResult{}, err
+	}
+	fStat, err := f.Stat()
+	if err != nil {
+		return PutResult{}, err
+	}
+	if err := verifyNoSymlinkUnderRoot(s.Root, tmpPath); err != nil {
+		return PutResult{}, err
+	}
+	tmpLfi, err := os.Lstat(tmpPath)
+	if err != nil {
+		return PutResult{}, err
+	}
+	if tmpLfi.Mode()&os.ModeSymlink != 0 || !tmpLfi.Mode().IsRegular() || !os.SameFile(fStat, tmpLfi) {
+		return PutResult{}, fmt.Errorf("%w: %s", ErrNotPlain, tmpPath)
+	}
+	if err := verifyNoSymlinkUnderRoot(s.Root, dst); err != nil {
+		return PutResult{}, err
+	}
+	if dstLfi, err := os.Lstat(dst); err == nil {
+		if dstLfi.Mode()&os.ModeSymlink != 0 || !dstLfi.Mode().IsRegular() {
+			return PutResult{}, fmt.Errorf("%w: %s", ErrNotPlain, dst)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return PutResult{}, err
+	}
+	closeF()
 	if err := os.Rename(tmpPath, dst); err != nil {
 		return PutResult{}, err
 	}

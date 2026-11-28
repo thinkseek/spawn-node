@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thinkseek/spawn-node/artifacts"
@@ -131,6 +132,8 @@ type Options struct {
 	// Drain and DrainTimeout coordinate graceful epoch drain on signals/tests.
 	Drain        <-chan struct{}
 	DrainTimeout time.Duration
+	// TelemetryFlushInterval rate-limits background telemetry.json writes (zero: defaultTelemetryFlushInterval).
+	TelemetryFlushInterval time.Duration
 	// Ready is called once everything is assembled.
 	Ready func(*Node)
 }
@@ -150,11 +153,14 @@ type Node struct {
 	results   string
 	stateDir  string
 
-	telemetryMu sync.Mutex
-	syncWG      sync.WaitGroup
-	syncMu      sync.Mutex
-	syncing     bool
-	syncErrs    int
+	telemetryMu     sync.Mutex
+	telemetryNotify chan struct{}
+	telemetryDirty  atomic.Bool
+	telemetryWrites atomic.Int64
+	syncWG          sync.WaitGroup
+	syncMu          sync.Mutex
+	syncing         bool
+	syncErrs        int
 }
 
 // BaseSpec merges the configuration over the enrolled spec.
@@ -300,11 +306,12 @@ func Run(ctx context.Context, o Options) error {
 			logf("watchdog: %v", err)
 		}
 	}
+	n.telemetryNotify = make(chan struct{}, 1)
 	n.Submitter = &result.Submitter{
 		Gateway:     o.Gateway,
 		Primary:     primary,
 		Logf:        logf,
-		OnTelemetry: func() { _ = n.PersistTelemetry() },
+		OnTelemetry: n.MarkTelemetryDirty,
 	}
 	n.Leases, err = leases.Open(st.Dir, n.results, leases.Options{
 		Edge: func(e string) {
@@ -330,7 +337,7 @@ func Run(ctx context.Context, o Options) error {
 		HTTPS:       o.HTTPS,
 		Logf:        logf,
 		Sleep:       o.FetchSleep,
-		OnTelemetry: func() { _ = n.PersistTelemetry() },
+		OnTelemetry: n.MarkTelemetryDirty,
 	}
 	n.Fetcher = fetcher
 	n.Syncer, err = nodesync.New(nodesync.Config{
@@ -357,7 +364,7 @@ func Run(ctx context.Context, o Options) error {
 		Logf:                   logf,
 		IncludeTelemetryInMeta: true,
 		OnFinished: func(proto.JobEpoch) {
-			_ = n.PersistTelemetry()
+			n.MarkTelemetryDirty()
 			n.Submitter.Notify()
 		},
 	})
@@ -396,7 +403,7 @@ func Run(ctx context.Context, o Options) error {
 		},
 		WarmBases:   n.Executor.WarmBases,
 		OnAck:       n.Submitter.Notify,
-		OnTelemetry: func() { _ = n.PersistTelemetry() },
+		OnTelemetry: n.MarkTelemetryDirty,
 		Power:       powerProbe, PowerPollInterval: o.PowerPollInterval,
 		Logf: logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
 		DrainTimeout: drainTimeout, Drain: o.Drain,
@@ -414,10 +421,11 @@ func Run(ctx context.Context, o Options) error {
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(3)
+	wg.Add(4)
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
 	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
 	go func() { defer wg.Done(); n.gcLoop(bg, logf) }()
+	go func() { defer wg.Done(); n.telemetryLoop(bg, o.TelemetryFlushInterval) }()
 	if o.Ready != nil {
 		o.Ready(n)
 	}

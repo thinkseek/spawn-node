@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -150,5 +151,46 @@ func TestDaemonEndToEndTelemetryAnd502Persistence(t *testing.T) {
 	}
 	if persisted.Gateway502 < 1 || persisted.TransientRefusals < 1 || persisted.BackoffEvents < 1 || persisted.TotalBackoffMs < 500 {
 		t.Fatalf("persisted 502/backoff metrics missing: %+v", persisted)
+	}
+}
+
+func TestMarkTelemetryDirtyCoalescesBurstWrites(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{
+		stateDir:        stateDir,
+		telemetryNotify: make(chan struct{}, 1),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		n.telemetryLoop(ctx, 40*time.Millisecond)
+	}()
+
+	// Fire 200 rapid dirty signals inside a tight burst; telemetryLoop must coalesce them.
+	for i := 0; i < 200; i++ {
+		n.MarkTelemetryDirty()
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && n.telemetryWrites.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	writes := n.telemetryWrites.Load()
+	if writes < 1 || writes > 3 {
+		cancel()
+		<-done
+		t.Fatalf("coalesced telemetry writes = %d, want in [1, 3] for 200 burst signals", writes)
+	}
+	cancel()
+	<-done
+
+	got, err := ReadNodeTelemetry(root)
+	if err != nil || got == nil || got.SchemaVersion != telemetryV1 {
+		t.Fatalf("ReadNodeTelemetry after burst = %+v err=%v", got, err)
 	}
 }
