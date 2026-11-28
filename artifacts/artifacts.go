@@ -13,12 +13,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thinkseek/spawn-node/cas"
@@ -48,6 +48,12 @@ type Fetcher struct {
 	Logf     func(format string, a ...any)
 	// Sleep between attempts (tests make it instant).
 	Sleep func(ctx context.Context, d time.Duration) bool
+	// OnTelemetry is notified outside locks when CAS hit/miss or transient
+	// refusal metrics change.
+	OnTelemetry func()
+
+	mu    sync.Mutex
+	stats Telemetry
 }
 
 // Error codes a job reports as wrapper_error.
@@ -91,16 +97,35 @@ func (f *Fetcher) sleep(ctx context.Context, d time.Duration) bool {
 // re-verified first (it may have been damaged on disk) and fetched again if
 // it does not verify.
 func (f *Fetcher) Fetch(ctx context.Context, ns string, a proto.ArtifactURL) (string, error) {
+	st, err := f.FetchWithStats(ctx, ns, a)
+	if err != nil {
+		return "", err
+	}
+	return st.Path, nil
+}
+
+// FetchWithStats behaves like Fetch and additionally returns CAS cache-hit,
+// byte accounting, and transient gateway refusal statistics.
+func (f *Fetcher) FetchWithStats(ctx context.Context, ns string, a proto.ArtifactURL) (FetchStats, error) {
 	d, err := cas.ParseDigest(a.Digest)
 	if err != nil {
-		return "", &Error{CodeFetchFailed, a.Digest, err}
+		return FetchStats{}, &Error{CodeFetchFailed, a.Digest, err}
 	}
 	if _, err := d.NewHash(); err != nil {
-		return "", &Error{CodeFetchFailed, a.Digest, err}
+		return FetchStats{}, &Error{CodeFetchFailed, a.Digest, err}
 	}
 	if f.Store.Has(d) {
 		if err := f.Store.Verify(d); err == nil {
-			return f.Store.Path(d), f.Store.Touch(ns, d)
+			if err := f.Store.Touch(ns, d); err != nil {
+				return FetchStats{}, err
+			}
+			p := f.Store.Path(d)
+			var size int64
+			if fi, lerr := os.Lstat(p); lerr == nil && fi.Mode().IsRegular() {
+				size = fi.Size()
+			}
+			f.recordCASHit(size)
+			return FetchStats{Path: p, Bytes: size, CacheHit: true}, nil
 		}
 		f.logf("artifacts: stored %s does not verify; fetching again", d)
 		_ = os.Remove(f.Store.Path(d))
@@ -109,20 +134,51 @@ func (f *Fetcher) Fetch(ctx context.Context, ns string, a proto.ArtifactURL) (st
 	if attempts == 0 {
 		attempts = 4
 	}
-	var last error
-	mismatch := false
+	var (
+		last             error
+		mismatch         bool
+		transientRefusal int64
+		gw502            int64
+		gw503            int64
+		totalBackoffMs   int64
+	)
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
-			ceil := min(time.Second<<i, 30*time.Second)
-			if !f.sleep(ctx, time.Duration(rand.Int64N(int64(ceil)+1))) {
-				return "", &Error{CodeFetchFailed, a.Digest, ctx.Err()}
+			dly := equalJitterDelay(i-1, time.Second, 30*time.Second)
+			bMs := durationMsNonZero(dly)
+			totalBackoffMs += bMs
+			f.recordBackoff(bMs)
+			if !f.sleep(ctx, dly) {
+				return FetchStats{}, &Error{CodeFetchFailed, a.Digest, ctx.Err()}
 			}
 		}
-		err := f.download(ctx, d, a)
+		_, status, err := f.download(ctx, d, a)
+		if isTransientGatewayStatus(status) {
+			transientRefusal++
+			if status == http.StatusBadGateway {
+				gw502++
+			} else if status == http.StatusServiceUnavailable {
+				gw503++
+			}
+			f.recordTransientHTTP(status)
+		}
 		if err == nil {
-			p, err := f.Store.Commit(ns, f.Store.PartialPath(d), d)
+			res, err := f.Store.CommitWithStats(ns, f.Store.PartialPath(d), d)
 			if err == nil {
-				return p, nil
+				if res.Deduped {
+					f.recordCASHit(res.Size)
+				} else {
+					f.recordCASMiss(res.Size)
+				}
+				return FetchStats{
+					Path:              res.Path,
+					Bytes:             res.Size,
+					CacheHit:          res.Deduped,
+					TransientRefusals: transientRefusal,
+					Gateway502:        gw502,
+					Gateway503:        gw503,
+					BackoffMs:         totalBackoffMs,
+				}, nil
 			}
 			last = err
 			if cas.IsMismatch(err) {
@@ -143,12 +199,12 @@ func (f *Fetcher) Fetch(ctx context.Context, ns string, a proto.ArtifactURL) (st
 	if mismatch && cas.IsMismatch(last) {
 		code = CodeDigestMismatch
 	}
-	return "", &Error{code, a.Digest, last}
+	return FetchStats{}, &Error{code, a.Digest, last}
 }
 
 // download appends to the partial file, resuming with Range when part of
 // it is already there, until the server says it is complete.
-func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactURL) error {
+func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactURL) (int64, int, error) {
 	part := f.Store.PartialPath(d)
 	var have int64
 	if fi, err := os.Stat(part); err == nil {
@@ -159,7 +215,7 @@ func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactUR
 		have = 0
 	}
 	if a.Size > 0 && have == a.Size {
-		return nil // complete: Commit verifies it
+		return have, 0, nil // complete: Commit verifies it
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -171,7 +227,7 @@ func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactUR
 	}
 	resp, err := f.open(ctx, a.URL, extra)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	defer resp.Body.Close()
 	flags := os.O_WRONLY | os.O_CREATE
@@ -179,7 +235,7 @@ func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactUR
 	case resp.StatusCode == http.StatusPartialContent && have > 0:
 		start, err := contentRangeStart(resp.Header.Get("Content-Range"))
 		if err != nil || start != have {
-			return fmt.Errorf("206 with Content-Range %q for a resume at %d", resp.Header.Get("Content-Range"), have)
+			return 0, resp.StatusCode, fmt.Errorf("206 with Content-Range %q for a resume at %d", resp.Header.Get("Content-Range"), have)
 		}
 		flags |= os.O_APPEND
 	case resp.StatusCode == http.StatusOK:
@@ -187,14 +243,14 @@ func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactUR
 		have = 0
 	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
 		_ = os.Remove(part)
-		return errors.New("416: partial file does not match the object; restarting")
+		return 0, resp.StatusCode, errors.New("416: partial file does not match the object; restarting")
 	default:
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("status %d", resp.StatusCode)
+		return 0, resp.StatusCode, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	out, err := os.OpenFile(part, flags, 0o600)
 	if err != nil {
-		return err
+		return 0, resp.StatusCode, err
 	}
 	limit := int64(1) << 62
 	if a.Size > 0 {
@@ -203,15 +259,15 @@ func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactUR
 	n, werr := io.CopyBuffer(out, io.LimitReader(prog.Reader(resp.Body), limit), make([]byte, 64<<10))
 	cerr := out.Close()
 	if werr != nil || cerr != nil {
-		return errors.Join(werr, cerr)
+		return 0, resp.StatusCode, errors.Join(werr, cerr)
 	}
 	if a.Size > 0 && have+n != a.Size {
 		if have+n > a.Size {
 			_ = os.Remove(part)
 		}
-		return fmt.Errorf("got %d of %d bytes", have+n, a.Size)
+		return 0, resp.StatusCode, fmt.Errorf("got %d of %d bytes", have+n, a.Size)
 	}
-	return nil
+	return have + n, resp.StatusCode, nil
 }
 
 func contentRangeStart(v string) (int64, error) {
@@ -282,9 +338,15 @@ func (f *Fetcher) RegistryManifest(ctx context.Context) (*Manifest, error) {
 		return nil, errors.New("registry-manifest: answer over cap")
 	}
 	if _, err := proto.VerifyResponse(f.Primary, req.Envelope, res.Status, res.Header, res.Body); err != nil {
+		if isTransientGatewayStatus(res.Status) {
+			f.recordTransientHTTP(res.Status)
+		}
 		return nil, fmt.Errorf("registry-manifest: status %d: %w", res.Status, err)
 	}
 	if res.Status != 200 {
+		if isTransientGatewayStatus(res.Status) {
+			f.recordTransientHTTP(res.Status)
+		}
 		return nil, fmt.Errorf("registry-manifest: signed refusal %d: %s", res.Status, res.Body)
 	}
 	var m Manifest
