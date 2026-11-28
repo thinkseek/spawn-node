@@ -64,6 +64,11 @@ type Config struct {
 	Pools        proto.Pools // totals; Free is computed from the lease table
 	TmpfsTotalMB int64
 	Draining     bool // the node's own wish to take no work
+	// DrainTimeout bounds graceful epoch drain (default DefaultDrainTimeout = 5m;
+	// negative values fail closed in New).
+	DrainTimeout time.Duration
+	// Drain, when closed, transitions the loop into WorkerDraining with DrainTimeout.
+	Drain <-chan struct{}
 
 	Leases *leases.Manager
 	Runner Runner
@@ -119,8 +124,11 @@ type Snapshot struct {
 
 // Loop is the beat loop of one process (one boot).
 type Loop struct {
-	cfg    Config
-	nodeID string
+	cfg       Config
+	nodeID    string
+	lifecycle *Lifecycle
+	exitCh    chan struct{}
+	exitOnce  sync.Once
 
 	mu              sync.Mutex
 	seq             uint64
@@ -132,6 +140,7 @@ type Loop struct {
 	signed          int
 	grantsPaused    bool
 	drain           bool
+	drainBeatSent   bool
 	specPending     bool
 	lastEdge        string
 	lastSent        time.Time
@@ -149,6 +158,12 @@ type Loop struct {
 func New(cfg Config) (*Loop, error) {
 	if cfg.Gateway == nil || cfg.Leases == nil || len(cfg.Key) != ed25519.PrivateKeySize || len(cfg.Primary) != ed25519.PublicKeySize {
 		return nil, errors.New("heartbeat: gateway, leases, key and primary key are required")
+	}
+	if cfg.DrainTimeout < 0 {
+		return nil, errors.New("heartbeat: drain timeout must be non-negative")
+	}
+	if cfg.DrainTimeout == 0 {
+		cfg.DrainTimeout = DefaultDrainTimeout
 	}
 	if cfg.CellID == "" {
 		cfg.CellID = "c0"
@@ -180,11 +195,46 @@ func New(cfg Config) (*Loop, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
+	lifecycle := NewLifecycle()
+	if cfg.Draining {
+		lifecycle.BeginDrain("config")
+	}
 	return &Loop{
 		cfg: cfg, nodeID: proto.KeyID(cfg.Key.Public().(ed25519.PublicKey)),
+		lifecycle: lifecycle, exitCh: make(chan struct{}),
 		nextBeat: DefaultNextBeat, leaseTTL: 90 * time.Second, edgeCh: make(chan struct{}, 1),
 		spec: append([]byte(nil), cfg.Spec...),
 	}, nil
+}
+
+// State returns the loop's closed lifecycle state (Running, Draining, or Stopped).
+func (l *Loop) State() WorkerState { return l.lifecycle.State() }
+
+// Drain transitions the worker from Running to Draining (idempotent) and wakes
+// Run so it stops accepting grants, sends a draining beat, waits for active jobs
+// and pending results until DrainTimeout, and then exits.
+func (l *Loop) Drain(reason string) bool {
+	changed := l.lifecycle.BeginDrain(reason)
+	l.exitOnce.Do(func() {
+		close(l.exitCh)
+	})
+	return changed
+}
+
+func (l *Loop) isDraining() bool {
+	return l.lifecycle.State() != WorkerRunning
+}
+
+func (l *Loop) markDrainBeatSent() {
+	l.mu.Lock()
+	l.drainBeatSent = true
+	l.mu.Unlock()
+}
+
+func (l *Loop) hasSentDrainBeat() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.drainBeatSent
 }
 
 // Spec is the spec the beats currently name.
@@ -226,7 +276,18 @@ func (l *Loop) Primary() ed25519.PublicKey { return l.cfg.Primary }
 func (l *Loop) Snapshot() Snapshot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return Snapshot{l.seq, l.offsetMs, l.failures, l.nextBeat, l.leaseTTL, l.beatsSent, l.signed, l.grantsPaused, l.drain, l.lastEdge}
+	return Snapshot{
+		Seq:          l.seq,
+		OffsetMs:     l.offsetMs,
+		Failures:     l.failures,
+		NextBeat:     l.nextBeat,
+		LeaseTTL:     l.leaseTTL,
+		BeatsSent:    l.beatsSent,
+		SignedAnswer: l.signed,
+		GrantsPaused: l.grantsPaused,
+		Drain:        l.drain,
+		LastEdge:     l.lastEdge,
+	}
 }
 
 // Notify asks for a beat soon (an edge). Edges coalesce: many notifications
@@ -286,18 +347,133 @@ type ExitError struct {
 
 func (e *ExitError) Error() string { return fmt.Sprintf("exit %d: %s", e.Code, e.Reason) }
 
-// Run beats until ctx ends or the protocol demands an exit (*ExitError).
+type exitPolicy uint8
+
+const (
+	exitOnContextOnly exitPolicy = iota
+	exitWhenDrained
+)
+
+// Run beats until ctx ends, graceful drain finishes cleanly (nil) or times out
+// (*ExitError{Code: ExitDrainTimeout}), or the protocol demands an exit (*ExitError).
 func (l *Loop) Run(ctx context.Context) error {
+	defer l.lifecycle.MarkStopped()
+
+	var watchWG sync.WaitGroup
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer func() {
+		stopWatch()
+		watchWG.Wait()
+	}()
+	if l.cfg.Drain != nil {
+		select {
+		case <-l.cfg.Drain:
+			l.Drain("signal")
+		default:
+			watchWG.Add(1)
+			go func() {
+				defer watchWG.Done()
+				select {
+				case <-l.cfg.Drain:
+					l.Drain("signal")
+				case <-watchCtx.Done():
+				}
+			}()
+		}
+	}
+
+	mode := exitOnContextOnly
+	stepCtx := ctx
+	var drainCancel context.CancelFunc = func() {}
+	defer func() { drainCancel() }()
+	var wakeOnDrain <-chan struct{} = l.exitCh
+
+	maybeEnterDrain := func() bool {
+		if mode == exitWhenDrained {
+			return false
+		}
+		select {
+		case <-l.exitCh:
+			mode = exitWhenDrained
+			wakeOnDrain = nil
+			var dctx context.Context
+			dctx, drainCancel = context.WithTimeout(ctx, l.cfg.DrainTimeout)
+			stepCtx = dctx
+			l.cfg.Logf("heartbeat: entering graceful drain (%s), timeout %s", l.lifecycle.DrainReason(), l.cfg.DrainTimeout)
+			return true
+		default:
+			return false
+		}
+	}
+
+	handleStepDone := func() error {
+		if ctx.Err() != nil {
+			if l.isDraining() {
+				if running, _ := l.cfg.Leases.Snapshot(); len(running) > 0 {
+					l.cfg.Logf("heartbeat: hard cancel during drain; aborting %d running job(s)", len(running))
+					l.cfg.Leases.StopAllWithReason(leases.KillDrainTimeout)
+				}
+			}
+			return ctx.Err()
+		}
+		if mode == exitWhenDrained && stepCtx.Err() != nil {
+			running, pending := l.cfg.Leases.Snapshot()
+			if len(running) == 0 && len(pending) == 0 {
+				return nil
+			}
+			l.cfg.Logf("heartbeat: drain timeout (%s) exceeded with %d running and %d pending lease(s); aborting", l.cfg.DrainTimeout, len(running), len(pending))
+			l.cfg.Leases.StopAllWithReason(leases.KillDrainTimeout)
+			return &ExitError{
+				Code:   ExitDrainTimeout,
+				Reason: fmt.Sprintf("drain timeout (%s) exceeded with %d running and %d pending lease(s)", l.cfg.DrainTimeout, len(running), len(pending)),
+			}
+		}
+		return stepCtx.Err()
+	}
+
+	finishIfDrained := func(edge string) (bool, error) {
+		if mode != exitWhenDrained {
+			return false, nil
+		}
+		running, pending := l.cfg.Leases.Snapshot()
+		if len(running) == 0 && len(pending) == 0 {
+			if !l.hasSentDrainBeat() && stepCtx.Err() == nil {
+				bestCtx, cancelBeat := context.WithTimeout(stepCtx, min(2*time.Second, l.cfg.Timeout))
+				_ = l.cycle(bestCtx, edge)
+				cancelBeat()
+			}
+			return true, nil
+		}
+		if stepCtx.Err() != nil {
+			return true, handleStepDone()
+		}
+		return false, nil
+	}
+
 	edge := proto.EdgeBoot
 	for {
-		out := l.cycle(ctx, edge)
-		switch out.kind {
-		case exitNow:
+		maybeEnterDrain()
+		if done, err := finishIfDrained(edge); done {
+			return err
+		}
+		if ctx.Err() != nil {
+			return handleStepDone()
+		}
+
+		out := l.cycle(stepCtx, edge)
+		if out.kind == exitNow {
 			if out.code == ExitRevoked {
 				l.cfg.Leases.StopAll()
 			}
 			return &ExitError{out.code, out.err.Error()}
-		case failure, localSkip:
+		}
+
+		maybeEnterDrain()
+		if done, err := finishIfDrained(proto.EdgeTimer); done {
+			return err
+		}
+
+		if out.kind == failure || out.kind == localSkip {
 			l.mu.Lock()
 			l.failures++
 			n := l.failures - 1
@@ -305,21 +481,43 @@ func (l *Loop) Run(ctx context.Context) error {
 			if out.err != nil {
 				l.cfg.Logf("heartbeat: %v", out.err)
 			}
+			if ctx.Err() != nil || stepCtx.Err() != nil {
+				return handleStepDone()
+			}
+			backoff := Backoff(n, l.cfg.Rand)
+			if mode == exitWhenDrained {
+				backoff = min(backoff, 2*time.Second)
+			}
 			// Edges do not cut a backoff short: a failing gateway is not
-			// stampeded by a burst of local events.
-			if !sleep(ctx, Backoff(n, l.cfg.Rand), nil) {
-				return ctx.Err()
+			// stampeded by a burst of local events. A drain trigger wakes
+			// immediately so idle workers exit or busy drains start the clock.
+			if woke, dw := sleep(stepCtx, backoff, nil, wakeOnDrain); !woke {
+				if dw {
+					maybeEnterDrain()
+					edge = proto.EdgeTimer
+					continue
+				}
+				return handleStepDone()
 			}
 			edge = proto.EdgeTimer
 			continue
 		}
+
 		l.mu.Lock()
 		next := l.nextBeat
 		l.mu.Unlock()
-		var woke bool
-		edge, woke = l.waitNext(ctx, Jitter(next, l.cfg.Rand))
+		var woke, drainWoke bool
+		edge, woke, drainWoke = l.waitNext(stepCtx, Jitter(next, l.cfg.Rand), wakeOnDrain)
 		if !woke {
-			return ctx.Err()
+			if drainWoke || maybeEnterDrain() {
+				edge = proto.EdgeTimer
+				continue
+			}
+			return handleStepDone()
+		}
+		if drainWoke {
+			maybeEnterDrain()
+			edge = proto.EdgeTimer
 		}
 	}
 }
@@ -360,8 +558,9 @@ func (l *Loop) cycle(ctx context.Context, edge string) outcome {
 }
 
 // waitNext sleeps until the timer or an edge (no sooner than EdgeSpacing
-// after the last beat) and returns the edge to send.
-func (l *Loop) waitNext(ctx context.Context, d time.Duration) (string, bool) {
+// after the last beat) and returns the edge to send. If wakeOnDrain closes,
+// it wakes immediately so the loop begins draining without waiting for next_beat.
+func (l *Loop) waitNext(ctx context.Context, d time.Duration, wakeOnDrain <-chan struct{}) (string, bool, bool) {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	var powerTick <-chan time.Time
@@ -370,12 +569,14 @@ func (l *Loop) waitNext(ctx context.Context, d time.Duration) (string, bool) {
 		defer pt.Stop()
 		powerTick = pt.C
 	}
-	waitEdgeSpacing := func() (string, bool) {
+	waitEdgeSpacing := func() (string, bool, bool) {
 		l.mu.Lock()
 		wait := time.Until(l.lastSent.Add(l.cfg.EdgeSpacing))
 		l.mu.Unlock()
-		if wait > 0 && !sleep(ctx, wait, timer.C) {
-			return "", false
+		if wait > 0 {
+			if woke, dw := sleep(ctx, wait, timer.C, wakeOnDrain); !woke {
+				return "", false, dw
+			}
 		}
 		l.mu.Lock()
 		e := l.pendingEdge
@@ -384,17 +585,19 @@ func (l *Loop) waitNext(ctx context.Context, d time.Duration) (string, bool) {
 		if e == "" {
 			e = proto.EdgeTimer
 		}
-		return e, true
+		return e, true, false
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			return "", false
+			return "", false, false
+		case <-wakeOnDrain:
+			return proto.EdgeTimer, true, true
 		case <-timer.C:
 			l.mu.Lock()
 			l.pendingEdge = ""
 			l.mu.Unlock()
-			return proto.EdgeTimer, true
+			return proto.EdgeTimer, true, false
 		case <-l.edgeCh:
 			return waitEdgeSpacing()
 		case <-powerTick:
@@ -413,17 +616,20 @@ func (l *Loop) waitNext(ctx context.Context, d time.Duration) (string, bool) {
 	}
 }
 
-// sleep waits d (or until early fires); false when ctx ended.
-func sleep(ctx context.Context, d time.Duration, early <-chan time.Time) bool {
+// sleep waits d (or until early fires); returns (false, false) when ctx ended,
+// or (false, true) when wakeOnDrain closed.
+func sleep(ctx context.Context, d time.Duration, early <-chan time.Time, wakeOnDrain <-chan struct{}) (bool, bool) {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
-		return false
+		return false, false
+	case <-wakeOnDrain:
+		return false, true
 	case <-t.C:
 	case <-early:
 	}
-	return true
+	return true, false
 }
 
 func (l *Loop) takeSpecChanged() bool {
@@ -486,7 +692,7 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 	if len(running)+len(pending) > 0 {
 		state = "active"
 	}
-	if l.cfg.Draining {
+	if l.isDraining() {
 		state = "draining"
 	}
 	hb := proto.Heartbeat{
@@ -601,6 +807,7 @@ func (l *Loop) refusal(target string, status int, ack *proto.Ack, rawBody []byte
 
 // beat sends one heartbeat and applies a signed answer.
 func (l *Loop) beat(ctx context.Context, edge string) outcome {
+	wasDraining := l.isDraining()
 	body, fits, err := l.BuildBeat(edge)
 	if err != nil {
 		return outcome{kind: failure, err: err}
@@ -623,10 +830,13 @@ func (l *Loop) beat(ctx context.Context, edge string) outcome {
 		return l.refusal("/node/v1/heartbeat", res.Status, ack, res.Body)
 	}
 	l.applyAck(ack, sent)
+	if wasDraining {
+		l.markDrainBeatSent()
+	}
 	l.mu.Lock()
 	l.failures = 0
 	l.mu.Unlock()
-	if len(ack.NeedSync) > 0 && l.cfg.OnNeedSync != nil {
+	if len(ack.NeedSync) > 0 && l.cfg.OnNeedSync != nil && !l.isDraining() {
 		l.cfg.OnNeedSync(ack.NeedSync)
 	}
 	if l.cfg.OnAck != nil {
@@ -668,7 +878,7 @@ func (l *Loop) applyAck(ack *proto.Ack, sent time.Time) {
 			l.cfg.Logf("heartbeat: answer carried %d grants; at most 2 are read", len(ack.Grants))
 			break
 		}
-		if paused || ack.Drain || l.cfg.Draining || l.cfg.Runner == nil {
+		if paused || ack.Drain || l.isDraining() || l.cfg.Runner == nil {
 			l.cfg.Logf("heartbeat: grant not accepted (paused, draining or no executor)")
 			continue
 		}

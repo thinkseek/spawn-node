@@ -42,6 +42,8 @@ const (
 	MaxCoordTokenLen = 256
 	// MaxClockSkewMs enforces request timestamp window (±120s).
 	MaxClockSkewMs int64 = 120_000
+	// DefaultShutdownTimeout bounds in-flight request draining on shutdown.
+	DefaultShutdownTimeout = 30 * time.Second
 
 	requestVersion = "spawn-e2e-v2"
 	replyVersion   = "spawn-e2e-reply-v2"
@@ -72,6 +74,7 @@ type Config struct {
 	MaxQueuePerPeer  int
 	RatePerSec       float64
 	RateBurst        float64
+	ShutdownTimeout  time.Duration
 	Clock            func() time.Time
 }
 
@@ -531,6 +534,16 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 
 	deadline := h.clock().Add(time.Duration(waitMs) * time.Millisecond)
 	for {
+		select {
+		case <-h.stopCh:
+			writeJSON(w, http.StatusOK, map[string]any{
+				"channel_id": channelID,
+				"peer":       peer,
+				"envelopes":  []json.RawMessage{},
+			})
+			return
+		default:
+		}
 		now := h.clock()
 		h.mu.Lock()
 		h.sweepLocked(now)
@@ -580,6 +593,15 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 		case <-r.Context().Done():
 			timer.Stop()
 			h.removeWaiter(channelID, peer, wch)
+			return
+		case <-h.stopCh:
+			timer.Stop()
+			h.removeWaiter(channelID, peer, wch)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"channel_id": channelID,
+				"peer":       peer,
+				"envelopes":  []json.RawMessage{},
+			})
 			return
 		case <-wch:
 			timer.Stop()
@@ -814,6 +836,13 @@ func ListenAndServe(ctx context.Context, cfg Config) error {
 	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
 		return err
 	}
+	if cfg.ShutdownTimeout < 0 {
+		return fmt.Errorf("coord: negative shutdown timeout %s", cfg.ShutdownTimeout)
+	}
+	shutdownTimeout := cfg.ShutdownTimeout
+	if shutdownTimeout == 0 {
+		shutdownTimeout = DefaultShutdownTimeout
+	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:8792"
 	}
@@ -833,11 +862,15 @@ func ListenAndServe(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("coord: listen %s: %w", cfg.ListenAddr, err)
 	}
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
 	srv := &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
+	srv.RegisterOnShutdown(h.Close)
 	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -848,10 +881,18 @@ func ListenAndServe(ctx context.Context, cfg Config) error {
 
 	select {
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-		return nil
+		shutErr := srv.Shutdown(shutCtx)
+		if shutErr != nil {
+			cancelBase()
+			_ = srv.Close()
+		}
+		serveErr := <-errCh
+		if shutErr != nil {
+			return fmt.Errorf("coord: graceful shutdown: %w", shutErr)
+		}
+		return serveErr
 	case err := <-errCh:
 		return err
 	}

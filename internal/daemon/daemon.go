@@ -58,15 +58,28 @@ type Config struct {
 	Tier                string   `json:"tier"`
 	// Sandbox: "namespace" (default, Linux) or "direct-unsafe" (no
 	// isolation at all: tests and development only).
-	Sandbox          string   `json:"sandbox"`
-	WebInstall       []string `json:"web_install"`
-	ToolchainInstall []string `json:"toolchain_install"`
-	Git              string   `json:"git"`
+	Sandbox            string        `json:"sandbox"`
+	WebInstall         []string      `json:"web_install"`
+	ToolchainInstall   []string      `json:"toolchain_install"`
+	Git                string        `json:"git"`
+	DrainTimeout       string        `json:"drain_timeout,omitempty"`
+	parsedDrainTimeout time.Duration // populated by LoadConfig
+}
+
+// ErrInvalidConfig marks a semantically invalid configuration field (mapped to exit code 2 by CLI).
+var ErrInvalidConfig = errors.New("invalid config")
+
+// ParsedDrainTimeout returns the validated drain timeout from LoadConfig (defaulting to heartbeat.DefaultDrainTimeout).
+func (c *Config) ParsedDrainTimeout() time.Duration {
+	if c != nil && c.parsedDrainTimeout > 0 {
+		return c.parsedDrainTimeout
+	}
+	return heartbeat.DefaultDrainTimeout
 }
 
 // LoadConfig reads a configuration file ("" is the empty configuration).
 func LoadConfig(path string) (*Config, error) {
-	c := &Config{}
+	c := &Config{parsedDrainTimeout: heartbeat.DefaultDrainTimeout}
 	if path == "" {
 		return c, nil
 	}
@@ -79,7 +92,24 @@ func LoadConfig(path string) (*Config, error) {
 	if err := dec.Decode(c); err != nil {
 		return nil, fmt.Errorf("config %s: %w", path, err)
 	}
+	d, err := ParseDrainTimeout(c.DrainTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("config %s: %w", path, err)
+	}
+	c.parsedDrainTimeout = d
 	return c, nil
+}
+
+// ParseDrainTimeout validates a duration string from config ("" means use default).
+func ParseDrainTimeout(raw string) (time.Duration, error) {
+	if raw == "" {
+		return heartbeat.DefaultDrainTimeout, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%w: drain_timeout %q must be a positive duration", ErrInvalidConfig, raw)
+	}
+	return d, nil
 }
 
 // Options are what the command line and tests decide.
@@ -98,6 +128,9 @@ type Options struct {
 	PowerPollInterval time.Duration
 	// FetchSleep replaces the artifact retry sleep (tests).
 	FetchSleep func(ctx context.Context, d time.Duration) bool
+	// Drain and DrainTimeout coordinate graceful epoch drain on signals/tests.
+	Drain        <-chan struct{}
+	DrainTimeout time.Duration
 	// Ready is called once everything is assembled.
 	Ready func(*Node)
 }
@@ -115,6 +148,7 @@ type Node struct {
 	base      *spec.Spec
 	results   string
 
+	syncWG   sync.WaitGroup
 	syncMu   sync.Mutex
 	syncing  bool
 	syncErrs int
@@ -316,14 +350,35 @@ func Run(ctx context.Context, o Options) error {
 	if powerProbe == nil {
 		powerProbe = power.Probe
 	}
+	if o.DrainTimeout < 0 {
+		return errors.New("daemon: drain timeout must be non-negative")
+	}
+	drainTimeout := o.DrainTimeout
+	if drainTimeout == 0 {
+		var err error
+		drainTimeout, err = ParseDrainTimeout(c.DrainTimeout)
+		if err != nil {
+			return err
+		}
+	}
+	bg, stopBG := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() { stopBG(); wg.Wait(); n.syncWG.Wait() }()
+
 	n.Loop, err = heartbeat.New(heartbeat.Config{
 		Gateway: o.Gateway, Key: key, BootID: bootID, Primary: primary, CellID: base.CellID, Spec: enrolled,
 		Pools: base.Pools(), TmpfsTotalMB: base.TmpfsBudgetMB, Leases: n.Leases, Runner: runner,
-		OnNeedSync: func(need map[string]string) { n.needSync(ctx, need, logf) },
-		WarmBases:  n.Executor.WarmBases,
-		OnAck:      n.Submitter.Notify,
-		Power:      powerProbe, PowerPollInterval: o.PowerPollInterval,
+		OnNeedSync: func(need map[string]string) {
+			if n.Loop != nil && n.Loop.State() != heartbeat.WorkerRunning {
+				return
+			}
+			n.needSync(bg, need, logf)
+		},
+		WarmBases: n.Executor.WarmBases,
+		OnAck:     n.Submitter.Notify,
+		Power:     powerProbe, PowerPollInterval: o.PowerPollInterval,
 		Logf: logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
+		DrainTimeout: drainTimeout, Drain: o.Drain,
 		BuildSHA: buildinfo.SHA(), NodeVersion: buildinfo.Version,
 	})
 	if err != nil {
@@ -337,9 +392,6 @@ func Run(ctx context.Context, o Options) error {
 	}
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	bg, stopBG := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	defer func() { stopBG(); wg.Wait() }()
 	wg.Add(3)
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
 	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
@@ -364,6 +416,9 @@ func (n *Node) refreshSpec() error {
 // needSync runs one sync at a time in the background; need_sync repeats on
 // every answer until the node holds it.
 func (n *Node) needSync(ctx context.Context, need map[string]string, logf func(string, ...any)) {
+	if ctx.Err() != nil {
+		return
+	}
 	n.syncMu.Lock()
 	if n.syncing {
 		n.syncMu.Unlock()
@@ -372,7 +427,9 @@ func (n *Node) needSync(ctx context.Context, need map[string]string, logf func(s
 	n.syncing = true
 	n.syncMu.Unlock()
 	need = copyMap(need)
+	n.syncWG.Add(1)
 	go func() {
+		defer n.syncWG.Done()
 		defer func() {
 			n.syncMu.Lock()
 			n.syncing = false

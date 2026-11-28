@@ -53,6 +53,7 @@ type Config struct {
 	CacheMaxBytes               int64
 	MaxRingBytes                int64
 	BindRetryTimeout            time.Duration
+	ShutdownTimeout             time.Duration
 	SkipStartPing               bool
 }
 
@@ -206,6 +207,7 @@ type EdgeHandler struct {
 	serveToken string
 	seq        atomic.Uint64
 	cancel     context.CancelFunc
+	streamDone chan struct{}
 }
 
 // NewEdgeHandler validates the zero-DB boundary and UDS socket, starts the
@@ -247,6 +249,7 @@ func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	streamDone := make(chan struct{})
 	h := &EdgeHandler{
 		sockPath:   cfg.CoreSock,
 		transport:  transport,
@@ -256,8 +259,12 @@ func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 		webDir:     cfg.WebDir,
 		serveToken: serveToken,
 		cancel:     cancel,
+		streamDone: streamDone,
 	}
-	go stream.Run(ctx)
+	go func() {
+		defer close(streamDone)
+		stream.Run(ctx)
+	}()
 	return h, nil
 }
 
@@ -280,10 +287,23 @@ func probeCoreHello(transport *http.Transport) error {
 	return nil
 }
 
+// DrainStreams signals active SSE stream clients to terminate cleanly during
+// HTTP graceful shutdown without tearing down core.sock transport needed by
+// in-flight unary `/api/*` requests.
+func (h *EdgeHandler) DrainStreams() {
+	if h.stream != nil {
+		h.stream.Shutdown()
+	}
+}
+
 // Close stops the upstream event hub and closes idle UDS connections.
 func (h *EdgeHandler) Close() {
+	h.DrainStreams()
 	if h.cancel != nil {
 		h.cancel()
+	}
+	if h.streamDone != nil {
+		<-h.streamDone
 	}
 	if h.transport != nil {
 		h.transport.CloseIdleConnections()
@@ -761,6 +781,9 @@ func ListenAndServe(ctx context.Context, cfg Config) error {
 	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
 		return err
 	}
+	if cfg.ShutdownTimeout < 0 {
+		return fmt.Errorf("front edge: negative shutdown timeout %s", cfg.ShutdownTimeout)
+	}
 	if cfg.ListenAddr == "" {
 		cfg.ListenAddr = "127.0.0.1:8787"
 	}
@@ -788,23 +811,7 @@ func ListenAndServe(ctx context.Context, cfg Config) error {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	errCh := make(chan error, 1)
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-		close(errCh)
-	}()
-
-	select {
-	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-		return nil
-	case err := <-errCh:
-		return err
-	}
+	return serveGracefully(ctx, "edge", srv, ln, cfg.ShutdownTimeout, handler.DrainStreams)
 }
 
 func listenTCPWithRetry(ctx context.Context, addr string, timeout time.Duration) (net.Listener, error) {
