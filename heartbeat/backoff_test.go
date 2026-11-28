@@ -10,26 +10,26 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/internal/fakegw"
+	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
 func TestBackoffPolicyBoundsAndDeterminism(t *testing.T) {
 	if _, err := New(Config{
-		TransientBackoff: BackoffPolicy{Mode: BackoffMode("invalid"), Base: time.Second, Cap: time.Second},
+		TransientBackoff: transport.BackoffPolicy{Base: -time.Second, Cap: time.Second},
 	}); err == nil {
-		t.Fatal("expected New to fail before key check or on invalid policy")
+		t.Fatal("expected New to fail on invalid policy")
 	}
 
-	valid := DefaultTransientBackoffPolicy()
+	valid := transport.DefaultBackoffPolicy()
 	if err := valid.Validate(); err != nil {
-		t.Fatalf("DefaultTransientBackoffPolicy invalid: %v", err)
+		t.Fatalf("DefaultBackoffPolicy invalid: %v", err)
 	}
-	for _, bad := range []BackoffPolicy{
-		{Mode: "bogus", Base: time.Second, Cap: time.Second},
-		{Mode: BackoffEqualJitter, Base: 0, Cap: time.Second},
-		{Mode: BackoffEqualJitter, Base: 2 * time.Second, Cap: time.Second},
-		{Mode: BackoffEqualJitter, Base: time.Second, Cap: 10 * time.Second, MaxShift: 31},
+	for _, bad := range []transport.BackoffPolicy{
+		{Base: 0, Cap: time.Second},
+		{Base: 2 * time.Second, Cap: time.Second},
+		{Base: time.Second, Cap: 10 * time.Second, MaxShift: 31},
 	} {
 		if err := bad.Validate(); err == nil {
 			t.Fatalf("expected invalid policy error for %+v", bad)
@@ -38,8 +38,7 @@ func TestBackoffPolicyBoundsAndDeterminism(t *testing.T) {
 
 	r1 := rand.New(rand.NewPCG(42, 99))
 	r2 := rand.New(rand.NewPCG(42, 99))
-	pol := BackoffPolicy{
-		Mode:     BackoffEqualJitter,
+	pol := transport.BackoffPolicy{
 		Base:     100 * time.Millisecond,
 		Cap:      800 * time.Millisecond,
 		MaxShift: 5,
@@ -67,11 +66,11 @@ func TestBackoffPolicyBoundsAndDeterminism(t *testing.T) {
 func TestLoopRejectsInvalidTransientBackoffPolicy(t *testing.T) {
 	base := newHarness(t, opts{})
 	cfg := base.loop.cfg
-	cfg.TransientBackoff = BackoffPolicy{Mode: BackoffMode("unknown"), Base: time.Second, Cap: time.Second}
+	cfg.TransientBackoff = transport.BackoffPolicy{Base: -time.Millisecond, Cap: time.Second}
 	if _, err := New(cfg); err == nil {
-		t.Fatal("expected New to reject invalid TransientBackoff mode")
+		t.Fatal("expected New to reject non-positive TransientBackoff Base")
 	}
-	cfg.TransientBackoff = BackoffPolicy{Mode: BackoffEqualJitter, Base: 5 * time.Second, Cap: time.Second}
+	cfg.TransientBackoff = transport.BackoffPolicy{Base: 5 * time.Second, Cap: time.Second}
 	if _, err := New(cfg); err == nil {
 		t.Fatal("expected New to reject Cap < Base")
 	}
@@ -85,8 +84,7 @@ func TestUnsigned502And503BelievedNothingWithBoundedEqualJitterRecovery(t *testi
 			c.MinNextBeat = 50 * time.Millisecond
 			c.EdgeSpacing = 10 * time.Millisecond
 			c.Rand = rand.New(rand.NewPCG(7, 11))
-			c.TransientBackoff = BackoffPolicy{
-				Mode:     BackoffEqualJitter,
+			c.TransientBackoff = transport.BackoffPolicy{
 				Base:     20 * time.Millisecond,
 				Cap:      80 * time.Millisecond,
 				MaxShift: 4,
@@ -147,8 +145,8 @@ func TestUnsigned502And503BelievedNothingWithBoundedEqualJitterRecovery(t *testi
 	if snap.Refusals.Gateway503 != 1 {
 		t.Fatalf("Gateway503 = %d, want 1", snap.Refusals.Gateway503)
 	}
-	if snap.Refusals.Transient5xx != 2 {
-		t.Fatalf("Transient5xx = %d, want 2", snap.Refusals.Transient5xx)
+	if snap.Refusals.TransientRefusals != 2 {
+		t.Fatalf("TransientRefusals = %d, want 2", snap.Refusals.TransientRefusals)
 	}
 	if snap.Refusals.Consecutive502503 != 0 {
 		t.Fatalf("Consecutive502503 after recovery = %d, want 0", snap.Refusals.Consecutive502503)
@@ -177,8 +175,7 @@ func TestSigned503RefusalClassifiesAndBacksOff(t *testing.T) {
 		cfg: func(c *Config) {
 			c.MinNextBeat = 50 * time.Millisecond
 			c.Rand = rand.New(rand.NewPCG(19, 23))
-			c.TransientBackoff = BackoffPolicy{
-				Mode:     BackoffEqualJitter,
+			c.TransientBackoff = transport.BackoffPolicy{
 				Base:     20 * time.Millisecond,
 				Cap:      80 * time.Millisecond,
 				MaxShift: 4,
@@ -199,8 +196,37 @@ func TestSigned503RefusalClassifiesAndBacksOff(t *testing.T) {
 		t.Fatalf("unexpected err: %v", out.err)
 	}
 	snap := h.loop.Snapshot()
-	if snap.Refusals.Gateway503 != 1 || snap.Refusals.Transient5xx != 1 {
+	if snap.Refusals.Gateway503 != 1 || snap.Refusals.TransientRefusals != 1 {
 		t.Fatalf("Refusals = %+v", snap.Refusals)
 	}
 	_ = leases.KillSelfFenced
+}
+
+func TestBuildBeatErrorClassifiesAsRefusalBuildError(t *testing.T) {
+	invalidPct := uint8(150)
+	var telCallbacks atomic.Int64
+	h := newHarness(t, opts{
+		cfg: func(c *Config) {
+			c.Power = func() *proto.PowerTelemetry {
+				return &proto.PowerTelemetry{OnAC: true, BatteryPct: &invalidPct}
+			}
+			c.OnTelemetry = func() {
+				telCallbacks.Add(1)
+			}
+		},
+	})
+	out := h.loop.beat(context.Background(), proto.EdgeTimer)
+	if out.kind != failure || out.class != RefusalBuildError {
+		t.Fatalf("got kind=%v class=%q, want failure/%q (err=%v)", out.kind, out.class, RefusalBuildError, out.err)
+	}
+	if !out.class.Valid() || out.class.IsTransient() {
+		t.Fatalf("RefusalBuildError validity/transient mismatch: valid=%v transient=%v", out.class.Valid(), out.class.IsTransient())
+	}
+	snap := h.loop.Snapshot()
+	if snap.Refusals.BuildErrors != 1 || snap.Refusals.LocalSkips != 0 {
+		t.Fatalf("Refusals = %+v, want BuildErrors=1 LocalSkips=0", snap.Refusals)
+	}
+	if telCallbacks.Load() < 1 {
+		t.Fatalf("OnTelemetry callbacks = %d, want >= 1", telCallbacks.Load())
+	}
 }

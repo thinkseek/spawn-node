@@ -191,6 +191,87 @@ func TestStoreONoFollowPreventsPathEscapeAndFIFOHang(t *testing.T) {
 			t.Fatal("Verify(FIFO) blocked instead of failing fast")
 		}
 	})
+
+	t.Run("fifo_touch_never_blocks", func(t *testing.T) {
+		s, err := cas.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := cas.SHA256Of([]byte("fifo-touch"))
+		accDir := filepath.Join(s.Root, "access", cas.NSArtifacts, d.Algo)
+		if err := os.MkdirAll(accDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		accPath := filepath.Join(accDir, d.Hex)
+		if err := syscall.Mkfifo(accPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- s.Touch(cas.NSArtifacts, d)
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, cas.ErrNotPlain) {
+				t.Fatalf("Touch(FIFO) = %v, want ErrNotPlain", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Touch(FIFO) blocked instead of failing fast")
+		}
+	})
+
+	t.Run("commit_refuses_fifo_and_symlink_destination", func(t *testing.T) {
+		for _, kind := range []string{"fifo", "symlink"} {
+			t.Run(kind, func(t *testing.T) {
+				s, err := cas.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload := []byte("payload-" + kind)
+				d := cas.SHA256Of(payload)
+				dst := s.Path(d)
+				if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "fifo" {
+					if err := syscall.Mkfifo(dst, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					outside := filepath.Join(t.TempDir(), "outside.bin")
+					if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outside, dst); err != nil {
+						t.Fatal(err)
+					}
+				}
+				tf, err := s.TempFile("commit-*")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tf.Write(payload); err != nil {
+					t.Fatal(err)
+				}
+				if err := tf.Close(); err != nil {
+					t.Fatal(err)
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, cerr := s.Commit(cas.NSArtifacts, tf.Name(), d)
+					done <- cerr
+				}()
+				select {
+				case err := <-done:
+					if !errors.Is(err, cas.ErrNotPlain) {
+						t.Fatalf("Commit(%s dst) = %v, want ErrNotPlain", kind, err)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("Commit(%s dst) blocked instead of failing fast", kind)
+				}
+			})
+		}
+	})
 }
 
 func TestStoreRustSpawnCASByteParity(t *testing.T) {

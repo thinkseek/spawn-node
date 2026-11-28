@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
@@ -43,13 +42,13 @@ type Submitter struct {
 
 	mu        sync.Mutex
 	state     map[proto.JobEpoch]*subState
-	telemetry SubmitTelemetry
+	telemetry transport.Counters
 	wake      chan struct{}
 	once      sync.Once
 }
 
 // TelemetrySnapshot returns a copy of accumulated result-upload telemetry.
-func (s *Submitter) TelemetrySnapshot() SubmitTelemetry {
+func (s *Submitter) TelemetrySnapshot() transport.Counters {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.telemetry
@@ -71,49 +70,18 @@ func (s *Submitter) recordTransportError() {
 func (s *Submitter) recordUnsigned(status int) {
 	s.mu.Lock()
 	s.telemetry.UnsignedAnswers++
-	switch status {
-	case 502:
-		s.telemetry.Gateway502++
-		s.telemetry.TransientRefusals++
-	case 503:
-		s.telemetry.Gateway503++
-		s.telemetry.TransientRefusals++
-	}
+	s.telemetry.RecordTransientHTTP(status)
 	s.mu.Unlock()
 	s.notifyTelemetry()
 }
 
 func (s *Submitter) recordSignedTransient(status int) {
-	if status != 502 && status != 503 {
-		return
-	}
 	s.mu.Lock()
-	s.telemetry.TransientRefusals++
-	if status == 502 {
-		s.telemetry.Gateway502++
-	} else {
-		s.telemetry.Gateway503++
-	}
+	recorded := s.telemetry.RecordTransientHTTP(status)
 	s.mu.Unlock()
-	s.notifyTelemetry()
-}
-
-func equalJitterSubmitDelay(attempt int, base, capDur time.Duration) time.Duration {
-	if attempt < 0 {
-		attempt = 0
+	if recorded {
+		s.notifyTelemetry()
 	}
-	ceil := capDur
-	if attempt < 16 {
-		if d := base << attempt; d < ceil {
-			ceil = d
-		}
-	}
-	half := ceil / 2
-	if half == 0 {
-		return ceil
-	}
-	span := ceil - half
-	return half + time.Duration(rand.Int64N(int64(span)+1))
 }
 
 type subState struct {
@@ -212,14 +180,9 @@ func (s *Submitter) Pass(ctx context.Context) {
 			st.next = time.Time{} // the next pass follows the next beat
 		case Retry:
 			st.failures++
-			d := equalJitterSubmitDelay(st.failures-1, time.Second, 60*time.Second)
+			d := transport.DefaultBackoffPolicy().Delay(st.failures-1, nil)
 			st.next = time.Now().Add(d)
-			bMs := d.Milliseconds()
-			if d > 0 && bMs == 0 {
-				bMs = 1
-			}
-			s.telemetry.BackoffEvents++
-			s.telemetry.TotalBackoffMs += bMs
+			s.telemetry.RecordBackoff(d)
 			backoffRecorded = true
 		}
 		s.mu.Unlock()

@@ -53,7 +53,7 @@ type Fetcher struct {
 	OnTelemetry func()
 
 	mu    sync.Mutex
-	stats Telemetry
+	stats transport.Counters
 }
 
 // Error codes a job reports as wrapper_error.
@@ -142,25 +142,23 @@ func (f *Fetcher) FetchWithStats(ctx context.Context, ns string, a proto.Artifac
 		gw503            int64
 		totalBackoffMs   int64
 	)
+	backoffPol := transport.DefaultFetchBackoffPolicy()
 	for i := 0; i < attempts; i++ {
 		if i > 0 {
-			dly := equalJitterDelay(i-1, time.Second, 30*time.Second)
-			bMs := durationMsNonZero(dly)
-			totalBackoffMs += bMs
-			f.recordBackoff(bMs)
+			dly := backoffPol.Delay(i-1, nil)
+			totalBackoffMs += f.recordBackoff(dly)
 			if !f.sleep(ctx, dly) {
 				return FetchStats{}, &Error{CodeFetchFailed, a.Digest, ctx.Err()}
 			}
 		}
 		_, status, err := f.download(ctx, d, a)
-		if isTransientGatewayStatus(status) {
+		if f.recordTransientHTTP(status) {
 			transientRefusal++
 			if status == http.StatusBadGateway {
 				gw502++
 			} else if status == http.StatusServiceUnavailable {
 				gw503++
 			}
-			f.recordTransientHTTP(status)
 		}
 		if err == nil {
 			res, err := f.Store.CommitWithStats(ns, f.Store.PartialPath(d), d)
@@ -338,15 +336,11 @@ func (f *Fetcher) RegistryManifest(ctx context.Context) (*Manifest, error) {
 		return nil, errors.New("registry-manifest: answer over cap")
 	}
 	if _, err := proto.VerifyResponse(f.Primary, req.Envelope, res.Status, res.Header, res.Body); err != nil {
-		if isTransientGatewayStatus(res.Status) {
-			f.recordTransientHTTP(res.Status)
-		}
+		_ = f.recordTransientHTTP(res.Status)
 		return nil, fmt.Errorf("registry-manifest: status %d: %w", res.Status, err)
 	}
 	if res.Status != 200 {
-		if isTransientGatewayStatus(res.Status) {
-			f.recordTransientHTTP(res.Status)
-		}
+		_ = f.recordTransientHTTP(res.Status)
 		return nil, fmt.Errorf("registry-manifest: signed refusal %d: %s", res.Status, res.Body)
 	}
 	var m Manifest

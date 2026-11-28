@@ -1,7 +1,7 @@
 // Package heartbeat is the node's beat loop (sections 2.3, 2.4, 3.1, 3.2):
 // strictly serial (one beat in flight), paced by the signed answer's
 // next_beat_ms with U(0.8, 1.2) jitter, cut short by coalesced edges, and
-// backed off with Full Jitter on failure.
+// backed off with bounded Equal-Jitter on failure.
 //
 // Zero trust: an answer whose signature does not verify under the pinned
 // primary key, bound to this request's node, boot and seq, is a transport
@@ -34,8 +34,6 @@ const (
 const (
 	DefaultNextBeat = 30 * time.Second
 	MinEdgeSpacing  = 500 * time.Millisecond
-	BackoffBase     = time.Second
-	BackoffCap      = 60 * time.Second
 	RequestTimeout  = 10 * time.Second
 )
 
@@ -105,10 +103,9 @@ type Config struct {
 	// (default 500 ms).
 	EdgeSpacing time.Duration
 	Timeout     time.Duration // per request (default 10 s)
-	// TransientBackoff configures bounded jittered exponential backoff for
-	// transient refusals (502/503, transport errors, unsigned answers, signed
-	// backoff refusals). Zero selects DefaultTransientBackoffPolicy().
-	TransientBackoff BackoffPolicy
+	// TransientBackoff configures bounded Equal-Jitter exponential backoff for
+	// refusals and failures. Zero selects transport.DefaultBackoffPolicy().
+	TransientBackoff transport.BackoffPolicy
 	// OnTelemetry is called after refusal or backoff counters change (must not block).
 	OnTelemetry func()
 	Logf        func(format string, a ...any)
@@ -126,7 +123,7 @@ type Snapshot struct {
 	GrantsPaused bool
 	Drain        bool
 	LastEdge     string
-	Refusals     RefusalTelemetry
+	Refusals     transport.Counters
 }
 
 // Loop is the beat loop of one process (one boot).
@@ -160,7 +157,7 @@ type Loop struct {
 	hasLastPower      bool
 	pendingPower      *proto.PowerTelemetry
 	hasPendingPower   bool
-	refusals          RefusalTelemetry
+	refusals          transport.Counters
 }
 
 // New builds a loop; Run starts it.
@@ -198,8 +195,8 @@ func New(cfg Config) (*Loop, error) {
 	if cfg.Timeout == 0 {
 		cfg.Timeout = RequestTimeout
 	}
-	if cfg.TransientBackoff == (BackoffPolicy{}) {
-		cfg.TransientBackoff = DefaultTransientBackoffPolicy()
+	if cfg.TransientBackoff == (transport.BackoffPolicy{}) {
+		cfg.TransientBackoff = transport.DefaultBackoffPolicy()
 	} else if err := cfg.TransientBackoff.Validate(); err != nil {
 		return nil, fmt.Errorf("heartbeat: transient backoff: %w", err)
 	}
@@ -313,10 +310,10 @@ func (l *Loop) recordRefusal(class RefusalClass) {
 	switch class {
 	case RefusalGatewayBadGateway:
 		l.refusals.Gateway502++
-		l.refusals.Transient5xx++
+		l.refusals.TransientRefusals++
 	case RefusalGatewayUnavailable:
 		l.refusals.Gateway503++
-		l.refusals.Transient5xx++
+		l.refusals.TransientRefusals++
 	case RefusalTransport:
 		l.refusals.TransportErrors++
 	case RefusalUnsignedAnswer:
@@ -325,6 +322,8 @@ func (l *Loop) recordRefusal(class RefusalClass) {
 		l.refusals.SignedBackoffs++
 	case RefusalLocalSkip:
 		l.refusals.LocalSkips++
+	case RefusalBuildError:
+		l.refusals.BuildErrors++
 	}
 	l.mu.Unlock()
 	if l.cfg.OnTelemetry != nil {
@@ -333,14 +332,8 @@ func (l *Loop) recordRefusal(class RefusalClass) {
 }
 
 func (l *Loop) recordBackoff(d time.Duration) {
-	ms := d.Milliseconds()
-	if d > 0 && ms == 0 {
-		ms = 1
-	}
 	l.mu.Lock()
-	l.refusals.BackoffEvents++
-	l.refusals.TotalBackoffMs += ms
-	l.refusals.LastBackoffMs = ms
+	l.refusals.RecordBackoff(d)
 	l.mu.Unlock()
 	if l.cfg.OnTelemetry != nil {
 		l.cfg.OnTelemetry()
@@ -367,17 +360,6 @@ func (l *Loop) Notify(edge string) {
 // Jitter is next × U(0.8, 1.2).
 func Jitter(next time.Duration, r *rand.Rand) time.Duration {
 	return time.Duration(float64(next) * (0.8 + 0.4*r.Float64()))
-}
-
-// Backoff is Full Jitter: U(0, min(cap, base × 2^n)).
-func Backoff(n int, r *rand.Rand) time.Duration {
-	ceil := BackoffCap
-	if n < 16 {
-		if d := BackoffBase << n; d < ceil {
-			ceil = d
-		}
-	}
-	return time.Duration(r.Int64N(int64(ceil) + 1))
 }
 
 type outcomeKind int
@@ -551,12 +533,11 @@ func (l *Loop) Run(ctx context.Context) error {
 			if ctx.Err() != nil || stepCtx.Err() != nil {
 				return handleStepDone()
 			}
-			var backoff time.Duration
-			if out.class.IsTransient() {
-				backoff = l.cfg.TransientBackoff.Delay(tN, l.cfg.Rand)
-			} else {
-				backoff = Backoff(n, l.cfg.Rand)
+			attempt := n
+			if out.class.IsGatewayTransientHTTP() {
+				attempt = tN
 			}
+			backoff := l.cfg.TransientBackoff.Delay(attempt, l.cfg.Rand)
 			if mode == exitWhenDrained {
 				backoff = min(backoff, 2*time.Second)
 			}
@@ -893,7 +874,8 @@ func (l *Loop) beat(ctx context.Context, edge string) outcome {
 	wasDraining := l.isDraining()
 	body, fits, err := l.BuildBeat(edge)
 	if err != nil {
-		return outcome{kind: failure, class: RefusalLocalSkip, err: err}
+		l.recordRefusal(RefusalBuildError)
+		return outcome{kind: failure, class: RefusalBuildError, err: err}
 	}
 	l.mu.Lock()
 	l.grantsPaused = !fits

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/internal/fakegw"
+	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -554,18 +555,20 @@ func TestJitterAndFullJitterBounds(t *testing.T) {
 	if lo > 4100*time.Millisecond || hi < 5900*time.Millisecond {
 		t.Fatalf("jitter range [%v, %v] does not span U(0.8, 1.2)", lo, hi)
 	}
+	pol := transport.DefaultBackoffPolicy()
 	for n := 0; n < 40; n++ {
-		ceil := min(BackoffCap, BackoffBase<<min(n, 16))
+		ceil := pol.Ceiling(n)
+		half := ceil / 2
 		var sum time.Duration
 		for i := 0; i < 2000; i++ {
-			d := Backoff(n, r)
-			if d < 0 || d > ceil {
-				t.Fatalf("backoff(%d) = %v over %v", n, d, ceil)
+			d := pol.Delay(n, r)
+			if d < half || d > ceil {
+				t.Fatalf("backoff(%d) = %v outside [%v, %v]", n, d, half, ceil)
 			}
 			sum += d
 		}
-		if mean := sum / 2000; mean < ceil*4/10 || mean > ceil*6/10 {
-			t.Fatalf("backoff(%d) mean %v, want about %v", n, mean, ceil/2)
+		if mean := sum / 2000; mean < ceil*7/10 || mean > ceil*8/10 {
+			t.Fatalf("backoff(%d) mean %v, want about %v", n, mean, ceil*3/4)
 		}
 	}
 }

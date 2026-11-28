@@ -22,16 +22,18 @@ import (
 func TestTelemetryWriteReadAndOptionalMeta(t *testing.T) {
 	dir := t.TempDir()
 	want := Telemetry{
-		WallMs:            421,
-		CASHits:           3,
-		CASMisses:         1,
-		BytesFetched:      8192,
-		BytesDeduped:      24576,
-		TransientRefusals: 2,
-		Gateway502:        1,
-		Gateway503:        1,
-		BackoffEvents:     2,
-		TotalBackoffMs:    1500,
+		WallMs: 421,
+		Counters: transport.Counters{
+			CASHits:           3,
+			CASMisses:         1,
+			BytesFetched:      8192,
+			BytesDeduped:      24576,
+			TransientRefusals: 2,
+			Gateway502:        1,
+			Gateway503:        1,
+			BackoffEvents:     2,
+			TotalBackoffMs:    1500,
+		},
 	}
 	if err := WriteTelemetry(dir, want); err != nil {
 		t.Fatalf("WriteTelemetry: %v", err)

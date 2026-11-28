@@ -26,6 +26,7 @@ import (
 	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/heartbeat"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
+	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/mirror"
 	"github.com/thinkseek/spawn-node/proto"
@@ -88,10 +89,7 @@ type Config struct {
 type ExecutorTelemetry struct {
 	JobsCompleted int64 `json:"jobs_completed"`
 	TotalWallMs   int64 `json:"total_wall_ms"`
-	CASHits       int64 `json:"cas_hits"`
-	CASMisses     int64 `json:"cas_misses"`
-	BytesFetched  int64 `json:"bytes_fetched"`
-	BytesDeduped  int64 `json:"bytes_deduped"`
+	transport.Counters
 }
 
 // Executor implements heartbeat.Runner.
