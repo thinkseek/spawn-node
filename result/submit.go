@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
@@ -38,11 +37,51 @@ type Submitter struct {
 	Logf       func(format string, a ...any)
 	// Edge is told "completed" when a result is accepted.
 	Edge func(edge string)
+	// OnTelemetry is called outside locks when upload refusal or backoff counters change.
+	OnTelemetry func()
 
-	mu    sync.Mutex
-	state map[proto.JobEpoch]*subState
-	wake  chan struct{}
-	once  sync.Once
+	mu        sync.Mutex
+	state     map[proto.JobEpoch]*subState
+	telemetry transport.Counters
+	wake      chan struct{}
+	once      sync.Once
+}
+
+// TelemetrySnapshot returns a copy of accumulated result-upload telemetry.
+func (s *Submitter) TelemetrySnapshot() transport.Counters {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.telemetry
+}
+
+func (s *Submitter) notifyTelemetry() {
+	if s.OnTelemetry != nil {
+		s.OnTelemetry()
+	}
+}
+
+func (s *Submitter) recordTransportError() {
+	s.mu.Lock()
+	s.telemetry.TransportErrors++
+	s.mu.Unlock()
+	s.notifyTelemetry()
+}
+
+func (s *Submitter) recordUnsigned(status int) {
+	s.mu.Lock()
+	s.telemetry.UnsignedAnswers++
+	s.telemetry.RecordTransientHTTP(status)
+	s.mu.Unlock()
+	s.notifyTelemetry()
+}
+
+func (s *Submitter) recordSignedTransient(status int) {
+	s.mu.Lock()
+	recorded := s.telemetry.RecordTransientHTTP(status)
+	s.mu.Unlock()
+	if recorded {
+		s.notifyTelemetry()
+	}
 }
 
 type subState struct {
@@ -130,6 +169,7 @@ func (s *Submitter) Pass(ctx context.Context) {
 			continue
 		}
 		out, err := s.Submit(ctx, je)
+		var backoffRecorded bool
 		s.mu.Lock()
 		switch out {
 		case Accepted, Abandon:
@@ -140,10 +180,15 @@ func (s *Submitter) Pass(ctx context.Context) {
 			st.next = time.Time{} // the next pass follows the next beat
 		case Retry:
 			st.failures++
-			ceil := min(time.Second<<min(st.failures, 6), 60*time.Second)
-			st.next = time.Now().Add(time.Duration(rand.Int64N(int64(ceil) + 1)))
+			d := transport.DefaultBackoffPolicy().Delay(st.failures-1, nil)
+			st.next = time.Now().Add(d)
+			s.telemetry.RecordBackoff(d)
+			backoffRecorded = true
 		}
 		s.mu.Unlock()
+		if backoffRecorded {
+			s.notifyTelemetry()
+		}
 		if err != nil {
 			s.Logf("result %s@%d: %v", je.JobID, je.LeaseEpoch, err)
 		}
@@ -201,12 +246,15 @@ func (s *Submitter) Submit(ctx context.Context, je proto.JobEpoch) (Outcome, err
 	body := io.MultiReader(bytes.NewReader(meta), bytes.NewReader([]byte{'\n'}), log)
 	res, err := s.Gateway.PostStream(ctx, req, body, int64(len(meta))+1+fi.Size(), s.NoProgress, proto.MaxResponseBody)
 	if err != nil {
+		s.recordTransportError()
 		return Retry, err
 	}
 	if res.Truncated {
+		s.recordUnsigned(res.Status)
 		return Retry, errors.New("answer over cap; believed nothing")
 	}
 	if _, err := proto.VerifyResponse(s.Primary, req.Envelope, res.Status, res.Header, res.Body); err != nil {
+		s.recordUnsigned(res.Status)
 		return Retry, fmt.Errorf("status %d: %w; believed nothing", res.Status, err)
 	}
 	var ans struct {
@@ -223,6 +271,7 @@ func (s *Submitter) Submit(ctx context.Context, je proto.JobEpoch) (Outcome, err
 	case res.Status == 400 || res.Status == 413:
 		return Abandon, fmt.Errorf("signed refusal %d %s: not retried with the same bytes", res.Status, ans.Error)
 	}
+	s.recordSignedTransient(res.Status)
 	return Retry, fmt.Errorf("signed refusal %d %s", res.Status, ans.Error)
 }
 
