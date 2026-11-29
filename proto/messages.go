@@ -9,6 +9,16 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
+)
+
+// Canonical JobKind values carried in signed grants.
+const (
+	JobKindGate       = "gate"
+	JobKindGateShadow = "gate_shadow"
+	JobKindBuild      = "build"
+	JobKindDeBatch    = "de_batch"
+	JobKindAgent      = "agent"
 )
 
 // Edges: why a heartbeat is sent now (section 3.1).
@@ -236,6 +246,13 @@ var AllowedGrantEnv = []string{
 	"SPAWN_GATE_BUILD_JOBS", "SUPPLY_PA_DEPS",
 }
 
+// AllowedAgentGrantEnv lists environment variables permitted in JobKind::Agent grants.
+var AllowedAgentGrantEnv = []string{
+	"LANG", "TERM", "NO_COLOR", "SPAWN_AGENT_MODEL", "SPAWN_EXECUTION_ID",
+	"SPAWN_SESSION_ID", "SPAWN_TASK_ID", "SPAWN_MISSION_ID", "CLAUDE_MODEL",
+	"ANTHROPIC_MODEL", "OPENAI_MODEL",
+}
+
 var jobIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{7,63}$`)
 
 // ValidJobID reports whether id is a job id of spawn_remote_jobs.
@@ -276,17 +293,22 @@ func VerifyGrant(primary ed25519.PublicKey, sg SignedGrant, nodeID string, nowMs
 		return nil, nil, errors.New("grant: bad job_id or lease_epoch")
 	}
 	switch g.Kind {
-	case "gate", "gate_shadow", "build", "de_batch":
+	case JobKindGate, JobKindGateShadow, JobKindBuild, JobKindDeBatch, JobKindAgent:
 	default:
 		return nil, nil, fmt.Errorf("grant: kind %q", g.Kind)
 	}
-	if err := CheckGrantEnv(g.Env); err != nil {
+	if err := CheckGrantEnvForKind(g.Kind, g.Env); err != nil {
 		return nil, nil, err
+	}
+	if g.Kind == JobKindAgent && len(bytes.TrimSpace(g.Inputs)) > 0 && string(bytes.TrimSpace(g.Inputs)) != "null" {
+		if _, err := ParseAgentGrantInputs(g.Inputs); err != nil {
+			return nil, nil, fmt.Errorf("grant: %w", err)
+		}
 	}
 	return &g, raw, nil
 }
 
-// CheckGrantEnv refuses a forbidden or unknown variable.
+// CheckGrantEnv refuses a forbidden or unknown variable for gate grants.
 func CheckGrantEnv(env map[string]string) error {
 	for k := range env {
 		for _, f := range ForbiddenGrantEnv {
@@ -300,6 +322,32 @@ func CheckGrantEnv(env map[string]string) error {
 		}
 		if !allowed {
 			return fmt.Errorf("grant: env names %s, which is not in GATE_ENV", k)
+		}
+	}
+	return nil
+}
+
+// CheckGrantEnvForKind validates grant environment variables according to kind.
+func CheckGrantEnvForKind(kind string, env map[string]string) error {
+	if kind != JobKindAgent {
+		return CheckGrantEnv(env)
+	}
+	for k := range env {
+		upper := strings.ToUpper(k)
+		if strings.Contains(upper, "DATABASE_URL") || upper == "PGPASSWORD" || upper == "PGPASSFILE" {
+			return fmt.Errorf("grant: env names forbidden database variable %s", k)
+		}
+		for _, f := range ForbiddenGrantEnv {
+			if k == f {
+				return fmt.Errorf("grant: env names %s, which the node sets itself", k)
+			}
+		}
+		allowed := false
+		for _, a := range AllowedAgentGrantEnv {
+			allowed = allowed || k == a
+		}
+		if !allowed {
+			return fmt.Errorf("grant: env names %s, which is not in AGENT_ENV", k)
 		}
 	}
 	return nil

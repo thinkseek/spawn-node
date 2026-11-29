@@ -61,6 +61,7 @@
     { "method": "POST", "pattern": "/ipc/v1/node/beat", "pool": "node", "pg_role": "spawn_node_gateway", "idempotency_key": true },
     { "method": "POST", "pattern": "/ipc/v1/node/spec", "pool": "node", "pg_role": "spawn_node_gateway", "idempotency_key": true },
     { "method": "POST", "pattern": "/ipc/v1/node/result", "pool": "node", "pg_role": "spawn_node_gateway", "idempotency_key": true },
+    { "method": "POST", "pattern": "/ipc/v1/node/agent-events", "pool": "node", "pg_role": "spawn_node_gateway", "idempotency_key": true },
     { "method": "POST", "pattern": "/ipc/v1/node/cas", "pool": "node", "pg_role": "none", "idempotency_key": true }
   ]
 }

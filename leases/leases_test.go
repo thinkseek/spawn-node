@@ -80,7 +80,7 @@ func TestKillGroupTermFirst(t *testing.T) {
 	}
 }
 
-// A self-fence fires on the monotonic deadline: beat send + ttl − 10 s.
+// A self-fence fires on the monotonic deadline: beat send + ttl - effective margin.
 func TestSelfFenceDeadline(t *testing.T) {
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, "state"), 0o700)
@@ -91,13 +91,14 @@ func TestSelfFenceDeadline(t *testing.T) {
 	}
 	sent := time.Now()
 	je := proto.JobEpoch{JobID: "gate-deadline1", LeaseEpoch: 1}
-	m.Add(grant(je.JobID, 1), proto.SignedGrant{}, "b", p, sent, 10*time.Second+400*time.Millisecond)
+	ttl := 1200 * time.Millisecond // effective margin = ttl/3 = 400ms => deadline at +800ms
+	m.Add(grant(je.JobID, 1), proto.SignedGrant{}, "b", p, sent, ttl)
 	running, _ := m.Snapshot()
-	if want := sent.Add(400 * time.Millisecond); !running[0].Deadline.Equal(want) {
+	if want := sent.Add(800 * time.Millisecond); !running[0].Deadline.Equal(want) {
 		t.Fatalf("deadline %v, want %v", running[0].Deadline, want)
 	}
-	m.Renew(je, sent.Add(300*time.Millisecond), 10*time.Second+400*time.Millisecond) // a later beat renews it
-	time.Sleep(500 * time.Millisecond)
+	m.Renew(je, sent.Add(300*time.Millisecond), ttl) // a later beat renews it to +1100ms
+	time.Sleep(900 * time.Millisecond)
 	if !m.Holds(je) {
 		t.Fatal("fenced before the renewed deadline")
 	}
@@ -109,14 +110,14 @@ func TestSelfFenceDeadline(t *testing.T) {
 		t.Fatal("not self-fenced")
 	}
 	<-p.Done()
-	if since := time.Since(sent); since < 700*time.Millisecond {
+	if since := time.Since(sent); since < 1100*time.Millisecond {
 		t.Fatalf("fenced after %v", since)
 	}
 }
 
 // NB4: a self-fence SIGKILLs a group that ignores SIGTERM within
-// SelfFenceGrace of the deadline, inside SelfFenceMargin, even when the
-// configured grace (the 10 s default) would reach the primary's expiry.
+// EffectiveSelfFenceGrace of the deadline, inside EffectiveSelfFenceMargin, even
+// when the configured grace (the 10 s default) would reach the primary's expiry.
 func TestSelfFenceKillInsideMargin(t *testing.T) {
 	if leases.SelfFenceGrace >= leases.SelfFenceMargin {
 		t.Fatalf("grace %v does not fit the margin %v", leases.SelfFenceGrace, leases.SelfFenceMargin)
@@ -146,19 +147,100 @@ func TestSelfFenceKillInsideMargin(t *testing.T) {
 			_ = syscall.Kill(-p.Pgid(), syscall.SIGKILL)
 		}
 	})
-	ttl := leases.SelfFenceMargin + 200*time.Millisecond
+	ttl := 3 * time.Second // adaptive margin = 1s, deadline at +2s, adaptive grace = 500ms
+	margin := leases.EffectiveSelfFenceMargin(ttl)
+	grace := leases.EffectiveSelfFenceGrace(ttl)
 	sent := time.Now()
 	m.Add(grant("gate-selfkill1", 1), proto.SignedGrant{}, "b", p, sent, ttl)
 	select {
 	case <-p.Done():
-	case <-time.After(ttl + leases.SelfFenceMargin):
+	case <-time.After(ttl + margin):
 		t.Fatal("group never killed")
 	}
 	expiry := sent.Add(ttl) // the earliest the primary's lease could expire
 	if el := time.Now(); !el.Before(expiry) {
 		t.Fatalf("SIGKILL landed %v after the lease could expire", el.Sub(expiry))
 	}
-	if el := time.Since(sent); el < 200*time.Millisecond+leases.SelfFenceGrace-time.Second {
+	if el := time.Since(sent); el < (ttl-margin)+grace-150*time.Millisecond {
 		t.Fatalf("killed after %v: SIGTERM was not ignored?", el)
+	}
+}
+
+func TestAdaptiveSelfFenceMarginAndLongTurnRenewal(t *testing.T) {
+	cases := []struct {
+		ttl    time.Duration
+		margin time.Duration
+		grace  time.Duration
+	}{
+		{0, 0, 0},
+		{15 * time.Second, 5 * time.Second, 2500 * time.Millisecond},
+		{30 * time.Second, 10 * time.Second, 5 * time.Second},
+		{90 * time.Second, 10 * time.Second, 5 * time.Second},
+	}
+	for _, tc := range cases {
+		if got := leases.EffectiveSelfFenceMargin(tc.ttl); got != tc.margin {
+			t.Errorf("EffectiveSelfFenceMargin(%v) = %v, want %v", tc.ttl, got, tc.margin)
+		}
+		if got := leases.EffectiveSelfFenceGrace(tc.ttl); got != tc.grace {
+			t.Errorf("EffectiveSelfFenceGrace(%v) = %v, want %v", tc.ttl, got, tc.grace)
+		}
+	}
+
+	// Verify 15s compressed TTL with 5s-6s heartbeat jitter window keeps margin
+	// window at 10s (> 6s beat interval) and renews continuously without false fence.
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "state"), 0o700)
+	m := open(t, dir)
+	p, err := leases.StartCommand(exec.Command("sleep", "300"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { leases.KillGroup(p, 50*time.Millisecond) })
+	je := proto.JobEpoch{JobID: "agent-longturn01", LeaseEpoch: 1}
+	ttl := 15 * time.Second
+	t0 := time.Now()
+	if err := m.Add(&proto.Grant{JobID: je.JobID, LeaseEpoch: 1, Kind: proto.JobKindAgent}, proto.SignedGrant{}, "b", p, t0, ttl); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate jittered renewals every 5.8s equivalent via monotonic timestamps.
+	r, _ := m.Snapshot()
+	if want := t0.Add(10 * time.Second); !r[0].Deadline.Equal(want) {
+		t.Fatalf("15s TTL initial deadline = %v, want +10s (%v)", r[0].Deadline, want)
+	}
+	t1 := t0.Add(6 * time.Second)
+	m.Renew(je, t1, ttl)
+	r, _ = m.Snapshot()
+	if want := t1.Add(10 * time.Second); !r[0].Deadline.Equal(want) {
+		t.Fatalf("15s TTL renewed deadline = %v, want %v", r[0].Deadline, want)
+	}
+	if !m.Holds(je) {
+		t.Fatal("lease unexpectedly lost during continuous renewal")
+	}
+
+	// Short adaptive TTL (900ms => margin 300ms => self-fences at ~600ms, SIGKILL before 900ms).
+	jeShort := proto.JobEpoch{JobID: "agent-shortttl1", LeaseEpoch: 1}
+	pShort, err := leases.StartCommand(exec.Command("sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-pShort.Done():
+		default:
+			_ = syscall.Kill(-pShort.Pgid(), syscall.SIGKILL)
+		}
+	})
+	sentShort := time.Now()
+	shortTTL := 900 * time.Millisecond
+	if err := m.Add(&proto.Grant{JobID: jeShort.JobID, LeaseEpoch: 1, Kind: proto.JobKindAgent}, proto.SignedGrant{}, "b", pShort, sentShort, shortTTL); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-pShort.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("short adaptive TTL never self-fenced")
+	}
+	if time.Now().After(sentShort.Add(shortTTL)) {
+		t.Fatalf("self-fence under %v TTL finished after primary expiry", shortTTL)
 	}
 }
