@@ -9,12 +9,17 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/thinkseek/spawn-node/internal/hostdisk"
 )
 
-// ReadLive reads /proc: every inspectable process's cwd, root, executable
-// and open files, and /proc/locks. Another user's process cannot be read
-// without privilege and is not in the view; a candidate is the daemon's
-// own, which such a process cannot reach behind a 0700 directory.
+// ReadLive reads /proc: every inspectable process's cwd, root, executable,
+// open files and mapped files (a file mapped and its descriptor closed —
+// a linker's output, an mmap'd database — is still in use), /proc/locks,
+// and the mount points of the daemon's mount namespace. Another user's
+// process cannot be read without privilege and is not in the view; a
+// candidate is the daemon's own, which such a process cannot reach behind
+// a 0700 directory.
 func ReadLive() (Live, error) {
 	b, err := os.ReadFile("/proc/locks")
 	if err != nil {
@@ -24,14 +29,24 @@ func ReadLive() (Live, error) {
 	if err != nil {
 		return Live{}, err
 	}
+	mounts, err := readMounts()
+	if err != nil {
+		return Live{}, err
+	}
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
 		return Live{}, err
 	}
-	var paths []string
-	add := func(link string) {
-		if t, err := os.Readlink(link); err == nil && strings.HasPrefix(t, "/") && t != "/" {
-			paths = append(paths, strings.TrimSuffix(t, " (deleted)"))
+	seen := map[string]bool{}
+	add := func(p string) {
+		p = strings.TrimSuffix(p, " (deleted)")
+		if strings.HasPrefix(p, "/") && p != "/" {
+			seen[p] = true
+		}
+	}
+	link := func(l string) {
+		if t, err := os.Readlink(l); err == nil {
+			add(t)
 		}
 	}
 	for _, e := range ents {
@@ -39,18 +54,68 @@ func ReadLive() (Live, error) {
 			continue
 		}
 		base := "/proc/" + e.Name()
-		add(base + "/cwd")
-		add(base + "/root")
-		add(base + "/exe")
+		link(base + "/cwd")
+		link(base + "/root")
+		link(base + "/exe")
+		if b, err := os.ReadFile(base + "/maps"); err == nil {
+			for _, p := range mappedFiles(b) {
+				add(p)
+			}
+		}
 		fds, err := os.ReadDir(base + "/fd")
 		if err != nil {
 			continue // another user's process, or gone
 		}
 		for _, fd := range fds {
-			add(base + "/fd/" + fd.Name())
+			link(base + "/fd/" + fd.Name())
 		}
 	}
-	return Live{Paths: paths, Locked: lockedFiles}, nil
+	paths := make([]string, 0, len(seen))
+	for p := range seen {
+		paths = append(paths, p)
+	}
+	return Live{Paths: paths, Locked: lockedFiles, Mounts: mounts}, nil
+}
+
+// readMounts lists the mount points of /proc/self/mountinfo.
+func readMounts() ([]string, error) {
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	ms, err := hostdisk.ParseMountinfo(f)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		out[i] = m.MountPoint
+	}
+	return out, nil
+}
+
+// mappedFiles reads the file paths of a /proc/<pid>/maps text (proc(5)):
+//
+//	7f2c4c021000-7f2c4c042000 r--s 00000000 00:2b 9    /dev/shm/spawn-x/blob
+//
+// address, permissions, offset, device and inode, then the path, which may
+// hold spaces; the kernel writes a newline in it as \012. Anonymous
+// mappings ([heap], [stack], none) have no path.
+func mappedFiles(b []byte) []string {
+	var out []string
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	for sc.Scan() {
+		rest := sc.Text()
+		for range 5 {
+			_, rest, _ = strings.Cut(strings.TrimLeft(rest, " "), " ")
+		}
+		if p := strings.TrimLeft(rest, " "); strings.HasPrefix(p, "/") {
+			out = append(out, strings.ReplaceAll(p, `\012`, "\n"))
+		}
+	}
+	return out
 }
 
 // parseLocks reads /proc/locks (proc(5)):

@@ -112,6 +112,12 @@ func newNode(t *testing.T) *node {
 
 func (n *node) start() *Node {
 	n.t.Helper()
+	return n.startWith(nil)
+}
+
+// startWith starts the daemon with its options adjusted by customize.
+func (n *node) startWith(customize func(*Options)) *Node {
+	n.t.Helper()
 	st, err := identity.Open(filepath.Join(n.root, "state"))
 	if err != nil {
 		n.t.Fatal(err)
@@ -129,6 +135,9 @@ func (n *node) start() *Node {
 		Ready: func(d *Node) { n.ready <- d },
 	}
 	n.hermetic(&o)
+	if customize != nil {
+		customize(&o)
+	}
 	go func() {
 		defer st.Close()
 		n.done <- Run(ctx, o)

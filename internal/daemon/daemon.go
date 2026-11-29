@@ -193,6 +193,10 @@ type Options struct {
 	Disks     hostdisk.Host
 	Memory    func() (hostmem.Sample, error)
 	ProbeGate func() []string
+	// Quotas are the store's per-namespace byte quotas (nil:
+	// cas.DefaultQuotas); disk pressure the sweep does not relieve leaves
+	// a quarter of each.
+	Quotas map[string]int64
 	// Ready is called once everything is assembled.
 	Ready func(*Node)
 }
@@ -226,6 +230,8 @@ type Node struct {
 	agentWork string
 	tmpDir    string
 
+	quotas     map[string]int64 // the store's full quotas
+	gcMu       sync.Mutex       // one GC pass at a time
 	gcKick     chan struct{}
 	pressureMu sync.Mutex
 	pressure   readiness.Pressure // asked for, not yet collected
@@ -503,6 +509,10 @@ func Run(ctx context.Context, o Options) error {
 	}
 	if n.memory == nil {
 		n.memory = hostmem.Read
+	}
+	n.quotas = o.Quotas
+	if n.quotas == nil {
+		n.quotas = cas.DefaultQuotas
 	}
 	n.agentWork, n.tmpDir = agentWorkRoot, filepath.Clean(os.TempDir())
 	n.keep = []string{o.Root, workRoot, agentWorkRoot}
@@ -912,6 +922,8 @@ func (n *Node) gcTargets(p readiness.Pressure) []nodegc.Target {
 // relieved, and a disk still under pressure after it leaves the store a
 // quarter of its quotas.
 func (n *Node) GCOnce(p readiness.Pressure, logf func(string, ...any)) {
+	n.gcMu.Lock()
+	defer n.gcMu.Unlock()
 	running, pending := n.Leases.Snapshot()
 	held := map[string]bool{}
 	for _, h := range running {
@@ -936,10 +948,10 @@ func (n *Node) GCOnce(p readiness.Pressure, logf func(string, ...any)) {
 	if len(sw.Removed) > 0 {
 		logf("gc: removed %q", sw.Removed) // the first nodegc.MaxListed: an audit trail of what went
 	}
-	quotas := cas.DefaultQuotas
+	quotas := n.quotas
 	if p.Disk && !n.Readiness.Relieved(readiness.Pressure{Disk: true}) {
-		quotas = map[string]int64{}
-		for ns, q := range cas.DefaultQuotas {
+		quotas = make(map[string]int64, len(n.quotas))
+		for ns, q := range n.quotas {
 			quotas[ns] = q / pressureQuotaDivisor
 		}
 	}

@@ -347,3 +347,87 @@ func TestDefaultView(t *testing.T) {
 		t.Fatalf("%s: %+v, view %v", runtime.GOOS, rep, err)
 	}
 }
+
+// A symlink in a candidate is removed as itself, never followed: neither
+// the directory it names nor that directory's mode changes, and read-only
+// directories of the candidate's own still go.
+func TestSweepNeverFollowsSymlinks(t *testing.T) {
+	base := realDir(t)
+	outside := filepath.Join(base, "outside")
+	tree(t, outside, old, map[string]string{"keep.txt": "precious"})
+	if err := os.Chmod(outside, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(outside, 0o700) })
+	dir := filepath.Join(base, "tmp")
+	tree(t, dir, old, map[string]string{"spawn-a/ro/deep/f": "x"})
+	for link, target := range map[string]string{"spawn-a/abs": outside, "spawn-a/rel": "../../outside", "spawn-a/ro/up": "../../../outside/keep.txt"} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ro := range []string{"spawn-a/ro/deep", "spawn-a/ro"} {
+		if err := os.Chmod(filepath.Join(dir, ro), 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep := nodegc.Sweep(nodegc.Config{
+		Targets: []nodegc.Target{{Dir: dir, Kind: nodegc.L0, TTL: time.Hour}},
+		UID:     os.Getuid(),
+		Live:    func() (nodegc.Live, error) { return nodegc.Live{}, nil },
+		Now:     func() time.Time { return time.Now().Add(48 * time.Hour) }, // a symlink's own mtime cannot be set back
+	})
+	checkCounts(t, rep)
+	if rep.Reclaimed != 1 || exists(filepath.Join(dir, "spawn-a")) {
+		t.Fatalf("the candidate was not removed: %+v", rep)
+	}
+	fi, err := os.Stat(outside)
+	if err != nil || fi.Mode().Perm() != 0o555 {
+		t.Fatalf("the directory a symlink named changed: %v %v", fi, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(outside, "keep.txt")); err != nil || string(b) != "precious" {
+		t.Fatalf("a file a symlink named was touched: %q %v", b, err)
+	}
+}
+
+// A candidate holding a mount point of the daemon's namespace is never
+// walked or removed: a bind mount there would take its source with it.
+func TestSweepKeepsMountPoints(t *testing.T) {
+	dir := realDir(t)
+	tree(t, dir, old, map[string]string{"spawn-holds/mnt/f": "on another filesystem", "spawn-is/f": "x", "spawn-plain/f": "x"})
+	rep := nodegc.Sweep(nodegc.Config{
+		Targets: []nodegc.Target{{Dir: dir, Kind: nodegc.L0, TTL: time.Hour}},
+		UID:     os.Getuid(),
+		Live: func() (nodegc.Live, error) {
+			return nodegc.Live{Mounts: []string{"/", filepath.Join(dir, "spawn-holds", "mnt"), filepath.Join(dir, "spawn-is")}}, nil
+		},
+		Now: func() time.Time { return now },
+	})
+	checkCounts(t, rep)
+	if rep.SkippedUnsafe != 2 || rep.Reclaimed != 1 || !exists(filepath.Join(dir, "spawn-holds/mnt/f")) || !exists(filepath.Join(dir, "spawn-is/f")) {
+		t.Fatalf("%+v", rep)
+	}
+}
+
+// A kept directory not made yet, under a symlinked parent, still protects
+// the real directory that will hold it (agent_work_root under /tmp, which
+// resolves to /private/tmp on darwin).
+func TestSweepKeepNotMadeYet(t *testing.T) {
+	base := realDir(t)
+	real := filepath.Join(base, "real")
+	tree(t, real, old, map[string]string{"spawn-node/state/node.key": "k", "spawn-orphan/f": "x"})
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	rep := nodegc.Sweep(nodegc.Config{
+		Targets: []nodegc.Target{{Dir: link, Kind: nodegc.Temp, TTL: time.Hour}},
+		Keep:    []string{filepath.Join(link, "spawn-node", "agent-work", "not", "made")},
+		UID:     os.Getuid(),
+		Live:    func() (nodegc.Live, error) { return nodegc.Live{}, nil },
+		Now:     func() time.Time { return now },
+	})
+	if rep.Scanned != 1 || rep.Reclaimed != 1 || !exists(filepath.Join(real, "spawn-node/state/node.key")) {
+		t.Fatalf("the node's own root was a candidate: %+v", rep)
+	}
+}
