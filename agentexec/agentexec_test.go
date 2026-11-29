@@ -7,6 +7,8 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +16,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/agentobs"
@@ -158,6 +162,15 @@ func TestLocalTerminalNameAndZeroDatabaseEnv(t *testing.T) {
 	}
 }
 
+func makeFakeEngineBin(t *testing.T, name, scriptBody string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+scriptBody+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestProbeHerdrAndEngine(t *testing.T) {
 	srv := startMockHerdr(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -167,9 +180,10 @@ func TestProbeHerdrAndEngine(t *testing.T) {
 		t.Fatalf("ProbeHerdr = %+v", hp)
 	}
 
-	ep := agentexec.ProbeEngine(ctx, "sh", "/bin/true")
-	if !ep.OK {
-		t.Fatalf("ProbeEngine(/bin/true) failed: %+v", ep)
+	okBin := makeFakeEngineBin(t, "claude", `echo "claude 1.2.3"`)
+	ep := agentexec.ProbeEngine(ctx, "claude", okBin)
+	if !ep.OK || ep.Version != "claude 1.2.3" {
+		t.Fatalf("ProbeEngine(%s) failed: %+v", okBin, ep)
 	}
 	epBad := agentexec.ProbeEngine(ctx, "claude", "/nonexistent-claude-bin-xyz")
 	if epBad.OK {
@@ -179,6 +193,7 @@ func TestProbeHerdrAndEngine(t *testing.T) {
 
 func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 	hc := startMockHerdr(t)
+	claudeBin := makeFakeEngineBin(t, "claude", `echo "claude 1.2.3"`)
 
 	_, primPriv, _ := ed25519.GenerateKey(rand.Reader)
 	primPub := primPriv.Public().(ed25519.PublicKey)
@@ -191,24 +206,24 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 		pushedBatch []proto.AgentEventsPush
 	)
 	gwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b := make([]byte, r.ContentLength)
-		_, _ = r.Body.Read(b)
+		b, _ := io.ReadAll(r.Body)
 		var push proto.AgentEventsPush
 		_ = json.Unmarshal(b, &push)
 		mu.Lock()
 		pushedBatch = append(pushedBatch, push)
 		mu.Unlock()
 
+		nowMs := uint64(time.Now().UnixMilli())
 		seq, _ := proto.ParseDecimal(r.Header.Get(proto.HeaderNodeSeq))
 		env := proto.Envelope{NodeID: signer.nodeID, BootID: signer.bootID, Seq: seq}
 		ans, _ := json.Marshal(proto.AgentEventsAnswer{
 			V:               1,
-			ServerTimeMs:    uint64(time.Now().UnixMilli()),
+			ServerTimeMs:    nowMs,
 			TerminalAddress: "n252/" + push.Terminal,
 			Received:        uint64(len(push.Events)),
 			Inserted:        uint64(len(push.Events)),
 		})
-		hdr, _ := proto.SignResponse(primPriv, env, 200, uint64(time.Now().UnixMilli()), ans)
+		hdr, _ := proto.SignResponse(primPriv, env, 200, nowMs, ans)
 		for k, vals := range hdr {
 			w.Header()[k] = vals
 		}
@@ -241,7 +256,7 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 		Tier:         "host-pty",
 		BootID:       signer.bootID,
 		Capacities:   map[string]int64{"agent_claude": 1},
-		Engines:      map[string]string{"claude": "/bin/true"},
+		Engines:      map[string]string{"claude": claudeBin},
 		PollInterval: 30 * time.Millisecond,
 		HerdrSocket:  hc.sock,
 		Pusher:       pusher,
@@ -278,6 +293,9 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exec.Start: %v", err)
 	}
+	if pp, ok := job.(leases.PhaseProvider); !ok || !proto.ValidLeasePhase(pp.Phase()) {
+		t.Fatalf("Job must expose valid closed LeasePhase, got %#v", job)
+	}
 
 	// Capacity exhausted on second concurrent agent grant.
 	if _, err := exec.Start(grant, t.TempDir()); !errors.Is(err, heartbeat.ErrRefused) {
@@ -307,6 +325,9 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("job did not finish after RequestDrain")
 	}
+	if pp := job.(leases.PhaseProvider); pp.Phase() != proto.PhaseCollecting {
+		t.Fatalf("finished phase = %q, want %q", pp.Phase(), proto.PhaseCollecting)
+	}
 	select {
 	case fin := <-finishedCh:
 		if fin.JobID != grant.JobID || fin.LeaseEpoch != 2 {
@@ -316,7 +337,7 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 		t.Fatal("OnFinished not invoked on clean handoff")
 	}
 
-	// Verify meta.json carries exit_code == 0 and AgentHandoff.
+	// Verify meta.json reports wrapper_error=agent_drained (ExitCode=nil) and AgentHandoff.
 	metaLine, err := os.ReadFile(filepath.Join(resDir, result.MetaFile))
 	if err != nil {
 		t.Fatalf("read meta.json: %v", err)
@@ -325,8 +346,11 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 	if err := json.Unmarshal(metaLine, &meta); err != nil {
 		t.Fatalf("unmarshal meta: %v", err)
 	}
-	if meta.ExitCode == nil || *meta.ExitCode != 0 {
-		t.Fatalf("meta.ExitCode = %v, want 0", meta.ExitCode)
+	if meta.ExitCode != nil {
+		t.Fatalf("drained meta.ExitCode = %v, want nil (must not look like exit 0 success)", *meta.ExitCode)
+	}
+	if meta.WrapperError != result.WrapAgentDrained {
+		t.Fatalf("drained meta.WrapperError = %q, want %q", meta.WrapperError, result.WrapAgentDrained)
 	}
 	if meta.AgentHandoff == nil || meta.AgentHandoff.HandoffReason != "drain" ||
 		meta.AgentHandoff.Terminal != "t7" || meta.AgentHandoff.NativeSessionID != "nat-prev-9" ||
@@ -347,5 +371,353 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 		if b.Terminal != "t7" {
 			t.Fatalf("batch terminal = %q, want node-local t7", b.Terminal)
 		}
+	}
+}
+
+func TestProbeEngineRedactsSecretsInFailureOutput(t *testing.T) {
+	badBin := makeFakeEngineBin(t, "claude", `echo "auth failure Authorization: Bearer topsecret_engine_token_999" >&2; exit 2`)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ep := agentexec.ProbeEngine(ctx, "claude", badBin)
+	if ep.OK {
+		t.Fatalf("expected failing engine binary to fail probe: %+v", ep)
+	}
+	if strings.Contains(ep.Error, "topsecret_engine_token_999") {
+		t.Fatalf("ProbeEngine leaked secret token in error: %q", ep.Error)
+	}
+	if !strings.Contains(ep.Error, agentobs.Redacted) {
+		t.Fatalf("expected %s in ProbeEngine error: %q", agentobs.Redacted, ep.Error)
+	}
+}
+
+func TestDiscoverHerdrSocketsEnforcesOwnerAndPermissions(t *testing.T) {
+	// Keep socket path short inside /tmp (< 104-byte sun_path limit on Linux and Darwin).
+	tmpShort, err := os.MkdirTemp("/tmp", "sp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpShort) })
+
+	xdgDir := filepath.Join(tmpShort, "xdg")
+	hDir := filepath.Join(xdgDir, "herdr-core")
+	if err := os.MkdirAll(hDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	goodSock := filepath.Join(hDir, "spawn.sock")
+	ln, err := net.Listen("unix", goodSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(goodSock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{"XDG_RUNTIME_DIR=" + xdgDir}
+	// Good 0700 dir + 0600 socket succeeds.
+	got := agentexec.DiscoverHerdrSockets(env)
+	if len(got) != 1 || got[0] != goodSock {
+		t.Fatalf("DiscoverHerdrSockets(good) = %v, want [%s]", got, goodSock)
+	}
+	// Insecure socket mode 0666 rejected.
+	_ = os.Chmod(goodSock, 0o666)
+	if got := agentexec.DiscoverHerdrSockets(env); len(got) != 0 {
+		t.Fatalf("DiscoverHerdrSockets accepted world-writable socket: %v", got)
+	}
+	_ = os.Chmod(goodSock, 0o600)
+	// Insecure parent directory mode 0755 rejected.
+	_ = os.Chmod(hDir, 0o755)
+	if got := agentexec.DiscoverHerdrSockets(env); len(got) != 0 {
+		t.Fatalf("DiscoverHerdrSockets accepted group/world-readable dir: %v", got)
+	}
+	_ = os.Chmod(hDir, 0o700)
+
+	// Explicit symlink socket rejected.
+	symSock := filepath.Join(tmpShort, "sym.sock")
+	if err := os.Symlink(goodSock, symSock); err != nil {
+		t.Fatal(err)
+	}
+	if got := agentexec.DiscoverHerdrSockets([]string{"SPAWN_HERDR_SOCKET=" + symSock}); len(got) != 0 {
+		t.Fatalf("DiscoverHerdrSockets accepted symlink: %v", got)
+	}
+}
+
+func TestHerdrClientRejectsOversizedResponse(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "hc.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	_ = os.Chmod(sock, 0o600)
+
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = bufio.NewReader(c).ReadBytes('\n')
+		big := `{"jsonrpc":"2.0","id":1,"result":{"version":"` + strings.Repeat("A", 4096) + `"}}` + "\n"
+		_, _ = c.Write([]byte(big))
+	}()
+
+	client := agentexec.NewHerdrClient(sock)
+	client.MaxResponseBytes = 512
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := client.ServerStatus(ctx); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized response error, got %v", err)
+	}
+}
+
+type scriptedHerdrAPI struct {
+	mu        sync.Mutex
+	getFn     func(call int, addr string) (agentobs.HerdrTerminalInfo, error)
+	readFn    func(call int, addr string) (string, error)
+	killFn    func(call int, addr string) error
+	getCalls  int
+	readCalls int
+	killCalls int
+}
+
+func (s *scriptedHerdrAPI) ServerStatus(context.Context) (agentexec.ServerStatus, error) {
+	return agentexec.ServerStatus{Generation: 1, Version: "herdr-0.9.0"}, nil
+}
+func (s *scriptedHerdrAPI) ListTerminals(context.Context) ([]string, error) { return nil, nil }
+func (s *scriptedHerdrAPI) RunTerminal(context.Context, agentexec.RunTerminalReq) (string, error) {
+	return "a-scripted", nil
+}
+func (s *scriptedHerdrAPI) SendText(context.Context, string, string) error { return nil }
+func (s *scriptedHerdrAPI) GetTerminal(_ context.Context, addr string) (agentobs.HerdrTerminalInfo, error) {
+	s.mu.Lock()
+	s.getCalls++
+	c := s.getCalls
+	s.mu.Unlock()
+	return s.getFn(c, addr)
+}
+func (s *scriptedHerdrAPI) ReadTerminal(_ context.Context, addr string, _ int) (string, error) {
+	s.mu.Lock()
+	s.readCalls++
+	c := s.readCalls
+	s.mu.Unlock()
+	if s.readFn != nil {
+		return s.readFn(c, addr)
+	}
+	return "", nil
+}
+func (s *scriptedHerdrAPI) KillTerminal(_ context.Context, addr string) error {
+	s.mu.Lock()
+	s.killCalls++
+	c := s.killCalls
+	s.mu.Unlock()
+	if s.killFn != nil {
+		return s.killFn(c, addr)
+	}
+	return nil
+}
+
+func TestAgentExecutorBoundedLogTruncatedAndUTF8Safe(t *testing.T) {
+	api := &scriptedHerdrAPI{
+		getFn: func(call int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			if call >= 3 {
+				z := 0
+				return agentobs.HerdrTerminalInfo{Address: addr, Alive: false, Exit: &z, PID: 100}, nil
+			}
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 100}, nil
+		},
+		readFn: func(call int, _ string) (string, error) {
+			// Include multi-byte UTF-8 runes and a secret that must be redacted in both logs and events.
+			return fmt.Sprintf("OLD_%d SECRET_TOKEN=topsecret_%d 你好世界%s", call, call, strings.Repeat("é", 40)), nil
+		},
+	}
+
+	exec, err := agentexec.New(agentexec.Config{
+		WorkRoot:     t.TempDir(),
+		Capacities:   map[string]int64{"agent_claude": 1},
+		Engines:      map[string]string{"claude": "claude"},
+		Herdr:        api,
+		MaxLogBytes:  90,
+		PollInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resDir := t.TempDir()
+	grant := &proto.Grant{
+		V: 1, JobID: "agent-utf8log01", LeaseEpoch: 1, NodeID: "node1", Kind: proto.JobKindAgent,
+		Cost:   map[string]int64{"agent_claude": 1},
+		Inputs: json.RawMessage(`{"engine":"claude","terminal":"t8"}`),
+	}
+	job, err := exec.Start(grant, resDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-job.Done()
+
+	logBytes, err := os.ReadFile(filepath.Join(resDir, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(logBytes) > 90 {
+		t.Fatalf("log size = %d, want <= 90", len(logBytes))
+	}
+	if !utf8.Valid(logBytes) {
+		t.Fatalf("truncated log split UTF-8 rune: %q", logBytes)
+	}
+	if strings.Contains(string(logBytes), "topsecret_") {
+		t.Fatalf("log leaked secret: %q", logBytes)
+	}
+	metaBytes, _ := os.ReadFile(filepath.Join(resDir, result.MetaFile))
+	var meta result.Meta
+	_ = json.Unmarshal(metaBytes, &meta)
+	if !meta.Truncated {
+		t.Fatalf("expected meta.Truncated = true when log exceeded MaxLogBytes: %+v", meta)
+	}
+	if meta.StdoutBytes <= meta.LogBytes {
+		t.Fatalf("expected StdoutBytes (%d) > LogBytes (%d)", meta.StdoutBytes, meta.LogBytes)
+	}
+}
+
+func TestAgentExecutorWorkDirConfinementAndCostBypassRefused(t *testing.T) {
+	base := t.TempDir()
+	workRoot := filepath.Join(base, "work")
+	stateDir := filepath.Join(base, "state")
+	casDir := filepath.Join(base, "cas")
+	outsideDir := filepath.Join(base, "outside")
+	for _, d := range []string{workRoot, stateDir, casDir, outsideDir} {
+		_ = os.MkdirAll(d, 0o700)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(workRoot, "sym-escape")); err != nil {
+		t.Fatal(err)
+	}
+
+	api := &scriptedHerdrAPI{
+		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			z := 0
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: false, Exit: &z}, nil
+		},
+	}
+	exec, err := agentexec.New(agentexec.Config{
+		WorkRoot:       workRoot,
+		ForbiddenRoots: []string{stateDir, casDir},
+		Capacities:     map[string]int64{"agent_claude": 1, "agent_agy": 0, "agent_session": 5},
+		Engines:        map[string]string{"claude": "claude"},
+		Herdr:          api,
+		PollInterval:   15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, badWD := range []string{"/etc", "../outside", "../../state", stateDir, casDir, "sym-escape/nested"} {
+		g := &proto.Grant{
+			V: 1, JobID: "agent-badwd001", LeaseEpoch: 1, NodeID: "node1", Kind: proto.JobKindAgent,
+			Cost:   map[string]int64{"agent_claude": 1},
+			Inputs: json.RawMessage(fmt.Sprintf(`{"engine":"claude","terminal":"t1","working_dir":%q}`, badWD)),
+		}
+		if _, err := exec.Start(g, t.TempDir()); !errors.Is(err, heartbeat.ErrRefused) {
+			t.Fatalf("WorkingDir %q unexpectedly allowed: err=%v", badWD, err)
+		}
+	}
+
+	// SF4: Explicit cost {"agent_session": 1} must NOT bypass degraded/zeroed engine pool agent_agy=0.
+	bypassGrant := &proto.Grant{
+		V: 1, JobID: "agent-bypass01", LeaseEpoch: 1, NodeID: "node1", Kind: proto.JobKindAgent,
+		Cost:   map[string]int64{"agent_session": 1},
+		Inputs: json.RawMessage(`{"engine":"agy","terminal":"t1"}`),
+	}
+	if _, err := exec.Start(bypassGrant, t.TempDir()); !errors.Is(err, heartbeat.ErrRefused) {
+		t.Fatalf("expected agent_session cost bypass for zeroed agent_agy to be refused, got %v", err)
+	}
+
+	// Confined relative subdir inside workRoot succeeds.
+	okGrant := &proto.Grant{
+		V: 1, JobID: "agent-goodwd01", LeaseEpoch: 1, NodeID: "node1", Kind: proto.JobKindAgent,
+		Cost:   map[string]int64{"agent_claude": 1},
+		Inputs: json.RawMessage(`{"engine":"claude","terminal":"t1","working_dir":"sub/repo"}`),
+	}
+	job, err := exec.Start(okGrant, t.TempDir())
+	if err != nil {
+		t.Fatalf("confined relative working_dir refused: %v", err)
+	}
+	<-job.Done()
+	if _, err := os.Stat(filepath.Join(workRoot, "sub", "repo")); err != nil {
+		t.Fatalf("expected confined workdir created inside workRoot: %v", err)
+	}
+}
+
+func TestAgentExecutorHerdrUnreachableFailClosedAndCancelFallbackPID(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		sigCalls []string
+	)
+	api := &scriptedHerdrAPI{
+		getFn: func(call int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			if call == 1 {
+				return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 424242}, nil
+			}
+			return agentobs.HerdrTerminalInfo{}, errors.New("uds socket gone")
+		},
+		killFn: func(_ int, _ string) error {
+			return errors.New("kill terminal unreachable")
+		},
+	}
+	exec, err := agentexec.New(agentexec.Config{
+		WorkRoot:       t.TempDir(),
+		Capacities:     map[string]int64{"agent_claude": 1},
+		Engines:        map[string]string{"claude": "claude"},
+		Herdr:          api,
+		MaxHerdrErrors: 3,
+		PollInterval:   15 * time.Millisecond,
+		KillProcessGroup: func(pid int, sig syscall.Signal) error {
+			mu.Lock()
+			sigCalls = append(sigCalls, fmt.Sprintf("%d:%v", pid, sig))
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resDir := t.TempDir()
+	g := &proto.Grant{
+		V: 1, JobID: "agent-failclosed1", LeaseEpoch: 1, NodeID: "node1", Kind: proto.JobKindAgent,
+		Cost:   map[string]int64{"agent_claude": 1},
+		Inputs: json.RawMessage(`{"engine":"claude","terminal":"t9"}`),
+	}
+	job, err := exec.Start(g, resDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-job.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("job hung instead of failing closed when spawn-hc became unreachable")
+	}
+
+	metaBytes, _ := os.ReadFile(filepath.Join(resDir, result.MetaFile))
+	var meta result.Meta
+	_ = json.Unmarshal(metaBytes, &meta)
+	if meta.WrapperError != result.WrapSandboxFailed || meta.ExitCode != nil {
+		t.Fatalf("fail-closed meta = %+v, want WrapperError=%q ExitCode=nil", meta, result.WrapSandboxFailed)
+	}
+
+	api.mu.Lock()
+	kills := api.killCalls
+	api.mu.Unlock()
+	if kills != 3 {
+		t.Fatalf("KillTerminal retry attempts = %d, want 3", kills)
+	}
+	mu.Lock()
+	gotSigs := strings.Join(sigCalls, ",")
+	mu.Unlock()
+	if !strings.Contains(gotSigs, "424242:terminated") || !strings.Contains(gotSigs, "424242:killed") {
+		t.Fatalf("expected SIGTERM+SIGKILL fallback on pid 424242, got %v", gotSigs)
 	}
 }

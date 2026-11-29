@@ -23,30 +23,32 @@ const (
 )
 
 var (
-	secretPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_]{10,}`),
-		regexp.MustCompile(`github_pat_[A-Za-z0-9_]{20,}`),
-		regexp.MustCompile(`sk-(?:ant-[A-Za-z0-9_-]{10,}|[A-Za-z0-9_-]{16,})`),
-		regexp.MustCompile(`AIza[0-9A-Za-z_-]{20,}`),
-		regexp.MustCompile(`AKIA[0-9A-Z]{16}`),
-		regexp.MustCompile(`(?i)postgres(?:ql)?://[^\s"'<>` + "`" + `]+`),
-	}
-	bearerPattern = regexp.MustCompile(`(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
-	kvPattern     = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|API_KEY|PASSWORD|SECRET|PGPASSWORD)[A-Z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'&;]+)`)
+	pemBeginRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	pemEndRE   = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
 )
 
-// RedactString scrubs common API keys, bearer headers, Postgres DSNs, and
-// inline token/password assignments from s before it leaves the node.
+// RedactString scrubs API keys, elided sk- keys, PEM private keys, bearer and
+// credential headers, URL userinfo passwords, JSON secret fields, credential
+// CLI flags, and token/password/key assignments before text leaves the node.
+//
+// Ported from upstream spawn-core/src/redact.rs with PEM private-key blocks
+// and provider prefixes (Slack xox*, GitLab glpat-, Google AIza).
 func RedactString(s string) string {
-	out := kvPattern.ReplaceAllString(s, "$1="+Redacted)
-	out = bearerPattern.ReplaceAllString(out, "$1"+Redacted)
-	for _, re := range secretPatterns {
-		out = re.ReplaceAllString(out, Redacted)
+	if s == "" {
+		return ""
 	}
+	out := pemBlocks(s)
+	out = prefixedKeys(out)
+	out = bearer(out)
+	out = headers(out)
+	out = userinfo(out)
+	out = jsonKeys(out)
+	out = flags(out)
+	out = assignments(out)
 	return out
 }
 
-// TruncateUTF8 shortens s to at most maxBytes without splitting a multi-byte rune.
+// TruncateUTF8 shortens s from the end to at most maxBytes on a UTF-8 rune boundary.
 func TruncateUTF8(s string, maxBytes int) string {
 	if maxBytes <= 0 {
 		return ""
@@ -61,6 +63,21 @@ func TruncateUTF8(s string, maxBytes int) string {
 	return s[:i]
 }
 
+// TailUTF8 keeps the newest tail of s within maxBytes on a UTF-8 rune boundary.
+func TailUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := len(s) - maxBytes
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return s[i:]
+}
+
 // RedactEvent applies defense-in-depth egress redaction to one AgentEventEntry,
 // strips any managed_session_id (control plane authoritative), and bounds sizes.
 func RedactEvent(e *proto.AgentEventEntry) {
@@ -69,18 +86,606 @@ func RedactEvent(e *proto.AgentEventEntry) {
 	}
 	e.Kind.Detail.ManagedSessionID = nil
 	if e.Kind.Detail.Summary != nil {
-		clean := TruncateUTF8(RedactString(*e.Kind.Detail.Summary), MaxSummaryBytes)
+		redacted := RedactString(*e.Kind.Detail.Summary)
+		var clean string
+		if e.Kind.Detail.EventKind == "output_delta" {
+			clean = TailUTF8(redacted, MaxSummaryBytes)
+		} else {
+			clean = TruncateUTF8(redacted, MaxSummaryBytes)
+		}
 		e.Kind.Detail.Summary = &clean
 	}
 	e.Kind.Detail.Metadata = redactMetadataJSON(e.Kind.Detail.Metadata)
 }
 
+func wordByte(b byte) bool {
+	return isASCIIAlnum(b) || b == '_' || b == '-'
+}
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isASCIIUpperOrDigit(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isASCIISpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
+func isASCIIGraphic(b byte) bool {
+	return b >= 0x21 && b <= 0x7e
+}
+
+// pemBlocks redacts full or truncated PEM private key blocks.
+func pemBlocks(text string) string {
+	var out strings.Builder
+	at := 0
+	for at < len(text) {
+		loc := pemBeginRE.FindStringIndex(text[at:])
+		if loc == nil {
+			out.WriteString(text[at:])
+			break
+		}
+		beg := at + loc[0]
+		hdrEnd := at + loc[1]
+		out.WriteString(text[at:beg])
+
+		if endLoc := pemEndRE.FindStringIndex(text[hdrEnd:]); endLoc != nil {
+			out.WriteString(Redacted)
+			at = hdrEnd + endLoc[1]
+			continue
+		}
+
+		// Truncated PEM block without END marker: consume BEGIN line and any
+		// contiguous non-blank key/header lines up to a blank line or EOF.
+		pos := hdrEnd
+		if nl := strings.IndexByte(text[pos:], '\n'); nl >= 0 {
+			pos += nl + 1
+			for pos < len(text) {
+				nextNL := strings.IndexByte(text[pos:], '\n')
+				var line string
+				if nextNL >= 0 {
+					line = text[pos : pos+nextNL]
+				} else {
+					line = text[pos:]
+				}
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" || !looksLikePEMBodyLine(trimmed) {
+					break
+				}
+				if nextNL >= 0 {
+					pos += nextNL + 1
+				} else {
+					pos = len(text)
+				}
+			}
+			// Keep trailing newline if we stopped at line end.
+			if pos > hdrEnd && pos <= len(text) && text[pos-1] == '\n' {
+				pos--
+			}
+		} else {
+			pos = len(text)
+		}
+		out.WriteString(Redacted)
+		at = pos
+	}
+	return out.String()
+}
+
+func looksLikePEMBodyLine(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "Proc-Type:") || strings.HasPrefix(trimmed, "DEK-Info:") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "...") || strings.HasPrefix(trimmed, "\u2026") {
+		return true
+	}
+	if len(trimmed) < 8 {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if isASCIIAlnum(c) || c == '+' || c == '/' || c == '=' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+type keyPrefixRule struct {
+	prefix string
+	minLen int
+}
+
+var prefixedKeyRules = []keyPrefixRule{
+	{"github_pat_", 20},
+	{"ghp_", 20},
+	{"gho_", 20},
+	{"ghu_", 20},
+	{"ghs_", 20},
+	{"ghr_", 20},
+	{"sk-", 16},
+	{"xoxb-", 10},
+	{"xoxp-", 10},
+	{"xoxa-", 10},
+	{"xoxr-", 10},
+	{"xoxs-", 10},
+	{"glpat-", 12},
+	{"AIza", 20},
+}
+
+func prefixedKeys(text string) string {
+	n := len(text)
+	var out []byte
+	out = make([]byte, 0, n)
+	at := 0
+	for at < n {
+		boundary := at == 0 || !wordByte(text[at-1])
+		if boundary {
+			if length := matchPrefixedOrElided(text, at); length > 0 {
+				out = append(out, Redacted...)
+				at += length
+				continue
+			}
+		}
+		out = append(out, text[at])
+		at++
+	}
+	return string(out)
+}
+
+func matchPrefixedOrElided(text string, at int) int {
+	if el := elidedSKKeyLen(text[at:]); el > 0 {
+		return el
+	}
+	for _, rule := range prefixedKeyRules {
+		if strings.HasPrefix(text[at:], rule.prefix) {
+			rest := text[at+len(rule.prefix):]
+			body := 0
+			for body < len(rest) && wordByte(rest[body]) {
+				body++
+			}
+			if body >= rule.minLen {
+				return len(rule.prefix) + body
+			}
+		}
+	}
+	// AWS access key ID: AKIA + 16 uppercase ASCII letters or digits, with word end.
+	if at+20 <= len(text) && strings.HasPrefix(text[at:], "AKIA") {
+		ok := true
+		for i := 4; i < 20; i++ {
+			if !isASCIIUpperOrDigit(text[at+i]) {
+				ok = false
+				break
+			}
+		}
+		if ok && (at+20 == len(text) || !wordByte(text[at+20])) {
+			return 20
+		}
+	}
+	return 0
+}
+
+func elidedSKKeyLen(s string) int {
+	if !strings.HasPrefix(s, "sk-") {
+		return 0
+	}
+	rest := s[3:]
+	head := 0
+	for head < len(rest) && wordByte(rest[head]) {
+		head++
+	}
+	if head != 0 && rest[head-1] != '-' {
+		return 0
+	}
+	after := rest[head:]
+	dots := 0
+	switch {
+	case strings.HasPrefix(after, "..."):
+		dots = 3
+	case strings.HasPrefix(after, "\u2026"):
+		dots = len("\u2026")
+	default:
+		return 0
+	}
+	tailSrc := after[dots:]
+	tail := 0
+	for tail < len(tailSrc) && elidedTailByte(tailSrc[tail]) {
+		tail++
+	}
+	if tail < 4 {
+		return 0
+	}
+	return 3 + head + dots + tail
+}
+
+func elidedTailByte(b byte) bool {
+	return isASCIIGraphic(b) && strings.IndexByte("'\"`,;)]}>", b) < 0
+}
+
+func bearer(text string) string {
+	n := len(text)
+	out := make([]byte, 0, n)
+	at := 0
+	for at < n {
+		boundary := at == 0 || !wordByte(text[at-1])
+		if boundary && at+6 <= n && strings.EqualFold(text[at:at+6], "bearer") {
+			spaces := 0
+			for at+6+spaces < n && (text[at+6+spaces] == ' ' || text[at+6+spaces] == '\t') {
+				spaces++
+			}
+			start := at + 6 + spaces
+			token := 0
+			for start+token < n {
+				c := text[start+token]
+				if isASCIIAlnum(c) || strings.IndexByte("-._~+/=_", c) >= 0 {
+					token++
+				} else {
+					break
+				}
+			}
+			if spaces > 0 && token >= 8 {
+				out = append(out, text[at:start]...)
+				out = append(out, Redacted...)
+				at = start + token
+				continue
+			}
+		}
+		out = append(out, text[at])
+		at++
+	}
+	return string(out)
+}
+
+func valueEnd(s string, start int, stops string) int {
+	end := start
+	for end < len(s) && !isASCIISpace(s[end]) && strings.IndexByte(stops, s[end]) < 0 {
+		end++
+	}
+	return end
+}
+
+func credentialHeader(name string) bool {
+	lower := strings.ToLower(name)
+	switch lower {
+	case "authorization", "proxy-authorization", "cookie", "set-cookie",
+		"password", "passwd", "secret", "token",
+		"api-key", "api_key", "apikey", "access-token", "access_token",
+		"client-secret", "client_secret", "private-key", "private_key":
+		return true
+	}
+	for _, suffix := range []string{
+		"-token", "-key", "-secret", "-password",
+		"_token", "_key", "_secret", "_password",
+	} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func headers(text string) string {
+	n := len(text)
+	out := make([]byte, 0, n)
+	at := 0
+	for at < n {
+		boundary := at == 0 || !wordByte(text[at-1])
+		nameLen := 0
+		for at+nameLen < n && (isASCIIAlnum(text[at+nameLen]) || text[at+nameLen] == '-' || text[at+nameLen] == '_') {
+			nameLen++
+		}
+		isJSONQuotedKey := at > 0 && text[at-1] == '"' && at+nameLen < n && text[at+nameLen] == '"'
+		if boundary && !isJSONQuotedKey && nameLen > 0 && credentialHeader(text[at:at+nameLen]) {
+			start := at + nameLen
+			for start < n && strings.IndexByte(" \t\"'", text[start]) >= 0 {
+				start++
+			}
+			var sep byte
+			if start < n {
+				sep = text[start]
+			}
+			spaced := start+1 < n && strings.IndexByte(" \t\"'", text[start+1]) >= 0
+			if sep == '=' || (sep == ':' && spaced) {
+				start++
+				for start < n && strings.IndexByte(" \t\"'", text[start]) >= 0 {
+					start++
+				}
+				lowerName := strings.ToLower(text[at : at+nameLen])
+				if lowerName == "cookie" || lowerName == "set-cookie" {
+					end := start
+					for end < n && text[end] != '\n' && text[end] != '\r' && strings.IndexByte("\"'}", text[end]) < 0 {
+						end++
+					}
+					for end > start && (text[end-1] == ' ' || text[end-1] == '\t') {
+						end--
+					}
+					if end > start && text[start:end] != Redacted {
+						out = append(out, text[at:start]...)
+						out = append(out, Redacted...)
+						at = end
+						continue
+					}
+				} else {
+					// Preserve auth scheme word such as `Basic ` or `token `.
+					word := 0
+					for start+word < n && isASCIIAlpha(text[start+word]) {
+						word++
+					}
+					if word > 0 && start+word+1 < n && text[start+word] == ' ' &&
+						!isASCIISpace(text[start+word+1]) && strings.IndexByte("\"'", text[start+word+1]) < 0 {
+						start += word + 1
+					}
+					end := valueEnd(text, start, "\"',;}")
+					if end > start && text[start:end] != Redacted {
+						out = append(out, text[at:start]...)
+						out = append(out, Redacted...)
+						at = end
+						continue
+					}
+				}
+			}
+		}
+		step := nameLen
+		if step < 1 {
+			step = 1
+		}
+		out = append(out, text[at:at+step]...)
+		at += step
+	}
+	return string(out)
+}
+
+func userinfo(text string) string {
+	n := len(text)
+	out := make([]byte, 0, n)
+	at := 0
+	for at < n {
+		if strings.HasPrefix(text[at:], "://") {
+			start := at + 3
+			end := start
+			for end < n && !isASCIISpace(text[end]) && strings.IndexByte("?#\"'<>`", text[end]) < 0 {
+				end++
+			}
+			token := text[start:end]
+			if lastAt := strings.LastIndexByte(token, '@'); lastAt > 0 {
+				if colon := strings.IndexByte(token[:lastAt], ':'); colon >= 0 &&
+					!strings.ContainsRune(token[:colon], '/') &&
+					colon+1 < lastAt &&
+					!isPort(token[colon+1:lastAt]) &&
+					token[colon+1:lastAt] != Redacted {
+					out = append(out, text[at:start+colon+1]...)
+					out = append(out, Redacted...)
+					out = append(out, '@')
+					at = start + lastAt + 1
+					continue
+				}
+			}
+		}
+		out = append(out, text[at])
+		at++
+	}
+	return string(out)
+}
+
+func isPort(afterColon string) bool {
+	digits := 0
+	for digits < len(afterColon) && isASCIIDigit(afterColon[digits]) {
+		digits++
+	}
+	return digits > 0 && (digits == len(afterColon) || afterColon[digits] == '/')
+}
+
+func secretName(name string) bool {
+	upper := strings.ToUpper(name)
+	for _, suffix := range []string{"TOKEN", "SECRET", "KEY", "AUTH", "CREDENTIALS", "COOKIE"} {
+		if strings.HasSuffix(upper, suffix) {
+			return true
+		}
+	}
+	for _, sub := range []string{"PASS", "PWD"} {
+		if strings.Contains(upper, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func jsonKeys(text string) string {
+	n := len(text)
+	out := make([]byte, 0, n)
+	at := 0
+	for at < n {
+		if text[at] == '"' {
+			nameLen := 0
+			for at+1+nameLen < n && (isASCIIAlnum(text[at+1+nameLen]) || text[at+1+nameLen] == '_' || text[at+1+nameLen] == '-') {
+				nameLen++
+			}
+			closeQ := at + 1 + nameLen
+			if nameLen > 0 && closeQ < n && text[closeQ] == '"' && secretName(text[at+1:closeQ]) {
+				start := closeQ + 1
+				for start < n && (text[start] == ' ' || text[start] == '\t') {
+					start++
+				}
+				if start < n && text[start] == ':' {
+					start++
+					for start < n && (text[start] == ' ' || text[start] == '\t') {
+						start++
+					}
+					if start < n && text[start] == '"' {
+						value := start + 1
+						end := value
+						for end < n && text[end] != '"' {
+							if text[end] == '\\' {
+								end += 2
+							} else {
+								end++
+							}
+						}
+						if end > n {
+							end = n
+						}
+						if end > value && text[value:end] != Redacted {
+							out = append(out, text[at:value]...)
+							out = append(out, Redacted...)
+							at = end
+							continue
+						}
+					}
+				}
+			}
+		}
+		out = append(out, text[at])
+		at++
+	}
+	return string(out)
+}
+
+func tokenEnd(s string, start int) int {
+	return valueEnd(s, start, "\"';&|")
+}
+
+func flags(text string) string {
+	n := len(text)
+	lower := strings.ToLower(text)
+	out := make([]byte, 0, n)
+	at := 0
+	lineStart := 0
+	for at < n {
+		if text[at] == '\n' {
+			lineStart = at + 1
+		}
+		boundary := at == 0 || isASCIISpace(text[at-1])
+		if boundary && text[at] == '-' {
+			flagLen := 0
+			for at+flagLen < n && !isASCIISpace(text[at+flagLen]) && text[at+flagLen] != '=' {
+				flagLen++
+			}
+			flag := text[at : at+flagLen]
+			line := lower[lineStart:at]
+			nextVal := func(from int) (int, int, bool) {
+				gap := 0
+				for from+gap < n && (text[from+gap] == ' ' || text[from+gap] == '=') {
+					gap++
+				}
+				if gap == 0 {
+					return 0, 0, false
+				}
+				start := from + gap
+				quoted := start < n && strings.IndexByte("\"'", text[start]) >= 0
+				if quoted {
+					start++
+				}
+				// Don't treat a following flag (`--token --help`) as a secret value unless quoted or `=`.
+				if !quoted && text[from] != '=' && start < n && text[start] == '-' {
+					return 0, 0, false
+				}
+				end := tokenEnd(text, start)
+				if end > start {
+					return start, end, true
+				}
+				return 0, 0, false
+			}
+
+			var secStart, secEnd int
+			var hasSecret bool
+			switch flag {
+			case "-u", "--user":
+				if vs, ve, ok := nextVal(at + flagLen); ok {
+					if colon := strings.IndexByte(text[vs:ve], ':'); colon >= 0 && vs+colon+1 < ve {
+						secStart, secEnd, hasSecret = vs+colon+1, ve, true
+					}
+				}
+			case "--password", "--passwd":
+				secStart, secEnd, hasSecret = nextVal(at + flagLen)
+			case "-p":
+				if strings.HasSuffix(strings.TrimRight(line, " \t"), "sshpass") {
+					secStart, secEnd, hasSecret = nextVal(at + flagLen)
+				}
+			default:
+				switch {
+				case flagLen > 2 && strings.HasPrefix(flag, "-p") && !strings.HasPrefix(flag, "--") &&
+					(strings.Contains(line, "mysql") || strings.Contains(line, "mariadb")):
+					secStart, secEnd, hasSecret = at+2, at+flagLen, true
+				case flagLen > 2 && strings.HasPrefix(flag, "--"):
+					norm := strings.ReplaceAll(flag[2:], "-", "_")
+					if secretName(norm) {
+						secStart, secEnd, hasSecret = nextVal(at + flagLen)
+					}
+				}
+			}
+
+			if hasSecret && text[secStart:secEnd] != Redacted {
+				out = append(out, text[at:secStart]...)
+				out = append(out, Redacted...)
+				at = secEnd
+				continue
+			}
+		}
+		out = append(out, text[at])
+		at++
+	}
+	return string(out)
+}
+
+func assignments(text string) string {
+	n := len(text)
+	out := make([]byte, 0, n)
+	at := 0
+	for at < n {
+		if text[at] == '=' {
+			nameStart := at
+			for nameStart > 0 && (isASCIIAlnum(text[nameStart-1]) || text[nameStart-1] == '_') {
+				nameStart--
+			}
+			name := text[nameStart:at]
+			if len(name) > 0 && secretName(name) {
+				var quote byte
+				hasQuote := false
+				if at+1 < n && (text[at+1] == '"' || text[at+1] == '\'') {
+					quote = text[at+1]
+					hasQuote = true
+				}
+				start := at + 1
+				if hasQuote {
+					start++
+				}
+				var end int
+				if hasQuote {
+					end = start
+					for end < n && text[end] != quote {
+						end++
+					}
+				} else {
+					end = valueEnd(text, start, "\"',;&")
+				}
+				if end > start && text[start:end] != Redacted {
+					out = append(out, text[at:start]...)
+					out = append(out, Redacted...)
+					at = end
+					continue
+				}
+			}
+		}
+		out = append(out, text[at])
+		at++
+	}
+	return string(out)
+}
+
 func isSensitiveKey(k string) bool {
 	upper := strings.ToUpper(k)
-	return strings.Contains(upper, "TOKEN") ||
-		strings.Contains(upper, "SECRET") ||
-		strings.Contains(upper, "PASSWORD") ||
-		strings.Contains(upper, "API_KEY") ||
+	return secretName(upper) ||
 		strings.Contains(upper, "DATABASE_URL") ||
 		upper == "AUTHORIZATION"
 }

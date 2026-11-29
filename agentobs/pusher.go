@@ -23,6 +23,8 @@ const (
 	DefaultFlushInterval = time.Second
 	// DefaultRequestTimeout bounds a single POST /node/v1/agent-events call.
 	DefaultRequestTimeout = 10 * time.Second
+	// DefaultMaxQueuePerTerminal caps queued events per terminal before dropping oldest.
+	DefaultMaxQueuePerTerminal = 1000
 )
 
 // Signer creates envelope-signed HTTP requests sharing the node's monotonic seq.
@@ -32,31 +34,34 @@ type Signer interface {
 
 // PusherConfig configures an agent event batch pusher.
 type PusherConfig struct {
-	Gateway        *transport.Gateway
-	Signer         Signer
-	Primary        ed25519.PublicKey
-	CellID         string
-	Cursors        *CursorStore
-	FlushInterval  time.Duration
-	RequestTimeout time.Duration
-	Backoff        transport.BackoffPolicy
-	Edge           func(edge string)
-	OnTelemetry    func()
-	Logf           func(format string, a ...any)
+	Gateway             *transport.Gateway
+	Signer              Signer
+	Primary             ed25519.PublicKey
+	CellID              string
+	Cursors             *CursorStore
+	FlushInterval       time.Duration
+	RequestTimeout      time.Duration
+	MaxQueuePerTerminal int
+	Backoff             transport.BackoffPolicy
+	Edge                func(edge string)
+	OnTelemetry         func()
+	Logf                func(format string, a ...any)
 }
 
 type queuedItem struct {
+	id        uint64
 	entry     proto.AgentEventEntry
 	fidelity  string
 	latestKey string
 }
 
 type termQueue struct {
-	items     []queuedItem
-	failures  int
-	next      time.Time
-	waitBeat  bool
-	flushWait []chan struct{}
+	items        []queuedItem
+	failures     int
+	next         time.Time
+	waitBeat     bool
+	inFlight     bool
+	inFlightDone chan struct{}
 }
 
 // Pusher buffers, redacts, splits, signs, and pushes `agent.observed` batches
@@ -64,10 +69,12 @@ type termQueue struct {
 type Pusher struct {
 	cfg PusherConfig
 
-	mu        sync.Mutex
-	queues    map[string]*termQueue
-	telemetry transport.Counters
-	wake      chan struct{}
+	mu            sync.Mutex
+	queues        map[string]*termQueue
+	nextID        uint64
+	droppedEvents uint64
+	telemetry     transport.Counters
+	wake          chan struct{}
 }
 
 // NewPusher constructs a Pusher with safe defaults.
@@ -80,6 +87,9 @@ func NewPusher(cfg PusherConfig) (*Pusher, error) {
 	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = DefaultRequestTimeout
+	}
+	if cfg.MaxQueuePerTerminal <= 0 {
+		cfg.MaxQueuePerTerminal = DefaultMaxQueuePerTerminal
 	}
 	if cfg.Backoff == (transport.BackoffPolicy{}) {
 		cfg.Backoff = transport.DefaultBackoffPolicy()
@@ -101,6 +111,13 @@ func (p *Pusher) TelemetrySnapshot() transport.Counters {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.telemetry
+}
+
+// DroppedCount returns total events dropped due to per-terminal queue caps.
+func (p *Pusher) DroppedCount() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.droppedEvents
 }
 
 // Notify wakes Run to flush queued items or retry waiting queues (e.g. after beat ACK).
@@ -144,11 +161,23 @@ func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.
 		if lk == "" {
 			lk = e.SourceEventID
 		}
+		p.nextID++
 		q.items = append(q.items, queuedItem{
+			id:        p.nextID,
 			entry:     e,
 			fidelity:  fidelity,
 			latestKey: lk,
 		})
+	}
+	if maxQ := p.cfg.MaxQueuePerTerminal; maxQ > 0 && len(q.items) > maxQ {
+		excess := len(q.items) - maxQ
+		n := copy(q.items, q.items[excess:])
+		for i := n; i < len(q.items); i++ {
+			q.items[i] = queuedItem{}
+		}
+		q.items = q.items[:n]
+		p.droppedEvents += uint64(excess)
+		p.cfg.Logf("agentobs: dropped %d oldest queued event(s) for %s (cap=%d)", excess, terminal, maxQ)
 	}
 	p.mu.Unlock()
 	p.Notify()
@@ -207,7 +236,7 @@ func (p *Pusher) Pass(ctx context.Context) {
 	terms := make([]string, 0, len(p.queues))
 	now := time.Now()
 	for term, q := range p.queues {
-		if len(q.items) > 0 && !q.waitBeat && !now.Before(q.next) {
+		if len(q.items) > 0 && !q.inFlight && !q.waitBeat && !now.Before(q.next) {
 			terms = append(terms, term)
 		}
 	}
@@ -226,29 +255,80 @@ func (p *Pusher) Pass(ctx context.Context) {
 	}
 }
 
+func trimUpToLocked(q *termQueue, lastID uint64) int {
+	drop := 0
+	for drop < len(q.items) && q.items[drop].id <= lastID {
+		drop++
+	}
+	if drop > 0 {
+		n := copy(q.items, q.items[drop:])
+		for i := n; i < len(q.items); i++ {
+			q.items[i] = queuedItem{}
+		}
+		q.items = q.items[:n]
+	}
+	return len(q.items)
+}
+
 func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bool) (more bool, err error) {
 	if p.cfg.Gateway == nil || p.cfg.Signer == nil || len(p.cfg.Primary) != ed25519.PublicKeySize {
 		return false, errors.New("agentobs: pusher gateway/signer/primary unconfigured")
 	}
 
-	p.mu.Lock()
-	q := p.queues[terminal]
-	if q == nil || len(q.items) == 0 {
+	var (
+		q    *termQueue
+		snap []queuedItem
+	)
+	for {
+		p.mu.Lock()
+		q = p.queues[terminal]
+		if q == nil || len(q.items) == 0 {
+			p.mu.Unlock()
+			return false, nil
+		}
+		if q.inFlight {
+			if !force {
+				p.mu.Unlock()
+				return false, nil
+			}
+			done := q.inFlightDone
+			p.mu.Unlock()
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return true, ctx.Err()
+			}
+			continue
+		}
+		if !force && (q.waitBeat || time.Now().Before(q.next)) {
+			p.mu.Unlock()
+			return false, nil
+		}
+		q.inFlight = true
+		doneCh := make(chan struct{})
+		q.inFlightDone = doneCh
+		snap = make([]queuedItem, len(q.items))
+		copy(snap, q.items)
 		p.mu.Unlock()
-		return false, nil
+
+		defer func() {
+			p.mu.Lock()
+			q.inFlight = false
+			q.inFlightDone = nil
+			close(doneCh)
+			if len(q.items) == 0 && p.queues[terminal] == q {
+				delete(p.queues, terminal)
+			}
+			p.mu.Unlock()
+		}()
+		break
 	}
-	if !force && (q.waitBeat || time.Now().Before(q.next)) {
-		p.mu.Unlock()
-		return false, nil
-	}
-	snap := make([]queuedItem, len(q.items))
-	copy(snap, q.items)
-	p.mu.Unlock()
 
 	count, body, latestKey, err := buildBoundedBatch(p.cfg.CellID, terminal, snap)
 	if err != nil {
 		return false, err
 	}
+	lastSentID := snap[count-1].id
 
 	req, err := p.cfg.Signer.NewRequest(http.MethodPost, proto.AgentEventsPath, body)
 	if err != nil {
@@ -289,47 +369,35 @@ func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bo
 			})
 		}
 		p.mu.Lock()
-		q := p.queues[terminal]
-		var remaining int
-		if q != nil && len(q.items) >= count {
-			q.items = q.items[count:]
-			q.failures = 0
-			q.next = time.Time{}
-			q.waitBeat = false
-			remaining = len(q.items)
-			if remaining == 0 {
-				delete(p.queues, terminal)
-			}
-		}
+		remaining := trimUpToLocked(q, lastSentID)
+		q.failures = 0
+		q.next = time.Time{}
+		q.waitBeat = false
 		p.mu.Unlock()
 		return remaining > 0, nil
 
 	case res.Status == http.StatusConflict && ans.Error == "beat_first":
 		p.mu.Lock()
-		if q := p.queues[terminal]; q != nil {
-			q.waitBeat = true
-		}
+		q.waitBeat = true
 		p.mu.Unlock()
+		p.recordBackoff(terminal, false)
 		return false, fmt.Errorf("agentobs: signed refusal %d %s", res.Status, ans.Error)
 
 	case res.Status == http.StatusConflict && ans.Error == "stale_boot":
+		p.recordBackoff(terminal, false)
 		return false, fmt.Errorf("agentobs: signed refusal %d %s", res.Status, ans.Error)
 
 	case res.Status == http.StatusUnauthorized || res.Status == http.StatusForbidden:
+		p.recordBackoff(terminal, false)
 		return false, fmt.Errorf("agentobs: signed refusal %d %s", res.Status, ans.Error)
 
 	case res.Status == http.StatusBadRequest || res.Status == http.StatusRequestEntityTooLarge:
 		// Poison pill of batch `count`: drop only that unaccepted prefix so subsequent events keep moving.
 		p.mu.Lock()
-		if q := p.queues[terminal]; q != nil && len(q.items) >= count {
-			q.items = q.items[count:]
-			if len(q.items) == 0 {
-				delete(p.queues, terminal)
-			}
-		}
+		remaining := trimUpToLocked(q, lastSentID)
 		p.mu.Unlock()
 		p.cfg.Logf("agentobs: dropped unaccepted %s batch (%d items) on %d %s", terminal, count, res.Status, ans.Error)
-		return true, fmt.Errorf("agentobs: signed refusal %d %s", res.Status, ans.Error)
+		return remaining > 0, fmt.Errorf("agentobs: signed refusal %d %s", res.Status, ans.Error)
 
 	default:
 		p.mu.Lock()

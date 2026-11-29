@@ -69,7 +69,6 @@ type Config struct {
 	HerdrSocket        string            `json:"herdr_socket,omitempty"`
 	AgentEngines       map[string]string `json:"agent_engines,omitempty"`
 	AgentWorkRoot      string            `json:"agent_work_root,omitempty"`
-	AgentSandbox       string            `json:"agent_sandbox,omitempty"`
 	parsedDrainTimeout time.Duration     // populated by LoadConfig
 }
 
@@ -332,10 +331,11 @@ func Run(ctx context.Context, o Options) error {
 	}
 	agentWorkRoot := c.AgentWorkRoot
 	if agentWorkRoot == "" {
-		agentWorkRoot = c.WorkRoot
-	}
-	if agentWorkRoot == "" {
-		agentWorkRoot = o.Root
+		baseWork := c.WorkRoot
+		if baseWork == "" {
+			baseWork = o.Root
+		}
+		agentWorkRoot = filepath.Join(baseWork, "agent-work")
 	}
 
 	var agentPoll bool
@@ -493,22 +493,22 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	n.AgentExecutor, err = agentexec.New(agentexec.Config{
-		WorkRoot:     agentWorkRoot,
-		Host:         strings.SplitN(host, ".", 2)[0],
-		Node:         effSpec.Name,
-		Tier:         tierOf(effSpec, c),
-		BootID:       bootID,
-		Capacities:   agentCaps,
-		Engines:      c.AgentEngines,
-		AgentSandbox: c.AgentSandbox,
-		Path:         c.GatePath,
-		Home:         home,
-		PollInterval: o.AgentEventPollInterval,
-		HerdrSocket:  c.HerdrSocket,
-		Herdr:        o.HerdrClient,
-		Pusher:       n.AgentPusher,
-		Cursors:      n.AgentCursors,
-		Logf:         logf,
+		WorkRoot:       agentWorkRoot,
+		ForbiddenRoots: []string{st.Dir, filepath.Join(o.Root, "cas")},
+		Host:           strings.SplitN(host, ".", 2)[0],
+		Node:           effSpec.Name,
+		Tier:           tierOf(effSpec, c),
+		BootID:         bootID,
+		Capacities:     agentCaps,
+		Engines:        c.AgentEngines,
+		Path:           c.GatePath,
+		Home:           home,
+		PollInterval:   o.AgentEventPollInterval,
+		HerdrSocket:    c.HerdrSocket,
+		Herdr:          o.HerdrClient,
+		Pusher:         n.AgentPusher,
+		Cursors:        n.AgentCursors,
+		Logf:           logf,
 		OnFinished: func(proto.JobEpoch) {
 			n.MarkTelemetryDirty()
 			n.Submitter.Notify()

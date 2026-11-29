@@ -805,8 +805,8 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 	for _, h := range running {
 		el := int64(h.Elapsed / time.Second)
 		phase := h.Phase
-		if phase == "" {
-			phase = "running"
+		if !proto.ValidLeasePhase(phase) {
+			phase = proto.PhaseRunning
 		}
 		hb.Leases = append(hb.Leases, proto.BeatLease{JobID: h.JobID, LeaseEpoch: h.LeaseEpoch, Phase: phase, ElapsedS: &el})
 	}

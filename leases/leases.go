@@ -6,11 +6,12 @@
 //
 // Self-fence deadline, per lease, on the monotonic clock: the send time of
 // the last heartbeat acknowledged with the lease in `renewed` (or the beat
-// whose answer granted it) + lease_ttl_s − 10 s. Send precedes the
-// primary's receive, so the node always gives up first: a self-fence's
-// SIGTERM→SIGKILL grace (SelfFenceGrace, 5 s) fits inside that 10 s
-// margin, so the group is SIGKILLed before the primary's lease can expire,
-// whatever the configured grace of other kills.
+// whose answer granted it) + lease_ttl_s - EffectiveSelfFenceMargin(lease_ttl_s).
+// Send precedes the primary's receive, so the node always gives up first: for
+// process-group jobs, SIGTERM->SIGKILL grace (EffectiveSelfFenceGrace) fits inside
+// that margin so the group is SIGKILLed strictly before primary lease expiry.
+// For JobKind::Agent jobs detached under spawn-hc, Cancel retries terminal.kill
+// and falls back to signaling the observed PTY PID/process group before expiry.
 package leases
 
 import (
@@ -47,7 +48,7 @@ const DrainAbortGrace = 5 * time.Second
 // a lease TTL: `min(SelfFenceMargin, ttl/3)` when `ttl > 0`, ensuring both:
 //   - compressed PR #296 TTLs (15s..30s) keep >= 2 heartbeat windows before
 //     self-fencing so long-running agent Turns never false-timeout mid-step;
-//   - hard crashes/partitions still SIGKILL strictly before primary lease expiry.
+//   - hard crashes/partitions still fence strictly before primary lease expiry.
 func EffectiveSelfFenceMargin(ttl time.Duration) time.Duration {
 	if ttl <= 0 {
 		return 0
@@ -426,10 +427,10 @@ type Canceler interface {
 }
 
 // PhaseProvider is an optional interface implemented by jobs that report a live
-// execution phase (`fetching`, `starting`, `running_turn`, `draining`, etc.)
+// execution phase mapped to the closed wire enum (`fetching`, `running`, `collecting`)
 // for BeatLease advertising.
 type PhaseProvider interface {
-	Phase() string
+	Phase() proto.LeasePhase
 }
 
 // Drainer is an optional interface implemented by cooperative long-running
@@ -548,7 +549,7 @@ type Held struct {
 	proto.JobEpoch
 	Kind     string
 	Cost     map[string]int64
-	Phase    string
+	Phase    proto.LeasePhase
 	Elapsed  time.Duration
 	Deadline time.Time
 }
@@ -577,10 +578,10 @@ func (m *Manager) Snapshot() (running []Held, pending []proto.JobEpoch) {
 
 	running = make([]Held, len(items))
 	for i, it := range items {
-		phase := "running"
+		phase := proto.PhaseRunning
 		if it.job != nil {
 			if pp, ok := it.job.(PhaseProvider); ok {
-				if p := pp.Phase(); p != "" {
+				if p := pp.Phase(); proto.ValidLeasePhase(p) {
 					phase = p
 				}
 			}
