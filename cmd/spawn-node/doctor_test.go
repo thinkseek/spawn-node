@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 )
@@ -334,5 +335,163 @@ func TestDoctorConfigM2ReadinessHealthyAndUnhealthy(t *testing.T) {
 	}
 	if badRep.Healthy || badRep.GateReadiness == nil || badRep.GateReadiness.Ready || badRep.GateReadiness.GatePGOK || badRep.GateReadiness.ForbidReadableOK || badRep.GateReadiness.F4BudgetOK {
 		t.Fatalf("expected unhealthy readiness report: %+v", badRep.GateReadiness)
+	}
+}
+
+func TestDoctorAgentOnlyDarwinReadinessAndZeroSecretOutput(t *testing.T) {
+	root := t.TempDir()
+	casDir := filepath.Join(root, "cas")
+	if _, err := d6cas.Open(casDir); err != nil {
+		t.Fatalf("Open CAS: %v", err)
+	}
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const keyCanary = "CANARY_PRIVATE_NODE_KEY_SECRET_001"
+	const apiCanary = "sk-ant-api03-CANARY_AGENT_TOKEN_002"
+	if err := os.WriteFile(filepath.Join(stateDir, "node.key"), []byte(keyCanary), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ANTHROPIC_API_KEY", apiCanary)
+
+	origNSSup := probeSandboxSupported
+	origBwrap := probeBwrap
+	origHerdr := probeHerdr
+	origEngine := probeEngine
+	t.Cleanup(func() {
+		probeSandboxSupported = origNSSup
+		probeBwrap = origBwrap
+		probeHerdr = origHerdr
+		probeEngine = origEngine
+	})
+
+	probeSandboxSupported = func() bool { return false }
+	probeBwrap = func(_ context.Context, _ bool) bwrapReport {
+		return bwrapReport{Found: false, Error: "bwrap unavailable on darwin"}
+	}
+	probeHerdr = func(_ context.Context, sock string) agentexec.HerdrProbeResult {
+		return agentexec.HerdrProbeResult{
+			OK:         true,
+			Socket:     sock,
+			Generation: 1,
+			Version:    "herdr-0.9.0",
+		}
+	}
+	probeEngine = func(_ context.Context, engine, bin string) agentexec.EngineProbeResult {
+		return agentexec.EngineProbeResult{
+			Engine:  engine,
+			OK:      true,
+			Binary:  bin,
+			Version: "claude 1.0.0",
+		}
+	}
+
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"herdr_socket":     filepath.Join(root, "hc.sock"),
+		"agent_engines":    map[string]string{"claude": "/usr/local/bin/claude"},
+		"capacities_total": map[string]int64{"gate_sandbox": 0, "agent_claude": 2},
+		"sandbox":          "namespace",
+	})
+	cfgPath := filepath.Join(root, "agent-only.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgPath, "--json", "--strict"}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("darwin agent-only doctor --strict exit=%d stderr=%s out=%s", code, errb.String(), out.String())
+	}
+	if strings.Contains(out.String(), keyCanary) || strings.Contains(out.String(), apiCanary) ||
+		strings.Contains(errb.String(), keyCanary) || strings.Contains(errb.String(), apiCanary) {
+		t.Fatalf("doctor JSON leaked secret canary:\n%s\n%s", out.String(), errb.String())
+	}
+
+	var rep diagnosticReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("decode doctor JSON: %v\n%s", err, out.String())
+	}
+	if !rep.Healthy || rep.GateReadiness != nil || rep.AgentReadiness == nil || !rep.AgentReadiness.Ready {
+		t.Fatalf("unexpected Darwin agent readiness report: %+v", rep)
+	}
+	if len(rep.AgentReadiness.ReadyEngines) != 1 || rep.AgentReadiness.ReadyEngines[0] != "claude" {
+		t.Fatalf("ReadyEngines = %v, want [claude]", rep.AgentReadiness.ReadyEngines)
+	}
+
+	// Plain text mode must also report agent_readiness cleanly with zero secrets.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgPath, "--strict"}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("text doctor --strict exit=%d stderr=%s out=%s", code, errb.String(), out.String())
+	}
+	text := out.String()
+	if !strings.Contains(text, "healthy: true") || !strings.Contains(text, "agent_readiness: ready=true") {
+		t.Fatalf("unexpected text output:\n%s", text)
+	}
+	if strings.Contains(text, keyCanary) || strings.Contains(text, apiCanary) {
+		t.Fatalf("doctor text leaked secret canary:\n%s", text)
+	}
+}
+
+func TestDoctorAgentPartialDegradationStrictFails(t *testing.T) {
+	root := t.TempDir()
+	casDir := filepath.Join(root, "cas")
+	if _, err := d6cas.Open(casDir); err != nil {
+		t.Fatalf("Open CAS: %v", err)
+	}
+
+	origNSSup := probeSandboxSupported
+	origBwrap := probeBwrap
+	origHerdr := probeHerdr
+	origEngine := probeEngine
+	t.Cleanup(func() {
+		probeSandboxSupported = origNSSup
+		probeBwrap = origBwrap
+		probeHerdr = origHerdr
+		probeEngine = origEngine
+	})
+
+	probeSandboxSupported = func() bool { return false }
+	probeBwrap = func(_ context.Context, _ bool) bwrapReport { return bwrapReport{} }
+	probeHerdr = func(_ context.Context, sock string) agentexec.HerdrProbeResult {
+		return agentexec.HerdrProbeResult{OK: true, Socket: sock, Generation: 1, Version: "herdr-0.9.0"}
+	}
+	probeEngine = func(_ context.Context, engine, bin string) agentexec.EngineProbeResult {
+		if engine == "agy" {
+			return agentexec.EngineProbeResult{Engine: engine, OK: false, Binary: bin, Error: "binary not found"}
+		}
+		return agentexec.EngineProbeResult{Engine: engine, OK: true, Binary: bin, Version: "claude 1.0.0"}
+	}
+
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"herdr_socket":     filepath.Join(root, "hc.sock"),
+		"agent_engines":    map[string]string{"claude": "/usr/local/bin/claude", "agy": "/nonexistent/agy"},
+		"capacities_total": map[string]int64{"gate_sandbox": 0, "agent_claude": 2, "agent_agy": 1},
+	})
+	cfgPath := filepath.Join(root, "partial.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgPath, "--json", "--strict"}, nil, &out, &errb); code != exitFailure {
+		t.Fatalf("partial degradation doctor --strict = %d, want %d\nout=%s", code, exitFailure, out.String())
+	}
+
+	var rep diagnosticReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("decode doctor JSON: %v", err)
+	}
+	if rep.Healthy || rep.AgentReadiness == nil || rep.AgentReadiness.Ready {
+		t.Fatalf("expected unhealthy degraded agent report: %+v", rep)
+	}
+	if len(rep.AgentReadiness.ReadyEngines) != 1 || rep.AgentReadiness.ReadyEngines[0] != "claude" {
+		t.Fatalf("ReadyEngines = %v, want [claude]", rep.AgentReadiness.ReadyEngines)
+	}
+	if len(rep.AgentReadiness.DegradedEngines) != 1 || rep.AgentReadiness.DegradedEngines[0] != "agy" {
+		t.Fatalf("DegradedEngines = %v, want [agy]", rep.AgentReadiness.DegradedEngines)
+	}
+	if len(rep.AgentReadiness.Issues) == 0 {
+		t.Fatalf("expected non-empty agent issues: %+v", rep.AgentReadiness)
 	}
 }

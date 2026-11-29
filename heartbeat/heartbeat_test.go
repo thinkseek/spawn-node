@@ -25,16 +25,17 @@ import (
 
 func groupGone(pgid int) bool { return errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) }
 
-// Missed ACKs: the first answer grants a job with lease_ttl_s 11, so the
-// self-fence deadline is the beat's send time + 1 s; every later answer is
-// lost (an unsigned 503). The job's whole process group, which ignores
-// SIGTERM, is killed by SIGKILL after the grace, and its work is deleted.
+// Missed ACKs: the first answer grants a job with lease_ttl_s 2, so with
+// adaptive margin (min(10s, ttl/3) = 666ms) the self-fence deadline is the
+// beat's send time + ~1.33s; every later answer is lost (an unsigned 503).
+// The job's whole process group, which ignores SIGTERM, is killed by SIGKILL
+// after the adaptive grace (< 2s), and its work is deleted.
 func TestSelfFenceKillsProcessGroupAfterMissedAcks(t *testing.T) {
 	h := newHarness(t, opts{script: `trap "" TERM; sleep 300 & sleep 300 & wait`, grace: 300 * time.Millisecond})
 	var n atomic.Int64
 	h.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
 		if n.Add(1) == 1 {
-			return h.gw.Ack(proto.Ack{NextBeatMs: 200, LeaseTTLS: 11, Grants: []proto.SignedGrant{h.grant("gate-selffence-01", 1, "")}})
+			return h.gw.Ack(proto.Ack{NextBeatMs: 200, LeaseTTLS: 2, Grants: []proto.SignedGrant{h.grant("gate-selffence-01", 1, "")}})
 		}
 		return fakegw.Reply{Status: 503, Body: []byte(`{"error":"busy"}`), Unsigned: true}
 	}
@@ -80,7 +81,7 @@ func TestRenewalKeepsLeaseAlive(t *testing.T) {
 	h := newHarness(t, opts{script: `sleep 300`})
 	var n atomic.Int64
 	h.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
-		a := proto.Ack{NextBeatMs: 150, LeaseTTLS: 11}
+		a := proto.Ack{NextBeatMs: 150, LeaseTTLS: 2}
 		if n.Add(1) == 1 {
 			a.Grants = []proto.SignedGrant{h.grant("gate-renewed-0001", 1, "")}
 		}

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/enroll"
 	"github.com/thinkseek/spawn-node/executor"
 	"github.com/thinkseek/spawn-node/identity"
@@ -100,6 +101,15 @@ type gateReadinessReport struct {
 	Issues              []string             `json:"issues,omitempty"`
 }
 
+type agentReadinessReport struct {
+	Herdr           agentexec.HerdrProbeResult             `json:"herdr"`
+	Engines         map[string]agentexec.EngineProbeResult `json:"engines,omitempty"`
+	ReadyEngines    []string                               `json:"ready_engines,omitempty"`
+	DegradedEngines []string                               `json:"degraded_engines,omitempty"`
+	Ready           bool                                   `json:"ready"`
+	Issues          []string                               `json:"issues,omitempty"`
+}
+
 type diagnosticReport struct {
 	Mode           string                `json:"mode"`
 	Root           string                `json:"root"`
@@ -110,11 +120,17 @@ type diagnosticReport struct {
 	CAS            d6cas.InspectReport   `json:"cas"`
 	Telemetry      *daemon.NodeTelemetry `json:"telemetry,omitempty"`
 	GateReadiness  *gateReadinessReport  `json:"gate_readiness,omitempty"`
+	AgentReadiness *agentReadinessReport `json:"agent_readiness,omitempty"`
 	Healthy        bool                  `json:"healthy"`
 }
 
-// probeBwrap is overridden in unit tests for deterministic bwrap scenarios.
-var probeBwrap = defaultProbeBwrap
+// Probe hooks overridden in unit tests for deterministic platform/agent scenarios.
+var (
+	probeBwrap            = defaultProbeBwrap
+	probeSandboxSupported = sandbox.Supported
+	probeHerdr            = agentexec.ProbeHerdr
+	probeEngine           = agentexec.ProbeEngine
+)
 
 func cmdStatus(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	return runDiagnostic("status", false, args, stdout, stderr)
@@ -183,7 +199,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		ForbiddenVars: forbiddenVars,
 	}
 
-	nsSupported := sandbox.Supported()
+	nsSupported := probeSandboxSupported()
 	bwrapRes := probeBwrap(ctx, mode == "doctor")
 	if !bwrapRes.Found && cfg != nil && cfg.GatePath != "" {
 		if alt := probeBwrapInPath(ctx, mode == "doctor", cfg.GatePath); alt.Found {
@@ -200,13 +216,29 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 	}
 
 	var readiness *gateReadinessReport
+	var agentReadiness *agentReadinessReport
 	if cfg != nil {
-		readiness = evaluateGateReadiness(cfgAbs, cfg, dir, stateDir, stateExists, nsSupported, bwrapRes)
+		hasAgent := configHasAgent(cfg)
+		hasGate := !hasAgent || configHasGate(cfg)
+		if hasGate {
+			readiness = evaluateGateReadiness(cfgAbs, cfg, dir, stateDir, stateExists, nsSupported, bwrapRes)
+		}
+		if hasAgent {
+			agentReadiness = evaluateAgentReadiness(ctx, cfg)
+		}
 	}
 
-	healthy := zeroDB.OK && casRes.Healthy && (nsSupported || bwrapRes.Runnable)
-	if readiness != nil {
-		healthy = healthy && readiness.Ready
+	var healthy bool
+	if cfg != nil && agentReadiness != nil && readiness == nil {
+		healthy = zeroDB.OK && casRes.Healthy && agentReadiness.Ready
+	} else {
+		healthy = zeroDB.OK && casRes.Healthy && (nsSupported || bwrapRes.Runnable)
+		if readiness != nil {
+			healthy = healthy && readiness.Ready
+		}
+		if agentReadiness != nil {
+			healthy = healthy && agentReadiness.Ready
+		}
 	}
 
 	rep := diagnosticReport{
@@ -225,10 +257,11 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 			NamespaceSupported: nsSupported,
 			Bwrap:              bwrapRes,
 		},
-		CAS:           casRes,
-		Telemetry:     tel,
-		GateReadiness: readiness,
-		Healthy:       healthy,
+		CAS:            casRes,
+		Telemetry:      tel,
+		GateReadiness:  readiness,
+		AgentReadiness: agentReadiness,
+		Healthy:        healthy,
 	}
 
 	if *asJSON {
@@ -390,6 +423,91 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	return rep
 }
 
+func configHasAgent(cfg *daemon.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if len(cfg.AgentEngines) > 0 || cfg.HerdrSocket != "" {
+		return true
+	}
+	for _, kv := range cfg.Capacities {
+		if kv.K == "agent_session" || strings.HasPrefix(kv.K, "agent_") {
+			return true
+		}
+	}
+	return false
+}
+
+func configHasGate(cfg *daemon.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if cfg.GatePGBin != "" {
+		return true
+	}
+	for _, kv := range cfg.Capacities {
+		if kv.K == "gate_sandbox" && kv.V > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func evaluateAgentReadiness(ctx context.Context, cfg *daemon.Config) *agentReadinessReport {
+	herdr := probeHerdr(ctx, cfg.HerdrSocket)
+	rep := &agentReadinessReport{
+		Herdr:   herdr,
+		Engines: make(map[string]agentexec.EngineProbeResult),
+	}
+	if !herdr.OK {
+		errMsg := herdr.Error
+		if errMsg == "" {
+			errMsg = "unavailable"
+		}
+		rep.Issues = append(rep.Issues, "spawn-hc unavailable: "+errMsg)
+	}
+
+	engineSet := map[string]string{}
+	for eng, bin := range cfg.AgentEngines {
+		engineSet[eng] = bin
+	}
+	for _, kv := range cfg.Capacities {
+		if kv.V <= 0 {
+			continue
+		}
+		if eng, ok := strings.CutPrefix(kv.K, "agent_"); ok && eng != "session" {
+			if _, exists := engineSet[eng]; !exists {
+				engineSet[eng] = ""
+			}
+		}
+	}
+
+	engineNames := make([]string, 0, len(engineSet))
+	for eng := range engineSet {
+		engineNames = append(engineNames, eng)
+	}
+	sort.Strings(engineNames)
+
+	for _, eng := range engineNames {
+		ep := probeEngine(ctx, eng, engineSet[eng])
+		rep.Engines[eng] = ep
+		if ep.OK {
+			rep.ReadyEngines = append(rep.ReadyEngines, eng)
+		} else {
+			rep.DegradedEngines = append(rep.DegradedEngines, eng)
+			errMsg := ep.Error
+			if errMsg == "" {
+				errMsg = "unavailable"
+			}
+			rep.Issues = append(rep.Issues, fmt.Sprintf("engine %s unavailable: %s", eng, errMsg))
+		}
+	}
+
+	sort.Strings(rep.Issues)
+	rep.Ready = herdr.OK && len(rep.DegradedEngines) == 0 && (len(engineNames) == 0 || len(rep.ReadyEngines) > 0)
+	return rep
+}
+
 func plainRegularNonEmpty(path string) bool {
 	fi, err := os.Lstat(path)
 	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() && fi.Size() > 0
@@ -468,6 +586,15 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 			gr.Ready, gr.SandboxMode, gr.WorkRootOK, gr.GatePGOK, gr.ForbidReadableOK, gr.ForbidReadableCount, gr.F4BudgetOK)
 		if len(gr.Issues) > 0 {
 			fmt.Fprintf(w, "gate_issues: %s\n", strings.Join(gr.Issues, "; "))
+		}
+	}
+	if rep.AgentReadiness != nil {
+		ar := rep.AgentReadiness
+		fmt.Fprintf(w, "agent_readiness: ready=%t herdr_ok=%t herdr_gen=%d ready_engines=%s degraded_engines=%s\n",
+			ar.Ready, ar.Herdr.OK, ar.Herdr.Generation,
+			strings.Join(ar.ReadyEngines, ","), strings.Join(ar.DegradedEngines, ","))
+		if len(ar.Issues) > 0 {
+			fmt.Fprintf(w, "agent_issues: %s\n", strings.Join(ar.Issues, "; "))
 		}
 	}
 }

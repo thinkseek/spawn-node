@@ -1,0 +1,410 @@
+// Package agentexec implements spawn-hc (herdr-core) supervision and execution
+// for JobKind::Agent leases without requiring Linux offline user/net namespaces.
+package agentexec
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/thinkseek/spawn-node/agentobs"
+)
+
+// ExpectedHerdrGeneration is the wire generation spoken by spawn-hc (`EXPECTED_GENERATION = 1`).
+const ExpectedHerdrGeneration = 1
+
+// MaxHerdrResponseBytes bounds single UDS JSON-RPC response lines read from spawn-hc.
+const MaxHerdrResponseBytes int64 = 4 << 20
+
+// ServerStatus is the parsed `server.status` response from spawn-hc.
+type ServerStatus struct {
+	Generation int             `json:"generation"`
+	Session    string          `json:"session"`
+	Version    string          `json:"version"`
+	Raw        json.RawMessage `json:"-"`
+}
+
+// RunTerminalReq configures a `terminal.run` JSON-RPC call on spawn-hc.
+type RunTerminalReq struct {
+	Argv   []string          `json:"argv"`
+	Cwd    string            `json:"cwd,omitempty"`
+	Cols   int               `json:"cols,omitempty"`
+	Rows   int               `json:"rows,omitempty"`
+	Labels map[string]string `json:"labels,omitempty"`
+	Env    map[string]string `json:"env,omitempty"`
+}
+
+// HerdrAPI abstracts a spawn-hc (herdr-core) daemon over UDS JSON-RPC v1.
+type HerdrAPI interface {
+	ServerStatus(ctx context.Context) (ServerStatus, error)
+	ListTerminals(ctx context.Context) ([]string, error)
+	GetTerminal(ctx context.Context, addr string) (agentobs.HerdrTerminalInfo, error)
+	ReadTerminal(ctx context.Context, addr string, tailLines int) (string, error)
+	SendText(ctx context.Context, addr, text string) error
+	RunTerminal(ctx context.Context, req RunTerminalReq) (string, error)
+	KillTerminal(ctx context.Context, addr string) error
+}
+
+// HerdrClient is a zero-dependency Go stdlib Unix-domain-socket JSON-RPC 2.0 client.
+type HerdrClient struct {
+	SocketPath       string
+	Timeout          time.Duration
+	MaxResponseBytes int64
+	seq              atomic.Uint64
+}
+
+// NewHerdrClient creates a client talking to the UDS socket at socketPath.
+func NewHerdrClient(socketPath string) *HerdrClient {
+	return &HerdrClient{
+		SocketPath: socketPath,
+		Timeout:    5 * time.Second,
+	}
+}
+
+type rpcRequest struct {
+	JSONRPC string `json:"jsonrpc"`
+	ID      uint64 `json:"id"`
+	Method  string `json:"method"`
+	Params  any    `json:"params"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    struct {
+		Kind string `json:"kind"`
+	} `json:"data"`
+}
+
+type rpcResponse struct {
+	Result json.RawMessage `json:"result"`
+	Error  *rpcError       `json:"error"`
+}
+
+func (c *HerdrClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if err := verifySocketOwnerAndMode(c.SocketPath, false); err != nil {
+		return nil, fmt.Errorf("herdr %s verify %s: %w", method, c.SocketPath, err)
+	}
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(callCtx, "unix", c.SocketPath)
+	if err != nil {
+		return nil, fmt.Errorf("herdr %s connect %s: %w", method, c.SocketPath, err)
+	}
+	defer conn.Close()
+	if dl, ok := callCtx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+
+	reqBytes, err := json.Marshal(rpcRequest{
+		JSONRPC: "2.0",
+		ID:      c.seq.Add(1),
+		Method:  method,
+		Params:  params,
+	})
+	if err != nil {
+		return nil, err
+	}
+	reqBytes = append(reqBytes, '\n')
+	if _, err := conn.Write(reqBytes); err != nil {
+		return nil, fmt.Errorf("herdr %s write: %w", method, err)
+	}
+
+	maxBytes := c.MaxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxHerdrResponseBytes
+	}
+	br := bufio.NewReader(io.LimitReader(conn, maxBytes+1))
+	line, err := br.ReadBytes('\n')
+	if int64(len(line)) > maxBytes {
+		return nil, fmt.Errorf("herdr %s read: response exceeds %d bytes", method, maxBytes)
+	}
+	if err != nil && len(line) == 0 {
+		return nil, fmt.Errorf("herdr %s read: %w", method, err)
+	}
+	var resp rpcResponse
+	if err := json.Unmarshal(line, &resp); err != nil {
+		return nil, fmt.Errorf("herdr %s decode: %w", method, err)
+	}
+	if resp.Error != nil {
+		kind := resp.Error.Data.Kind
+		if kind == "" {
+			kind = "internal"
+		}
+		return nil, fmt.Errorf("herdr %s refused (%s): %s", method, kind, resp.Error.Message)
+	}
+	return resp.Result, nil
+}
+
+// ServerStatus queries `server.status` on the spawn-hc daemon.
+func (c *HerdrClient) ServerStatus(ctx context.Context) (ServerStatus, error) {
+	res, err := c.call(ctx, "server.status", map[string]any{})
+	if err != nil {
+		return ServerStatus{}, err
+	}
+	var raw struct {
+		Generation   int    `json:"generation"`
+		Session      string `json:"session"`
+		Version      string `json:"version"`
+		HerdrVersion string `json:"herdr_version"`
+	}
+	if err := json.Unmarshal(res, &raw); err != nil {
+		return ServerStatus{}, fmt.Errorf("herdr server.status parse: %w", err)
+	}
+	ver := raw.Version
+	if ver == "" {
+		ver = raw.HerdrVersion
+	}
+	return ServerStatus{
+		Generation: raw.Generation,
+		Session:    raw.Session,
+		Version:    ver,
+		Raw:        res,
+	}, nil
+}
+
+// ListTerminals calls `terminal.list` and returns known terminal addresses.
+func (c *HerdrClient) ListTerminals(ctx context.Context) ([]string, error) {
+	res, err := c.call(ctx, "terminal.list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(res, &items); err != nil {
+		var wrap struct {
+			Terminals []json.RawMessage `json:"terminals"`
+		}
+		if err2 := json.Unmarshal(res, &wrap); err2 != nil {
+			return nil, fmt.Errorf("herdr terminal.list parse: %w", err)
+		}
+		items = wrap.Terminals
+	}
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		var s string
+		if json.Unmarshal(it, &s) == nil && s != "" {
+			out = append(out, s)
+			continue
+		}
+		var obj struct {
+			Address  string `json:"address"`
+			Terminal string `json:"terminal"`
+			Name     string `json:"name"`
+		}
+		if json.Unmarshal(it, &obj) == nil {
+			switch {
+			case obj.Address != "":
+				out = append(out, obj.Address)
+			case obj.Terminal != "":
+				out = append(out, obj.Terminal)
+			case obj.Name != "":
+				out = append(out, obj.Name)
+			}
+		}
+	}
+	return out, nil
+}
+
+// GetTerminal queries `terminal.get` for addr.
+func (c *HerdrClient) GetTerminal(ctx context.Context, addr string) (agentobs.HerdrTerminalInfo, error) {
+	res, err := c.call(ctx, "terminal.get", map[string]any{"terminal": addr})
+	if err != nil {
+		return agentobs.HerdrTerminalInfo{}, err
+	}
+	var raw struct {
+		Address  string `json:"address"`
+		Alive    *bool  `json:"alive"`
+		Running  *bool  `json:"running"`
+		Exit     *int   `json:"exit"`
+		ExitCode *int   `json:"exit_code"`
+		PID      int    `json:"pid"`
+		Title    string `json:"title"`
+	}
+	if err := json.Unmarshal(res, &raw); err != nil {
+		return agentobs.HerdrTerminalInfo{}, fmt.Errorf("herdr terminal.get parse: %w", err)
+	}
+	info := agentobs.HerdrTerminalInfo{
+		Address: raw.Address,
+		PID:     raw.PID,
+		Title:   raw.Title,
+	}
+	if info.Address == "" {
+		info.Address = addr
+	}
+	if raw.Exit != nil {
+		info.Exit = raw.Exit
+	} else if raw.ExitCode != nil {
+		info.Exit = raw.ExitCode
+	}
+	switch {
+	case raw.Alive != nil:
+		info.Alive = *raw.Alive
+	case raw.Running != nil:
+		info.Alive = *raw.Running
+	default:
+		info.Alive = info.Exit == nil
+	}
+	return info, nil
+}
+
+// ReadTerminal reads plain-text screen/history lines via `terminal.read`.
+func (c *HerdrClient) ReadTerminal(ctx context.Context, addr string, tailLines int) (string, error) {
+	params := map[string]any{"terminal": addr}
+	if tailLines > 0 {
+		params["lines"] = tailLines
+	}
+	res, err := c.call(ctx, "terminal.read", params)
+	if err != nil {
+		return "", err
+	}
+	var raw struct {
+		Text   string `json:"text"`
+		Output string `json:"output"`
+	}
+	if err := json.Unmarshal(res, &raw); err != nil {
+		return "", fmt.Errorf("herdr terminal.read parse: %w", err)
+	}
+	if raw.Text != "" {
+		return raw.Text, nil
+	}
+	return raw.Output, nil
+}
+
+// SendText writes input text into a running terminal via `terminal.send`.
+func (c *HerdrClient) SendText(ctx context.Context, addr, text string) error {
+	_, err := c.call(ctx, "terminal.send", map[string]any{
+		"terminal": addr,
+		"text":     text,
+	})
+	return err
+}
+
+// RunTerminal spawns a detached terminal process inside spawn-hc via `terminal.run`.
+func (c *HerdrClient) RunTerminal(ctx context.Context, req RunTerminalReq) (string, error) {
+	cols := req.Cols
+	if cols <= 0 {
+		cols = 200
+	}
+	rows := req.Rows
+	if rows <= 0 {
+		rows = 120
+	}
+	params := map[string]any{
+		"argv":      req.Argv,
+		"cwd":       req.Cwd,
+		"size":      map[string]int{"cols": cols, "rows": rows},
+		"no_parent": true,
+		"no_notify": true,
+		"keep":      false,
+		"rm":        false,
+		"wait":      false,
+	}
+	if len(req.Labels) > 0 {
+		params["labels"] = req.Labels
+	}
+	if len(req.Env) > 0 {
+		params["env"] = req.Env
+	}
+	res, err := c.call(ctx, "terminal.run", params)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Address string `json:"address"`
+	}
+	if err := json.Unmarshal(res, &out); err != nil {
+		return "", fmt.Errorf("herdr terminal.run parse: %w", err)
+	}
+	if out.Address == "" {
+		return "", errors.New("herdr terminal.run returned empty address")
+	}
+	return out.Address, nil
+}
+
+// KillTerminal stops a running terminal via `terminal.kill` and best-effort `terminal.rm`.
+func (c *HerdrClient) KillTerminal(ctx context.Context, addr string) error {
+	_, err := c.call(ctx, "terminal.kill", map[string]any{"terminal": addr})
+	_, _ = c.call(ctx, "terminal.rm", map[string]any{"terminal": addr})
+	return err
+}
+
+// DiscoverHerdrSockets locates candidate live non-symlink herdr-core UDS endpoints
+// across SPAWN_HERDR_SOCKET/HERDR_SOCKET, $XDG_RUNTIME_DIR/herdr-core,
+// /run/user/<uid>/herdr-core, and $TMPDIR/herdr-core (Darwin fallback).
+func DiscoverHerdrSockets(environ []string) []string {
+	envMap := make(map[string]string, len(environ))
+	for _, entry := range environ {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			envMap[k] = v
+		}
+	}
+	var dirs []string
+	var explicit []string
+	for _, k := range []string{"SPAWN_HERDR_SOCKET", "HERDR_SOCKET"} {
+		if v := strings.TrimSpace(envMap[k]); v != "" {
+			explicit = append(explicit, v)
+		}
+	}
+	if xdg := strings.TrimSpace(envMap["XDG_RUNTIME_DIR"]); xdg != "" {
+		dirs = append(dirs, filepath.Join(xdg, "herdr-core"))
+	}
+	dirs = append(dirs, filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "herdr-core"))
+	if tmp := strings.TrimSpace(envMap["TMPDIR"]); tmp != "" {
+		dirs = append(dirs, filepath.Join(tmp, "herdr-core"))
+	}
+	dirs = append(dirs, filepath.Join(os.TempDir(), "herdr-core"))
+
+	seen := map[string]bool{}
+	var found []string
+	checkSock := func(p string, checkParent bool) {
+		if p == "" || seen[p] {
+			return
+		}
+		if err := verifySocketOwnerAndMode(p, checkParent); err != nil {
+			return
+		}
+		seen[p] = true
+		found = append(found, p)
+	}
+
+	for _, p := range explicit {
+		checkSock(p, false)
+	}
+	for _, dir := range dirs {
+		if err := verifyDirOwnerAndMode(dir); err != nil {
+			continue
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		var names []string
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".sock") && !strings.HasSuffix(e.Name(), ".tmp.sock") {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			checkSock(filepath.Join(dir, name), true)
+		}
+	}
+	return found
+}

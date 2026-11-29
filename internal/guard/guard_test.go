@@ -156,6 +156,8 @@ func TestWorkerPackagesDoNotImportFrontOrCoord(t *testing.T) {
 	root := repoRoot(t)
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
 	workerPkgs := []string{
+		"./agentexec",
+		"./agentobs",
 		"./artifacts",
 		"./cas",
 		"./device",

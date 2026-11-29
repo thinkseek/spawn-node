@@ -151,6 +151,7 @@ type Loop struct {
 	lastSent          time.Time
 	pendingEdge       string
 	edgeCh            chan struct{}
+	pools             proto.Pools
 	spec              []byte
 	specChanged       bool
 	lastPower         *proto.PowerTelemetry
@@ -214,8 +215,24 @@ func New(cfg Config) (*Loop, error) {
 		cfg: cfg, nodeID: proto.KeyID(cfg.Key.Public().(ed25519.PublicKey)),
 		lifecycle: lifecycle, exitCh: make(chan struct{}),
 		nextBeat: DefaultNextBeat, leaseTTL: 90 * time.Second, edgeCh: make(chan struct{}, 1),
-		spec: append([]byte(nil), cfg.Spec...),
+		pools: append(proto.Pools(nil), cfg.Pools...),
+		spec:  append([]byte(nil), cfg.Spec...),
 	}, nil
+}
+
+// SetPools updates the capacity pools advertised in beats and checked by fits.
+func (l *Loop) SetPools(pools proto.Pools) {
+	l.mu.Lock()
+	l.pools = append(proto.Pools(nil), pools...)
+	l.mu.Unlock()
+}
+
+func (l *Loop) getPools() proto.Pools {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(proto.Pools, len(l.pools))
+	copy(out, l.pools)
+	return out
 }
 
 // State returns the loop's closed lifecycle state (Running, Draining, or Stopped).
@@ -437,9 +454,11 @@ func (l *Loop) Run(ctx context.Context) error {
 		case <-l.exitCh:
 			mode = exitWhenDrained
 			wakeOnDrain = nil
+			drainDeadline := time.Now().Add(l.cfg.DrainTimeout)
 			var dctx context.Context
 			dctx, drainCancel = context.WithTimeout(ctx, l.cfg.DrainTimeout)
 			stepCtx = dctx
+			l.cfg.Leases.RequestDrain(drainDeadline)
 			l.cfg.Logf("heartbeat: entering graceful drain (%s), timeout %s", l.lifecycle.DrainReason(), l.cfg.DrainTimeout)
 			return true
 		default:
@@ -726,8 +745,7 @@ func (l *Loop) tsMs() uint64 {
 // elapsed_s if that passes 4 KiB; ok is false when even that does not fit.
 func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 	running, pending := l.cfg.Leases.Snapshot()
-	pools := make(proto.Pools, len(l.cfg.Pools))
-	copy(pools, l.cfg.Pools)
+	pools := l.getPools()
 	tmpfsFree := l.cfg.TmpfsTotalMB
 	for _, h := range running {
 		for name, n := range h.Cost {
@@ -786,7 +804,11 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 	}
 	for _, h := range running {
 		el := int64(h.Elapsed / time.Second)
-		hb.Leases = append(hb.Leases, proto.BeatLease{JobID: h.JobID, LeaseEpoch: h.LeaseEpoch, Phase: "running", ElapsedS: &el})
+		phase := h.Phase
+		if !proto.ValidLeasePhase(phase) {
+			phase = proto.PhaseRunning
+		}
+		hb.Leases = append(hb.Leases, proto.BeatLease{JobID: h.JobID, LeaseEpoch: h.LeaseEpoch, Phase: phase, ElapsedS: &el})
 	}
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
@@ -940,6 +962,9 @@ func (l *Loop) applyAck(ack *proto.Ack, sent time.Time) {
 	for _, a := range ack.AckedResults {
 		l.cfg.Leases.AckResult(a)
 	}
+	if ack.Drain {
+		l.cfg.Leases.RequestDrain(sent.Add(l.cfg.DrainTimeout))
+	}
 	accepted := 0
 	for i, sg := range ack.Grants {
 		if i >= 2 {
@@ -1006,7 +1031,7 @@ func (l *Loop) fits(cost map[string]int64) bool {
 		if k == "tmpfs_mb" {
 			total = l.cfg.TmpfsTotalMB
 		}
-		for _, p := range l.cfg.Pools {
+		for _, p := range l.getPools() {
 			if p.Name == k {
 				total = p.Total
 			}
