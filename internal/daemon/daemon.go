@@ -26,6 +26,10 @@ import (
 	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
+	"github.com/thinkseek/spawn-node/internal/hostdisk"
+	"github.com/thinkseek/spawn-node/internal/hostmem"
+	"github.com/thinkseek/spawn-node/internal/nodegc"
+	"github.com/thinkseek/spawn-node/internal/readiness"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/power"
@@ -69,7 +73,37 @@ type Config struct {
 	HerdrSocket        string            `json:"herdr_socket,omitempty"`
 	AgentEngines       map[string]string `json:"agent_engines,omitempty"`
 	AgentWorkRoot      string            `json:"agent_work_root,omitempty"`
+	RootMinFreeGB      int64             `json:"root_min_free_gb,omitempty"` // readiness floors: see Floors
+	WorkMinFreeGB      int64             `json:"work_min_free_gb,omitempty"`
+	MemMinFreeGB       int64             `json:"mem_min_free_gb,omitempty"`
 	parsedDrainTimeout time.Duration     // populated by LoadConfig
+}
+
+// maxFloorGB bounds a readiness floor (1 PiB).
+const maxFloorGB = 1 << 20
+
+// Floors are the readiness floors in bytes: root_min_free_gb for "/",
+// work_min_free_gb for each filesystem holding node data, mem_min_free_gb
+// for available memory (0: the defaults, 4, 16 and max(2, RAM/16) GiB).
+// Under its floor a resource makes the node unready, taking no grant; at
+// 5/4 of it the node is ready again; under twice it the GC reclaims first.
+func (c *Config) Floors() readiness.Floors {
+	gib := func(v int64) uint64 { return uint64(max(v, 0)) << 30 }
+	return readiness.Floors{Root: gib(c.RootMinFreeGB), Work: gib(c.WorkMinFreeGB), Mem: gib(c.MemMinFreeGB)}
+}
+
+// WorkRoots are the gate executor's work_root (default: the state root)
+// and the agent executor's agent_work_root (default: <work_root>/agent-work).
+func (c *Config) WorkRoots(root string) (work, agent string) {
+	work = c.WorkRoot
+	if work == "" {
+		work = root
+	}
+	agent = c.AgentWorkRoot
+	if agent == "" {
+		agent = filepath.Join(work, "agent-work")
+	}
+	return work, agent
 }
 
 // ErrInvalidConfig marks a semantically invalid configuration field (mapped to exit code 2 by CLI).
@@ -103,6 +137,14 @@ func LoadConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("config %s: %w", path, err)
 	}
 	c.parsedDrainTimeout = d
+	for _, f := range []struct {
+		name string
+		gb   int64
+	}{{"root_min_free_gb", c.RootMinFreeGB}, {"work_min_free_gb", c.WorkMinFreeGB}, {"mem_min_free_gb", c.MemMinFreeGB}} {
+		if f.gb < 0 || f.gb > maxFloorGB {
+			return nil, fmt.Errorf("config %s: %w: %s %d must be 0 (the default) to %d GiB", path, ErrInvalidConfig, f.name, f.gb, maxFloorGB)
+		}
+	}
 	return c, nil
 }
 
@@ -145,6 +187,12 @@ type Options struct {
 	ProbeEngine            func(ctx context.Context, engine, bin string) agentexec.EngineProbeResult
 	HerdrClient            agentexec.HerdrAPI
 	AgentEventPollInterval time.Duration
+	// Storage and gate probes behind readiness, the beat's telemetry and
+	// the GC (tests script them; nil: this host's, and the gate
+	// executor's MissingPrograms).
+	Disks     hostdisk.Host
+	Memory    func() (hostmem.Sample, error)
+	ProbeGate func() []string
 	// Ready is called once everything is assembled.
 	Ready func(*Node)
 }
@@ -164,10 +212,23 @@ type Node struct {
 	Submitter     *result.Submitter
 	Budget        *watchdog.Budget
 	Watchdog      *watchdog.Watchdog
+	Readiness     *readiness.Monitor
 	baseMu        sync.Mutex
 	base          *spec.Spec
 	results       string
 	stateDir      string
+
+	// Host storage, for the beat, readiness and the GC.
+	disks     hostdisk.Host
+	memory    func() (hostmem.Sample, error)
+	placement []hostdisk.Path // what the root-disk advisory checks
+	keep      []string        // the node's own directories: never swept
+	agentWork string
+	tmpDir    string
+
+	gcKick     chan struct{}
+	pressureMu sync.Mutex
+	pressure   readiness.Pressure // asked for, not yet collected
 
 	telemetryMu     sync.Mutex
 	telemetryNotify chan struct{}
@@ -329,14 +390,7 @@ func Run(ctx context.Context, o Options) error {
 	if probeEngineFn == nil {
 		probeEngineFn = agentexec.ProbeEngine
 	}
-	agentWorkRoot := c.AgentWorkRoot
-	if agentWorkRoot == "" {
-		baseWork := c.WorkRoot
-		if baseWork == "" {
-			baseWork = o.Root
-		}
-		agentWorkRoot = filepath.Join(baseWork, "agent-work")
-	}
+	workRoot, agentWorkRoot := c.WorkRoots(o.Root)
 
 	var agentPoll bool
 	n.baseMu.Lock()
@@ -396,10 +450,6 @@ func Run(ctx context.Context, o Options) error {
 	}
 	home, _ := os.UserHomeDir()
 	host, _ := os.Hostname()
-	workRoot := c.WorkRoot
-	if workRoot == "" {
-		workRoot = o.Root
-	}
 	holds := n.Syncer.Holds()
 	n.Executor, err = executor.New(executor.Config{
 		Root: o.Root, WorkRoot: workRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
@@ -447,6 +497,50 @@ func Run(ctx context.Context, o Options) error {
 	defer func() { _ = n.PersistTelemetry() }()
 	defer func() { stopBG(); wg.Wait(); n.syncWG.Wait() }()
 
+	n.disks, n.memory = o.Disks, o.Memory
+	if n.disks == nil {
+		n.disks = hostdisk.Local{}
+	}
+	if n.memory == nil {
+		n.memory = hostmem.Read
+	}
+	n.agentWork, n.tmpDir = agentWorkRoot, filepath.Clean(os.TempDir())
+	n.keep = []string{o.Root, workRoot, agentWorkRoot}
+	n.placement = []hostdisk.Path{
+		{Name: proto.PathCAS, Dir: store.Root},
+		{Name: proto.PathWorkRoot, Dir: workRoot},
+		{Name: proto.PathTmpdir, Dir: n.tmpDir},
+	}
+	workDirs := []string{o.Root, workRoot}
+	if agentPoll {
+		n.placement = append(n.placement, hostdisk.Path{Name: proto.PathAgentWorkRoot, Dir: agentWorkRoot})
+		workDirs = append(workDirs, agentWorkRoot)
+	}
+	probeGate := o.ProbeGate
+	if probeGate == nil {
+		probeGate = n.Executor.MissingPrograms
+	}
+	gateCap, _ := effSpec.CapacitiesTotal.Get("gate_sandbox")
+	gateOffered := gateCap > 0
+	n.gcKick = make(chan struct{}, 1)
+	n.Readiness = readiness.New(readiness.Config{
+		Floors:   c.Floors(),
+		WorkDirs: workDirs,
+		Statfs:   n.disks.Statfs,
+		Memory:   n.memory,
+		Missing: func() []string {
+			if !gateOffered {
+				return nil
+			}
+			return probeGate()
+		},
+		OnPressure: n.kickGC,
+		Logf:       logf,
+	})
+	if st := n.storageTelemetry(); st.RootDiskMisuse != nil {
+		logf("placement: %s on the root disk while %s is far roomier: move them there (--root moves cas)",
+			strings.Join(st.RootDiskMisuse.Paths, ", "), st.RootDiskMisuse.Recommend)
+	}
 	n.baseMu.Lock()
 	initPools := n.base.Pools()
 	initTmpfs := n.base.TmpfsBudgetMB
@@ -472,6 +566,7 @@ func Run(ctx context.Context, o Options) error {
 		Logf: logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
 		DrainTimeout: drainTimeout, Drain: o.Drain,
 		BuildSHA: buildinfo.SHA(), NodeVersion: buildinfo.Version,
+		Readiness: n.Readiness.Check, Storage: n.storageTelemetry,
 	})
 	if err != nil {
 		return err
@@ -714,8 +809,109 @@ func copyMap(m map[string]string) map[string]string {
 	return out
 }
 
-// GCOnce is one idle GC pass: the store's LRU, results, R and W versions.
-func (n *Node) GCOnce(logf func(string, ...any)) {
+// storageTelemetry is the beat's memory, disks (at most proto.MaxBeatDisks
+// that a beat can carry) and root-disk advisory.
+func (n *Node) storageTelemetry() heartbeat.Storage {
+	var st heartbeat.Storage
+	if s, err := n.memory(); err == nil {
+		st.Memory = s.Telemetry()
+	}
+	disks, err := hostdisk.Discover(n.disks)
+	if err != nil {
+		return st
+	}
+	st.RootDiskMisuse = hostdisk.RootMisuse(n.disks, disks, n.placement)
+	for _, d := range disks {
+		if len(st.Disks) < proto.MaxBeatDisks && proto.ValidateDisk(d) == nil {
+			st.Disks = append(st.Disks, d)
+		}
+	}
+	return st
+}
+
+// GC timing and strength.
+const (
+	gcEvery = 10 * time.Minute
+	// ScratchTTL: scratch nobody touched for a day is abandoned.
+	ScratchTTL = 24 * time.Hour
+	// PressureTTL: under pressure an hour untouched is enough, for the
+	// tier under pressure; a lease, a live process or a lock still keep it.
+	PressureTTL = time.Hour
+	// pressureGCSpacing is the least time between two pressure passes.
+	pressureGCSpacing = time.Minute
+	// pressureQuotaDivisor: under disk pressure the store keeps a quarter
+	// of its quotas (pinned objects stay whatever their namespace's use).
+	pressureQuotaDivisor = 4
+)
+
+// kickGC asks gcLoop for a pressure pass (readiness's OnPressure; it never
+// blocks: kicks coalesce, pressures accumulate until collected).
+func (n *Node) kickGC(p readiness.Pressure) {
+	n.pressureMu.Lock()
+	n.pressure.Disk = n.pressure.Disk || p.Disk
+	n.pressure.Memory = n.pressure.Memory || p.Memory
+	n.pressureMu.Unlock()
+	select {
+	case n.gcKick <- struct{}{}:
+	default:
+	}
+}
+
+// takePressure collects the pressure asked for since the last pass.
+func (n *Node) takePressure() readiness.Pressure {
+	n.pressureMu.Lock()
+	defer n.pressureMu.Unlock()
+	p := n.pressure
+	n.pressure = readiness.Pressure{}
+	return p
+}
+
+// gcTargets are the sweep's targets, the tier under pressure first:
+// Tier-0 tmpfs (spawn-* of each memory disk, and TMPDIR when it is one) for
+// memory, agent scratch and TMPDIR for disk. The tier under pressure takes
+// PressureTTL, the other ScratchTTL.
+func (n *Node) gcTargets(p readiness.Pressure) []nodegc.Target {
+	ttl := func(pressed bool) time.Duration {
+		if pressed {
+			return PressureTTL
+		}
+		return ScratchTTL
+	}
+	var mem []nodegc.Target
+	tmpOnMemory := false
+	tmpDev, tmpErr := n.disks.Dev(n.tmpDir)
+	disks, _ := hostdisk.Discover(n.disks)
+	for _, d := range disks {
+		if d.Role != proto.DiskMemory {
+			continue
+		}
+		if dev, err := n.disks.Dev(d.MountPoint); err == nil && tmpErr == nil && dev == tmpDev {
+			tmpOnMemory = true // TMPDIR's leftovers hold RAM too
+		}
+		if d.MountPoint != n.tmpDir { // TMPDIR itself is swept as Temp below
+			mem = append(mem, nodegc.Target{Dir: d.MountPoint, Kind: nodegc.L0, TTL: ttl(p.Memory)})
+		}
+	}
+	var disk []nodegc.Target
+	if tmpOnMemory {
+		mem = append(mem, nodegc.Target{Dir: n.tmpDir, Kind: nodegc.Temp, TTL: ttl(p.Memory)})
+	} else {
+		disk = append(disk, nodegc.Target{Dir: n.tmpDir, Kind: nodegc.Temp, TTL: ttl(p.Disk)})
+	}
+	disk = append(disk, nodegc.Target{Dir: n.agentWork, Kind: nodegc.Scratch, TTL: ttl(p.Disk)})
+	if p.Disk && !p.Memory {
+		return append(disk, mem...)
+	}
+	return append(mem, disk...)
+}
+
+// GCOnce is one GC pass: the sweep of abandoned scratch, TMPDIR leftovers
+// and Tier-0 tmpfs directories (nodegc), then the store's LRU, results, R
+// and W versions. Under pressure (p) the tier under pressure is swept
+// first and harder (PressureTTL), the sweep stops once that pressure is
+// relieved, and a disk still under pressure after it leaves the store a
+// quarter of its quotas.
+func (n *Node) GCOnce(p readiness.Pressure, logf func(string, ...any)) {
 	running, pending := n.Leases.Snapshot()
 	held := map[string]bool{}
 	for _, h := range running {
@@ -724,7 +920,30 @@ func (n *Node) GCOnce(logf func(string, ...any)) {
 	for _, je := range pending {
 		held[fmt.Sprintf("%s.%d", je.JobID, je.LeaseEpoch)] = true
 	}
-	rep, err := n.Store.GC(cas.DefaultQuotas)
+	cfg := nodegc.Config{Targets: n.gcTargets(p), Keep: n.keep, UID: os.Getuid()}
+	for name := range held {
+		cfg.Leases = append(cfg.Leases, name)
+	}
+	if p.Any() {
+		cfg.Enough = func() bool { return n.Readiness.Relieved(p) }
+	}
+	sw := nodegc.Sweep(cfg)
+	if p.Any() || sw.Reclaimed+sw.Failed > 0 {
+		logf("gc: %s sweep: scanned %d, swept %d (%d MiB), %d failed; kept %d within TTL, %d leased, %d live, %d locked, %d not owned, %d unsafe, %d unverified%s",
+			sweepCause(p), sw.Scanned, sw.Reclaimed, sw.ReclaimedBytes>>20, sw.Failed, sw.SkippedWithinTTL, sw.SkippedActiveLease,
+			sw.SkippedLiveProcess, sw.SkippedLocked, sw.SkippedNotOwned, sw.SkippedUnsafe, sw.SkippedUnverified, relieved(sw.Stopped))
+	}
+	if len(sw.Removed) > 0 {
+		logf("gc: removed %q", sw.Removed) // the first nodegc.MaxListed: an audit trail of what went
+	}
+	quotas := cas.DefaultQuotas
+	if p.Disk && !n.Readiness.Relieved(readiness.Pressure{Disk: true}) {
+		quotas = map[string]int64{}
+		for ns, q := range cas.DefaultQuotas {
+			quotas[ns] = q / pressureQuotaDivisor
+		}
+	}
+	rep, err := n.Store.GC(quotas)
 	if err != nil {
 		logf("gc: store: %v", err)
 	} else if len(rep.Evicted) > 0 {
@@ -739,18 +958,47 @@ func (n *Node) GCOnce(logf func(string, ...any)) {
 	}
 }
 
-// gcLoop collects when idle, every 10 minutes.
+// sweepCause names what a sweep ran for, as logged.
+func sweepCause(p readiness.Pressure) string {
+	switch {
+	case p.Disk && p.Memory:
+		return "disk and memory pressure"
+	case p.Disk:
+		return "disk pressure"
+	case p.Memory:
+		return "memory pressure"
+	}
+	return "idle"
+}
+
+func relieved(stopped bool) string {
+	if stopped {
+		return "; pressure relieved"
+	}
+	return ""
+}
+
+// gcLoop collects every 10 minutes when idle, and at once, busy or not
+// (at most once a minute), when readiness reports pressure: a resource
+// under twice its floor, reclaimed before the node has to go unready.
 func (n *Node) gcLoop(ctx context.Context, logf func(string, ...any)) {
-	t := time.NewTicker(10 * time.Minute)
+	t := time.NewTicker(gcEvery)
 	defer t.Stop()
+	var last time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-		}
-		if running, _ := n.Leases.Snapshot(); len(running) == 0 {
-			n.GCOnce(logf)
+			if running, _ := n.Leases.Snapshot(); len(running) == 0 {
+				n.GCOnce(readiness.Pressure{}, logf)
+			}
+		case <-n.gcKick:
+			if time.Since(last) < pressureGCSpacing {
+				continue // the pressure stays asked for; the next check kicks again
+			}
+			last = time.Now()
+			n.GCOnce(n.takePressure(), logf)
 		}
 	}
 }

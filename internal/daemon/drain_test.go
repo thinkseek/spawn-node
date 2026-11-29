@@ -27,20 +27,22 @@ func (n *node) startWithOptions(t *testing.T, drain <-chan struct{}, drainTimeou
 	errCh := make(chan error, 1)
 	ready := make(chan *Node, 1)
 	n.running, n.done, n.ready = cancel, errCh, ready
+	o := Options{
+		Gateway: n.g, Root: n.root, State: st, Config: n.cfg,
+		MinNextBeat: 20 * time.Millisecond, EdgeSpacing: 20 * time.Millisecond,
+		Drain: drain, DrainTimeout: drainTimeout,
+		FetchSleep: func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil },
+		Logf: func(f string, a ...any) {
+			n.logsMu.Lock()
+			fmt.Fprintf(&n.logs, f+"\n", a...)
+			n.logsMu.Unlock()
+		},
+		Ready: func(d *Node) { ready <- d },
+	}
+	n.hermetic(&o)
 	go func() {
 		defer st.Close()
-		errCh <- Run(ctx, Options{
-			Gateway: n.g, Root: n.root, State: st, Config: n.cfg,
-			MinNextBeat: 20 * time.Millisecond, EdgeSpacing: 20 * time.Millisecond,
-			Drain: drain, DrainTimeout: drainTimeout,
-			FetchSleep: func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil },
-			Logf: func(f string, a ...any) {
-				n.logsMu.Lock()
-				fmt.Fprintf(&n.logs, f+"\n", a...)
-				n.logsMu.Unlock()
-			},
-			Ready: func(d *Node) { ready <- d },
-		})
+		errCh <- Run(ctx, o)
 	}()
 	select {
 	case <-ready:

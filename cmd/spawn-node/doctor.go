@@ -31,10 +31,12 @@ func init() {
 	extraUsage = append(extraUsage, `
   spawn-node status [--root <dir>] [--cas <dir>] [--config <file>] [--json]
       Read-only summary of buildinfo, zero-DB boundary, sandbox capabilities,
-      d6-cas-v1 store state, and optional M2 gate config readiness.
+      d6-cas-v1 store state, storage (disks, memory, root-disk advisory,
+      readiness floors), and optional M2 gate config readiness.
   spawn-node doctor [--root <dir>] [--cas <dir>] [--config <file>] [--json] [--strict]
       Read-only diagnostics including bwrap probe, zero-DB check, CAS layout,
-      and M2 gate readiness checks; exits 1 under --strict when unhealthy.
+      storage readiness, and M2 gate readiness checks; exits 1 under --strict
+      when unhealthy.
 `)
 }
 
@@ -118,6 +120,7 @@ type diagnosticReport struct {
 	Build          buildReport           `json:"build"`
 	Sandbox        sandboxReport         `json:"sandbox"`
 	CAS            d6cas.InspectReport   `json:"cas"`
+	Storage        *storageReport        `json:"storage"`
 	Telemetry      *daemon.NodeTelemetry `json:"telemetry,omitempty"`
 	GateReadiness  *gateReadinessReport  `json:"gate_readiness,omitempty"`
 	AgentReadiness *agentReadinessReport `json:"agent_readiness,omitempty"`
@@ -228,6 +231,8 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		}
 	}
 
+	storage := evaluateStorage(dir, casDir, cfg)
+
 	var healthy bool
 	if cfg != nil && agentReadiness != nil && readiness == nil {
 		healthy = zeroDB.OK && casRes.Healthy && agentReadiness.Ready
@@ -240,6 +245,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 			healthy = healthy && agentReadiness.Ready
 		}
 	}
+	healthy = healthy && storage.Ready
 
 	rep := diagnosticReport{
 		Mode:           mode,
@@ -258,6 +264,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 			Bwrap:              bwrapRes,
 		},
 		CAS:            casRes,
+		Storage:        storage,
 		Telemetry:      tel,
 		GateReadiness:  readiness,
 		AgentReadiness: agentReadiness,
@@ -572,6 +579,9 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 		rep.CAS.ObjectCount, rep.CAS.ChunkIndexCount, rep.CAS.PinCount, rep.CAS.TmpCount)
 	if len(rep.CAS.Issues) > 0 {
 		fmt.Fprintf(w, "cas_issues: %s\n", strings.Join(rep.CAS.Issues, "; "))
+	}
+	if rep.Storage != nil {
+		writeStorageText(w, rep.Storage)
 	}
 	if rep.Telemetry != nil {
 		t := rep.Telemetry

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -44,6 +45,8 @@ const (
 	DefaultTimeout     = 7200 * time.Second
 	DefaultGrace       = 10 * time.Second
 	DefaultGatePGBin   = "/usr/lib/postgresql/16/bin"
+	DefaultPath        = "/usr/local/bin:/usr/bin:/bin"
+	DefaultGit         = "git"
 	DefaultRepo        = "spawn"
 	GateScript         = "c/scripts/rsi/gate.sh"
 	PinOwnerLease      = "lease"
@@ -138,7 +141,7 @@ func New(cfg Config) (*Executor, error) {
 		cfg.GatePGBin = DefaultGatePGBin
 	}
 	if cfg.Path == "" {
-		cfg.Path = "/usr/local/bin:/usr/bin:/bin"
+		cfg.Path = DefaultPath
 	}
 	if cfg.Grace == 0 {
 		cfg.Grace = DefaultGrace
@@ -150,13 +153,63 @@ func New(cfg Config) (*Executor, error) {
 		cfg.Logf = func(string, ...any) {}
 	}
 	if cfg.Git == "" {
-		cfg.Git = "git"
+		cfg.Git = DefaultGit
 	}
 	if err := os.MkdirAll(filepath.Join(cfg.WorkRoot, "w"), 0o700); err != nil {
 		return nil, err
 	}
 	return &Executor{cfg: cfg, slots: map[string]bool{}, mirrors: map[string]*mirror.Mirror{},
 		inUseR: map[string]int{}, inUseW: map[string]int{}}, nil
+}
+
+// What a gate needs on its node besides git. In the gate's PATH: sh, which
+// runs gate.sh; bwrap, without which gate.sh refuses to run candidate code;
+// cargo and rustc, which every gate builds with. In gate_pg_bin: postgres
+// and initdb, from which gate-pg.sh starts the gate's own server.
+var (
+	gatePathPrograms = []string{"sh", "bwrap", "cargo", "rustc"}
+	gatePGPrograms   = []string{"postgres", "initdb"}
+)
+
+// MissingPrograms lists, sorted, what a gate executor configured with
+// path, git and pgBin ("": the defaults) needs and does not find: git in
+// the daemon's PATH (the mirror and the sandbox's clone run it),
+// gatePathPrograms in path, gatePGPrograms in pgBin. A gate on a node
+// missing one fails before it judges anything, so readiness reports the
+// node executor_missing instead of taking gates.
+func MissingPrograms(path, git, pgBin string) []string {
+	if path == "" {
+		path = DefaultPath
+	}
+	if git == "" {
+		git = DefaultGit
+	}
+	if pgBin == "" {
+		pgBin = DefaultGatePGBin
+	}
+	var missing []string
+	if _, err := exec.LookPath(git); err != nil {
+		missing = append(missing, git)
+	}
+	env := []string{"PATH=" + path}
+	for _, p := range gatePathPrograms {
+		if _, err := sandbox.LookPath(p, env); err != nil {
+			missing = append(missing, p)
+		}
+	}
+	for _, p := range gatePGPrograms {
+		f := filepath.Join(pgBin, p)
+		if fi, err := os.Stat(f); err != nil || !fi.Mode().IsRegular() || fi.Mode()&0o111 == 0 {
+			missing = append(missing, f)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+// MissingPrograms is MissingPrograms of this executor's configuration.
+func (e *Executor) MissingPrograms() []string {
+	return MissingPrograms(e.cfg.Path, e.cfg.Git, e.cfg.GatePGBin)
 }
 
 // Mirror opens (once) the mirror of repo.

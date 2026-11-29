@@ -29,10 +29,10 @@ E2E peers     ──TCP────▶ spawn-node coord (127.0.0.1:8792, ciphert
 | 命令 | 作用 |
 | --- | --- |
 | `enroll` | 用一次性 token 把本机注册到网关，token 来自 `--token-file <path\|->`（从不作为参数）；写入 `0600` 的 Ed25519 `node.key` 并固定主节点公钥。参数：`--gateway`、`--name`、`--cell`（默认 `c0`）、`--spec-file`、`--root` |
-| `run` | Worker 守护进程：发送心跳（附带版本与构建 SHA），同步网关要求的内容，在 Linux 命名空间沙箱中运行门禁任务（支持 `controller_pack` 与只读 `d6-cas-v1` `controller_tree` 物化）并上传结果；若进程环境存在 `*DATABASE_URL*`、`PGPASSWORD` 或 `PGPASSFILE` 则以退出码 `78` Fail-Closed。参数：`--gateway`、`--config`、`--root`。退出码 `78`：已吊销或禁止的数据库环境变量（不要重启）；`76`：另一个进程占用了此身份 |
+| `run` | Worker 守护进程：发送心跳（附带版本与构建 SHA），同步网关要求的内容，在 Linux 命名空间沙箱中运行门禁任务（支持 `controller_pack` 与只读 `d6-cas-v1` `controller_tree` 物化）并上传结果；当 "/"、节点数据或内存低于下限，或门禁执行器缺少程序时，心跳为 `draining` 并附带 `unready_reasons`，拒绝新授权；每次心跳上报内存、磁盘与根盘放置建议；若进程环境存在 `*DATABASE_URL*`、`PGPASSWORD` 或 `PGPASSFILE` 则以退出码 `78` Fail-Closed。参数：`--gateway`、`--config`、`--root`。退出码 `78`：已吊销或禁止的数据库环境变量（不要重启）；`76`：另一个进程占用了此身份 |
 | `front --serve <roles>` | 主机前端，可用逗号组合 `edge`（HTTP/SSE `/api/*` 代理、读缓存、可选 `--web` 静态文件；支持读取 `$CREDENTIALS_DIRECTORY/spawn-serve.token` 或过渡回退 `SPAWN_SERVE_TOKEN`，可配 `--require-serve-token-credential`）、`node`（签名 `/node/v1/*` 网关与 CAS 制品）和 `outbound`（`out.sock` 上的 `/out/v1/health`、`/out/v1/jev/call`） |
 | `coord` | `spawn-e2e-v2` 加密信封的盲中继（`--listen`，默认 `127.0.0.1:8792`）；从不解密，从不接触数据库 |
-| `status`、`doctor` | 只读节点诊断：输出 `buildinfo` 版本与 SHA、Go 运行时信息、零 DB 环境边界检查、命名空间 / `bwrap` 能力探测、`d6-cas-v1` 存储状态，以及可选 `--config <file>` M2 门禁就绪度检查（`--root`、`--cas`、`--config`、`--json`；`doctor --strict` 在不健康时退出码 `1`）；严禁读取或打印凭据 |
+| `status`、`doctor` | 只读节点诊断：输出 `buildinfo` 版本与 SHA、Go 运行时信息、零 DB 环境边界检查、命名空间 / `bwrap` 能力探测、`d6-cas-v1` 存储状态、存储（内存、磁盘、根盘放置建议、就绪下限），以及可选 `--config <file>` M2 门禁就绪度检查（`--root`、`--cas`、`--config`、`--json`；`doctor --strict` 在不健康时退出码 `1`）；严禁读取或打印凭据 |
 | `cas <subcommand>` | 只读 `d6-cas-v1` CAS 工具（`inspect`、`verify [--digest <sha256:...> \| --all]`、`project-oid --tree <sha256:...>`、`materialize --tree <sha256:...> --dest <empty-dir>`）；支持 `--cas`、`--root`、`--json`；严格以只读方式打开 CAS |
 | `version`、`help` | `version` 输出 `spawn-node <版本> <构建 SHA>`；`help` 输出用法 |
 
@@ -66,6 +66,8 @@ CGO_ENABLED=0 go build -trimpath \
  "tmpfs_budget_mb": 65536}
 ```
 
+`root_min_free_gb`、`work_min_free_gb` 与 `mem_min_free_gb` 分别设定 "/"、每个存放节点数据的文件系统和可用内存的就绪下限，单位 GiB（默认 4、16 与 max(2, RAM/16)）。低于下限时节点心跳为 `draining` 并附带 `unready_reasons`，不接受授权；回到下限的 5/4 时重新就绪。低于两倍下限时，GC 先清扫遗弃的 agent 工作目录（`agent_work_root` 下的 `<job_id>.<epoch>`）、TMPDIR 残留（`spawn-*`、`pr<数字>*`）以及 Spawn 自有的 Tier-0 tmpfs 目录（`spawn-*`）。GC 以 Fail-Closed 方式运行：凡是租约指名、活进程使用或被锁持有的条目都会保留，无法证明未被使用（无 `/proc`）的条目也会保留。空闲时 GC 每十分钟清扫一次超过一天未改动的条目。
+
 `sandbox` 取 `namespace`（默认）或 `direct-unsafe`（无隔离，仅用于测试）。可通过 `./scripts/build-release.sh` 一键编译带完整 `SHA256SUMS` 校验文件的 `linux/amd64` + `linux/arm64` 静态二进制；已发布的构建通过 `thinkseek/spawn` 中的 `scripts/fleet-build-manifest.sh` 与 `scripts/fleet-sync-node.sh` 分发到节点。
 
 ## 安全与隔离
@@ -88,10 +90,11 @@ CGO_ENABLED=0 go build -trimpath \
 | 入口 | `cmd/spawn-node`、`internal/daemon` |
 | 协议与身份 | `proto`、`identity`、`enroll`、`heartbeat`、`power`、`internal/buildinfo`、`internal/transport` |
 | 任务 | `leases`、`spec`、`executor`、`sandbox`、`watchdog`、`result` |
+| 主机存储与就绪 | `internal/hostdisk`、`internal/hostmem`、`internal/readiness`、`internal/nodegc` |
 | 缓存与同步 | `cas`、`internal/cas`、`artifacts`、`mirror`、`sync`、`internal/untar` |
 | 前端与加密中继 | `front`、`coord`、`e2e` |
 | 设备操控 | `device`（`android_gui` 协议 v1） |
-| 测试与守卫 | `internal/guard`、`internal/fakegw`、`internal/testrepo`、`cmd/gwstub` |
+| 测试与守卫 | `internal/guard`、`internal/fakegw`、`internal/fakehost`、`internal/testrepo`、`cmd/gwstub` |
 
 ## Systemd unit
 
