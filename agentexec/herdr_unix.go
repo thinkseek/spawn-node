@@ -37,8 +37,10 @@ func verifySocketOwnerAndMode(sockPath string, checkParentDir bool) error {
 	if st.Uid != uid {
 		return fmt.Errorf("socket %s owned by uid %d, want %d", sockPath, st.Uid, uid)
 	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return fmt.Errorf("socket %s has insecure permissions %#o (want owner-only)", sockPath, fi.Mode().Perm())
+	// herdr-core binds UDS sockets under a private 0700 directory without chmodding the socket;
+	// reject group/other write bits (022) while allowing default umask-022 sockets (0755).
+	if fi.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("socket %s has insecure group/other write permissions %#o", sockPath, fi.Mode().Perm())
 	}
 	return nil
 }
@@ -68,16 +70,43 @@ func verifyDirOwnerAndMode(dir string) error {
 	return nil
 }
 
-func defaultKillProcessGroup(pid int, sig syscall.Signal) error {
+func defaultKillProcessGroup(pid int, expectedStartID string, sig syscall.Signal) error {
+	return killProcessGroupWithStartFn(pid, expectedStartID, sig, processStartID)
+}
+
+func killProcessGroupWithStartFn(pid int, expectedStartID string, sig syscall.Signal, startFn func(int) (string, bool)) error {
 	if pid <= 1 || pid == os.Getpid() {
-		return nil
+		return fmt.Errorf("agentexec: refuse to signal invalid/self pid %d", pid)
 	}
-	err := syscall.Kill(-pid, sig)
-	if errors.Is(err, syscall.ESRCH) {
-		err = syscall.Kill(pid, sig)
+	if expectedStartID == "" {
+		return fmt.Errorf("agentexec: refuse to signal pid %d without start-time identity", pid)
 	}
-	if errors.Is(err, syscall.ESRCH) {
-		return nil
+	selfPGID, err := syscall.Getpgid(0)
+	if err != nil {
+		return fmt.Errorf("agentexec: getpgid(0): %w", err)
 	}
-	return err
+	targetPGID, err := syscall.Getpgid(pid)
+	if err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return fmt.Errorf("agentexec: getpgid(%d): %w", pid, err)
+	}
+	if targetPGID != pid {
+		return fmt.Errorf("agentexec: refuse to signal pid %d: not process group leader (pgid=%d)", pid, targetPGID)
+	}
+	if targetPGID == selfPGID {
+		return fmt.Errorf("agentexec: refuse to signal spawn-node own process group %d", selfPGID)
+	}
+	if startFn == nil {
+		return fmt.Errorf("agentexec: refuse to signal pid %d: missing start-time probe", pid)
+	}
+	curStart, ok := startFn(pid)
+	if !ok || curStart != expectedStartID {
+		return fmt.Errorf("agentexec: refuse to signal pid %d: start-time mismatch (%q/%t != %q)", pid, curStart, ok, expectedStartID)
+	}
+	if err := syscall.Kill(-pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
+		return err
+	}
+	return nil
 }

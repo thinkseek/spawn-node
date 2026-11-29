@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -73,7 +74,8 @@ type Config struct {
 	Pusher      *agentobs.Pusher
 	Cursors     *agentobs.CursorStore
 
-	KillProcessGroup func(pid int, sig syscall.Signal) error
+	ProcessStartID   func(pid int) (string, bool)
+	KillProcessGroup func(pid int, expectedStartID string, sig syscall.Signal) error
 	Logf             func(format string, a ...any)
 	Now              func() time.Time
 	OnFinished       func(proto.JobEpoch)
@@ -107,6 +109,9 @@ func New(cfg Config) (*Executor, error) {
 	}
 	if cfg.MaxHerdrErrors <= 0 {
 		cfg.MaxHerdrErrors = MaxConsecutiveHerdrErrors
+	}
+	if cfg.ProcessStartID == nil {
+		cfg.ProcessStartID = processStartID
 	}
 	if cfg.KillProcessGroup == nil {
 		cfg.KillProcessGroup = defaultKillProcessGroup
@@ -203,6 +208,39 @@ func withinDir(base, candidate string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
+func withinDirFold(base, candidate string) bool {
+	return withinDir(strings.ToLower(filepath.Clean(base)), strings.ToLower(filepath.Clean(candidate)))
+}
+
+func pathMatchesOrInside(base, candidate string) bool {
+	if withinDir(base, candidate) {
+		return true
+	}
+	if runtime.GOOS == "darwin" && withinDirFold(base, candidate) {
+		return true
+	}
+	return false
+}
+
+func sameFileOrAncestor(frPath, candidate string) bool {
+	frFI, err := os.Stat(frPath)
+	if err != nil {
+		return false
+	}
+	cur := filepath.Clean(candidate)
+	for {
+		if curFI, err := os.Stat(cur); err == nil && os.SameFile(frFI, curFI) {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return false
+}
+
 func (e *Executor) checkNotForbidden(candidate string) error {
 	for _, fr := range e.cfg.ForbiddenRoots {
 		if fr == "" {
@@ -212,11 +250,32 @@ func (e *Executor) checkNotForbidden(candidate string) error {
 		if err != nil {
 			continue
 		}
-		if withinDir(absFR, candidate) {
+		if pathMatchesOrInside(absFR, candidate) || sameFileOrAncestor(absFR, candidate) {
 			return fmt.Errorf("workdir %q overlaps forbidden directory %q", candidate, absFR)
 		}
-		if realFR, err := filepath.EvalSymlinks(absFR); err == nil && withinDir(realFR, candidate) {
-			return fmt.Errorf("workdir %q resolves inside forbidden directory %q", candidate, realFR)
+		if realFR, err := filepath.EvalSymlinks(absFR); err == nil {
+			if pathMatchesOrInside(realFR, candidate) || sameFileOrAncestor(realFR, candidate) {
+				return fmt.Errorf("workdir %q resolves inside forbidden directory %q", candidate, realFR)
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Executor) checkWorkRootDoesNotContainForbidden(base string) error {
+	for _, fr := range e.cfg.ForbiddenRoots {
+		if fr == "" {
+			continue
+		}
+		absFR, err := filepath.Abs(fr)
+		if err != nil {
+			continue
+		}
+		if pathMatchesOrInside(base, absFR) || sameFileOrAncestor(base, absFR) {
+			return fmt.Errorf("work_root %q must not contain forbidden directory %q", base, absFR)
+		}
+		if realFR, err := filepath.EvalSymlinks(absFR); err == nil && (pathMatchesOrInside(base, realFR) || sameFileOrAncestor(base, realFR)) {
+			return fmt.Errorf("work_root %q must not contain forbidden directory %q", base, realFR)
 		}
 	}
 	return nil
@@ -231,6 +290,12 @@ func (e *Executor) resolveWorkDir(g *proto.Grant, in proto.AgentGrantInputs) (st
 	if err != nil {
 		return "", err
 	}
+	if err := e.checkNotForbidden(absBase); err != nil {
+		return "", err
+	}
+	if err := e.checkWorkRootDoesNotContainForbidden(absBase); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(absBase, 0o700); err != nil {
 		return "", err
 	}
@@ -238,10 +303,10 @@ func (e *Executor) resolveWorkDir(g *proto.Grant, in proto.AgentGrantInputs) (st
 	if err != nil {
 		return "", err
 	}
-	if err := e.checkNotForbidden(absBase); err != nil {
+	if err := e.checkNotForbidden(realBase); err != nil {
 		return "", err
 	}
-	if err := e.checkNotForbidden(realBase); err != nil {
+	if err := e.checkWorkRootDoesNotContainForbidden(realBase); err != nil {
 		return "", err
 	}
 
@@ -447,6 +512,8 @@ type Job struct {
 	drainDeadline time.Time
 	herdrAddr     string
 	herdrPID      int
+	herdrStartID  string
+	herdrExited   bool
 	seq           uint64
 	lastScreenDig string
 	lastScreenTxt string
@@ -504,8 +571,13 @@ func (j *Job) forceTerminate() {
 	j.mu.Lock()
 	addr := j.herdrAddr
 	pid := j.herdrPID
+	startID := j.herdrStartID
+	exited := j.herdrExited
 	j.mu.Unlock()
 
+	if exited {
+		return
+	}
 	if addr != "" {
 		for attempt := 0; attempt < 3; attempt++ {
 			kCtx, kCancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
@@ -519,10 +591,17 @@ func (j *Job) forceTerminate() {
 			}
 		}
 	}
-	if pid > 1 {
-		_ = j.e.cfg.KillProcessGroup(pid, syscall.SIGTERM)
+	j.mu.Lock()
+	exitedNow := j.herdrExited
+	if j.herdrPID > 1 {
+		pid = j.herdrPID
+		startID = j.herdrStartID
+	}
+	j.mu.Unlock()
+	if !exitedNow && pid > 1 && startID != "" {
+		_ = j.e.cfg.KillProcessGroup(pid, startID, syscall.SIGTERM)
 		time.Sleep(300 * time.Millisecond)
-		_ = j.e.cfg.KillProcessGroup(pid, syscall.SIGKILL)
+		_ = j.e.cfg.KillProcessGroup(pid, startID, syscall.SIGKILL)
 	}
 }
 
@@ -780,10 +859,21 @@ func (j *Job) run() {
 			return false, nil, false
 		}
 		consecutiveGetErrors = 0
-		if info.PID > 1 {
+		if info.Alive && info.Exit == nil && info.PID > 1 {
 			j.mu.Lock()
-			j.herdrPID = info.PID
+			needProbe := j.herdrPID != info.PID || j.herdrStartID == ""
 			j.mu.Unlock()
+			if needProbe {
+				sid, ok := j.e.cfg.ProcessStartID(info.PID)
+				j.mu.Lock()
+				j.herdrPID = info.PID
+				if ok {
+					j.herdrStartID = sid
+				} else {
+					j.herdrStartID = ""
+				}
+				j.mu.Unlock()
+			}
 		}
 		if txt, rerr := j.client.ReadTerminal(j.ctx, addr, 120); rerr == nil && txt != "" {
 			dig := agentobs.DigestScreen(txt)
@@ -807,6 +897,9 @@ func (j *Job) run() {
 			}
 		}
 		if !info.Alive || info.Exit != nil {
+			j.mu.Lock()
+			j.herdrExited = true
+			j.mu.Unlock()
 			c := 0
 			if info.Exit != nil {
 				c = *info.Exit
@@ -920,7 +1013,6 @@ loop:
 
 func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentHandoff) {
 	j.mu.Lock()
-	totalBytes := j.logBuf.totalBytes
 	truncated := j.logBuf.truncated
 	rawLog := string(j.logBuf.buf)
 	j.mu.Unlock()
@@ -950,15 +1042,13 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 			return
 		}
 	}
-	if totalBytes == 0 {
-		totalBytes = logBytes
-	}
 
 	reason := j.getReason()
 	elapsed := j.e.cfg.Now().Sub(j.started)
 	if elapsed < 0 {
 		elapsed = 0
 	}
+	// N1: upstream ResultMeta::validate enforces stdout_bytes <= log_bytes and slices log at stdout_bytes.
 	meta := result.Meta{
 		V:           1,
 		JobID:       j.g.JobID,
@@ -967,7 +1057,7 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		TimedOut:    reason == "timed_out",
 		SelfFenced:  reason == leases.KillSelfFenced,
 		Seconds:     int64(elapsed / time.Second),
-		StdoutBytes: totalBytes,
+		StdoutBytes: logBytes,
 		LogBytes:    logBytes,
 		LogSHA256:   logHash,
 		Truncated:   truncated,

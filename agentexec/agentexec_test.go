@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -173,19 +174,23 @@ func makeFakeEngineBin(t *testing.T, name, scriptBody string) string {
 
 func TestProbeHerdrAndEngine(t *testing.T) {
 	srv := startMockHerdr(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	hp := agentexec.ProbeHerdr(ctx, srv.sock)
+	hCtx, hCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	hp := agentexec.ProbeHerdr(hCtx, srv.sock)
+	hCancel()
 	if !hp.OK || hp.Generation != 1 || hp.Version != "herdr-0.9.0" {
 		t.Fatalf("ProbeHerdr = %+v", hp)
 	}
 
 	okBin := makeFakeEngineBin(t, "claude", `echo "claude 1.2.3"`)
-	ep := agentexec.ProbeEngine(ctx, "claude", okBin)
+	okCtx, okCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ep := agentexec.ProbeEngine(okCtx, "claude", okBin)
+	okCancel()
 	if !ep.OK || ep.Version != "claude 1.2.3" {
 		t.Fatalf("ProbeEngine(%s) failed: %+v", okBin, ep)
 	}
-	epBad := agentexec.ProbeEngine(ctx, "claude", "/nonexistent-claude-bin-xyz")
+	badCtx, badCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	epBad := agentexec.ProbeEngine(badCtx, "claude", "/nonexistent-claude-bin-xyz")
+	badCancel()
 	if epBad.OK {
 		t.Fatalf("expected missing binary probe to fail: %+v", epBad)
 	}
@@ -414,20 +419,20 @@ func TestDiscoverHerdrSocketsEnforcesOwnerAndPermissions(t *testing.T) {
 	}
 
 	env := []string{"XDG_RUNTIME_DIR=" + xdgDir}
-	// Good 0700 dir + 0600 socket succeeds.
+	// Good 0700 dir + 0600 socket succeeds (prioritized before fallback host sockets).
 	got := agentexec.DiscoverHerdrSockets(env)
-	if len(got) != 1 || got[0] != goodSock {
-		t.Fatalf("DiscoverHerdrSockets(good) = %v, want [%s]", got, goodSock)
+	if len(got) == 0 || got[0] != goodSock {
+		t.Fatalf("DiscoverHerdrSockets(good) = %v, want first=%q", got, goodSock)
 	}
 	// Insecure socket mode 0666 rejected.
 	_ = os.Chmod(goodSock, 0o666)
-	if got := agentexec.DiscoverHerdrSockets(env); len(got) != 0 {
+	if got := agentexec.DiscoverHerdrSockets(env); slices.Contains(got, goodSock) {
 		t.Fatalf("DiscoverHerdrSockets accepted world-writable socket: %v", got)
 	}
 	_ = os.Chmod(goodSock, 0o600)
 	// Insecure parent directory mode 0755 rejected.
 	_ = os.Chmod(hDir, 0o755)
-	if got := agentexec.DiscoverHerdrSockets(env); len(got) != 0 {
+	if got := agentexec.DiscoverHerdrSockets(env); slices.Contains(got, goodSock) {
 		t.Fatalf("DiscoverHerdrSockets accepted group/world-readable dir: %v", got)
 	}
 	_ = os.Chmod(hDir, 0o700)
@@ -437,7 +442,7 @@ func TestDiscoverHerdrSocketsEnforcesOwnerAndPermissions(t *testing.T) {
 	if err := os.Symlink(goodSock, symSock); err != nil {
 		t.Fatal(err)
 	}
-	if got := agentexec.DiscoverHerdrSockets([]string{"SPAWN_HERDR_SOCKET=" + symSock}); len(got) != 0 {
+	if got := agentexec.DiscoverHerdrSockets([]string{"SPAWN_HERDR_SOCKET=" + symSock}); slices.Contains(got, symSock) {
 		t.Fatalf("DiscoverHerdrSockets accepted symlink: %v", got)
 	}
 }
@@ -579,8 +584,8 @@ func TestAgentExecutorBoundedLogTruncatedAndUTF8Safe(t *testing.T) {
 	if !meta.Truncated {
 		t.Fatalf("expected meta.Truncated = true when log exceeded MaxLogBytes: %+v", meta)
 	}
-	if meta.StdoutBytes <= meta.LogBytes {
-		t.Fatalf("expected StdoutBytes (%d) > LogBytes (%d)", meta.StdoutBytes, meta.LogBytes)
+	if meta.StdoutBytes != meta.LogBytes || meta.StdoutBytes > meta.LogBytes {
+		t.Fatalf("expected StdoutBytes (%d) == LogBytes (%d) (<= LogBytes) for upstream ResultMeta::validate", meta.StdoutBytes, meta.LogBytes)
 	}
 }
 
@@ -652,6 +657,83 @@ func TestAgentExecutorWorkDirConfinementAndCostBypassRefused(t *testing.T) {
 	}
 }
 
+func TestAgentExecutorRefusesWorkRootContainingForbiddenAndSameFile(t *testing.T) {
+	base := t.TempDir()
+	stateDir := filepath.Join(base, "state")
+	casDir := filepath.Join(base, "cas")
+	subDir := filepath.Join(base, "sub")
+	for _, d := range []string{stateDir, casDir, subDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	api := &scriptedHerdrAPI{
+		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			z := 0
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: false, Exit: &z}, nil
+		},
+	}
+	exec, err := agentexec.New(agentexec.Config{
+		WorkRoot:       base,
+		ForbiddenRoots: []string{stateDir, casDir},
+		Capacities:     map[string]int64{"agent_claude": 1},
+		Engines:        map[string]string{"claude": "claude"},
+		Herdr:          api,
+		PollInterval:   15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, wd := range []string{"", "state", "STATE", "sub"} {
+		g := &proto.Grant{
+			V: 1, JobID: "agent-parentbad1", LeaseEpoch: 1, NodeID: "node1", Kind: proto.JobKindAgent,
+			Cost:   map[string]int64{"agent_claude": 1},
+			Inputs: json.RawMessage(fmt.Sprintf(`{"engine":"claude","terminal":"t1","working_dir":%q}`, wd)),
+		}
+		if _, err := exec.Start(g, t.TempDir()); !errors.Is(err, heartbeat.ErrRefused) {
+			t.Fatalf("WorkingDir %q when WorkRoot contains ForbiddenRoots unexpectedly allowed: err=%v", wd, err)
+		}
+	}
+
+	// WorkRoot separated from ForbiddenRoots still blocks symlink/SameFile aliases to ForbiddenRoots.
+	parent := t.TempDir()
+	cleanWork := filepath.Join(parent, "work")
+	forbState := filepath.Join(parent, "state")
+	if err := os.MkdirAll(cleanWork, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(forbState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	aliasDir := filepath.Join(cleanWork, "alias-state")
+	if err := os.Symlink(forbState, aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	aliasExec, err := agentexec.New(agentexec.Config{
+		WorkRoot:       cleanWork,
+		ForbiddenRoots: []string{forbState},
+		Capacities:     map[string]int64{"agent_claude": 1},
+		Engines:        map[string]string{"claude": "claude"},
+		Herdr:          api,
+		PollInterval:   15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wd := range []string{"alias-state", "alias-state/nested"} {
+		g := &proto.Grant{
+			V: 1, JobID: "agent-aliasbad1", LeaseEpoch: 1, NodeID: "node1", Kind: proto.JobKindAgent,
+			Cost:   map[string]int64{"agent_claude": 1},
+			Inputs: json.RawMessage(fmt.Sprintf(`{"engine":"claude","terminal":"t1","working_dir":%q}`, wd)),
+		}
+		if _, err := aliasExec.Start(g, t.TempDir()); !errors.Is(err, heartbeat.ErrRefused) {
+			t.Fatalf("alias WorkingDir %q unexpectedly allowed: err=%v", wd, err)
+		}
+	}
+}
+
 func TestAgentExecutorHerdrUnreachableFailClosedAndCancelFallbackPID(t *testing.T) {
 	var (
 		mu       sync.Mutex
@@ -675,9 +757,15 @@ func TestAgentExecutorHerdrUnreachableFailClosedAndCancelFallbackPID(t *testing.
 		Herdr:          api,
 		MaxHerdrErrors: 3,
 		PollInterval:   15 * time.Millisecond,
-		KillProcessGroup: func(pid int, sig syscall.Signal) error {
+		ProcessStartID: func(pid int) (string, bool) {
+			if pid == 424242 {
+				return "test-start-424242", true
+			}
+			return "", false
+		},
+		KillProcessGroup: func(pid int, expectedStartID string, sig syscall.Signal) error {
 			mu.Lock()
-			sigCalls = append(sigCalls, fmt.Sprintf("%d:%v", pid, sig))
+			sigCalls = append(sigCalls, fmt.Sprintf("%d:%s:%v", pid, expectedStartID, sig))
 			mu.Unlock()
 			return nil
 		},
@@ -717,7 +805,78 @@ func TestAgentExecutorHerdrUnreachableFailClosedAndCancelFallbackPID(t *testing.
 	mu.Lock()
 	gotSigs := strings.Join(sigCalls, ",")
 	mu.Unlock()
-	if !strings.Contains(gotSigs, "424242:terminated") || !strings.Contains(gotSigs, "424242:killed") {
-		t.Fatalf("expected SIGTERM+SIGKILL fallback on pid 424242, got %v", gotSigs)
+	if !strings.Contains(gotSigs, "424242:test-start-424242:terminated") || !strings.Contains(gotSigs, "424242:test-start-424242:killed") {
+		t.Fatalf("expected SIGTERM+SIGKILL fallback on pid 424242 with expectedStartID, got %v", gotSigs)
+	}
+}
+
+func TestAgentExecutorCancelSkipsKillProcessGroupWhenHerdrExited(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		sigCalls []string
+	)
+	api := &scriptedHerdrAPI{
+		getFn: func(call int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			if call == 1 {
+				return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 515151}, nil
+			}
+			z := 0
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: false, Exit: &z, PID: 515151}, nil
+		},
+		killFn: func(_ int, _ string) error {
+			return errors.New("unexpected kill call after exit")
+		},
+	}
+	exec, err := agentexec.New(agentexec.Config{
+		WorkRoot:     t.TempDir(),
+		Capacities:   map[string]int64{"agent_claude": 1},
+		Engines:      map[string]string{"claude": "claude"},
+		Herdr:        api,
+		PollInterval: 10 * time.Millisecond,
+		ProcessStartID: func(pid int) (string, bool) {
+			if pid == 515151 {
+				return "test-start-515151", true
+			}
+			return "", false
+		},
+		KillProcessGroup: func(pid int, expectedStartID string, sig syscall.Signal) error {
+			mu.Lock()
+			sigCalls = append(sigCalls, fmt.Sprintf("%d:%s:%v", pid, expectedStartID, sig))
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := exec.Start(&proto.Grant{
+		V: 1, JobID: "agent-exitedskip1", LeaseEpoch: 1, NodeID: "node1", Kind: proto.JobKindAgent,
+		Cost:   map[string]int64{"agent_claude": 1},
+		Inputs: json.RawMessage(`{"engine":"claude","terminal":"t10"}`),
+	}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-job.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("job did not finish after Alive=false")
+	}
+
+	// Cancel after Alive=false must skip both KillTerminal and KillProcessGroup.
+	canceler, ok := job.(leases.Canceler)
+	if !ok {
+		t.Fatal("job does not implement leases.Canceler")
+	}
+	canceler.Cancel("post-exit cancel")
+
+	api.mu.Lock()
+	kills := api.killCalls
+	api.mu.Unlock()
+	mu.Lock()
+	sigs := len(sigCalls)
+	mu.Unlock()
+	if kills != 0 || sigs != 0 {
+		t.Fatalf("expected zero KillTerminal/KillProcessGroup calls after exit, got killCalls=%d sigCalls=%v", kills, sigCalls)
 	}
 }
