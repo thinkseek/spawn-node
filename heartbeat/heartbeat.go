@@ -15,6 +15,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -93,6 +95,18 @@ type Config struct {
 	BuildSHA    string
 	NodeVersion string
 
+	// Readiness is asked before every beat and before an answer's grants
+	// are accepted. Reasons make the beat's state "draining" with
+	// unready_reasons, so the ledger grants nothing and routes the work to
+	// sibling nodes, and refuse the grants already in an answer (the lease
+	// is not recorded: the ledger fences it as grant_lost and refunds the
+	// attempt). With no reasons the node beats idle or active again.
+	// Called from the loop; it must not block.
+	Readiness func() []proto.UnreadyReason
+	// Storage fills the beat's optional memory, disks and root_disk_misuse
+	// (called from the loop for every beat; it must not block).
+	Storage func() Storage
+
 	// Clocks and randomness (tests replace them).
 	WallNow func() time.Time // wall clock for ts_ms; default time.Now
 	Rand    *rand.Rand
@@ -111,6 +125,13 @@ type Config struct {
 	Logf        func(format string, a ...any)
 }
 
+// Storage is a beat's optional host storage telemetry.
+type Storage struct {
+	Memory         *proto.Memory
+	Disks          []proto.Disk
+	RootDiskMisuse *proto.RootDiskMisuse
+}
+
 // Snapshot is the loop's observable state.
 type Snapshot struct {
 	Seq          uint64
@@ -124,6 +145,7 @@ type Snapshot struct {
 	Drain        bool
 	LastEdge     string
 	Refusals     transport.Counters
+	Unready      []proto.UnreadyReason // the last readiness answer
 }
 
 // Loop is the beat loop of one process (one boot).
@@ -159,6 +181,8 @@ type Loop struct {
 	pendingPower      *proto.PowerTelemetry
 	hasPendingPower   bool
 	refusals          transport.Counters
+	unready           []proto.UnreadyReason
+	storageDropped    bool // logged once: telemetry that failed validation left the beat
 }
 
 // New builds a loop; Run starts it.
@@ -316,7 +340,52 @@ func (l *Loop) Snapshot() Snapshot {
 		Drain:        l.drain,
 		LastEdge:     l.lastEdge,
 		Refusals:     l.refusals,
+		Unready:      append([]proto.UnreadyReason(nil), l.unready...),
 	}
+}
+
+// checkReadiness asks Readiness and keeps the answer, sorted and
+// distinct, for Snapshot.
+func (l *Loop) checkReadiness() []proto.UnreadyReason {
+	if l.cfg.Readiness == nil {
+		return nil
+	}
+	rs := slices.Clone(l.cfg.Readiness())
+	slices.Sort(rs)
+	rs = slices.Compact(rs)
+	l.mu.Lock()
+	l.unready = rs
+	l.mu.Unlock()
+	return rs
+}
+
+// storage is the beat's storage telemetry; a part that fails validation
+// is left out (logged once), since telemetry never costs the beat itself.
+func (l *Loop) storage() Storage {
+	if l.cfg.Storage == nil {
+		return Storage{}
+	}
+	st := l.cfg.Storage()
+	var errs []error
+	if err := proto.ValidateMemory(st.Memory); err != nil {
+		st.Memory, errs = nil, append(errs, err)
+	}
+	if err := proto.ValidateDisks(st.Disks); err != nil {
+		st.Disks, errs = nil, append(errs, err)
+	}
+	if err := proto.ValidateRootDiskMisuse(st.RootDiskMisuse); err != nil {
+		st.RootDiskMisuse, errs = nil, append(errs, err)
+	}
+	if len(errs) > 0 {
+		l.mu.Lock()
+		first := !l.storageDropped
+		l.storageDropped = true
+		l.mu.Unlock()
+		if first {
+			l.cfg.Logf("heartbeat: storage telemetry left out of the beat: %v", errors.Join(errs...))
+		}
+	}
+	return st
 }
 
 func (l *Loop) recordRefusal(class RefusalClass) {
@@ -741,8 +810,10 @@ func (l *Loop) tsMs() uint64 {
 	return uint64(l.cfg.WallNow().UnixMilli() + off)
 }
 
-// BuildBeat makes the beat body: the full form, then without phase and
-// elapsed_s if that passes 4 KiB; ok is false when even that does not fit.
+// BuildBeat makes the beat body: the full form, then without the storage
+// telemetry, then also without phase and elapsed_s while it passes 4 KiB;
+// ok is false when even that does not fit. An unready node beats
+// "draining" with its reasons.
 func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 	running, pending := l.cfg.Leases.Snapshot()
 	pools := l.getPools()
@@ -760,18 +831,21 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 			}
 		}
 	}
+	unready := l.checkReadiness()
 	state := "idle"
 	if len(running)+len(pending) > 0 {
 		state = "active"
 	}
-	if l.isDraining() {
+	if l.isDraining() || len(unready) > 0 {
 		state = "draining"
 	}
+	st := l.storage()
 	hb := proto.Heartbeat{
 		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(l.Spec()),
 		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: l.cfg.TmpfsTotalMB},
 		LeaseResultsPending: pending, Edge: edge,
 		BuildSHA: l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
+		UnreadyReasons: unready, Memory: st.Memory, Disks: st.Disks, RootDiskMisuse: st.RootDiskMisuse,
 	}
 	if l.cfg.Power != nil {
 		l.mu.Lock()
@@ -810,6 +884,10 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 		}
 		hb.Leases = append(hb.Leases, proto.BeatLease{JobID: h.JobID, LeaseEpoch: h.LeaseEpoch, Phase: phase, ElapsedS: &el})
 	}
+	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
+		return body, err == nil, err
+	}
+	hb.Disks, hb.RootDiskMisuse = nil, nil
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
 	}
@@ -965,6 +1043,12 @@ func (l *Loop) applyAck(ack *proto.Ack, sent time.Time) {
 	if ack.Drain {
 		l.cfg.Leases.RequestDrain(sent.Add(l.cfg.DrainTimeout))
 	}
+	// The pre-claim check: readiness again, now, since room or memory may
+	// have gone between the beat and its answer.
+	var unready []proto.UnreadyReason
+	if len(ack.Grants) > 0 {
+		unready = l.checkReadiness()
+	}
 	accepted := 0
 	for i, sg := range ack.Grants {
 		if i >= 2 {
@@ -975,6 +1059,10 @@ func (l *Loop) applyAck(ack *proto.Ack, sent time.Time) {
 			l.cfg.Logf("heartbeat: grant not accepted (paused, draining or no executor)")
 			continue
 		}
+		if len(unready) > 0 {
+			l.cfg.Logf("heartbeat: grant not accepted: unready (%s)", joinReasons(unready))
+			continue
+		}
 		if l.acceptGrant(sg, sent, ttl) {
 			accepted++
 		}
@@ -982,6 +1070,14 @@ func (l *Loop) applyAck(ack *proto.Ack, sent time.Time) {
 	if accepted > 0 {
 		l.Notify(proto.EdgeGrant)
 	}
+}
+
+func joinReasons(rs []proto.UnreadyReason) string {
+	s := make([]string, len(rs))
+	for i, r := range rs {
+		s[i] = string(r)
+	}
+	return strings.Join(s, ", ")
 }
 
 func (l *Loop) acceptGrant(sg proto.SignedGrant, sent time.Time, ttl time.Duration) bool {

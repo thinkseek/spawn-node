@@ -29,10 +29,10 @@ Only the Rust core (`spawn serve --ipc`) connects to PostgreSQL. Every Go role r
 | Command | What it does |
 | --- | --- |
 | `enroll` | Registers this machine with a gateway using a one-time token from `--token-file <path\|->` (never an argument); writes a `0600` Ed25519 `node.key` and pins the primary's public key. Flags: `--gateway`, `--name`, `--cell` (default `c0`), `--spec-file`, `--root` |
-| `run` | Worker daemon: heartbeats (with its version and build SHA), syncs what the gateway asks for, runs gate jobs (`controller_pack` or `d6-cas-v1` `controller_tree`) in a Linux namespace sandbox and uploads results; fails closed with exit `78` if `*DATABASE_URL*`, `PGPASSWORD`, or `PGPASSFILE` is present. Flags: `--gateway`, `--config`, `--root`. Exit `78`: revoked or forbidden DB env (do not restart); exit `76`: another process owns this identity |
+| `run` | Worker daemon: heartbeats (with its version and build SHA), syncs what the gateway asks for, runs gate jobs (`controller_pack` or `d6-cas-v1` `controller_tree`) in a Linux namespace sandbox and uploads results; beats `draining` with `unready_reasons` and refuses grants while "/", node data or memory is under its floor or the gate executor lacks a program; reports memory, disks and a root-disk placement advisory in each beat; fails closed with exit `78` if `*DATABASE_URL*`, `PGPASSWORD`, or `PGPASSFILE` is present. Flags: `--gateway`, `--config`, `--root`. Exit `78`: revoked or forbidden DB env (do not restart); exit `76`: another process owns this identity |
 | `front --serve <roles>` | Host fronts, any comma-separated mix of `edge` (HTTP/SSE `/api/*` proxy, read cache, optional `--web` static files; reads bearer token from `$CREDENTIALS_DIRECTORY/spawn-serve.token` or transitions via `SPAWN_SERVE_TOKEN`, `--require-serve-token-credential`), `node` (signed `/node/v1/*` gateway and CAS artifacts) and `outbound` (`/out/v1/health`, `/out/v1/jev/call` on `out.sock`) |
 | `coord` | Blind relay for `spawn-e2e-v2` encrypted envelopes (`--listen`, default `127.0.0.1:8792`); never decrypts, never touches a database |
-| `status`, `doctor` | Read-only node diagnostics reporting `buildinfo` version/SHA, Go runtime info, zero-DB env audit, namespace/`bwrap` probe, `d6-cas-v1` state, and optional `--config <file>` M2 gate readiness (`--root`, `--cas`, `--config`, `--json`; `doctor --strict` exits `1` when unhealthy); never reads or prints credentials |
+| `status`, `doctor` | Read-only node diagnostics reporting `buildinfo` version/SHA, Go runtime info, zero-DB env audit, namespace/`bwrap` probe, `d6-cas-v1` state, storage (memory, disks, root-disk advisory, readiness floors), and optional `--config <file>` M2 gate readiness (`--root`, `--cas`, `--config`, `--json`; `doctor --strict` exits `1` when unhealthy); never reads or prints credentials |
 | `cas <subcommand>` | Read-only `d6-cas-v1` CAS tooling (`inspect`, `verify [--digest <sha256:...> \| --all]`, `project-oid --tree <sha256:...>`, `materialize --tree <sha256:...> --dest <empty-dir>`); flags `--cas`, `--root`, `--json`; opens CAS strictly read-only |
 | `version`, `help` | `version` prints `spawn-node <version> <build SHA>`; `help` prints usage |
 
@@ -66,6 +66,8 @@ Without `-ldflags`, `version` falls back to the VCS revision Go embeds, if any. 
  "tmpfs_budget_mb": 65536}
 ```
 
+`root_min_free_gb`, `work_min_free_gb` and `mem_min_free_gb` set the readiness floors in GiB for "/", each filesystem holding node data, and available memory (defaults 4, 16 and max(2, RAM/16)). Under a floor the node beats `draining` with `unready_reasons` and takes no grant; at 5/4 of it the node is ready again. Under twice a floor the GC first sweeps abandoned agent scratch (`<job_id>.<epoch>` under `agent_work_root`), TMPDIR leftovers (`spawn-*`, `pr<digit>*`) and Spawn-owned Tier-0 tmpfs directories (`spawn-*`). It fails closed: it keeps anything a lease names, a live process uses (including mapped files) or a lock holds, anything holding a mount point, another filesystem or another user's file, and anything not provably unused (no `/proc`). Removal never follows a symlink or leaves the entry's filesystem. Every ten idle minutes the GC sweeps what has stood untouched for a day.
+
 `sandbox` is `namespace` (default) or `direct-unsafe` (no isolation; tests only). Static `linux/amd64` + `linux/arm64` release binaries with verified `SHA256SUMS` can be built via `./scripts/build-release.sh`; published builds are rolled out to nodes with `scripts/fleet-build-manifest.sh` and `scripts/fleet-sync-node.sh` in `thinkseek/spawn`.
 
 ## Security & isolation
@@ -88,10 +90,11 @@ Each rule is enforced by a test in `internal/guard` or the package that owns it.
 | Entry point | `cmd/spawn-node`, `internal/daemon` |
 | Protocol & identity | `proto`, `identity`, `enroll`, `heartbeat`, `power`, `internal/buildinfo`, `internal/transport` |
 | Jobs | `leases`, `spec`, `executor`, `sandbox`, `watchdog`, `result` |
+| Host storage & readiness | `internal/hostdisk`, `internal/hostmem`, `internal/readiness`, `internal/nodegc` |
 | Caches & sync | `cas`, `internal/cas`, `artifacts`, `mirror`, `sync`, `internal/untar` |
 | Fronts & encrypted relay | `front`, `coord`, `e2e` |
 | Device tool-use | `device` (`android_gui` protocol v1) |
-| Tests & guards | `internal/guard`, `internal/fakegw`, `internal/testrepo`, `cmd/gwstub` |
+| Tests & guards | `internal/guard`, `internal/fakegw`, `internal/fakehost`, `internal/testrepo`, `cmd/gwstub` |
 
 ## Systemd units
 
