@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentexec"
+	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/artifacts"
 	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/enroll"
@@ -59,12 +61,15 @@ type Config struct {
 	Tier                string   `json:"tier"`
 	// Sandbox: "namespace" (default, Linux) or "direct-unsafe" (no
 	// isolation at all: tests and development only).
-	Sandbox            string        `json:"sandbox"`
-	WebInstall         []string      `json:"web_install"`
-	ToolchainInstall   []string      `json:"toolchain_install"`
-	Git                string        `json:"git"`
-	DrainTimeout       string        `json:"drain_timeout,omitempty"`
-	parsedDrainTimeout time.Duration // populated by LoadConfig
+	Sandbox            string            `json:"sandbox"`
+	WebInstall         []string          `json:"web_install"`
+	ToolchainInstall   []string          `json:"toolchain_install"`
+	Git                string            `json:"git"`
+	DrainTimeout       string            `json:"drain_timeout,omitempty"`
+	HerdrSocket        string            `json:"herdr_socket,omitempty"`
+	AgentEngines       map[string]string `json:"agent_engines,omitempty"`
+	AgentWorkRoot      string            `json:"agent_work_root,omitempty"`
+	parsedDrainTimeout time.Duration     // populated by LoadConfig
 }
 
 // ErrInvalidConfig marks a semantically invalid configuration field (mapped to exit code 2 by CLI).
@@ -134,24 +139,35 @@ type Options struct {
 	DrainTimeout time.Duration
 	// TelemetryFlushInterval rate-limits background telemetry.json writes (zero: defaultTelemetryFlushInterval).
 	TelemetryFlushInterval time.Duration
+	// Agent readiness and platform hooks (primarily for tests).
+	SandboxSupported       func() bool
+	ProbeHerdr             func(ctx context.Context, sock string) agentexec.HerdrProbeResult
+	ProbeEngine            func(ctx context.Context, engine, bin string) agentexec.EngineProbeResult
+	HerdrClient            agentexec.HerdrAPI
+	AgentEventPollInterval time.Duration
 	// Ready is called once everything is assembled.
 	Ready func(*Node)
 }
 
 // Node is the assembled daemon (exposed for tests).
 type Node struct {
-	Loop      *heartbeat.Loop
-	Leases    *leases.Manager
-	Store     *cas.Store
-	Fetcher   *artifacts.Fetcher
-	Syncer    *nodesync.Syncer
-	Executor  *executor.Executor
-	Submitter *result.Submitter
-	Budget    *watchdog.Budget
-	Watchdog  *watchdog.Watchdog
-	base      *spec.Spec
-	results   string
-	stateDir  string
+	Loop          *heartbeat.Loop
+	Leases        *leases.Manager
+	Store         *cas.Store
+	Fetcher       *artifacts.Fetcher
+	Syncer        *nodesync.Syncer
+	Executor      *executor.Executor
+	AgentExecutor *agentexec.Executor
+	AgentPusher   *agentobs.Pusher
+	AgentCursors  *agentobs.CursorStore
+	Router        *KindRouter
+	Submitter     *result.Submitter
+	Budget        *watchdog.Budget
+	Watchdog      *watchdog.Watchdog
+	baseMu        sync.Mutex
+	base          *spec.Spec
+	results       string
+	stateDir      string
 
 	telemetryMu     sync.Mutex
 	telemetryNotify chan struct{}
@@ -282,13 +298,19 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	sandboxSupportedFn := o.SandboxSupported
+	if sandboxSupportedFn == nil {
+		sandboxSupportedFn = sandbox.Supported
+	}
+	nsSupported := sandboxSupportedFn()
+
 	n := &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir}
 	launcher := o.Launcher
 	if launcher == nil {
 		switch c.Sandbox {
 		case "", "namespace":
-			if !sandbox.Supported() {
-				logf("sandbox: the namespace sandbox needs Linux; this node accepts no gate")
+			if !nsSupported {
+				logf("sandbox: the namespace sandbox needs Linux; gate_sandbox capacity zeroed (agent PTY pools unaffected)")
 			}
 			launcher = sandbox.Namespace{}
 		case "direct-unsafe":
@@ -298,6 +320,31 @@ func Run(ctx context.Context, o Options) error {
 			return fmt.Errorf("config: sandbox %q", c.Sandbox)
 		}
 	}
+
+	probeHerdrFn := o.ProbeHerdr
+	if probeHerdrFn == nil {
+		probeHerdrFn = agentexec.ProbeHerdr
+	}
+	probeEngineFn := o.ProbeEngine
+	if probeEngineFn == nil {
+		probeEngineFn = agentexec.ProbeEngine
+	}
+	agentWorkRoot := c.AgentWorkRoot
+	if agentWorkRoot == "" {
+		baseWork := c.WorkRoot
+		if baseWork == "" {
+			baseWork = o.Root
+		}
+		agentWorkRoot = filepath.Join(baseWork, "agent-work")
+	}
+
+	var agentPoll bool
+	n.baseMu.Lock()
+	effSpec := prepareEffectiveSpec(ctx, n.base, c, nsSupported, o.Launcher == nil, probeHerdrFn, probeEngineFn, logf)
+	n.base = effSpec
+	agentCaps := agentCapacitiesFromSpec(effSpec)
+	agentPoll = len(agentCaps) > 0 || len(c.AgentEngines) > 0 || o.HerdrClient != nil
+	n.baseMu.Unlock()
 	n.Budget = watchdog.NewBudget(base.TmpfsBudgetMB)
 	n.Watchdog = watchdog.New(watchdog.HostProbe{})
 	n.Watchdog.Logf = logf
@@ -371,7 +418,15 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	var runner heartbeat.Runner = n.Executor
+
+	n.AgentCursors, err = agentobs.OpenCursorStore(filepath.Join(st.Dir, agentobs.CursorsFile))
+	if err != nil {
+		return err
+	}
+	n.Router = &KindRouter{
+		Gate: n.Executor,
+	}
+	var runner heartbeat.Runner = n.Router
 	powerProbe := o.Power
 	if powerProbe == nil {
 		powerProbe = power.Probe
@@ -392,17 +447,26 @@ func Run(ctx context.Context, o Options) error {
 	defer func() { _ = n.PersistTelemetry() }()
 	defer func() { stopBG(); wg.Wait(); n.syncWG.Wait() }()
 
+	n.baseMu.Lock()
+	initPools := n.base.Pools()
+	initTmpfs := n.base.TmpfsBudgetMB
+	initCell := n.base.CellID
+	n.baseMu.Unlock()
+
 	n.Loop, err = heartbeat.New(heartbeat.Config{
-		Gateway: o.Gateway, Key: key, BootID: bootID, Primary: primary, CellID: base.CellID, Spec: enrolled,
-		Pools: base.Pools(), TmpfsTotalMB: base.TmpfsBudgetMB, Leases: n.Leases, Runner: runner,
+		Gateway: o.Gateway, Key: key, BootID: bootID, Primary: primary, CellID: initCell, Spec: enrolled,
+		Pools: initPools, TmpfsTotalMB: initTmpfs, Leases: n.Leases, Runner: runner,
 		OnNeedSync: func(need map[string]string) {
 			if n.Loop != nil && n.Loop.State() != heartbeat.WorkerRunning {
 				return
 			}
 			n.needSync(bg, need, logf)
 		},
-		WarmBases:   n.Executor.WarmBases,
-		OnAck:       n.Submitter.Notify,
+		WarmBases: n.Executor.WarmBases,
+		OnAck: func() {
+			n.Submitter.Notify()
+			n.AgentPusher.Notify()
+		},
 		OnTelemetry: n.MarkTelemetryDirty,
 		Power:       powerProbe, PowerPollInterval: o.PowerPollInterval,
 		Logf: logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
@@ -415,14 +479,56 @@ func Run(ctx context.Context, o Options) error {
 	fetcher.Signer = n.Loop
 	n.Submitter.Signer = n.Loop
 	n.Submitter.Edge = n.Loop.Notify
+	// Rebind Pusher Signer safely before starting AgentPusher goroutine.
+	n.AgentPusher, err = agentobs.NewPusher(agentobs.PusherConfig{
+		Gateway:     o.Gateway,
+		Signer:      n.Loop,
+		Primary:     primary,
+		CellID:      initCell,
+		Cursors:     n.AgentCursors,
+		OnTelemetry: n.MarkTelemetryDirty,
+		Logf:        logf,
+	})
+	if err != nil {
+		return err
+	}
+	n.AgentExecutor, err = agentexec.New(agentexec.Config{
+		WorkRoot:       agentWorkRoot,
+		ForbiddenRoots: []string{st.Dir, filepath.Join(o.Root, "cas")},
+		Host:           strings.SplitN(host, ".", 2)[0],
+		Node:           effSpec.Name,
+		Tier:           tierOf(effSpec, c),
+		BootID:         bootID,
+		Capacities:     agentCaps,
+		Engines:        c.AgentEngines,
+		Path:           c.GatePath,
+		Home:           home,
+		PollInterval:   o.AgentEventPollInterval,
+		HerdrSocket:    c.HerdrSocket,
+		Herdr:          o.HerdrClient,
+		Pusher:         n.AgentPusher,
+		Cursors:        n.AgentCursors,
+		Logf:           logf,
+		OnFinished: func(proto.JobEpoch) {
+			n.MarkTelemetryDirty()
+			n.Submitter.Notify()
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if agentPoll {
+		n.Router.Agent = n.AgentExecutor
+	}
 	if err := n.refreshSpec(); err != nil {
 		return err
 	}
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(4)
+	wg.Add(5)
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
+	go func() { defer wg.Done(); n.AgentPusher.Run(bg) }()
 	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
 	go func() { defer wg.Done(); n.gcLoop(bg, logf) }()
 	go func() { defer wg.Done(); n.telemetryLoop(bg, o.TelemetryFlushInterval) }()
@@ -435,12 +541,135 @@ func Run(ctx context.Context, o Options) error {
 // refreshSpec builds the spec from the base and what the node holds now,
 // and hands it to the loop (posted before the next beat when it changed).
 func (n *Node) refreshSpec() error {
-	b, err := n.base.WithHolds(n.Syncer.Holds()).Marshal()
+	n.baseMu.Lock()
+	sp := n.base.WithHolds(n.Syncer.Holds())
+	n.baseMu.Unlock()
+	b, err := sp.Marshal()
 	if err != nil {
 		return err
 	}
 	n.Loop.SetSpec(b)
+	n.Loop.SetPools(sp.Pools())
 	return nil
+}
+
+func isAgentCapacityKey(k string) bool {
+	return k == "agent_session" || strings.HasPrefix(k, "agent_")
+}
+
+func agentCapacitiesFromSpec(s *spec.Spec) map[string]int64 {
+	out := map[string]int64{}
+	for _, kv := range s.CapacitiesTotal {
+		if isAgentCapacityKey(kv.K) {
+			out[kv.K] = kv.V
+		}
+	}
+	return out
+}
+
+func prepareEffectiveSpec(
+	ctx context.Context,
+	base *spec.Spec,
+	c *Config,
+	nsSupported bool,
+	defaultLauncher bool,
+	probeHerdrFn func(context.Context, string) agentexec.HerdrProbeResult,
+	probeEngineFn func(context.Context, string, string) agentexec.EngineProbeResult,
+	logf func(string, ...any),
+) *spec.Spec {
+	out := base.Clone()
+	capMap := map[string]int64{}
+	var order []string
+	setCap := func(k string, v int64) {
+		if _, exists := capMap[k]; !exists {
+			order = append(order, k)
+		}
+		capMap[k] = v
+	}
+	for _, kv := range out.CapacitiesTotal {
+		setCap(kv.K, kv.V)
+	}
+
+	// Decouple gate_sandbox from JobKind::Agent on non-Linux hosts (e.g. Darwin Mac24).
+	if defaultLauncher && !nsSupported && c.Sandbox != "direct-unsafe" {
+		if _, hasGate := capMap["gate_sandbox"]; hasGate {
+			setCap("gate_sandbox", 0)
+		}
+	}
+
+	// Collect configured/advertised agent engines.
+	engineSet := map[string]string{}
+	hasAnyAgent := len(c.AgentEngines) > 0
+	for k := range capMap {
+		if isAgentCapacityKey(k) {
+			hasAnyAgent = true
+			if eng, ok := strings.CutPrefix(k, "agent_"); ok && eng != "session" {
+				engineSet[eng] = c.AgentEngines[eng]
+			}
+		}
+	}
+	for eng, bin := range c.AgentEngines {
+		engineSet[eng] = bin
+		poolKey := "agent_" + eng
+		if _, exists := capMap[poolKey]; !exists {
+			setCap(poolKey, 1)
+		}
+	}
+
+	if hasAnyAgent {
+		verMap := map[string]string{}
+		var verOrder []string
+		setVer := func(k, v string) {
+			if v == "" {
+				return
+			}
+			if _, exists := verMap[k]; !exists {
+				verOrder = append(verOrder, k)
+			}
+			verMap[k] = v
+		}
+		for _, kv := range out.Versions {
+			setVer(kv.K, kv.V)
+		}
+
+		hp := probeHerdrFn(ctx, c.HerdrSocket)
+		if !hp.OK {
+			logf("agent probe: spawn-hc unavailable (%s); zeroing all agent capacities", hp.Error)
+			for _, k := range order {
+				if isAgentCapacityKey(k) {
+					capMap[k] = 0
+				}
+			}
+		} else {
+			setVer("spawn-hc", hp.Version)
+			engines := make([]string, 0, len(engineSet))
+			for eng := range engineSet {
+				engines = append(engines, eng)
+			}
+			sort.Strings(engines)
+			for _, eng := range engines {
+				ep := probeEngineFn(ctx, eng, engineSet[eng])
+				if !ep.OK {
+					logf("agent probe: engine %s unavailable (%s); zeroing agent_%s", eng, ep.Error, eng)
+					setCap("agent_"+eng, 0)
+					continue
+				}
+				setVer(eng, ep.Version)
+			}
+		}
+
+		newVers := make(spec.Ordered[string], 0, len(verOrder))
+		for _, k := range verOrder {
+			newVers = append(newVers, spec.KV[string]{K: k, V: verMap[k]})
+		}
+		out = out.WithVersions(newVers)
+	}
+
+	newCaps := make(spec.Ordered[int64], 0, len(order))
+	for _, k := range order {
+		newCaps = append(newCaps, spec.KV[int64]{K: k, V: capMap[k]})
+	}
+	return out.WithCapacities(newCaps)
 }
 
 // needSync runs one sync at a time in the background; need_sync repeats on

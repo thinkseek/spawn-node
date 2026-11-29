@@ -6,11 +6,12 @@
 //
 // Self-fence deadline, per lease, on the monotonic clock: the send time of
 // the last heartbeat acknowledged with the lease in `renewed` (or the beat
-// whose answer granted it) + lease_ttl_s − 10 s. Send precedes the
-// primary's receive, so the node always gives up first: a self-fence's
-// SIGTERM→SIGKILL grace (SelfFenceGrace, 5 s) fits inside that 10 s
-// margin, so the group is SIGKILLed before the primary's lease can expire,
-// whatever the configured grace of other kills.
+// whose answer granted it) + lease_ttl_s - EffectiveSelfFenceMargin(lease_ttl_s).
+// Send precedes the primary's receive, so the node always gives up first: for
+// process-group jobs, SIGTERM->SIGKILL grace (EffectiveSelfFenceGrace) fits inside
+// that margin so the group is SIGKILLed strictly before primary lease expiry.
+// For JobKind::Agent jobs detached under spawn-hc, Cancel retries terminal.kill
+// and falls back to signaling the observed PTY PID/process group before expiry.
 package leases
 
 import (
@@ -43,12 +44,46 @@ const SelfFenceGrace = SelfFenceMargin / 2
 // timeout expires with running jobs still open.
 const DrainAbortGrace = 5 * time.Second
 
+// EffectiveSelfFenceMargin returns the adaptive self-fence safety margin for
+// a lease TTL: `min(SelfFenceMargin, ttl/3)` when `ttl > 0`, ensuring both:
+//   - compressed PR #296 TTLs (15s..30s) keep >= 2 heartbeat windows before
+//     self-fencing so long-running agent Turns never false-timeout mid-step;
+//   - hard crashes/partitions still fence strictly before primary lease expiry.
+func EffectiveSelfFenceMargin(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return 0
+	}
+	m := ttl / 3
+	if m > SelfFenceMargin {
+		return SelfFenceMargin
+	}
+	return m
+}
+
+// EffectiveSelfFenceGrace returns the maximum SIGTERM->SIGKILL grace for a
+// self-fence under ttl (`EffectiveSelfFenceMargin(ttl) / 2`), fitting strictly
+// inside the adaptive safety margin before primary lease expiration.
+func EffectiveSelfFenceGrace(ttl time.Duration) time.Duration {
+	return EffectiveSelfFenceMargin(ttl) / 2
+}
+
 // KillGrace is the SIGTERM→SIGKILL grace for a kill of reason, given the
 // configured grace: a self-fence's never exceeds SelfFenceGrace, and a drain
 // timeout abort never exceeds DrainAbortGrace.
 func KillGrace(reason string, configured time.Duration) time.Duration {
-	if reason == KillSelfFenced && configured > SelfFenceGrace {
-		return SelfFenceGrace
+	return KillGraceForTTL(reason, configured, 0)
+}
+
+// KillGraceForTTL returns the bounded SIGTERM->SIGKILL grace for reason under ttl.
+func KillGraceForTTL(reason string, configured, ttl time.Duration) time.Duration {
+	if reason == KillSelfFenced {
+		capGrace := SelfFenceGrace
+		if ttl > 0 {
+			capGrace = EffectiveSelfFenceGrace(ttl)
+		}
+		if configured > capGrace {
+			return capGrace
+		}
 	}
 	if reason == KillDrainTimeout && configured > DrainAbortGrace {
 		return DrainAbortGrace
@@ -91,6 +126,7 @@ type key struct {
 type lease struct {
 	Entry
 	job      Job
+	ttl      time.Duration
 	deadline time.Time // monotonic; zero for a finished entry
 	started  time.Time
 	killing  bool
@@ -265,7 +301,7 @@ func (m *Manager) Add(g *proto.Grant, signed proto.SignedGrant, bootID string, j
 	l := &lease{
 		Entry: Entry{JobID: g.JobID, LeaseEpoch: g.LeaseEpoch, Kind: g.Kind, Cost: g.Cost, State: Running,
 			BootID: bootID, Grant: signed.Grant, GrantSig: signed.Sig, StartedMs: time.Now().UnixMilli()},
-		job: job, deadline: beatSent.Add(ttl - SelfFenceMargin), started: time.Now(),
+		job: job, ttl: ttl, deadline: beatSent.Add(ttl - EffectiveSelfFenceMargin(ttl)), started: time.Now(),
 	}
 	m.leases[k] = l
 	m.save()
@@ -311,7 +347,8 @@ func (m *Manager) Renew(je proto.JobEpoch, beatSent time.Time, ttl time.Duration
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if l, ok := m.leases[key{je.JobID, je.LeaseEpoch}]; ok && l.State == Running && !l.killing {
-		if d := beatSent.Add(ttl - SelfFenceMargin); d.After(l.deadline) {
+		l.ttl = ttl
+		if d := beatSent.Add(ttl - EffectiveSelfFenceMargin(ttl)); d.After(l.deadline) {
 			l.deadline = d
 		}
 		m.poke()
@@ -389,13 +426,27 @@ type Canceler interface {
 	Cancel(reason string)
 }
 
+// PhaseProvider is an optional interface implemented by jobs that report a live
+// execution phase mapped to the closed wire enum (`fetching`, `running`, `collecting`)
+// for BeatLease advertising.
+type PhaseProvider interface {
+	Phase() proto.LeasePhase
+}
+
+// Drainer is an optional interface implemented by cooperative long-running
+// jobs (e.g. JobKind::Agent) that wind down cleanly at a Turn boundary before
+// DrainTimeout expires and record handoff metadata rather than being killed.
+type Drainer interface {
+	RequestDrain(deadline time.Time)
+}
+
 // killLocked removes a running lease and kills its group in the
 // background; with deleteWork its result directory goes too.
 func (m *Manager) killLocked(l *lease, deleteWork bool, reason string) {
 	l.killing = true
 	delete(m.leases, key{l.JobID, l.LeaseEpoch})
 	m.save()
-	job, dir := l.job, m.ResultDir(l.JobID, l.LeaseEpoch)
+	job, leaseTTL, dir := l.job, l.ttl, m.ResultDir(l.JobID, l.LeaseEpoch)
 	m.kills.Add(1)
 	go func() {
 		defer m.kills.Done()
@@ -403,13 +454,31 @@ func (m *Manager) killLocked(l *lease, deleteWork bool, reason string) {
 			if c, ok := job.(Canceler); ok {
 				c.Cancel(reason)
 			}
-			KillGroup(job, KillGrace(reason, m.opt.Grace))
+			KillGroup(job, KillGraceForTTL(reason, m.opt.Grace, leaseTTL))
 		}
 		if deleteWork {
 			_ = os.RemoveAll(dir)
 		}
 		m.opt.Edge(proto.EdgeSlotFree)
 	}()
+}
+
+// RequestDrain notifies every running job implementing Drainer to wind down
+// cleanly at a Turn boundary before deadline.
+func (m *Manager) RequestDrain(deadline time.Time) {
+	m.mu.Lock()
+	var drainers []Drainer
+	for _, l := range m.leases {
+		if l.State == Running && !l.killing && l.job != nil {
+			if d, ok := l.job.(Drainer); ok {
+				drainers = append(drainers, d)
+			}
+		}
+	}
+	m.mu.Unlock()
+	for _, d := range drainers {
+		d.RequestDrain(deadline)
+	}
 }
 
 // StopAll kills every running job and waits (a revoked node).
@@ -480,6 +549,7 @@ type Held struct {
 	proto.JobEpoch
 	Kind     string
 	Cost     map[string]int64
+	Phase    proto.LeasePhase
 	Elapsed  time.Duration
 	Deadline time.Time
 }
@@ -487,15 +557,37 @@ type Held struct {
 // Snapshot returns the running leases (for `leases`) and the finished,
 // unacknowledged ones (for `lease_results_pending`), sorted.
 func (m *Manager) Snapshot() (running []Held, pending []proto.JobEpoch) {
+	type heldJob struct {
+		held Held
+		job  Job
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	var items []heldJob
 	for _, l := range m.leases {
 		je := proto.JobEpoch{JobID: l.JobID, LeaseEpoch: l.LeaseEpoch}
 		if l.State == Running {
-			running = append(running, Held{je, l.Kind, l.Cost, time.Since(l.started), l.deadline})
+			items = append(items, heldJob{
+				held: Held{JobEpoch: je, Kind: l.Kind, Cost: l.Cost, Elapsed: time.Since(l.started), Deadline: l.deadline},
+				job:  l.job,
+			})
 		} else {
 			pending = append(pending, je)
 		}
+	}
+	m.mu.Unlock()
+
+	running = make([]Held, len(items))
+	for i, it := range items {
+		phase := proto.PhaseRunning
+		if it.job != nil {
+			if pp, ok := it.job.(PhaseProvider); ok {
+				if p := pp.Phase(); proto.ValidLeasePhase(p) {
+					phase = p
+				}
+			}
+		}
+		it.held.Phase = phase
+		running[i] = it.held
 	}
 	sort.Slice(running, func(i, j int) bool { return less(running[i].JobEpoch, running[j].JobEpoch) })
 	sort.Slice(pending, func(i, j int) bool { return less(pending[i], pending[j]) })

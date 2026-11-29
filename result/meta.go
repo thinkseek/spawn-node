@@ -30,6 +30,9 @@ const (
 	WrapSandboxFailed         = "sandbox_failed"
 	WrapTmpfsBudgetExceeded   = "tmpfs_budget_exceeded"
 	WrapUnsupported           = "unsupported_kind"
+	// WrapAgentDrained marks a JobKind::Agent lease interrupted by cooperative Epoch Drain for handoff.
+	// Experimental Wave 2 (AR-5B) node-side outcome code.
+	WrapAgentDrained = "agent_drained"
 )
 
 // Inputs are the five input fields the primary compares (shadow.rs
@@ -50,27 +53,42 @@ type Env struct {
 	Tier      string `json:"tier"`
 }
 
+// AgentHandoff carries optional Epoch Drain graceful-handoff state for JobKind::Agent
+// so the primary can resume the native session and workspace on another node.
+//
+// Experimental Wave 2 (AR-5B) node-side forward contract: upstream
+// spawn-node-proto@6462c993 ResultMeta ignores unknown fields until Wave 2 lands.
+type AgentHandoff struct {
+	HandoffReason           string `json:"handoff_reason,omitempty"`
+	Terminal                string `json:"terminal,omitempty"`
+	Engine                  string `json:"engine,omitempty"`
+	NativeSessionID         string `json:"native_session_id,omitempty"`
+	WorkspaceSnapshotDigest string `json:"workspace_snapshot_digest,omitempty"`
+	LatestKey               string `json:"latest_key,omitempty"`
+}
+
 // Meta is the metadata line, fields in the order of section 3.5 (the
 // golden fixture result.meta.json). The four trailing fields are omitted
 // when empty, which is how the fixture carries them.
 type Meta struct {
-	V            int        `json:"v"`
-	JobID        string     `json:"job_id"`
-	LeaseEpoch   uint64     `json:"lease_epoch"`
-	ExitCode     *int       `json:"exit_code"`
-	Signal       *int       `json:"signal"`
-	TimedOut     bool       `json:"timed_out"`
-	SelfFenced   bool       `json:"self_fenced"`
-	Seconds      int64      `json:"seconds"`
-	VerdictRaw   *string    `json:"verdict_raw"`
-	StdoutBytes  int64      `json:"stdout_bytes"`
-	LogBytes     int64      `json:"log_bytes"`
-	LogSHA256    string     `json:"log_sha256"`
-	Truncated    bool       `json:"truncated,omitempty"`
-	Inputs       *Inputs    `json:"inputs,omitempty"`
-	Env          *Env       `json:"env,omitempty"`
-	WrapperError string     `json:"wrapper_error,omitempty"`
-	Telemetry    *Telemetry `json:"telemetry,omitempty"`
+	V            int           `json:"v"`
+	JobID        string        `json:"job_id"`
+	LeaseEpoch   uint64        `json:"lease_epoch"`
+	ExitCode     *int          `json:"exit_code"`
+	Signal       *int          `json:"signal"`
+	TimedOut     bool          `json:"timed_out"`
+	SelfFenced   bool          `json:"self_fenced"`
+	Seconds      int64         `json:"seconds"`
+	VerdictRaw   *string       `json:"verdict_raw"`
+	StdoutBytes  int64         `json:"stdout_bytes"`
+	LogBytes     int64         `json:"log_bytes"`
+	LogSHA256    string        `json:"log_sha256"`
+	Truncated    bool          `json:"truncated,omitempty"`
+	Inputs       *Inputs       `json:"inputs,omitempty"`
+	Env          *Env          `json:"env,omitempty"`
+	WrapperError string        `json:"wrapper_error,omitempty"`
+	Telemetry    *Telemetry    `json:"telemetry,omitempty"`
+	AgentHandoff *AgentHandoff `json:"agent_handoff,omitempty"`
 }
 
 // Marshal is the single metadata line (no newline): compact, no HTML
