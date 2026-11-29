@@ -116,12 +116,13 @@ func (h *Host) Dev(path string) (uint64, error) {
 }
 
 // devAt is the device of the mount whose mount point is the longest prefix
-// of path ("" when none is).
+// of path, the last of several at one mount point (the one on top), or ""
+// when none is.
 func (h *Host) devAt(path string) string {
 	p := filepath.Clean(path)
 	best, dev := -1, ""
 	for _, m := range h.mounts {
-		if (p == m.MountPoint || m.MountPoint == "/" || strings.HasPrefix(p, m.MountPoint+"/")) && len(m.MountPoint) > best {
+		if (p == m.MountPoint || m.MountPoint == "/" || strings.HasPrefix(p, m.MountPoint+"/")) && len(m.MountPoint) >= best {
 			best, dev = len(m.MountPoint), m.Dev
 		}
 	}

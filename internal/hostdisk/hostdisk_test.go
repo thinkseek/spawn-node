@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -105,6 +106,84 @@ func TestDiscoverDedupesBindMounts(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, c.want) {
 				t.Fatalf("discovered %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// Only mounts a path lookup reaches are reported or measured: one mount
+// point is reported once, by the mount on top, and nothing overmounted, or
+// mounted on an overmounted mount, is ever statfs'd.
+func TestDiscoverOvermounts(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		mountinfo string
+		want      []string // mount point and type of each disk
+	}{
+		{"overmounted /: the initramfs rootfs under the real root", `
+1 1 0:1 / / rw - rootfs rootfs rw
+20 1 8:2 / / rw - ext4 /dev/sda2 rw
+21 20 8:16 / /data rw - xfs /dev/sdb rw
+22 1 8:32 / /old rw - xfs /dev/sdc rw
+`, []string{"/ ext4", "/data xfs"}},
+		{"NFS over a local disk, with a disk mounted below it", `
+1 0 8:2 / / rw - ext4 /dev/sda2 rw
+2 1 8:16 / /data rw - xfs /dev/sdb rw
+3 2 8:17 / /data/scratch rw - xfs /dev/sdb1 rw
+4 2 0:50 / /data rw - nfs4 fs1:/export rw,vers=4.2
+`, []string{"/ ext4"}},
+		{"a local disk over NFS", `
+1 0 8:2 / / rw - ext4 /dev/sda2 rw
+2 1 0:50 / /data rw - nfs4 fs1:/export rw
+3 2 8:16 / /data rw - xfs /dev/sdb rw
+`, []string{"/ ext4", "/data xfs"}},
+		{"overmount listed before the mount it covers (moved)", `
+1 0 8:2 / / rw - ext4 /dev/sda2 rw
+9 5 8:32 / /data rw - xfs /dev/sdc rw
+5 1 0:50 / /data rw - fuse.sshfs box:/ rw
+`, []string{"/ ext4", "/data xfs"}},
+		{"bound over itself", `
+1 0 8:2 / / rw - ext4 /dev/sda2 rw
+2 1 8:16 / /data rw - xfs /dev/sdb rw
+3 2 8:16 / /data rw - xfs /dev/sdb rw
+`, []string{"/ ext4", "/data xfs"}},
+		{"unrelated mounts at one point: the last", `
+1 0 8:2 / / rw - ext4 /dev/sda2 rw
+2 1 8:16 / /data rw - xfs /dev/sdb rw
+3 1 8:32 / /data rw - btrfs /dev/sdc rw
+`, []string{"/ ext4", "/data btrfs"}},
+		{"a parent cycle reaches nothing", `
+1 0 8:2 / / rw - ext4 /dev/sda2 rw
+7 8 8:16 / /a rw - xfs /dev/sdb rw
+8 7 8:32 / /b rw - xfs /dev/sdc rw
+`, []string{"/ ext4"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := fakehost.New(c.mountinfo)
+			ms, _ := h.Mounts()
+			for _, m := range ms {
+				h.Size(m.MountPoint, 100*gib, 50*gib, 50*gib)
+			}
+			r := &recorder{Host: h}
+			ds, err := hostdisk.Discover(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got, reported []string
+			for _, d := range ds {
+				got = append(got, d.MountPoint+" "+d.FSType)
+				reported = append(reported, d.MountPoint)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("discovered %v, want %v", got, c.want)
+			}
+			slices.Sort(reported)
+			slices.Sort(r.statfs)
+			if !reflect.DeepEqual(r.statfs, reported) {
+				t.Fatalf("measured %v: only the reported disks %v may be statfs'd", r.statfs, reported)
+			}
+			if err := proto.ValidateDisks(ds); err != nil {
+				t.Fatalf("the beat would refuse the disks: %v", err)
 			}
 		})
 	}
@@ -248,22 +327,24 @@ func TestParseMountinfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []hostdisk.Mount{
-		{Dev: "98:0", Root: "/mnt1", MountPoint: "/mnt two", FSType: "ext3"},
-		{Dev: "98:1", Root: "/", MountPoint: "/ro-mount", FSType: "xfs", ReadOnly: true},
-		{Dev: "98:2", Root: "/", MountPoint: "/ro-super", FSType: "ext4", ReadOnly: true},
-		{Dev: "98:3", Root: `/a\b`, MountPoint: `/back\slash`, FSType: "ext4"},
+		{ID: 36, Parent: 35, Dev: "98:0", Root: "/mnt1", MountPoint: "/mnt two", FSType: "ext3"},
+		{ID: 37, Parent: 35, Dev: "98:1", Root: "/", MountPoint: "/ro-mount", FSType: "xfs", ReadOnly: true},
+		{ID: 38, Parent: 35, Dev: "98:2", Root: "/", MountPoint: "/ro-super", FSType: "ext4", ReadOnly: true},
+		{ID: 39, Parent: 35, Dev: "98:3", Root: `/a\b`, MountPoint: `/back\slash`, FSType: "ext4"},
 	}
 	if !reflect.DeepEqual(ms, want) {
 		t.Fatalf("parsed\n%+v\nwant\n%+v", ms, want)
 	}
 	for name, line := range map[string]string{
-		"no separator":         "36 35 98:0 / /mnt rw shared:1 ext3 /dev/root rw",
-		"nothing after it":     "36 35 98:0 / /mnt rw - ext3 /dev/root",
-		"too short":            "36 35 98:0 / /mnt",
-		"separator too early":  "36 35 - / /mnt rw ext3 /dev/root rw",
-		"truncated escape":     "36 35 98:0 / /mnt\\04 rw - ext3 /dev/root rw",
-		"non-octal escape":     "36 35 98:0 / /mnt\\999 rw - ext3 /dev/root rw",
-		"escape over one byte": "36 35 98:0 / /mnt\\777 rw - ext3 /dev/root rw",
+		"no separator":          "36 35 98:0 / /mnt rw shared:1 ext3 /dev/root rw",
+		"nothing after it":      "36 35 98:0 / /mnt rw - ext3 /dev/root",
+		"too short":             "36 35 98:0 / /mnt",
+		"separator too early":   "36 35 - / /mnt rw ext3 /dev/root rw",
+		"truncated escape":      "36 35 98:0 / /mnt\\04 rw - ext3 /dev/root rw",
+		"non-octal escape":      "36 35 98:0 / /mnt\\999 rw - ext3 /dev/root rw",
+		"escape over one byte":  "36 35 98:0 / /mnt\\777 rw - ext3 /dev/root rw",
+		"mount id not a number": "x6 35 98:0 / /mnt rw - ext3 /dev/root rw",
+		"parent not a number":   "36 3y 98:0 / /mnt rw - ext3 /dev/root rw",
 	} {
 		if _, err := hostdisk.ParseMountinfo(strings.NewReader("1 0 8:2 / / rw - ext4 /dev/sda2 rw\n" + line + "\n")); err == nil {
 			t.Errorf("%s: parsed, want an error (a mount table read wrong places nothing)", name)

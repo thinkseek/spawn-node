@@ -13,7 +13,7 @@ import (
 //
 //	36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 - ext3 /dev/root rw,errors=continue
 //
-// that is mount and parent ids, major:minor, the root of the mount within
+// that is the mount's id and its parent's, major:minor, the root of the mount within
 // its filesystem, the mount point, per-mount options, optional fields up
 // to "-", the filesystem type, the source and per-superblock options. Paths
 // escape space, tab, newline and backslash in octal (\040). A line that
@@ -33,6 +33,11 @@ func ParseMountinfo(r io.Reader) ([]Mount, error) {
 		if sep < 0 || sep+3 >= len(f) {
 			return nil, fmt.Errorf("hostdisk: mountinfo line %d: %d fields, no separator", n, len(f))
 		}
+		id, err1 := strconv.Atoi(f[0])
+		parent, err2 := strconv.Atoi(f[1])
+		if err1 != nil || err2 != nil {
+			return nil, fmt.Errorf("hostdisk: mountinfo line %d: mount ids %q %q", n, f[0], f[1])
+		}
 		root, err := unescape(f[3])
 		if err != nil {
 			return nil, fmt.Errorf("hostdisk: mountinfo line %d: %w", n, err)
@@ -42,7 +47,7 @@ func ParseMountinfo(r io.Reader) ([]Mount, error) {
 			return nil, fmt.Errorf("hostdisk: mountinfo line %d: %w", n, err)
 		}
 		out = append(out, Mount{
-			Dev: f[2], Root: root, MountPoint: mp, FSType: f[sep+1],
+			ID: id, Parent: parent, Dev: f[2], Root: root, MountPoint: mp, FSType: f[sep+1],
 			ReadOnly: hasOption(f[5], "ro") || hasOption(f[sep+3], "ro"),
 		})
 	}

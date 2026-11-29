@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/internal/fakehost"
 	"github.com/thinkseek/spawn-node/internal/hostmem"
@@ -264,6 +266,64 @@ func TestMemoryPressureSweepsTier0(t *testing.T) {
 	}
 	if hb := n.waitBeat("a beat", func(proto.Heartbeat) bool { return true }); hb.State != "active" || hb.UnreadyReasons != nil {
 		t.Fatalf("under pressure, over the floor: beat %s %v, want active", hb.State, hb.UnreadyReasons)
+	}
+}
+
+// Disk pressure the sweep does not relieve leaves the store a quarter of
+// its quotas: the pass readiness kicks evicts the least recently used down
+// to it. Once the disk has room again, passes keep the full quotas, with
+// disk pressure asked for (relieved by the time the store is collected)
+// or without.
+func TestGCQuarterQuotasUnderDiskPressure(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	n := newNode(t)
+	n.host = splitHost(n.root)
+	var offer atomic.Bool // readiness runs with each beat: beat every 50 ms
+	n.drainLedger("gate-0123456789ab-k3x9q2ma", proto.SignedGrant{}, &offer)
+	const object, quota = 1 << 10, 16 << 10
+	d := n.startWith(func(o *Options) { o.Quotas = map[string]int64{cas.NSArtifacts: quota} })
+	seq := 0
+	put := func(k int) []cas.Digest {
+		var ds []cas.Digest
+		for range k {
+			seq++
+			dg, err := d.Store.PutBytes(cas.NSArtifacts, bytes.Repeat([]byte{byte(seq)}, object))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ds = append(ds, dg)
+		}
+		return ds
+	}
+	held := func(ds []cas.Digest) (kept []cas.Digest) {
+		for _, dg := range ds {
+			if d.Store.Has(dg) {
+				kept = append(kept, dg)
+			}
+		}
+		return kept
+	}
+
+	ds := put(quota / object)       // the full quota: nothing to evict
+	n.host.SetAvail(n.root, 20*gib) // under twice the 16 GiB work floor, over it: pressure, the node still ready
+	eventually(t, 10*time.Second, "a disk pressure pass evicting to a quarter", func() bool {
+		return n.logged(fmt.Sprintf("gc: evicted %d objects", quota/object*3/4))
+	})
+	kept := held(ds)
+	if len(kept) != quota/4/object {
+		t.Fatalf("%d of %d objects kept under disk pressure, want %d (a quarter of the quota)", len(kept), len(ds), quota/4/object)
+	}
+
+	n.host.SetAvail(n.root, 500*gib)
+	ds = append(kept, put(quota/object-len(kept))...) // the full quota again
+	for _, p := range []readiness.Pressure{{Disk: true}, {}} {
+		d.GCOnce(p, t.Logf)
+		if got := held(ds); len(got) != len(ds) {
+			t.Fatalf("pressure %+v with room again: %d of %d objects kept, want all (the full quotas)", p, len(got), len(ds))
+		}
+	}
+	if cas.DefaultQuotas[cas.NSArtifacts] != 20<<30 {
+		t.Fatal("the pass changed cas.DefaultQuotas")
 	}
 }
 

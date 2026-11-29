@@ -43,6 +43,7 @@ func (u Usage) UsedPct() uint8 {
 
 // Mount is one entry of the mount table.
 type Mount struct {
+	ID, Parent int    // mount ids: Parent is the mount this one is mounted on
 	Dev        string // "major:minor": every mount of one filesystem shares it
 	Root       string // the directory of the filesystem the mount shows: "/" for all of it
 	MountPoint string
@@ -80,11 +81,14 @@ var localFS = map[string]bool{
 	"xfs": true, "zfs": true,
 }
 
-// Discover lists the host's filesystems, one per device: "/" always (role
-// root, whatever its type: overlay in a container), sized writable tmpfs
-// (role memory), and local disk filesystems (role data when writable and
-// not a boot partition, other otherwise). Mount points under /etc, /dev
-// (but /dev/shm), /proc, /sys and /run hold runtime state or a container's
+// Discover lists the host's filesystems, one per device and mount point:
+// "/" always (role root, whatever its type: overlay in a container), sized
+// writable tmpfs (role memory), and local disk filesystems (role data when
+// writable and not a boot partition, other otherwise). Only mounts a path
+// lookup reaches count: an overmounted one, and everything mounted on it,
+// is never measured (statfs of its path would measure the mount on top,
+// perhaps a hung NFS server). Mount points under /etc, /dev (but
+// /dev/shm), /proc, /sys and /run hold runtime state or a container's
 // bind-mounted files, never storage. Root comes first, then data, memory
 // and other, each by mount point; a filesystem statfs cannot measure is
 // left out.
@@ -116,13 +120,14 @@ func Discover(h Host) ([]proto.Disk, error) {
 	return out, nil
 }
 
-// pick keeps the mounts discovery reports, one per device: "/" before any
-// other mount of its device, then a mount of the whole filesystem (Root
-// "/"), then the shortest mount point; the others are bind mounts.
+// pick keeps the mounts discovery reports: the visible ones, then one per
+// device: "/" before any other mount of its device, then a mount of the
+// whole filesystem (Root "/"), then the shortest mount point; the others
+// are bind mounts.
 func pick(mounts []Mount) []Mount {
 	at := map[string]int{}
 	var kept []Mount
-	for _, m := range mounts {
+	for _, m := range visible(mounts) {
 		if _, ok := roleOf(m); !ok {
 			continue
 		}
@@ -136,6 +141,71 @@ func pick(mounts []Mount) []Mount {
 		}
 	}
 	return kept
+}
+
+// visible keeps the mounts a path lookup reaches, at most one per mount
+// point. A mount is overmounted when another is mounted at its very mount
+// point on top of it (its parent is the mount it covers); among mounts at
+// one mount point that none covers, the last in the table is on top. A
+// mount is reachable when its parent is: a table root (a parent outside
+// the table, or itself), or a reachable parent it is either on top of, or
+// mounted on while that parent is on top. A mount on a directory of an
+// overmounted mount is hidden with it.
+func visible(mounts []Mount) []Mount {
+	byID := make(map[int]int, len(mounts))
+	for i, m := range mounts {
+		byID[m.ID] = i
+	}
+	parent := func(i int) (int, bool) {
+		p, ok := byID[mounts[i].Parent]
+		return p, ok && p != i
+	}
+	covered := make([]bool, len(mounts))
+	for i, m := range mounts {
+		if p, ok := parent(i); ok && mounts[p].MountPoint == m.MountPoint {
+			covered[p] = true
+		}
+	}
+	top := map[string]int{}
+	for i, m := range mounts {
+		if !covered[i] {
+			top[m.MountPoint] = i
+		}
+	}
+	const (
+		unknown = iota
+		visiting
+		reachable
+		unreachable
+	)
+	state := make([]uint8, len(mounts))
+	var reach func(i int) bool
+	reach = func(i int) bool {
+		switch state[i] {
+		case reachable:
+			return true
+		case visiting, unreachable: // a cycle reaches nothing
+			return false
+		}
+		state[i] = visiting
+		ok := true
+		if p, has := parent(i); has {
+			pmp := mounts[p].MountPoint
+			ok = reach(p) && (pmp == mounts[i].MountPoint || top[pmp] == p)
+		}
+		state[i] = unreachable
+		if ok {
+			state[i] = reachable
+		}
+		return ok
+	}
+	var out []Mount
+	for i, m := range mounts {
+		if t, ok := top[m.MountPoint]; ok && t == i && reach(i) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func better(a, b Mount) bool {
