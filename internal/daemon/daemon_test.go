@@ -18,6 +18,8 @@ import (
 	"github.com/thinkseek/spawn-node/enroll"
 	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/fakegw"
+	"github.com/thinkseek/spawn-node/internal/fakehost"
+	"github.com/thinkseek/spawn-node/internal/hostmem"
 	"github.com/thinkseek/spawn-node/internal/testrepo"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/proto"
@@ -32,14 +34,34 @@ type node struct {
 	root    string
 	nodeID  string
 	cfg     *Config
+	host    *fakehost.Host // the daemon's disks and memory (roomy unless a test fills them)
 	mu      sync.Mutex
 	specs   [][]byte
 	beats   []proto.Heartbeat
+	missing []string // what the gate executor lacks
 	ready   chan *Node
 	logs    strings.Builder
 	logsMu  sync.Mutex
 	running context.CancelFunc
 	done    chan error
+}
+
+// roomyHost is one roomy "/" and 64 GiB of RAM, most of it available.
+func roomyHost() *fakehost.Host {
+	return fakehost.New("1 0 8:2 / / rw - ext4 /dev/sda2 rw").
+		Size("/", 1<<40, 900<<30, 900<<30).
+		SetMemory(hostmem.Sample{TotalBytes: 64 << 30, AvailBytes: 48 << 30}, nil)
+}
+
+// hermetic points the daemon's storage and gate probes at n's scripted
+// host and program list, never at the machine running the tests.
+func (n *node) hermetic(o *Options) {
+	o.Disks, o.Memory = n.host, n.host.Memory
+	o.ProbeGate = func() []string {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return n.missing
+	}
 }
 
 func newNode(t *testing.T) *node {
@@ -66,7 +88,7 @@ func newNode(t *testing.T) *node {
 		t.Fatal(err)
 	}
 	st.Close()
-	n := &node{t: t, gw: gw, g: g, root: root, nodeID: res.NodeID,
+	n := &node{t: t, gw: gw, g: g, root: root, nodeID: res.NodeID, host: roomyHost(),
 		cfg: &Config{Sandbox: "direct-unsafe", Holds: map[string]string{"pg": "16"}}}
 	gw.OnSpec = func(env proto.Envelope, body []byte) fakegw.Reply {
 		n.mu.Lock()
@@ -90,24 +112,35 @@ func newNode(t *testing.T) *node {
 
 func (n *node) start() *Node {
 	n.t.Helper()
+	return n.startWith(nil)
+}
+
+// startWith starts the daemon with its options adjusted by customize.
+func (n *node) startWith(customize func(*Options)) *Node {
+	n.t.Helper()
 	st, err := identity.Open(filepath.Join(n.root, "state"))
 	if err != nil {
 		n.t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n.running, n.done, n.ready = cancel, make(chan error, 1), make(chan *Node, 1)
+	o := Options{Gateway: n.g, Root: n.root, State: st, Config: n.cfg,
+		MinNextBeat: 20 * time.Millisecond, EdgeSpacing: 20 * time.Millisecond,
+		FetchSleep: func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil },
+		Logf: func(f string, a ...any) {
+			n.logsMu.Lock()
+			fmt.Fprintf(&n.logs, f+"\n", a...)
+			n.logsMu.Unlock()
+		},
+		Ready: func(d *Node) { n.ready <- d },
+	}
+	n.hermetic(&o)
+	if customize != nil {
+		customize(&o)
+	}
 	go func() {
 		defer st.Close()
-		n.done <- Run(ctx, Options{Gateway: n.g, Root: n.root, State: st, Config: n.cfg,
-			MinNextBeat: 20 * time.Millisecond, EdgeSpacing: 20 * time.Millisecond,
-			FetchSleep: func(ctx context.Context, _ time.Duration) bool { return ctx.Err() == nil },
-			Logf: func(f string, a ...any) {
-				n.logsMu.Lock()
-				fmt.Fprintf(&n.logs, f+"\n", a...)
-				n.logsMu.Unlock()
-			},
-			Ready: func(d *Node) { n.ready <- d },
-		})
+		n.done <- Run(ctx, o)
 	}()
 	select {
 	case d := <-n.ready:
