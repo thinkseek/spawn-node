@@ -379,7 +379,8 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 		}
 	}
 
-	rep.F4BudgetOK = minFreeGB >= 0 && gateCapMB > 0 && minFreeGB*1024 <= gateCapMB
+	// The same overflow-safe comparison as the executor and a reload.
+	rep.F4BudgetOK = minFreeGB >= 0 && gateCapMB > 0 && !executor.FloorOverCap(minFreeGB, gateCapMB)
 	if !rep.F4BudgetOK {
 		rep.Issues = append(rep.Issues, fmt.Sprintf("invalid F4 budget: min_free_gb=%d gate_cap_mb=%d", minFreeGB, gateCapMB))
 	}

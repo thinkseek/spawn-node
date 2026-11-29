@@ -484,8 +484,10 @@ func TestHerdrClientRejectsOversizedResponse(t *testing.T) {
 type scriptedHerdrAPI struct {
 	mu        sync.Mutex
 	getFn     func(call int, addr string) (agentobs.HerdrTerminalInfo, error)
+	getCtxFn  func(ctx context.Context, call int, addr string) (agentobs.HerdrTerminalInfo, error) // over getFn
 	readFn    func(call int, addr string) (string, error)
 	killFn    func(call int, addr string) error
+	runFn     func(req agentexec.RunTerminalReq) (string, error)
 	getCalls  int
 	readCalls int
 	killCalls int
@@ -495,15 +497,21 @@ func (s *scriptedHerdrAPI) ServerStatus(context.Context) (agentexec.ServerStatus
 	return agentexec.ServerStatus{Generation: 1, Version: "herdr-0.9.0"}, nil
 }
 func (s *scriptedHerdrAPI) ListTerminals(context.Context) ([]string, error) { return nil, nil }
-func (s *scriptedHerdrAPI) RunTerminal(context.Context, agentexec.RunTerminalReq) (string, error) {
+func (s *scriptedHerdrAPI) RunTerminal(_ context.Context, req agentexec.RunTerminalReq) (string, error) {
+	if s.runFn != nil {
+		return s.runFn(req)
+	}
 	return "a-scripted", nil
 }
 func (s *scriptedHerdrAPI) SendText(context.Context, string, string) error { return nil }
-func (s *scriptedHerdrAPI) GetTerminal(_ context.Context, addr string) (agentobs.HerdrTerminalInfo, error) {
+func (s *scriptedHerdrAPI) GetTerminal(ctx context.Context, addr string) (agentobs.HerdrTerminalInfo, error) {
 	s.mu.Lock()
 	s.getCalls++
 	c := s.getCalls
 	s.mu.Unlock()
+	if s.getCtxFn != nil {
+		return s.getCtxFn(ctx, c, addr)
+	}
 	return s.getFn(c, addr)
 }
 func (s *scriptedHerdrAPI) ReadTerminal(_ context.Context, addr string, _ int) (string, error) {
@@ -757,6 +765,8 @@ func TestAgentExecutorHerdrUnreachableFailClosedAndCancelFallbackPID(t *testing.
 		Herdr:          api,
 		MaxHerdrErrors: 3,
 		PollInterval:   15 * time.Millisecond,
+		// The agent's process is gone too: no blind tolerance applies.
+		ProcessAlive: func(int) bool { return false },
 		ProcessStartID: func(pid int) (string, bool) {
 			if pid == 424242 {
 				return "test-start-424242", true

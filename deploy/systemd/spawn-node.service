@@ -1,0 +1,51 @@
+[Unit]
+Description=Spawn: worker node daemon (spawn-node run): beats, gate and agent leases
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=GOMEMLIMIT=512MiB
+# Gates run in this unit's cgroup (namespace sandbox, tmpfs up to gate_cap_mb
+# each) and are budgeted by the node itself (tmpfs_budget_mb, Tier-0 memory
+# reserve, readiness floors): a cgroup cap here would OOM-kill gates, not
+# the daemon. GOMEMLIMIT bounds the daemon's own heap.
+MemoryMax=infinity
+Environment=SPAWN_NODE_GATEWAY=http://127.0.0.1:18096
+Environment=SPAWN_NODE_ROOT=%h/.spawn-node
+# Must exist (it may be `{}`). SIGHUP (systemctl --user reload spawn-node)
+# re-reads it as one transaction, applied between two beats: labels,
+# resources_total, capacities_total,
+# versions, agent_engines, gate_cap_mb, min_free_gb, root/work/mem_min_free_gb
+# and gc_quotas apply in place (config.reloaded); a change to any other key
+# (name, cell_id, holds, work_root, agent_work_root, sandbox, herdr_socket,
+# drain_timeout, ...) or an unknown top-level key refuses the whole reload
+# (config.reload_refused); a bad file (including an unknown field nested in
+# a typed object), min_free_gb over gate_cap_mb or a change (capacities, or
+# floors that would make the node unready) whose next heartbeat would pass
+# 4 KiB fails it (config.reload_failed). Both keep the running
+# configuration. Identity keys and the gateway URL never reload: restart.
+Environment=SPAWN_NODE_CONFIG=%h/.config/spawn/node.json
+# Drain budget for SIGTERM/SIGUSR1: gates get up to this, agent turns hand
+# off 15 s before it. TimeoutStopSec below must stay >= it + 60 s.
+Environment=SPAWN_NODE_DRAIN_TIMEOUT=5m
+# Optional non-secret overrides (zero direct Postgres credentials in this unit).
+EnvironmentFile=-%h/.config/spawn/node.env
+ExecStart=%h/.local/share/spawn-rsi/bin/spawn-node run --gateway ${SPAWN_NODE_GATEWAY} --root ${SPAWN_NODE_ROOT} --config ${SPAWN_NODE_CONFIG}
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGTERM to the daemon only: it drains its own gates, and agents living in
+# spawn-hc's own units are never mass-killed on stop or upgrade. Whatever is
+# left in this cgroup after the daemon exits gets SIGKILL. Never
+# control-group. (C2 adds SIGUSR2: hand leases over to a new image in place.)
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=360
+Restart=always
+RestartSec=3
+# 78: revoked (do not restart); 76: another process owns this identity.
+RestartPreventExitStatus=78 76
+
+[Install]
+WantedBy=default.target

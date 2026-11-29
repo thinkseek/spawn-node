@@ -259,15 +259,30 @@ func TestLocalRefusals(t *testing.T) {
 // F4: a free-space floor over the tmpfs cap would make every gate exit 5;
 // the node refuses to start it.
 func TestFloorOverCap(t *testing.T) {
-	h := newHarness(t)
-	g := h.grant(1, h.controller(fakeGate{}, nil), 60, func(g *proto.Grant) { g.Env["SPAWN_GATE_MIN_FREE_GB"] = "17" })
-	j, err := h.exec.Start(g, h.dir(g))
-	if err != nil {
-		t.Fatal(err)
+	// 17 GiB over the 16 GiB cap; 2^54 GiB, whose *1024 wraps int64 to 0
+	// and so once passed the check.
+	for i, floor := range []string{"17", "18014398509481984"} {
+		h := newHarness(t)
+		g := h.grant(uint64(i+1), h.controller(fakeGate{}, nil), 60, func(g *proto.Grant) { g.Env["SPAWN_GATE_MIN_FREE_GB"] = floor })
+		j, err := h.exec.Start(g, h.dir(g))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.wait(j.(*Job))
+		if meta, _ := h.read(g); !strings.Contains(meta, `"wrapper_error":"floor_over_cap"`) {
+			t.Fatalf("floor %s GiB: %s", floor, meta)
+		}
 	}
-	h.wait(j.(*Job))
-	if meta, _ := h.read(g); !strings.Contains(meta, `"wrapper_error":"floor_over_cap"`) {
-		t.Fatal(meta)
+	for _, tc := range []struct {
+		floor, capMB int64
+		over         bool
+	}{
+		{16, 16384, false}, {17, 16384, true}, {16, 16383, true}, {0, 0, false},
+		{1 << 54, 16384, true}, {1<<63 - 1, 1<<63 - 1, true}, {1<<53 - 1, 1<<63 - 1, false}, {1 << 53, 1<<63 - 1, true},
+	} {
+		if got := FloorOverCap(tc.floor, tc.capMB); got != tc.over {
+			t.Errorf("FloorOverCap(%d GiB, %d MiB) = %v, want %v", tc.floor, tc.capMB, got, tc.over)
+		}
 	}
 }
 
