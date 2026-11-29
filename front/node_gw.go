@@ -246,6 +246,7 @@ const (
 	verbEnroll routeVerb = iota
 	verbBeat
 	verbSpec
+	verbAgentEvents
 	verbResult
 	verbManifest
 	verbArtifactGet
@@ -351,6 +352,8 @@ func (h *NodeGWHandler) route(w http.ResponseWriter, r *http.Request, nowMs uint
 		return h.handleBeat(w, r, env, sigRaw, contentLen, nowMs, rid)
 	case verbSpec:
 		return h.handleSpec(w, r, env, sigRaw, contentLen, nowMs, rid)
+	case verbAgentEvents:
+		return h.handleAgentEvents(w, r, env, sigRaw, contentLen, nowMs, rid)
 	case verbResult:
 		return h.handleResult(w, r, env, sigRaw, contentLen, param, nowMs, rid)
 	case verbArtifactGet:
@@ -372,6 +375,8 @@ func matchNodeVerb(method, path string) (verb routeVerb, param string, ok bool) 
 		return verbBeat, "", true
 	case method == http.MethodPost && path == "/node/v1/spec":
 		return verbSpec, "", true
+	case method == http.MethodPost && path == proto.AgentEventsPath:
+		return verbAgentEvents, "", true
 	case method == http.MethodPost && strings.HasPrefix(path, "/node/v1/jobs/") && strings.HasSuffix(path, "/result"):
 		jobID := strings.TrimSuffix(strings.TrimPrefix(path, "/node/v1/jobs/"), "/result")
 		if proto.ValidJobID(jobID) {
@@ -405,6 +410,8 @@ func (h *NodeGWHandler) capForVerb(verb routeVerb) uint64 {
 		return proto.MaxHeartbeatBody
 	case verbSpec:
 		return proto.MaxSpecBody
+	case verbAgentEvents:
+		return proto.MaxAgentEventsBody
 	case verbResult:
 		return proto.MaxResultMeta + 1 + proto.MaxResultLog
 	case verbArtifactPut:
@@ -442,7 +449,7 @@ func (h *NodeGWHandler) parseCanonicalContentLength(r *http.Request, verb routeV
 		return 0, refBadRequest
 	}
 	if cl > h.capForVerb(verb) {
-		if verb == verbResult || verb == verbArtifactPut {
+		if verb == verbResult || verb == verbArtifactPut || verb == verbAgentEvents {
 			return 0, refTooLarge
 		}
 		return 0, refBadRequest
@@ -897,6 +904,95 @@ func (h *NodeGWHandler) handleSpec(w http.ResponseWriter, r *http.Request, env p
 	return nil
 }
 
+func (h *NodeGWHandler) handleAgentEvents(w http.ResponseWriter, r *http.Request, env proto.Envelope, sigRaw []byte, cl uint64, nowMs uint64, rid nodeRid) *gwRefusal {
+	body, ok := readExactBytes(r.Body, cl)
+	if !ok {
+		return refBadRequest
+	}
+	push, err := proto.ParseAgentEventsPush(body)
+	if err != nil {
+		if errors.Is(err, proto.ErrBodyTooLarge) {
+			return refTooLarge
+		}
+		return refBadRequest
+	}
+	if !h.servesCell(push.CellID) {
+		return refBadRequest
+	}
+	env.BodySHA256Hex = proto.SHA256Hex(body)
+
+	// Verify signature BEFORE calling /ipc/v1/node/agent-events.
+	pub, _, ref := h.resolveVerifiedNode(r.Context(), env, sigRaw)
+	if ref != nil {
+		return ref
+	}
+
+	ipcReq, err := marshalCompactNoEscape(struct {
+		NodeID   string                  `json:"node_id"`
+		BootID   string                  `json:"boot_id"`
+		Terminal string                  `json:"terminal"`
+		Events   []proto.AgentEventEntry `json:"events"`
+	}{
+		NodeID:   env.NodeID,
+		BootID:   env.BootID,
+		Terminal: push.Terminal,
+		Events:   push.Events,
+	})
+	if err != nil {
+		return refUnavailable
+	}
+	status, rawResp, err := h.callCoreIPC(r.Context(), "/ipc/v1/node/agent-events", ipcReq)
+	if err != nil {
+		return refUnavailable
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		return refTooLarge
+	}
+	if status == http.StatusBadRequest {
+		return refBadRequest
+	}
+	if status != http.StatusOK {
+		return refUnavailable
+	}
+	var ipcAns struct {
+		OK              bool   `json:"ok"`
+		Error           string `json:"error"`
+		Pubkey          string `json:"pubkey"`
+		TerminalAddress string `json:"terminal_address"`
+		Received        uint64 `json:"received"`
+		Inserted        uint64 `json:"inserted"`
+		Deduplicated    uint64 `json:"deduplicated"`
+		LatestEventID   *int64 `json:"latest_event_id"`
+	}
+	if err := json.Unmarshal(rawResp, &ipcAns); err != nil {
+		return refUnavailable
+	}
+	if ipcAns.Pubkey != "" {
+		if ledgerPub, ok := decodeBase64Pubkey(ipcAns.Pubkey); ok {
+			if !verifyRawEnvelope(env, ledgerPub, sigRaw) {
+				h.keys.Evict(env.NodeID)
+				return refBadSignature
+			}
+			pub = ledgerPub
+		}
+	}
+	if !ipcAns.OK {
+		return h.mapLedgerRefusal(ipcAns.Error, env.NodeID, true)
+	}
+	h.keys.Put(env.NodeID, pub, env.BootID)
+	outBytes, _ := marshalCompactNoEscape(proto.AgentEventsAnswer{
+		V:               1,
+		ServerTimeMs:    nowMs,
+		TerminalAddress: ipcAns.TerminalAddress,
+		Received:        ipcAns.Received,
+		Inserted:        ipcAns.Inserted,
+		Deduplicated:    ipcAns.Deduplicated,
+		LatestEventID:   ipcAns.LatestEventID,
+	})
+	h.writeSignedJSON(w, http.StatusOK, rid, nowMs, outBytes)
+	return nil
+}
+
 func (h *NodeGWHandler) handleResult(w http.ResponseWriter, r *http.Request, env proto.Envelope, sigRaw []byte, totalLen uint64, jobID string, nowMs uint64, rid nodeRid) *gwRefusal {
 	// Read only metadata line up to MaxResultMeta + 1 byte before authenticating.
 	metaWin := totalLen
@@ -1313,6 +1409,8 @@ func buildCanonicalGrant(raw json.RawMessage, nodeID string, expiresMs uint64) (
 		kind = "build"
 	case "de_batch":
 		kind = "de_batch"
+	case "agent":
+		kind = "agent"
 	default:
 		return nil, fmt.Errorf("grant %s: unknown kind %q", lg.JobID, lg.Kind)
 	}
@@ -1330,8 +1428,13 @@ func buildCanonicalGrant(raw json.RawMessage, nodeID string, expiresMs uint64) (
 			return nil, fmt.Errorf("grant %s spec: %w", lg.JobID, err)
 		}
 	}
-	if err := proto.CheckGrantEnv(specParsed.Env); err != nil {
+	if err := proto.CheckGrantEnvForKind(kind, specParsed.Env); err != nil {
 		return nil, err
+	}
+	if kind == proto.JobKindAgent && len(bytes.TrimSpace(specParsed.Inputs)) > 0 && string(bytes.TrimSpace(specParsed.Inputs)) != "null" {
+		if _, err := proto.ParseAgentGrantInputs(specParsed.Inputs); err != nil {
+			return nil, fmt.Errorf("grant %s: %w", lg.JobID, err)
+		}
 	}
 	var artURLs []artURL
 	if len(specParsed.ArtifactURLs) > 0 {

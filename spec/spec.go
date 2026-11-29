@@ -161,6 +161,20 @@ func (s *Spec) WithHolds(h map[string]string) *Spec {
 	return c
 }
 
+// WithCapacities returns a copy whose capacities_total are replaced with caps.
+func (s *Spec) WithCapacities(caps Ordered[int64]) *Spec {
+	c := s.Clone()
+	c.CapacitiesTotal = append(Ordered[int64](nil), caps...)
+	return c
+}
+
+// WithVersions returns a copy whose versions are replaced with vers.
+func (s *Spec) WithVersions(vers Ordered[string]) *Spec {
+	c := s.Clone()
+	c.Versions = append(Ordered[string](nil), vers...)
+	return c
+}
+
 // CanonicalHolds orders a holds map: the known keys first, then the rest
 // sorted. Empty values are dropped.
 func CanonicalHolds(h map[string]string) Ordered[string] {

@@ -9,18 +9,24 @@ import (
 	"io"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
 // Size caps (sections 3 and 3.5).
 const (
-	MaxHeartbeatBody = 4 * 1024
-	MaxSpecBody      = 64 * 1024
-	MaxEnrollBody    = MaxSpecBody + 1024 // the spec plus token, key and framing
-	MaxGrantBytes    = 8 * 1024
-	MaxResultMeta    = 256 * 1024
-	MaxResultLog     = 32 * 1024 * 1024
-	MaxResponseBody  = 256 * 1024 // what the node reads of any signed answer
+	MaxHeartbeatBody          = 4 * 1024
+	MaxSpecBody               = 64 * 1024
+	MaxEnrollBody             = MaxSpecBody + 1024 // the spec plus token, key and framing
+	MaxGrantBytes             = 8 * 1024
+	MaxResultMeta             = 256 * 1024
+	MaxResultLog              = 32 * 1024 * 1024
+	MaxResponseBody           = 256 * 1024 // what the node reads of any signed answer
+	MaxAgentEventsBody        = 256 * 1024
+	MaxAgentEventsBatch       = 200
+	MaxEventKeyBytes          = 256
+	MaxNodeLocalTerminalBytes = 128
+	AgentEventsPath           = "/node/v1/agent-events"
 )
 
 var targetRE = regexp.MustCompile(`^/node/v1/[A-Za-z0-9._:/-]{1,220}(\?[A-Za-z0-9._=&-]{1,200})?$`)
@@ -232,12 +238,60 @@ func CapFor(method, target string) (int, bool) {
 		return MaxSpecBody, true
 	case method == "POST" && path == "/node/v1/enroll":
 		return MaxEnrollBody, true
+	case method == "POST" && path == AgentEventsPath:
+		return MaxAgentEventsBody, true
 	case method == "POST" && strings.HasPrefix(path, "/node/v1/jobs/") && strings.HasSuffix(path, "/result"):
 		return MaxResultMeta, true // the signed metadata line
 	case method == "GET" && (strings.HasPrefix(path, "/node/v1/artifacts/") || path == "/node/v1/registry-manifest"):
 		return 0, true
 	}
 	return 0, false
+}
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+// ValidNodeLocalTerminal enforces PR #296 R2's strict ASCII node-local terminal
+// grammar `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (`1..=128` bytes, never
+// federated `<node>/<term>` or Unicode/control/path-separator chars).
+func ValidNodeLocalTerminal(raw string) bool {
+	if len(raw) == 0 || len(raw) > MaxNodeLocalTerminalBytes {
+		return false
+	}
+	if !isASCIIAlnum(raw[0]) {
+		return false
+	}
+	for i := 1; i < len(raw); i++ {
+		b := raw[i]
+		if !isASCIIAlnum(b) && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidEventKey validates `source_event_id` and `latest_key` bounds:
+// 1..=256 UTF-8 bytes with zero control characters.
+func ValidEventKey(s string) bool {
+	if len(s) == 0 || len(s) > MaxEventKeyBytes || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidFidelity reports whether s is one of the three agent observation fidelity tiers.
+func ValidFidelity(s string) bool {
+	switch s {
+	case "screen_only", "control_only", "session_enriched":
+		return true
+	}
+	return false
 }
 
 // ValidatePower enforces bounds on optional PowerTelemetry (`battery_pct <= 100`,
