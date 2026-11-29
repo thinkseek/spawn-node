@@ -1,0 +1,310 @@
+package daemon
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/thinkseek/spawn-node/cas"
+	"github.com/thinkseek/spawn-node/executor"
+	"github.com/thinkseek/spawn-node/heartbeat"
+	"github.com/thinkseek/spawn-node/internal/readiness"
+	"github.com/thinkseek/spawn-node/spec"
+)
+
+// Config is the node's configuration file (JSON). Every field is optional:
+// without one, the enrolled spec says what the node is.
+type Config struct {
+	// Spec facts (section 3.3); empty fields come from the enrolled spec.
+	Name          string               `json:"name"`
+	CellID        string               `json:"cell_id"`
+	Labels        []string             `json:"labels"`
+	Resources     *spec.Resources      `json:"resources_total"`
+	Capacities    spec.Ordered[int64]  `json:"capacities_total"`
+	TmpfsBudgetMB int64                `json:"tmpfs_budget_mb"`
+	Holds         map[string]string    `json:"holds"` // fixed at setup: pg (and toolchain)
+	Versions      spec.Ordered[string] `json:"versions"`
+
+	// Execution.
+	WorkRoot            string   `json:"work_root"`             // slots at <work_root>/w/<slot>
+	ForbidReadablePaths []string `json:"forbid_readable_paths"` // N252: /data00/spawn-postgres
+	GatePGBin           string   `json:"gate_pg_bin"`           // N252: /data00/spawn-toolchain/bin (F18)
+	GatePath            string   `json:"gate_path"`
+	RustupHome          string   `json:"rustup_home"`
+	GateCapMB           int64    `json:"gate_cap_mb"`
+	MinFreeGB           int64    `json:"min_free_gb"`
+	Tier                string   `json:"tier"`
+	// Sandbox: "namespace" (default, Linux) or "direct-unsafe" (no
+	// isolation at all: tests and development only).
+	Sandbox          string            `json:"sandbox"`
+	WebInstall       []string          `json:"web_install"`
+	ToolchainInstall []string          `json:"toolchain_install"`
+	Git              string            `json:"git"`
+	DrainTimeout     string            `json:"drain_timeout,omitempty"`
+	HerdrSocket      string            `json:"herdr_socket,omitempty"`
+	AgentEngines     map[string]string `json:"agent_engines,omitempty"`
+	AgentWorkRoot    string            `json:"agent_work_root,omitempty"`
+	RootMinFreeGB    int64             `json:"root_min_free_gb,omitempty"` // readiness floors: see Floors
+	WorkMinFreeGB    int64             `json:"work_min_free_gb,omitempty"`
+	MemMinFreeGB     int64             `json:"mem_min_free_gb,omitempty"`
+	// GCQuotas override the store's per-namespace byte quotas
+	// (cas.DefaultQuotas: artifacts, base-cache); reloadable.
+	GCQuotas           map[string]int64 `json:"gc_quotas,omitempty"`
+	parsedDrainTimeout time.Duration    // populated by LoadConfig
+}
+
+// maxFloorGB bounds a readiness floor (1 PiB).
+const maxFloorGB = 1 << 20
+
+// Floors are the readiness floors in bytes: root_min_free_gb for "/",
+// work_min_free_gb for each filesystem holding node data, mem_min_free_gb
+// for available memory (0: the defaults, 4, 16 and max(2, RAM/16) GiB).
+// Under its floor a resource makes the node unready, taking no grant; at
+// 5/4 of it the node is ready again; under twice it the GC reclaims first.
+func (c *Config) Floors() readiness.Floors {
+	gib := func(v int64) uint64 { return uint64(max(v, 0)) << 30 }
+	return readiness.Floors{Root: gib(c.RootMinFreeGB), Work: gib(c.WorkMinFreeGB), Mem: gib(c.MemMinFreeGB)}
+}
+
+// WorkRoots are the gate executor's work_root (default: the state root)
+// and the agent executor's agent_work_root (default: <work_root>/agent-work).
+func (c *Config) WorkRoots(root string) (work, agent string) {
+	work = c.WorkRoot
+	if work == "" {
+		work = root
+	}
+	agent = c.AgentWorkRoot
+	if agent == "" {
+		agent = filepath.Join(work, "agent-work")
+	}
+	return work, agent
+}
+
+// ErrInvalidConfig marks a semantically invalid configuration field (mapped to exit code 2 by CLI).
+var ErrInvalidConfig = errors.New("invalid config")
+
+// FieldError is one invalid configuration field. Key names it and is safe
+// to log anywhere; Msg may quote the value and is never logged by a reload.
+type FieldError struct{ Key, Msg string }
+
+func (e *FieldError) Error() string { return ErrInvalidConfig.Error() + ": " + e.Msg }
+
+// Unwrap makes errors.Is(err, ErrInvalidConfig) hold.
+func (e *FieldError) Unwrap() error { return ErrInvalidConfig }
+
+func invalidField(key, format string, a ...any) error {
+	return &FieldError{Key: key, Msg: fmt.Sprintf(format, a...)}
+}
+
+// ParsedDrainTimeout returns the validated drain timeout from LoadConfig (defaulting to heartbeat.DefaultDrainTimeout).
+func (c *Config) ParsedDrainTimeout() time.Duration {
+	if c != nil && c.parsedDrainTimeout > 0 {
+		return c.parsedDrainTimeout
+	}
+	return heartbeat.DefaultDrainTimeout
+}
+
+// maxQuotaBytes bounds one gc_quotas entry (1 PiB).
+const maxQuotaBytes = 1 << 50
+
+// Quotas are base (the store's per-namespace byte quotas) with gc_quotas
+// laid over it.
+func (c *Config) Quotas(base map[string]int64) map[string]int64 {
+	out := make(map[string]int64, len(base))
+	for ns, q := range base {
+		out[ns] = q
+	}
+	for ns, q := range c.GCQuotas {
+		out[ns] = q
+	}
+	return out
+}
+
+// LoadConfig reads a configuration file ("" is the empty configuration).
+func LoadConfig(path string) (*Config, error) {
+	c, unknown, err := readConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(unknown) > 0 {
+		return nil, fmt.Errorf("config %s: %w", path, &UnknownKeysError{Keys: unknown})
+	}
+	return c, nil
+}
+
+// readConfig reads, decodes and validates path, and lists separately the
+// keys the file has but Config does not (sorted, logging-safe; see
+// decodeConfig).
+func readConfig(path string) (*Config, []string, error) {
+	if path == "" {
+		return &Config{parsedDrainTimeout: heartbeat.DefaultDrainTimeout}, nil, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	c, unknown, err := decodeConfig(b)
+	if err == nil {
+		err = c.validate()
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("config %s: %w", path, err)
+	}
+	return c, unknown, nil
+}
+
+// ErrNotOneObject: the file is not exactly one JSON object (null, an
+// array, a scalar, or anything after the object).
+var ErrNotOneObject = errors.New("the configuration must be exactly one JSON object")
+
+// UnknownKeysError names keys the file has but Config does not.
+type UnknownKeysError struct{ Keys []string }
+
+func (e *UnknownKeysError) Error() string {
+	return ErrInvalidConfig.Error() + ": unknown keys " + strings.Join(e.Keys, ",")
+}
+
+// Unwrap makes errors.Is(err, ErrInvalidConfig) hold.
+func (e *UnknownKeysError) Unwrap() error { return ErrInvalidConfig }
+
+// decodeConfig decodes exactly one JSON object. Top-level keys Config
+// does not have do not fail it: they are returned, sorted (a name that is
+// not a plain key prints as "?"), and the known keys are decoded strictly
+// (an unknown key nested inside one is an error).
+func decodeConfig(b []byte) (*Config, []string, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		return nil, nil, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, nil, ErrNotOneObject
+	}
+	if raw = bytes.TrimSpace(raw); len(raw) == 0 || raw[0] != '{' {
+		return nil, nil, ErrNotOneObject
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &top); err != nil {
+		return nil, nil, err
+	}
+	unknown := map[string]bool{}
+	for k := range top {
+		if !configKeys[k] {
+			unknown[k] = true
+			delete(top, k)
+		}
+	}
+	if len(unknown) > 0 {
+		var err error
+		if raw, err = json.Marshal(top); err != nil {
+			return nil, nil, err
+		}
+	}
+	c := &Config{parsedDrainTimeout: heartbeat.DefaultDrainTimeout}
+	strict := json.NewDecoder(bytes.NewReader(raw))
+	strict.DisallowUnknownFields()
+	if err := strict.Decode(c); err != nil {
+		return nil, nil, err
+	}
+	return c, sortedKeys(unknown), nil
+}
+
+// configKeys are Config's JSON keys.
+var configKeys = func() map[string]bool {
+	m := map[string]bool{}
+	t := reflect.TypeOf(Config{})
+	for i := range t.NumField() {
+		if f := t.Field(i); f.IsExported() {
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			m[name] = true
+		}
+	}
+	return m
+}()
+
+var safeKeyRE = regexp.MustCompile(`^[A-Za-z0-9_.\-]{1,64}$`)
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		if !safeKeyRE.MatchString(k) {
+			k = "?"
+		}
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+// CheckGateFloor reports a min_free_gb (the gate's default free-space
+// floor) over gate_cap_mb, both with their defaults: every grant without
+// its own floor would fail. A reload refuses such a pair before anything
+// is applied; boot leaves it to doctor and the per-grant check.
+func (c *Config) CheckGateFloor() error {
+	capMB, floorGB := c.GateCapMB, c.MinFreeGB
+	if capMB == 0 {
+		capMB = executor.DefaultGateCapMB
+	}
+	if floorGB == 0 {
+		floorGB = executor.DefaultMinFreeGB
+	}
+	if executor.FloorOverCap(floorGB, capMB) {
+		return invalidField("min_free_gb", "min_free_gb %d GiB over gate_cap_mb %d MiB", floorGB, capMB)
+	}
+	return nil
+}
+
+// validate checks every field LoadConfig cannot leave to the type system,
+// and fills in the parsed drain timeout.
+func (c *Config) validate() error {
+	d, err := ParseDrainTimeout(c.DrainTimeout)
+	if err != nil {
+		return err
+	}
+	c.parsedDrainTimeout = d
+	for _, f := range []struct {
+		name string
+		gb   int64
+	}{{"root_min_free_gb", c.RootMinFreeGB}, {"work_min_free_gb", c.WorkMinFreeGB}, {"mem_min_free_gb", c.MemMinFreeGB}} {
+		if f.gb < 0 || f.gb > maxFloorGB {
+			return invalidField(f.name, "%s %d must be 0 (the default) to %d GiB", f.name, f.gb, maxFloorGB)
+		}
+	}
+	if c.GateCapMB < 0 {
+		return invalidField("gate_cap_mb", "gate_cap_mb %d must be 0 (the default) or positive", c.GateCapMB)
+	}
+	if c.MinFreeGB < 0 {
+		return invalidField("min_free_gb", "min_free_gb %d must be 0 (the default) or positive", c.MinFreeGB)
+	}
+	for ns, q := range c.GCQuotas {
+		if _, ok := cas.DefaultQuotas[ns]; !ok {
+			return invalidField("gc_quotas", "gc_quotas: unknown namespace %q", ns)
+		}
+		if q <= 0 || q > maxQuotaBytes {
+			return invalidField("gc_quotas", "gc_quotas[%q] %d must be 1 to %d bytes", ns, q, int64(maxQuotaBytes))
+		}
+	}
+	return nil
+}
+
+// ParseDrainTimeout validates a duration string from config ("" means use default).
+func ParseDrainTimeout(raw string) (time.Duration, error) {
+	if raw == "" {
+		return heartbeat.DefaultDrainTimeout, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, invalidField("drain_timeout", "drain_timeout %q must be a positive duration", raw)
+	}
+	return d, nil
+}

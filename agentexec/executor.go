@@ -7,14 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/heartbeat"
@@ -74,7 +72,14 @@ type Config struct {
 	Pusher      *agentobs.Pusher
 	Cursors     *agentobs.CursorStore
 
+	// BlindWindow bounds how long spawn-hc may be unreachable while the
+	// agent's own process (pid + start_id) is verifiably alive before a
+	// failed terminal.get counts as a strike (0 or above MaxBlindWindow:
+	// MaxBlindWindow).
+	BlindWindow time.Duration
+
 	ProcessStartID   func(pid int) (string, bool)
+	ProcessAlive     func(pid int) bool // kill(pid, 0); nil: this host's
 	KillProcessGroup func(pid int, expectedStartID string, sig syscall.Signal) error
 	Logf             func(format string, a ...any)
 	Now              func() time.Time
@@ -88,6 +93,7 @@ type Executor struct {
 	mu         sync.Mutex
 	capacities map[string]int64
 	used       map[string]int64
+	engines    map[string]string
 }
 
 // New constructs a new Agent Executor.
@@ -113,18 +119,38 @@ func New(cfg Config) (*Executor, error) {
 	if cfg.ProcessStartID == nil {
 		cfg.ProcessStartID = processStartID
 	}
+	if cfg.ProcessAlive == nil {
+		cfg.ProcessAlive = processAlive
+	}
 	if cfg.KillProcessGroup == nil {
 		cfg.KillProcessGroup = defaultKillProcessGroup
+	}
+	if cfg.BlindWindow <= 0 || cfg.BlindWindow > MaxBlindWindow {
+		cfg.BlindWindow = MaxBlindWindow
 	}
 	caps := make(map[string]int64, len(cfg.Capacities))
 	for k, v := range cfg.Capacities {
 		caps[k] = v
 	}
-	return &Executor{
+	e := &Executor{
 		cfg:        cfg,
 		capacities: caps,
 		used:       map[string]int64{},
-	}, nil
+	}
+	e.UpdateEngines(cfg.Engines)
+	return e, nil
+}
+
+// UpdateEngines replaces the explicit binary per engine (config reload);
+// it applies to the next engine launch, never to a running one.
+func (e *Executor) UpdateEngines(engines map[string]string) {
+	m := make(map[string]string, len(engines))
+	for k, v := range engines {
+		m[k] = v
+	}
+	e.mu.Lock()
+	e.engines = m
+	e.mu.Unlock()
 }
 
 // UpdateCapacities updates runtime slot limits (e.g. after engine readiness probes).
@@ -154,7 +180,10 @@ func (e *Executor) herdrClient() (HerdrAPI, error) {
 	return NewHerdrClient(sock), nil
 }
 
-func (e *Executor) reserve(cost map[string]int64, engine string) (map[string]int64, error) {
+// reserve takes the grant's slots and, in the same critical section, the
+// engine's configured binary: admission and the binary it launches come
+// from one configuration generation, whatever a reload swaps in later.
+func (e *Executor) reserve(cost map[string]int64, engine string) (map[string]int64, string, error) {
 	charges := make(map[string]int64)
 	for k, v := range cost {
 		if v > 0 {
@@ -168,7 +197,7 @@ func (e *Executor) reserve(cost map[string]int64, engine string) (map[string]int
 	// Always enforce the engine pool quota if configured, even if grant overrides Cost with agent_session.
 	if engineTotal, hasEnginePool := e.capacities[eKey]; hasEnginePool {
 		if engineTotal <= 0 {
-			return nil, fmt.Errorf("%w: engine pool %s unavailable", heartbeat.ErrRefused, eKey)
+			return nil, "", fmt.Errorf("%w: engine pool %s unavailable", heartbeat.ErrRefused, eKey)
 		}
 		if charges[eKey] == 0 {
 			charges[eKey] = 1
@@ -180,13 +209,13 @@ func (e *Executor) reserve(cost map[string]int64, engine string) (map[string]int
 	for k, need := range charges {
 		total, ok := e.capacities[k]
 		if !ok || total <= 0 || e.used[k]+need > total {
-			return nil, fmt.Errorf("%w: no free slot in %s", heartbeat.ErrRefused, k)
+			return nil, "", fmt.Errorf("%w: no free slot in %s", heartbeat.ErrRefused, k)
 		}
 	}
 	for k, need := range charges {
 		e.used[k] += need
 	}
-	return charges, nil
+	return charges, e.engines[engine], nil
 }
 
 func (e *Executor) release(charges map[string]int64) {
@@ -198,189 +227,6 @@ func (e *Executor) release(charges map[string]int64) {
 			delete(e.used, k)
 		}
 	}
-}
-
-func withinDir(base, candidate string) bool {
-	rel, err := filepath.Rel(base, candidate)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
-}
-
-func withinDirFold(base, candidate string) bool {
-	return withinDir(strings.ToLower(filepath.Clean(base)), strings.ToLower(filepath.Clean(candidate)))
-}
-
-func pathMatchesOrInside(base, candidate string) bool {
-	if withinDir(base, candidate) {
-		return true
-	}
-	if runtime.GOOS == "darwin" && withinDirFold(base, candidate) {
-		return true
-	}
-	return false
-}
-
-func sameFileOrAncestor(frPath, candidate string) bool {
-	frFI, err := os.Stat(frPath)
-	if err != nil {
-		return false
-	}
-	cur := filepath.Clean(candidate)
-	for {
-		if curFI, err := os.Stat(cur); err == nil && os.SameFile(frFI, curFI) {
-			return true
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return false
-}
-
-func (e *Executor) checkNotForbidden(candidate string) error {
-	for _, fr := range e.cfg.ForbiddenRoots {
-		if fr == "" {
-			continue
-		}
-		absFR, err := filepath.Abs(fr)
-		if err != nil {
-			continue
-		}
-		if pathMatchesOrInside(absFR, candidate) || sameFileOrAncestor(absFR, candidate) {
-			return fmt.Errorf("workdir %q overlaps forbidden directory %q", candidate, absFR)
-		}
-		if realFR, err := filepath.EvalSymlinks(absFR); err == nil {
-			if pathMatchesOrInside(realFR, candidate) || sameFileOrAncestor(realFR, candidate) {
-				return fmt.Errorf("workdir %q resolves inside forbidden directory %q", candidate, realFR)
-			}
-		}
-	}
-	return nil
-}
-
-func (e *Executor) checkWorkRootDoesNotContainForbidden(base string) error {
-	for _, fr := range e.cfg.ForbiddenRoots {
-		if fr == "" {
-			continue
-		}
-		absFR, err := filepath.Abs(fr)
-		if err != nil {
-			continue
-		}
-		if pathMatchesOrInside(base, absFR) || sameFileOrAncestor(base, absFR) {
-			return fmt.Errorf("work_root %q must not contain forbidden directory %q", base, absFR)
-		}
-		if realFR, err := filepath.EvalSymlinks(absFR); err == nil && (pathMatchesOrInside(base, realFR) || sameFileOrAncestor(base, realFR)) {
-			return fmt.Errorf("work_root %q must not contain forbidden directory %q", base, realFR)
-		}
-	}
-	return nil
-}
-
-func (e *Executor) resolveWorkDir(g *proto.Grant, in proto.AgentGrantInputs) (string, error) {
-	base := e.cfg.WorkRoot
-	if base == "" {
-		base = filepath.Join(os.TempDir(), "spawn-agent-work")
-	}
-	absBase, err := filepath.Abs(base)
-	if err != nil {
-		return "", err
-	}
-	if err := e.checkNotForbidden(absBase); err != nil {
-		return "", err
-	}
-	if err := e.checkWorkRootDoesNotContainForbidden(absBase); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(absBase, 0o700); err != nil {
-		return "", err
-	}
-	realBase, err := filepath.EvalSymlinks(absBase)
-	if err != nil {
-		return "", err
-	}
-	if err := e.checkNotForbidden(realBase); err != nil {
-		return "", err
-	}
-	if err := e.checkWorkRootDoesNotContainForbidden(realBase); err != nil {
-		return "", err
-	}
-
-	var target string
-	if in.WorkingDir == "" {
-		target = filepath.Join(realBase, g.JobID+"."+strconv.FormatUint(g.LeaseEpoch, 10))
-	} else {
-		cleaned := filepath.Clean(in.WorkingDir)
-		if filepath.IsAbs(cleaned) {
-			switch {
-			case withinDir(absBase, cleaned):
-				rel, err := filepath.Rel(absBase, cleaned)
-				if err != nil {
-					return "", err
-				}
-				target = filepath.Join(realBase, rel)
-			case withinDir(realBase, cleaned):
-				target = cleaned
-			default:
-				return "", fmt.Errorf("working_dir %q escapes configured work_root %q", in.WorkingDir, realBase)
-			}
-		} else {
-			target = filepath.Join(realBase, cleaned)
-			if !withinDir(realBase, target) {
-				return "", fmt.Errorf("working_dir %q traverses outside work_root %q", in.WorkingDir, realBase)
-			}
-		}
-	}
-
-	if err := e.checkExistingAncestorsWithin(realBase, target); err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(target, 0o700); err != nil {
-		return "", err
-	}
-	realTarget, err := filepath.EvalSymlinks(target)
-	if err != nil {
-		return "", err
-	}
-	if !withinDir(realBase, realTarget) {
-		return "", fmt.Errorf("working_dir %q resolved via symlink outside work_root", in.WorkingDir)
-	}
-	if err := e.checkNotForbidden(realTarget); err != nil {
-		return "", err
-	}
-	return realTarget, nil
-}
-
-func (e *Executor) checkExistingAncestorsWithin(realBase, target string) error {
-	cur := filepath.Clean(target)
-	var tail []string
-	for {
-		if _, err := os.Lstat(cur); err == nil {
-			resolved, rerr := filepath.EvalSymlinks(cur)
-			if rerr != nil {
-				return rerr
-			}
-			full := resolved
-			for i := len(tail) - 1; i >= 0; i-- {
-				full = filepath.Join(full, tail[i])
-			}
-			if !withinDir(realBase, full) {
-				return fmt.Errorf("working_dir symlink ancestor %q escapes work_root %q", cur, realBase)
-			}
-			return e.checkNotForbidden(full)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
-	return nil
 }
 
 // Start validates an agent grant, confines its workdir, reserves its pool slot, and starts supervision.
@@ -403,7 +249,7 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
 	}
-	charges, err := e.reserve(g.Cost, in.Engine)
+	charges, bin, err := e.reserve(g.Cost, in.Engine)
 	if err != nil {
 		return nil, err
 	}
@@ -425,6 +271,7 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		workDir:   workDir,
 		localTerm: localTerm,
 		charges:   charges,
+		engineBin: bin,
 		ctx:       ctx,
 		cancel:    cancel,
 		drainCh:   make(chan struct{}),
@@ -438,54 +285,6 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	return j, nil
 }
 
-type boundedTailBuffer struct {
-	max        int
-	buf        []byte
-	totalBytes int64
-	truncated  bool
-}
-
-func (b *boundedTailBuffer) Append(line string) {
-	if line == "" {
-		return
-	}
-	clean := agentobs.RedactString(line)
-	if !strings.HasSuffix(clean, "\n") {
-		clean += "\n"
-	}
-	b.totalBytes += int64(len(clean))
-	if b.max <= 0 {
-		b.truncated = true
-		return
-	}
-	if len(clean) >= b.max {
-		tail := agentobs.TailUTF8(clean, b.max)
-		if int64(len(clean)) > int64(len(tail)) || len(b.buf) > 0 {
-			b.truncated = true
-		}
-		nb := make([]byte, len(tail), b.max)
-		copy(nb, tail)
-		b.buf = nb
-		return
-	}
-	if len(b.buf)+len(clean) <= b.max {
-		b.buf = append(b.buf, clean...)
-		return
-	}
-	b.truncated = true
-	combined := make([]byte, len(b.buf)+len(clean))
-	copy(combined, b.buf)
-	copy(combined[len(b.buf):], clean)
-	drop := len(combined) - b.max
-	for drop < len(combined) && !utf8.RuneStart(combined[drop]) {
-		drop++
-	}
-	kept := combined[drop:]
-	nb := make([]byte, len(kept), b.max)
-	copy(nb, kept)
-	b.buf = nb
-}
-
 // Job is one active supervised `JobKind::Agent` lease implementing leases.Job,
 // leases.Canceler, leases.PhaseProvider, and leases.Drainer.
 type Job struct {
@@ -497,6 +296,7 @@ type Job struct {
 	workDir   string
 	localTerm string
 	charges   map[string]int64
+	engineBin string // agent_engines[engine] when the slot was reserved ("": PATH)
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -514,6 +314,7 @@ type Job struct {
 	herdrPID      int
 	herdrStartID  string
 	herdrExited   bool
+	blindUntil    time.Time // blind deadline while spawn-hc is unreachable and the local process verified alive (zero: not blind)
 	seq           uint64
 	lastScreenDig string
 	lastScreenTxt string
@@ -671,7 +472,7 @@ func (j *Job) buildWorkerEnv(tmpDir string) ([]string, map[string]string, error)
 }
 
 func (j *Job) engineArgv() []string {
-	bin := j.e.cfg.Engines[j.in.Engine]
+	bin := j.engineBin
 	if bin == "" {
 		bin = j.in.Engine
 	}
@@ -728,44 +529,6 @@ func (j *Job) emitObservation(fidelity, eventKind, summary string, origins []str
 	j.mu.Lock()
 	j.latestKey = ev.SourceEventID
 	j.mu.Unlock()
-}
-
-func screenDelta(prev, cur string) string {
-	if cur == "" || prev == cur {
-		return ""
-	}
-	if prev == "" {
-		return cur
-	}
-	prevLines := strings.Split(strings.TrimSuffix(prev, "\n"), "\n")
-	curLines := strings.Split(strings.TrimSuffix(cur, "\n"), "\n")
-
-	maxOverlap := len(prevLines)
-	if len(curLines) < maxOverlap {
-		maxOverlap = len(curLines)
-	}
-	for k := maxOverlap; k > 0; k-- {
-		match := true
-		off := len(prevLines) - k
-		for i := 0; i < k; i++ {
-			if prevLines[off+i] != curLines[i] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return strings.Join(curLines[k:], "\n")
-		}
-	}
-
-	prefix := 0
-	for prefix < len(prevLines) && prefix < len(curLines) && prevLines[prefix] == curLines[prefix] {
-		prefix++
-	}
-	if prefix > 0 {
-		return strings.Join(curLines[prefix:], "\n")
-	}
-	return cur
 }
 
 func (j *Job) run() {
@@ -845,11 +608,22 @@ func (j *Job) run() {
 		drainTimer           *time.Timer
 		drainTimerC          <-chan time.Time
 		consecutiveGetErrors int
+		outage               = blindGuard{window: j.e.cfg.BlindWindow}
+		blindWake            blindTimer
 	)
 
 	sampleTerminal := func() (done bool, code *int, aborted bool) {
-		info, err := j.client.GetTerminal(j.ctx, addr)
+		callCtx, cancelCall := j.blindCall(&outage)
+		callStart := j.e.cfg.Now()
+		info, err := j.client.GetTerminal(callCtx, addr)
+		cancelCall()
+		if err == nil && info.Alive && info.Exit == nil && info.PID <= 0 {
+			err = errNoPID // definite: never clears strikes or an outage
+		}
 		if err != nil {
+			if !j.herdrOutage(&outage, callStart, err) {
+				return false, nil, false // blind: tolerated, no strike
+			}
 			consecutiveGetErrors++
 			j.logf("terminal.get failed (%d/%d): %v", consecutiveGetErrors, j.e.cfg.MaxHerdrErrors, err)
 			if consecutiveGetErrors >= j.e.cfg.MaxHerdrErrors {
@@ -859,6 +633,7 @@ func (j *Job) run() {
 			return false, nil, false
 		}
 		consecutiveGetErrors = 0
+		j.herdrAnswered(&outage)
 		if info.Alive && info.Exit == nil && info.PID > 1 {
 			j.mu.Lock()
 			needProbe := j.herdrPID != info.PID || j.herdrStartID == ""
@@ -907,6 +682,38 @@ func (j *Job) run() {
 			return true, &c, false
 		}
 		return false, nil, false
+	}
+
+	// poll samples the terminal once; it reports whether supervision ends.
+	poll := func() bool {
+		finished, c, aborted := sampleTerminal()
+		blindWake.arm(&outage, j.e.cfg.Now())
+		if !finished {
+			return false
+		}
+		if aborted {
+			exitCode = nil
+			wrapErr = result.WrapSandboxFailed
+			j.forceTerminate()
+			return true
+		}
+		exitCode = c
+		if drainTimer != nil {
+			drainTimer.Stop()
+			j.mu.Lock()
+			ns := j.nativeSessID
+			lk := j.latestKey
+			j.mu.Unlock()
+			handoff = &result.AgentHandoff{
+				HandoffReason:           "drain_completed",
+				Terminal:                j.localTerm,
+				Engine:                  j.in.Engine,
+				NativeSessionID:         ns,
+				WorkspaceSnapshotDigest: j.in.SnapshotDigest,
+				LatestKey:               lk,
+			}
+		}
+		return true
 	}
 
 loop:
@@ -963,33 +770,16 @@ loop:
 			break loop
 
 		case <-ticker.C:
-			if finished, c, aborted := sampleTerminal(); finished {
-				if aborted {
-					exitCode = nil
-					wrapErr = result.WrapSandboxFailed
-					j.forceTerminate()
-					break loop
-				}
-				exitCode = c
-				if drainTimer != nil {
-					drainTimer.Stop()
-					j.mu.Lock()
-					ns := j.nativeSessID
-					lk := j.latestKey
-					j.mu.Unlock()
-					handoff = &result.AgentHandoff{
-						HandoffReason:           "drain_completed",
-						Terminal:                j.localTerm,
-						Engine:                  j.in.Engine,
-						NativeSessionID:         ns,
-						WorkspaceSnapshotDigest: j.in.SnapshotDigest,
-						LatestKey:               lk,
-					}
-				}
+			if poll() {
 				break loop
 			}
+		case <-blindWake.C: // the blind deadline: Blind ends, no strike; the next poll decides
+			j.blindExpired(&outage)
+			blindWake.stop()
 		}
 	}
+	blindWake.stop()
+	j.setBlind(time.Time{}) // supervision stopped: no longer riding anything out
 
 	if drainTimer != nil {
 		drainTimer.Stop()

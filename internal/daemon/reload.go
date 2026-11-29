@@ -1,0 +1,301 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"reflect"
+	"slices"
+	"sort"
+	"strings"
+	"sync/atomic"
+
+	"github.com/thinkseek/spawn-node/spec"
+)
+
+// Config reload events (logged with key names only, never values).
+const (
+	EventReloaded      = "config.reloaded"
+	EventReloadRefused = "config.reload_refused"
+	EventReloadFailed  = "config.reload_failed"
+)
+
+// reloadableKeys are the configuration keys a reload applies to the
+// running daemon. Every other key, including any added later, is
+// immutable: changing it refuses the whole reload (restart to apply).
+// The node's identity (node_id, keys) and the gateway URL are not in the
+// file at all: they come from the enrolled state and --gateway.
+var reloadableKeys = map[string]bool{
+	"labels": true, "resources_total": true, "capacities_total": true, "versions": true,
+	"agent_engines": true, "gate_cap_mb": true, "min_free_gb": true,
+	"root_min_free_gb": true, "work_min_free_gb": true, "mem_min_free_gb": true,
+	"gc_quotas": true,
+}
+
+// specKeys rebuild the advertised spec (BaseSpec, agent probes) and are
+// sent before the next beat (SetSpec/SetPools).
+var specKeys = map[string]bool{
+	"labels": true, "resources_total": true, "capacities_total": true, "versions": true, "agent_engines": true,
+}
+
+// ReloadResult is what one reload did. Keys are configuration key names.
+type ReloadResult struct {
+	Event      string
+	Generation uint64 // the configuration generation now in force (boot: 0)
+	Keys       []string
+	Reason     string // config.reload_failed: a summary free of values
+}
+
+// ReloadStats count reloads by outcome.
+type ReloadStats struct {
+	Generation, Reloaded, Refused, Failed uint64
+}
+
+type reloadCounters struct {
+	generation, reloaded, refused, failed atomic.Uint64
+}
+
+// ReloadStats returns the reload counters.
+func (n *Node) ReloadStats() ReloadStats {
+	return ReloadStats{
+		Generation: n.reloads.generation.Load(), Reloaded: n.reloads.reloaded.Load(),
+		Refused: n.reloads.refused.Load(), Failed: n.reloads.failed.Load(),
+	}
+}
+
+// Config is the configuration in force (callers must not modify it).
+func (n *Node) Config() *Config {
+	n.reloadMu.Lock()
+	defer n.reloadMu.Unlock()
+	return n.cfg
+}
+
+// reloadLoop applies a reload of path each time reload fires (SIGHUP).
+func (n *Node) reloadLoop(ctx context.Context, reload <-chan struct{}, path string) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case _, ok := <-reload:
+			if !ok {
+				return
+			}
+			n.Reload(ctx, path)
+		}
+	}
+}
+
+// Reload re-reads the configuration file at path as one transaction:
+// parse and validate everything, refuse if any immutable or unknown key
+// changed, build the new spec, and only then apply it all at once between
+// two beats (Loop.Between), so no beat, spec post or grant ever sees part
+// of one generation and part of another. On any failure nothing changes
+// and the daemon keeps running on the configuration it had. Grants already
+// running keep the limits they started with.
+func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
+	n.reloadMu.Lock()
+	defer n.reloadMu.Unlock()
+	next, unknown, err := readConfig(path)
+	if err == nil {
+		err = next.CheckGateFloor()
+	}
+	if err != nil {
+		return n.reloadFailed(safeReloadError(err))
+	}
+	keys := changedKeys(n.cfg, next)
+	refused := slices.Clone(unknown)
+	needSpec := false
+	for _, k := range keys {
+		if !reloadableKeys[k] {
+			refused = append(refused, k)
+		}
+		needSpec = needSpec || specKeys[k]
+	}
+	var base *spec.Spec
+	if needSpec {
+		if base, err = BaseSpec(n.enrolled, next); err != nil {
+			return n.reloadFailed("enrolled spec unreadable")
+		}
+		if tierOf(base, next) != n.tier { // the tier: label is fixed in the executors' result env
+			refused = append(refused, "tier")
+		}
+	}
+	if len(refused) > 0 {
+		sort.Strings(refused)
+		refused = slices.Compact(refused)
+		n.reloads.refused.Add(1)
+		gen := n.reloads.generation.Load()
+		n.logf("%s generation=%d keys=%s: immutable or unknown settings changed, whole reload refused; running configuration kept (restart to apply)",
+			EventReloadRefused, gen, joinKeys(refused))
+		return ReloadResult{Event: EventReloadRefused, Generation: gen, Keys: refused}
+	}
+	st := &stagedReload{next: next}
+	if needSpec {
+		st.eff = n.reprobe(ctx, base, next)
+		if _, err := st.eff.WithHolds(n.Syncer.Holds()).Marshal(); err != nil {
+			return n.reloadFailed("new spec does not encode (labels, capacities or versions invalid)")
+		}
+	}
+	// Validated: commit between two beats. The commit re-checks the spec
+	// against the holds then in force (a sync may have changed them since)
+	// before it changes anything.
+	var refusal string
+	n.Loop.Between(func() { refusal = n.applyReload(st) })
+	if refusal != "" {
+		return n.reloadFailed(refusal)
+	}
+	n.cfg = next
+	gen := n.reloads.generation.Add(1)
+	n.reloads.reloaded.Add(1)
+	n.logf("%s generation=%d keys=%s", EventReloaded, gen, joinKeys(keys))
+	return ReloadResult{Event: EventReloaded, Generation: gen, Keys: keys}
+}
+
+// stagedReload is one validated generation: the configuration and, when
+// a spec key changed, the re-probed spec.
+type stagedReload struct {
+	next *Config
+	eff  *spec.Spec
+}
+
+// Commit-time failures of a reload (fixed text: never a value).
+const (
+	reasonSpecTooBig = "new spec does not encode with the holds now in force; nothing applied"
+	reasonBeatTooBig = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
+)
+
+// applyReload commits st as a whole; it runs inside Loop.Between. It first
+// builds and encodes the exact spec and pools to publish, against the holds
+// in force now, and checks that the next heartbeat fits its budget with
+// them and with the readiness verdict the new floors and node data would
+// give (previewed: the live verdicts do not move); if either fails it
+// returns why, having changed nothing.
+func (n *Node) applyReload(st *stagedReload) (refusal string) {
+	next := st.next
+	n.baseMu.Lock()
+	defer n.baseMu.Unlock()
+	base := n.base
+	body, pools := n.Loop.SpecPools()
+	if st.eff != nil {
+		sp := st.eff.WithHolds(n.Syncer.Holds())
+		b, err := sp.Marshal()
+		if err != nil {
+			return reasonSpecTooBig
+		}
+		base, body, pools = st.eff, b, sp.Pools()
+	}
+	agentCaps := agentCapacitiesFromSpec(base)
+	gateCap, _ := base.CapacitiesTotal.Get("gate_sandbox")
+	var workDirs []string // nil: the node data stays as it is
+	routeAgent := !n.agentRouted && (len(agentCaps) > 0 || len(next.AgentEngines) > 0)
+	if routeAgent {
+		workDirs = append(slices.Clone(n.dataDirs), n.agentWork)
+	}
+	previewDirs := workDirs
+	if previewDirs == nil {
+		previewDirs = n.Readiness.WorkDirs()
+	}
+	var missing []string
+	if gateCap > 0 {
+		missing = n.probeGate()
+	}
+	if !n.Loop.BeatFits(body, pools, n.Readiness.Preview(next.Floors(), previewDirs, missing)) {
+		return reasonBeatTooBig
+	}
+	// Nothing below can fail.
+	n.base = base
+	n.gateOffered.Store(gateCap > 0)
+	n.AgentExecutor.UpdateCapacities(agentCaps)
+	n.AgentExecutor.UpdateEngines(next.AgentEngines)
+	if routeAgent {
+		n.agentRouted = true
+		n.Router.SetAgent(n.AgentExecutor)
+	}
+	n.Executor.SetLimits(next.GateCapMB, next.MinFreeGB)
+	n.Readiness.SetFloors(next.Floors(), workDirs)
+	n.policyMu.Lock()
+	pol := gcPolicy{quotas: next.Quotas(n.baseQuotas), floors: next.Floors(), workDirs: n.gcPol.workDirs}
+	if workDirs != nil {
+		pol.workDirs = slices.Clone(workDirs)
+	}
+	n.gcPol = pol
+	n.policyMu.Unlock()
+	if st.eff != nil {
+		n.Loop.SetSpecPools(body, pools)
+	}
+	return ""
+}
+
+func (n *Node) reloadFailed(reason string) ReloadResult {
+	n.reloads.failed.Add(1)
+	gen := n.reloads.generation.Load()
+	n.logf("%s generation=%d reason=%q: running configuration kept", EventReloadFailed, gen, reason)
+	return ReloadResult{Event: EventReloadFailed, Generation: gen, Reason: reason}
+}
+
+func joinKeys(keys []string) string {
+	if len(keys) == 0 {
+		return "-"
+	}
+	return strings.Join(keys, ",")
+}
+
+// changedKeys are the sorted JSON key names whose values differ.
+func changedKeys(a, b *Config) []string {
+	va, vb := reflect.ValueOf(a).Elem(), reflect.ValueOf(b).Elem()
+	t := va.Type()
+	var keys []string
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "" || name == "-" {
+			name = f.Name
+		}
+		if !reflect.DeepEqual(va.Field(i).Interface(), vb.Field(i).Interface()) {
+			keys = append(keys, name)
+		}
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// safeReloadError summarizes a LoadConfig error without any value from
+// the file: the key at fault, a byte offset, or the kind of failure.
+func safeReloadError(err error) string {
+	var (
+		fe *FieldError
+		se *json.SyntaxError
+		te *json.UnmarshalTypeError
+		pe *fs.PathError
+	)
+	switch {
+	case errors.As(err, &fe):
+		return "invalid " + fe.Key
+	case errors.Is(err, ErrNotOneObject):
+		return "not exactly one JSON object"
+	case errors.As(err, &se):
+		return fmt.Sprintf("malformed JSON at offset %d", se.Offset)
+	case errors.As(err, &te):
+		if safeKeyRE.MatchString(te.Field) {
+			return fmt.Sprintf("wrong type for %s (want %s)", te.Field, te.Type)
+		}
+		return "wrong type for a key"
+	case errors.As(err, &pe):
+		return "cannot read the config file: " + pe.Err.Error()
+	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, io.EOF):
+		return "truncated JSON"
+	}
+	if _, rest, ok := strings.Cut(err.Error(), `json: unknown field "`); ok {
+		if k, _, ok := strings.Cut(rest, `"`); ok && safeKeyRE.MatchString(k) {
+			return "unknown key " + k
+		}
+		return "unknown key"
+	}
+	return "invalid configuration"
+}

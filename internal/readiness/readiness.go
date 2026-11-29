@@ -79,15 +79,21 @@ type level struct{ low bool }
 // update applies a reading and reports whether the verdict changed: low
 // under the floor, ready again only at Recovery(floor).
 func (l *level) update(avail, floor uint64) bool {
+	next := nextLow(l.low, avail, floor)
+	changed := next != l.low
+	l.low = next
+	return changed
+}
+
+// nextLow is the verdict after a reading, from low before it.
+func nextLow(low bool, avail, floor uint64) bool {
 	switch {
-	case !l.low && avail < floor:
-		l.low = true
+	case !low && avail < floor:
 		return true
-	case l.low && avail >= Recovery(floor):
-		l.low = false
-		return true
+	case low && avail >= Recovery(floor):
+		return false
 	}
-	return false
+	return low
 }
 
 // Monitor is a node's readiness, kept between checks for the hysteresis.
@@ -103,16 +109,40 @@ type Monitor struct {
 
 // New builds a monitor; every resource starts ready.
 func New(cfg Config) *Monitor {
-	if cfg.Root == 0 {
-		cfg.Root = DefaultRootFloor
-	}
-	if cfg.Work == 0 {
-		cfg.Work = DefaultWorkFloor
-	}
+	cfg.Floors = withDefaults(cfg.Floors)
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
 	return &Monitor{cfg: cfg}
+}
+
+func withDefaults(f Floors) Floors {
+	if f.Root == 0 {
+		f.Root = DefaultRootFloor
+	}
+	if f.Work == 0 {
+		f.Work = DefaultWorkFloor
+	}
+	return f
+}
+
+// SetFloors replaces the floors (config reload; 0 selects the default)
+// and, when workDirs is not nil, the filesystems holding node data. The
+// verdicts keep their hysteresis: the next Check measures against them.
+func (m *Monitor) SetFloors(f Floors, workDirs []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cfg.Floors = withDefaults(f)
+	if workDirs != nil {
+		m.cfg.WorkDirs = append([]string(nil), workDirs...)
+	}
+}
+
+// Floors are the floors in force (defaults filled in).
+func (m *Monitor) Floors() Floors {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfg.Floors
 }
 
 // reading is one resource measured now. A filesystem statfs fails on
@@ -131,19 +161,19 @@ type reading struct {
 	absent bool
 }
 
-// read measures "/", the work filesystems (the least available counts)
-// and memory.
-func (m *Monitor) read() []reading {
-	root := reading{name: "/", reason: proto.UnreadyDiskLowRoot, lvl: &m.root, floor: m.cfg.Root}
+// read measures "/", the filesystems holding workDirs (the least
+// available counts) and memory against the floors f.
+func (m *Monitor) read(f Floors, workDirs []string) []reading {
+	root := reading{name: "/", reason: proto.UnreadyDiskLowRoot, lvl: &m.root, floor: f.Root}
 	root.avail, root.absent, root.err = m.diskAvail([]string{"/"})
-	work := reading{name: "node data (" + strings.Join(m.cfg.WorkDirs, ", ") + ")", reason: proto.UnreadyDiskLowWorkdir, lvl: &m.work, floor: m.cfg.Work}
-	work.avail, work.absent, work.err = m.diskAvail(m.cfg.WorkDirs)
+	work := reading{name: "node data (" + strings.Join(workDirs, ", ") + ")", reason: proto.UnreadyDiskLowWorkdir, lvl: &m.work, floor: f.Work}
+	work.avail, work.absent, work.err = m.diskAvail(workDirs)
 	mem := reading{name: "memory", reason: proto.UnreadyMemLow, lvl: &m.mem, memory: true, absent: m.cfg.Memory == nil}
 	if !mem.absent {
 		s, err := m.cfg.Memory()
 		mem.absent = errors.Is(err, hostmem.ErrUnsupported)
 		mem.err = err
-		mem.avail, mem.floor = s.AvailBytes, m.cfg.Mem
+		mem.avail, mem.floor = s.AvailBytes, f.Mem
 		if mem.floor == 0 {
 			mem.floor = DefaultMemFloor(s.TotalBytes)
 		}
@@ -177,7 +207,7 @@ func (m *Monitor) Check() []proto.UnreadyReason {
 	defer m.mu.Unlock()
 	var out []proto.UnreadyReason
 	var p Pressure
-	for _, r := range m.read() {
+	for _, r := range m.read(m.cfg.Floors, m.cfg.WorkDirs) {
 		switch {
 		case r.absent:
 			if r.memory && !m.memAbsent {
@@ -225,13 +255,63 @@ func (m *Monitor) Check() []proto.UnreadyReason {
 	return out
 }
 
+// Preview is the verdict Check would return now under the floors f (0:
+// the defaults) for the node data in workDirs, with missing as the gate
+// executor's missing programs, measured from the verdicts held now but
+// changing nothing: no verdict moves, nothing is logged, OnPressure is not
+// called. A config reload asks it before committing new floors.
+func (m *Monitor) Preview(f Floors, workDirs, missing []string) []proto.UnreadyReason {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []proto.UnreadyReason
+	for _, r := range m.read(withDefaults(f), workDirs) {
+		low := r.lvl.low
+		switch {
+		case r.absent:
+			continue
+		case r.memory && r.err != nil:
+		default:
+			low = nextLow(low, r.avail, r.floor)
+		}
+		if low {
+			out = append(out, r.reason)
+		}
+	}
+	if len(missing) > 0 {
+		out = append(out, proto.UnreadyExecutorMissing)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // Relieved reports whether every resource p names is back at its pressure
 // level, measured now without touching the verdicts: the GC's cue to stop.
 // A resource that cannot be read is not relieved.
 func (m *Monitor) Relieved(p Pressure) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, r := range m.read() {
+	return m.relieved(m.cfg.Floors, m.cfg.WorkDirs, p)
+}
+
+// RelievedAt is Relieved against the floors f (0: the defaults) and the
+// node data in workDirs rather than those in force: a GC pass measures
+// against the policy it started with, whatever a config reload swaps in
+// meanwhile (new floors, or an agent work volume joining the node data).
+func (m *Monitor) RelievedAt(f Floors, workDirs []string, p Pressure) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.relieved(withDefaults(f), workDirs, p)
+}
+
+// WorkDirs are the node data directories in force (a copy).
+func (m *Monitor) WorkDirs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.cfg.WorkDirs...)
+}
+
+func (m *Monitor) relieved(f Floors, workDirs []string, p Pressure) bool {
+	for _, r := range m.read(f, workDirs) {
 		if r.absent || r.memory && !p.Memory || !r.memory && !p.Disk {
 			continue
 		}

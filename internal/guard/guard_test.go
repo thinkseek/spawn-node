@@ -300,6 +300,55 @@ func TestSystemdUnitsInvariants(t *testing.T) {
 	if !strings.Contains(out, "RestartPreventExitStatus=243 78") {
 		t.Errorf("spawn-node-out.service missing RestartPreventExitStatus=243 78")
 	}
+	checkNodeDaemonUnit(t, byName["spawn-node.service"])
+}
+
+// checkNodeDaemonUnit audits spawn-node.service (O55 C1): KillMode=mixed so
+// a stop or upgrade signals only the daemon (never control-group, which
+// would mass-kill worker cgroups), a stop timeout covering the default
+// 5-minute drain plus 60 s, SIGHUP config reload and Restart=always.
+func checkNodeDaemonUnit(t *testing.T, unit string) {
+	t.Helper()
+	if unit == "" {
+		t.Fatal("missing required systemd unit spawn-node.service")
+	}
+	directives := map[string]string{}
+	for _, line := range strings.Split(unit, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "[") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Errorf("spawn-node.service: malformed line %q", line)
+			continue
+		}
+		if k == "Environment" {
+			ek, ev, _ := strings.Cut(v, "=")
+			directives["Environment:"+ek] = ev
+			continue
+		}
+		directives[k] = v
+	}
+	for k, want := range map[string]string{
+		"KillMode":                             "mixed",
+		"TimeoutStopSec":                       "360",
+		"ExecReload":                           "/bin/kill -HUP $MAINPID",
+		"Restart":                              "always",
+		"KillSignal":                           "SIGTERM",
+		"RestartPreventExitStatus":             "78 76",
+		"Environment:SPAWN_NODE_DRAIN_TIMEOUT": "5m",
+	} {
+		if got := directives[k]; got != want {
+			t.Errorf("spawn-node.service %s=%q, want %q", k, got, want)
+		}
+	}
+	if !strings.Contains(directives["ExecStart"], " run ") || !strings.Contains(directives["ExecStart"], "--config ") {
+		t.Errorf("spawn-node.service ExecStart must run the daemon with --config: %q", directives["ExecStart"])
+	}
+	if strings.Contains(unit, "KillMode=control-group") || strings.Contains(unit, "KillMode=process") {
+		t.Error("spawn-node.service must use KillMode=mixed only")
+	}
 }
 
 func hasNonEmptyDirective(unitText, prefix string) bool {

@@ -74,6 +74,19 @@ func defaultKillProcessGroup(pid int, expectedStartID string, sig syscall.Signal
 	return killProcessGroupWithStartFn(pid, expectedStartID, sig, processStartID)
 }
 
+// processAlive is kill(pid, 0): the process exists (EPERM: it exists but
+// belongs to someone else, which still means the PID is taken), and it has
+// not exited into a zombie (Linux /proc state Z, X or x).
+func processAlive(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	if err := syscall.Kill(pid, 0); err != nil && !errors.Is(err, syscall.EPERM) {
+		return false
+	}
+	return !processExited(pid)
+}
+
 func killProcessGroupWithStartFn(pid int, expectedStartID string, sig syscall.Signal, startFn func(int) (string, bool)) error {
 	if pid <= 1 || pid == os.Getpid() {
 		return fmt.Errorf("agentexec: refuse to signal invalid/self pid %d", pid)
