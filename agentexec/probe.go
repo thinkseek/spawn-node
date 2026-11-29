@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -72,15 +73,8 @@ func ProbeHerdr(ctx context.Context, sockPath string) HerdrProbeResult {
 		}
 		target = cands[0]
 	}
-	fi, err := os.Lstat(target)
-	if err != nil {
+	if err := verifySocketOwnerAndMode(target, false); err != nil {
 		return HerdrProbeResult{Socket: target, Error: err.Error()}
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return HerdrProbeResult{Socket: target, Error: "socket path must not be a symlink"}
-	}
-	if fi.Mode()&os.ModeSocket == 0 {
-		return HerdrProbeResult{Socket: target, Error: "path is not a unix socket"}
 	}
 
 	client := NewHerdrClient(target)
@@ -175,8 +169,5 @@ func firstLineLimited(s string, maxLen int) string {
 	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
 		s = strings.TrimSpace(s[:idx])
 	}
-	if len(s) > maxLen {
-		return s[:maxLen]
-	}
-	return s
+	return agentobs.TruncateUTF8(agentobs.RedactString(s), maxLen)
 }

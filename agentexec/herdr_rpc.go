@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -22,6 +23,9 @@ import (
 
 // ExpectedHerdrGeneration is the wire generation spoken by spawn-hc (`EXPECTED_GENERATION = 1`).
 const ExpectedHerdrGeneration = 1
+
+// MaxHerdrResponseBytes bounds single UDS JSON-RPC response lines read from spawn-hc.
+const MaxHerdrResponseBytes int64 = 4 << 20
 
 // ServerStatus is the parsed `server.status` response from spawn-hc.
 type ServerStatus struct {
@@ -54,9 +58,10 @@ type HerdrAPI interface {
 
 // HerdrClient is a zero-dependency Go stdlib Unix-domain-socket JSON-RPC 2.0 client.
 type HerdrClient struct {
-	SocketPath string
-	Timeout    time.Duration
-	seq        atomic.Uint64
+	SocketPath       string
+	Timeout          time.Duration
+	MaxResponseBytes int64
+	seq              atomic.Uint64
 }
 
 // NewHerdrClient creates a client talking to the UDS socket at socketPath.
@@ -88,8 +93,8 @@ type rpcResponse struct {
 }
 
 func (c *HerdrClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	if c.SocketPath == "" {
-		return nil, errors.New("herdr: empty socket path")
+	if err := verifySocketOwnerAndMode(c.SocketPath, false); err != nil {
+		return nil, fmt.Errorf("herdr %s verify %s: %w", method, c.SocketPath, err)
 	}
 	timeout := c.Timeout
 	if timeout <= 0 {
@@ -122,8 +127,15 @@ func (c *HerdrClient) call(ctx context.Context, method string, params any) (json
 		return nil, fmt.Errorf("herdr %s write: %w", method, err)
 	}
 
-	br := bufio.NewReader(conn)
+	maxBytes := c.MaxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxHerdrResponseBytes
+	}
+	br := bufio.NewReader(io.LimitReader(conn, maxBytes+1))
 	line, err := br.ReadBytes('\n')
+	if int64(len(line)) > maxBytes {
+		return nil, fmt.Errorf("herdr %s read: response exceeds %d bytes", method, maxBytes)
+	}
 	if err != nil && len(line) == 0 {
 		return nil, fmt.Errorf("herdr %s read: %w", method, err)
 	}
@@ -361,15 +373,11 @@ func DiscoverHerdrSockets(environ []string) []string {
 
 	seen := map[string]bool{}
 	var found []string
-	checkSock := func(p string) {
+	checkSock := func(p string, checkParent bool) {
 		if p == "" || seen[p] {
 			return
 		}
-		fi, err := os.Lstat(p)
-		if err != nil {
-			return
-		}
-		if fi.Mode()&os.ModeSymlink != 0 || fi.Mode()&os.ModeSocket == 0 {
+		if err := verifySocketOwnerAndMode(p, checkParent); err != nil {
 			return
 		}
 		seen[p] = true
@@ -377,9 +385,12 @@ func DiscoverHerdrSockets(environ []string) []string {
 	}
 
 	for _, p := range explicit {
-		checkSock(p)
+		checkSock(p, false)
 	}
 	for _, dir := range dirs {
+		if err := verifyDirOwnerAndMode(dir); err != nil {
+			continue
+		}
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
@@ -392,7 +403,7 @@ func DiscoverHerdrSockets(environ []string) []string {
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			checkSock(filepath.Join(dir, name))
+			checkSock(filepath.Join(dir, name), true)
 		}
 	}
 	return found

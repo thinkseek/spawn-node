@@ -62,6 +62,7 @@ type AgentEventsAnswer struct {
 }
 
 // AgentGrantInputs is the typed `Grant.Inputs` payload for `JobKindAgent`.
+// Experimental Wave 2 (AR-5B) node-side forward contract.
 type AgentGrantInputs struct {
 	Engine                string `json:"engine"`
 	Terminal              string `json:"terminal,omitempty"`

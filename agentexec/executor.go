@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/heartbeat"
@@ -28,6 +29,8 @@ const (
 	DefaultDrainCutoffReserve = 15 * time.Second
 	// DefaultPollInterval sets how often running terminals are sampled.
 	DefaultPollInterval = 250 * time.Millisecond
+	// MaxConsecutiveHerdrErrors aborts a supervised agent job fail-closed if spawn-hc is unreachable.
+	MaxConsecutiveHerdrErrors = 5
 )
 
 // LocalTerminalName deterministically maps a grant job ID onto a valid single-segment
@@ -51,26 +54,29 @@ func LocalTerminalName(jobID string) string {
 
 // Config configures an agent lease Executor.
 type Config struct {
-	WorkRoot     string
-	Host         string
-	Node         string
-	Tier         string
-	BootID       string
-	Capacities   map[string]int64
-	Engines      map[string]string // optional explicit binary per engine
-	AgentSandbox string            // "", "none", "bwrap", "sandbox-exec"
-	Path         string
-	Home         string
-	PollInterval time.Duration
+	WorkRoot       string
+	ForbiddenRoots []string
+	Host           string
+	Node           string
+	Tier           string
+	BootID         string
+	Capacities     map[string]int64
+	Engines        map[string]string // optional explicit binary per engine
+	Path           string
+	Home           string
+	PollInterval   time.Duration
+	MaxLogBytes    int
+	MaxHerdrErrors int
 
 	HerdrSocket string
 	Herdr       HerdrAPI // optional injected client (tests)
 	Pusher      *agentobs.Pusher
 	Cursors     *agentobs.CursorStore
 
-	Logf       func(format string, a ...any)
-	Now        func() time.Time
-	OnFinished func(proto.JobEpoch)
+	KillProcessGroup func(pid int, sig syscall.Signal) error
+	Logf             func(format string, a ...any)
+	Now              func() time.Time
+	OnFinished       func(proto.JobEpoch)
 }
 
 // Executor launches and supervises `JobKind::Agent` leases via `spawn-hc`.
@@ -95,6 +101,15 @@ func New(cfg Config) (*Executor, error) {
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = DefaultPollInterval
+	}
+	if cfg.MaxLogBytes <= 0 {
+		cfg.MaxLogBytes = proto.MaxResultLog
+	}
+	if cfg.MaxHerdrErrors <= 0 {
+		cfg.MaxHerdrErrors = MaxConsecutiveHerdrErrors
+	}
+	if cfg.KillProcessGroup == nil {
+		cfg.KillProcessGroup = defaultKillProcessGroup
 	}
 	caps := make(map[string]int64, len(cfg.Capacities))
 	for k, v := range cfg.Capacities {
@@ -128,32 +143,35 @@ func (e *Executor) herdrClient() (HerdrAPI, error) {
 			return nil, errors.New("no spawn-hc socket available")
 		}
 		sock = cands[0]
+	} else if err := verifySocketOwnerAndMode(sock, false); err != nil {
+		return nil, err
 	}
 	return NewHerdrClient(sock), nil
 }
 
 func (e *Executor) reserve(cost map[string]int64, engine string) (map[string]int64, error) {
 	charges := make(map[string]int64)
-	if len(cost) > 0 {
-		for k, v := range cost {
-			if v > 0 {
-				charges[k] = v
-			}
-		}
-	} else {
-		eKey := "agent_" + engine
-		e.mu.Lock()
-		_, hasEnginePool := e.capacities[eKey]
-		e.mu.Unlock()
-		if hasEnginePool {
-			charges[eKey] = 1
-		} else {
-			charges["agent_session"] = 1
+	for k, v := range cost {
+		if v > 0 {
+			charges[k] = v
 		}
 	}
+	eKey := "agent_" + engine
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// Always enforce the engine pool quota if configured, even if grant overrides Cost with agent_session.
+	if engineTotal, hasEnginePool := e.capacities[eKey]; hasEnginePool {
+		if engineTotal <= 0 {
+			return nil, fmt.Errorf("%w: engine pool %s unavailable", heartbeat.ErrRefused, eKey)
+		}
+		if charges[eKey] == 0 {
+			charges[eKey] = 1
+		}
+	} else if len(charges) == 0 {
+		charges["agent_session"] = 1
+	}
+
 	for k, need := range charges {
 		total, ok := e.capacities[k]
 		if !ok || total <= 0 || e.used[k]+need > total {
@@ -177,7 +195,130 @@ func (e *Executor) release(charges map[string]int64) {
 	}
 }
 
-// Start validates an agent grant, reserves its pool slot, and starts its supervision goroutine.
+func withinDir(base, candidate string) bool {
+	rel, err := filepath.Rel(base, candidate)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+func (e *Executor) checkNotForbidden(candidate string) error {
+	for _, fr := range e.cfg.ForbiddenRoots {
+		if fr == "" {
+			continue
+		}
+		absFR, err := filepath.Abs(fr)
+		if err != nil {
+			continue
+		}
+		if withinDir(absFR, candidate) {
+			return fmt.Errorf("workdir %q overlaps forbidden directory %q", candidate, absFR)
+		}
+		if realFR, err := filepath.EvalSymlinks(absFR); err == nil && withinDir(realFR, candidate) {
+			return fmt.Errorf("workdir %q resolves inside forbidden directory %q", candidate, realFR)
+		}
+	}
+	return nil
+}
+
+func (e *Executor) resolveWorkDir(g *proto.Grant, in proto.AgentGrantInputs) (string, error) {
+	base := e.cfg.WorkRoot
+	if base == "" {
+		base = filepath.Join(os.TempDir(), "spawn-agent-work")
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(absBase, 0o700); err != nil {
+		return "", err
+	}
+	realBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", err
+	}
+	if err := e.checkNotForbidden(absBase); err != nil {
+		return "", err
+	}
+	if err := e.checkNotForbidden(realBase); err != nil {
+		return "", err
+	}
+
+	var target string
+	if in.WorkingDir == "" {
+		target = filepath.Join(realBase, g.JobID+"."+strconv.FormatUint(g.LeaseEpoch, 10))
+	} else {
+		cleaned := filepath.Clean(in.WorkingDir)
+		if filepath.IsAbs(cleaned) {
+			switch {
+			case withinDir(absBase, cleaned):
+				rel, err := filepath.Rel(absBase, cleaned)
+				if err != nil {
+					return "", err
+				}
+				target = filepath.Join(realBase, rel)
+			case withinDir(realBase, cleaned):
+				target = cleaned
+			default:
+				return "", fmt.Errorf("working_dir %q escapes configured work_root %q", in.WorkingDir, realBase)
+			}
+		} else {
+			target = filepath.Join(realBase, cleaned)
+			if !withinDir(realBase, target) {
+				return "", fmt.Errorf("working_dir %q traverses outside work_root %q", in.WorkingDir, realBase)
+			}
+		}
+	}
+
+	if err := e.checkExistingAncestorsWithin(realBase, target); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		return "", err
+	}
+	realTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return "", err
+	}
+	if !withinDir(realBase, realTarget) {
+		return "", fmt.Errorf("working_dir %q resolved via symlink outside work_root", in.WorkingDir)
+	}
+	if err := e.checkNotForbidden(realTarget); err != nil {
+		return "", err
+	}
+	return realTarget, nil
+}
+
+func (e *Executor) checkExistingAncestorsWithin(realBase, target string) error {
+	cur := filepath.Clean(target)
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return rerr
+			}
+			full := resolved
+			for i := len(tail) - 1; i >= 0; i-- {
+				full = filepath.Join(full, tail[i])
+			}
+			if !withinDir(realBase, full) {
+				return fmt.Errorf("working_dir symlink ancestor %q escapes work_root %q", cur, realBase)
+			}
+			return e.checkNotForbidden(full)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+	return nil
+}
+
+// Start validates an agent grant, confines its workdir, reserves its pool slot, and starts supervision.
 func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	if g == nil || g.Kind != proto.JobKindAgent {
 		return nil, fmt.Errorf("%w: unsupported kind %q", heartbeat.ErrRefused, g.Kind)
@@ -187,6 +328,10 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
 	}
 	if err := proto.CheckGrantEnvForKind(proto.JobKindAgent, g.Env); err != nil {
+		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+	}
+	workDir, err := e.resolveWorkDir(g, in)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
 	}
 	client, err := e.herdrClient()
@@ -212,6 +357,7 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		in:        in,
 		client:    client,
 		dir:       resultDir,
+		workDir:   workDir,
 		localTerm: localTerm,
 		charges:   charges,
 		ctx:       ctx,
@@ -220,10 +366,59 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		done:      make(chan struct{}),
 		started:   e.cfg.Now(),
 		code:      -1,
-		phase:     "starting",
+		phase:     proto.PhaseFetching,
+		logBuf:    boundedTailBuffer{max: e.cfg.MaxLogBytes},
 	}
 	go j.run()
 	return j, nil
+}
+
+type boundedTailBuffer struct {
+	max        int
+	buf        []byte
+	totalBytes int64
+	truncated  bool
+}
+
+func (b *boundedTailBuffer) Append(line string) {
+	if line == "" {
+		return
+	}
+	clean := agentobs.RedactString(line)
+	if !strings.HasSuffix(clean, "\n") {
+		clean += "\n"
+	}
+	b.totalBytes += int64(len(clean))
+	if b.max <= 0 {
+		b.truncated = true
+		return
+	}
+	if len(clean) >= b.max {
+		tail := agentobs.TailUTF8(clean, b.max)
+		if int64(len(clean)) > int64(len(tail)) || len(b.buf) > 0 {
+			b.truncated = true
+		}
+		nb := make([]byte, len(tail), b.max)
+		copy(nb, tail)
+		b.buf = nb
+		return
+	}
+	if len(b.buf)+len(clean) <= b.max {
+		b.buf = append(b.buf, clean...)
+		return
+	}
+	b.truncated = true
+	combined := make([]byte, len(b.buf)+len(clean))
+	copy(combined, b.buf)
+	copy(combined[len(b.buf):], clean)
+	drop := len(combined) - b.max
+	for drop < len(combined) && !utf8.RuneStart(combined[drop]) {
+		drop++
+	}
+	kept := combined[drop:]
+	nb := make([]byte, len(kept), b.max)
+	copy(nb, kept)
+	b.buf = nb
 }
 
 // Job is one active supervised `JobKind::Agent` lease implementing leases.Job,
@@ -234,6 +429,7 @@ type Job struct {
 	in        proto.AgentGrantInputs
 	client    HerdrAPI
 	dir       string
+	workDir   string
 	localTerm string
 	charges   map[string]int64
 
@@ -246,22 +442,25 @@ type Job struct {
 
 	mu            sync.Mutex
 	reason        string
-	phase         string
+	phase         proto.LeasePhase
 	code          int
 	drainDeadline time.Time
 	herdrAddr     string
+	herdrPID      int
 	seq           uint64
 	lastScreenDig string
+	lastScreenTxt string
 	latestKey     string
 	transcriptOff int64
 	nativeSessID  string
-	stdout        strings.Builder
+	logBuf        boundedTailBuffer
 }
 
 // Done closes once the job finishes, flushes events, and writes its result metadata.
 func (j *Job) Done() <-chan struct{} { return j.done }
 
-// Pgid returns 0 because agent subprocesses are owned inside detached spawn-hc PTYs.
+// Pgid returns 0 because agent subprocesses are owned inside detached spawn-hc PTYs;
+// Cancel implements direct kill retries plus OS PID/process-group SIGTERM/SIGKILL fallback.
 func (j *Job) Pgid() int { return 0 }
 
 // ExitCode returns the final process exit status (-1 before finish or on abort).
@@ -271,14 +470,14 @@ func (j *Job) ExitCode() int {
 	return j.code
 }
 
-// Phase reports the current agent execution stage for BeatLease telemetry.
-func (j *Job) Phase() string {
+// Phase reports the current agent execution stage mapped to the closed wire enum.
+func (j *Job) Phase() proto.LeasePhase {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.phase
 }
 
-func (j *Job) setPhase(p string) {
+func (j *Job) setPhase(p proto.LeasePhase) {
 	j.mu.Lock()
 	j.phase = p
 	j.mu.Unlock()
@@ -296,23 +495,43 @@ func (j *Job) Cancel(reason string) {
 	if j.reason == "" {
 		j.reason = reason
 	}
-	addr := j.herdrAddr
 	j.mu.Unlock()
 	j.cancel()
+	j.forceTerminate()
+}
+
+func (j *Job) forceTerminate() {
+	j.mu.Lock()
+	addr := j.herdrAddr
+	pid := j.herdrPID
+	j.mu.Unlock()
+
 	if addr != "" {
-		kCtx, kCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = j.client.KillTerminal(kCtx, addr)
-		kCancel()
+		for attempt := 0; attempt < 3; attempt++ {
+			kCtx, kCancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+			err := j.client.KillTerminal(kCtx, addr)
+			kCancel()
+			if err == nil {
+				return
+			}
+			if attempt < 2 {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	}
+	if pid > 1 {
+		_ = j.e.cfg.KillProcessGroup(pid, syscall.SIGTERM)
+		time.Sleep(300 * time.Millisecond)
+		_ = j.e.cfg.KillProcessGroup(pid, syscall.SIGKILL)
 	}
 }
 
-// RequestDrain initiates cooperative Epoch Drain so the agent finishes or hands off
-// cleanly before deadline instead of aborting mid-Turn.
+// RequestDrain initiates cooperative Epoch Drain so the agent winds down
+// cleanly at a Turn boundary before deadline instead of aborting mid-Turn.
 func (j *Job) RequestDrain(deadline time.Time) {
 	j.drainOnce.Do(func() {
 		j.mu.Lock()
 		j.drainDeadline = deadline
-		j.phase = "draining"
 		j.mu.Unlock()
 		close(j.drainCh)
 	})
@@ -327,10 +546,7 @@ func (j *Job) appendLog(line string) {
 		return
 	}
 	j.mu.Lock()
-	j.stdout.WriteString(line)
-	if !strings.HasSuffix(line, "\n") {
-		j.stdout.WriteByte('\n')
-	}
+	j.logBuf.Append(line)
 	j.mu.Unlock()
 }
 
@@ -375,29 +591,7 @@ func (j *Job) buildWorkerEnv(tmpDir string) ([]string, map[string]string, error)
 	return envList, envMap, nil
 }
 
-func (j *Job) resolveWorkDir() (string, error) {
-	if j.in.WorkingDir != "" {
-		abs, err := filepath.Abs(j.in.WorkingDir)
-		if err != nil {
-			return "", err
-		}
-		if err := os.MkdirAll(abs, 0o700); err != nil {
-			return "", err
-		}
-		return abs, nil
-	}
-	base := j.e.cfg.WorkRoot
-	if base == "" {
-		base = filepath.Join(os.TempDir(), "spawn-agent-work")
-	}
-	wd := filepath.Join(base, j.g.JobID+"."+strconv.FormatUint(j.g.LeaseEpoch, 10))
-	if err := os.MkdirAll(wd, 0o700); err != nil {
-		return "", err
-	}
-	return wd, nil
-}
-
-func (j *Job) engineArgv(workDir string) []string {
+func (j *Job) engineArgv() []string {
 	bin := j.e.cfg.Engines[j.in.Engine]
 	if bin == "" {
 		bin = j.in.Engine
@@ -411,19 +605,6 @@ func (j *Job) engineArgv(workDir string) []string {
 		j.nativeSessID = j.in.ResumeNativeSessionID
 		j.mu.Unlock()
 		args = append(args, "--resume", j.in.ResumeNativeSessionID)
-	}
-	switch j.e.cfg.AgentSandbox {
-	case "bwrap":
-		if runtime.GOOS == "linux" {
-			wrapped := []string{"bwrap", "--dev", "/dev", "--proc", "/proc", "--bind", workDir, workDir, "--"}
-			return append(wrapped, args...)
-		}
-	case "sandbox-exec":
-		if runtime.GOOS == "darwin" {
-			profile := `(version 1)(allow default)`
-			wrapped := []string{"sandbox-exec", "-p", profile}
-			return append(wrapped, args...)
-		}
 	}
 	return args
 }
@@ -470,6 +651,44 @@ func (j *Job) emitObservation(fidelity, eventKind, summary string, origins []str
 	j.mu.Unlock()
 }
 
+func screenDelta(prev, cur string) string {
+	if cur == "" || prev == cur {
+		return ""
+	}
+	if prev == "" {
+		return cur
+	}
+	prevLines := strings.Split(strings.TrimSuffix(prev, "\n"), "\n")
+	curLines := strings.Split(strings.TrimSuffix(cur, "\n"), "\n")
+
+	maxOverlap := len(prevLines)
+	if len(curLines) < maxOverlap {
+		maxOverlap = len(curLines)
+	}
+	for k := maxOverlap; k > 0; k-- {
+		match := true
+		off := len(prevLines) - k
+		for i := 0; i < k; i++ {
+			if prevLines[off+i] != curLines[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return strings.Join(curLines[k:], "\n")
+		}
+	}
+
+	prefix := 0
+	for prefix < len(prevLines) && prefix < len(curLines) && prevLines[prefix] == curLines[prefix] {
+		prefix++
+	}
+	if prefix > 0 {
+		return strings.Join(curLines[prefix:], "\n")
+	}
+	return cur
+}
+
 func (j *Job) run() {
 	defer func() {
 		j.e.release(j.charges)
@@ -480,13 +699,7 @@ func (j *Job) run() {
 		}
 	}()
 
-	workDir, err := j.resolveWorkDir()
-	if err != nil {
-		j.appendLog("workdir error: " + err.Error())
-		j.finishResult(nil, result.WrapSandboxFailed, nil)
-		return
-	}
-	tmpDir := filepath.Join(workDir, ".tmp")
+	tmpDir := filepath.Join(j.workDir, ".tmp")
 	_ = os.MkdirAll(tmpDir, 0o700)
 	_, envMap, err := j.buildWorkerEnv(tmpDir)
 	if err != nil {
@@ -495,10 +708,10 @@ func (j *Job) run() {
 		return
 	}
 
-	argv := j.engineArgv(workDir)
+	argv := j.engineArgv()
 	addr, err := j.client.RunTerminal(j.ctx, RunTerminalReq{
 		Argv: argv,
-		Cwd:  workDir,
+		Cwd:  j.workDir,
 		Cols: 200,
 		Rows: 120,
 		Labels: map[string]string{
@@ -516,7 +729,12 @@ func (j *Job) run() {
 	j.mu.Lock()
 	j.herdrAddr = addr
 	j.mu.Unlock()
-	j.setPhase("running_turn")
+	if j.ctx.Err() != nil {
+		j.forceTerminate()
+		j.finishResult(nil, "", nil)
+		return
+	}
+	j.setPhase(proto.PhaseRunning)
 	j.appendLog("started terminal " + addr + " (" + j.in.Engine + ")")
 	j.emitObservation("control_only", "turn_started", "started "+j.in.Engine+" on "+j.localTerm, []string{"spawn_control"}, map[string]any{
 		"job_id":      j.g.JobID,
@@ -541,38 +759,61 @@ func (j *Job) run() {
 	ticker := time.NewTicker(j.e.cfg.PollInterval)
 	defer ticker.Stop()
 
-	var exitCode *int
-	var handoff *result.AgentHandoff
-	var drainTimer *time.Timer
-	var drainTimerC <-chan time.Time
+	var (
+		exitCode             *int
+		wrapErr              string
+		handoff              *result.AgentHandoff
+		drainTimer           *time.Timer
+		drainTimerC          <-chan time.Time
+		consecutiveGetErrors int
+	)
 
-	sampleTerminal := func() (done bool, code *int) {
+	sampleTerminal := func() (done bool, code *int, aborted bool) {
 		info, err := j.client.GetTerminal(j.ctx, addr)
-		if err == nil {
-			if txt, rerr := j.client.ReadTerminal(j.ctx, addr, 120); rerr == nil && txt != "" {
-				dig := agentobs.DigestScreen(txt)
-				j.mu.Lock()
-				changed := dig != j.lastScreenDig
-				if changed {
-					j.lastScreenDig = dig
-				}
-				j.mu.Unlock()
-				if changed {
-					j.appendLog(txt)
-					j.emitObservation("screen_only", "output_delta", txt, []string{"herdr_pty"}, map[string]any{
-						"screen_digest": dig,
-					})
-				}
+		if err != nil {
+			consecutiveGetErrors++
+			j.logf("terminal.get failed (%d/%d): %v", consecutiveGetErrors, j.e.cfg.MaxHerdrErrors, err)
+			if consecutiveGetErrors >= j.e.cfg.MaxHerdrErrors {
+				j.appendLog(fmt.Sprintf("spawn-hc unreachable after %d terminal.get failures: %v", consecutiveGetErrors, err))
+				return true, nil, true
 			}
-			if !info.Alive || info.Exit != nil {
-				c := 0
-				if info.Exit != nil {
-					c = *info.Exit
+			return false, nil, false
+		}
+		consecutiveGetErrors = 0
+		if info.PID > 1 {
+			j.mu.Lock()
+			j.herdrPID = info.PID
+			j.mu.Unlock()
+		}
+		if txt, rerr := j.client.ReadTerminal(j.ctx, addr, 120); rerr == nil && txt != "" {
+			dig := agentobs.DigestScreen(txt)
+			j.mu.Lock()
+			changed := dig != j.lastScreenDig
+			var delta string
+			if changed {
+				delta = screenDelta(j.lastScreenTxt, txt)
+				j.lastScreenDig = dig
+				j.lastScreenTxt = txt
+			}
+			j.mu.Unlock()
+			if changed {
+				if delta != "" {
+					j.appendLog(delta)
 				}
-				return true, &c
+				tailSummary := agentobs.TailUTF8(agentobs.RedactString(txt), agentobs.MaxSummaryBytes)
+				j.emitObservation("screen_only", "output_delta", tailSummary, []string{"herdr_pty"}, map[string]any{
+					"screen_digest": dig,
+				})
 			}
 		}
-		return false, nil
+		if !info.Alive || info.Exit != nil {
+			c := 0
+			if info.Exit != nil {
+				c = *info.Exit
+			}
+			return true, &c, false
+		}
+		return false, nil, false
 	}
 
 loop:
@@ -587,9 +828,7 @@ loop:
 				j.reason = "timed_out"
 			}
 			j.mu.Unlock()
-			kCtx, kCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = j.client.KillTerminal(kCtx, addr)
-			kCancel()
+			j.forceTerminate()
 			break loop
 
 		case <-j.drainCh:
@@ -610,8 +849,8 @@ loop:
 			}
 
 		case <-drainTimerC:
-			zero := 0
-			exitCode = &zero
+			exitCode = nil
+			wrapErr = result.WrapAgentDrained
 			j.mu.Lock()
 			ns := j.nativeSessID
 			lk := j.latestKey
@@ -627,13 +866,17 @@ loop:
 				WorkspaceSnapshotDigest: j.in.SnapshotDigest,
 				LatestKey:               lk,
 			}
-			kCtx, kCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = j.client.KillTerminal(kCtx, addr)
-			kCancel()
+			j.forceTerminate()
 			break loop
 
 		case <-ticker.C:
-			if finished, c := sampleTerminal(); finished {
+			if finished, c, aborted := sampleTerminal(); finished {
+				if aborted {
+					exitCode = nil
+					wrapErr = result.WrapSandboxFailed
+					j.forceTerminate()
+					break loop
+				}
 				exitCode = c
 				if drainTimer != nil {
 					drainTimer.Stop()
@@ -642,7 +885,7 @@ loop:
 					lk := j.latestKey
 					j.mu.Unlock()
 					handoff = &result.AgentHandoff{
-						HandoffReason:           "drain",
+						HandoffReason:           "drain_completed",
 						Terminal:                j.localTerm,
 						Engine:                  j.in.Engine,
 						NativeSessionID:         ns,
@@ -659,7 +902,7 @@ loop:
 		drainTimer.Stop()
 	}
 
-	j.setPhase("flushing_events")
+	j.setPhase(proto.PhaseCollecting)
 	if j.e.cfg.Pusher != nil {
 		flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
@@ -672,14 +915,21 @@ loop:
 			j.mu.Unlock()
 		}
 	}
-	j.finishResult(exitCode, "", handoff)
+	j.finishResult(exitCode, wrapErr, handoff)
 }
 
 func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentHandoff) {
 	j.mu.Lock()
-	rawLog := j.stdout.String()
+	totalBytes := j.logBuf.totalBytes
+	truncated := j.logBuf.truncated
+	rawLog := string(j.logBuf.buf)
 	j.mu.Unlock()
+
 	logText := agentobs.RedactString(rawLog)
+	if len(logText) > j.e.cfg.MaxLogBytes {
+		logText = agentobs.TailUTF8(logText, j.e.cfg.MaxLogBytes)
+		truncated = true
+	}
 
 	var logBytes int64
 	var logHash string
@@ -694,15 +944,14 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 	} else {
 		// Write <dir>/log matching result.Submitter contract and hash identically.
 		logBytes = int64(len(logText))
-		if int64(len(logText)) > proto.MaxResultLog {
-			logText = logText[len(logText)-proto.MaxResultLog:]
-			logBytes = int64(len(logText))
-		}
 		logHash = proto.SHA256Hex([]byte(logText))
 		if err := os.WriteFile(filepath.Join(j.dir, "log"), []byte(logText), 0o600); err != nil {
 			j.logf("write log: %v", err)
 			return
 		}
+	}
+	if totalBytes == 0 {
+		totalBytes = logBytes
 	}
 
 	reason := j.getReason()
@@ -718,9 +967,10 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		TimedOut:    reason == "timed_out",
 		SelfFenced:  reason == leases.KillSelfFenced,
 		Seconds:     int64(elapsed / time.Second),
-		StdoutBytes: logBytes,
+		StdoutBytes: totalBytes,
 		LogBytes:    logBytes,
 		LogSHA256:   logHash,
+		Truncated:   truncated,
 		Env: &result.Env{
 			Host: j.e.cfg.Host,
 			Node: j.e.cfg.Node,

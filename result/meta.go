@@ -30,6 +30,9 @@ const (
 	WrapSandboxFailed         = "sandbox_failed"
 	WrapTmpfsBudgetExceeded   = "tmpfs_budget_exceeded"
 	WrapUnsupported           = "unsupported_kind"
+	// WrapAgentDrained marks a JobKind::Agent lease interrupted by cooperative Epoch Drain for handoff.
+	// Experimental Wave 2 (AR-5B) node-side outcome code.
+	WrapAgentDrained = "agent_drained"
 )
 
 // Inputs are the five input fields the primary compares (shadow.rs
@@ -52,6 +55,9 @@ type Env struct {
 
 // AgentHandoff carries optional Epoch Drain graceful-handoff state for JobKind::Agent
 // so the primary can resume the native session and workspace on another node.
+//
+// Experimental Wave 2 (AR-5B) node-side forward contract: upstream
+// spawn-node-proto@6462c993 ResultMeta ignores unknown fields until Wave 2 lands.
 type AgentHandoff struct {
 	HandoffReason           string `json:"handoff_reason,omitempty"`
 	Terminal                string `json:"terminal,omitempty"`

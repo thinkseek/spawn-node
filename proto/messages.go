@@ -13,6 +13,9 @@ import (
 )
 
 // Canonical JobKind values carried in signed grants.
+//
+// Experimental forward contract: JobKindAgent is aligned with upstream Wave 2
+// AR-5B; upstream spawn@6462c993 only persists gate, gate_shadow, build, and de_batch.
 const (
 	JobKindGate       = "gate"
 	JobKindGateShadow = "gate_shadow"
@@ -106,13 +109,32 @@ type FreeTotal struct {
 	Total int64 `json:"total"`
 }
 
+// LeasePhase is the closed wire enum for BeatLease.Phase (`fetching`, `running`, `collecting`),
+// matching spawn-node-proto/src/heartbeat.rs::Phase.
+type LeasePhase string
+
+const (
+	PhaseFetching   LeasePhase = "fetching"
+	PhaseRunning    LeasePhase = "running"
+	PhaseCollecting LeasePhase = "collecting"
+)
+
+// ValidLeasePhase reports whether p is one of the closed wire Phase values.
+func ValidLeasePhase(p LeasePhase) bool {
+	switch p {
+	case PhaseFetching, PhaseRunning, PhaseCollecting:
+		return true
+	}
+	return false
+}
+
 // BeatLease is one entry of a beat's `leases`. Phase and ElapsedS are
 // informational and are the first thing dropped when a beat nears 4 KiB.
 type BeatLease struct {
-	JobID      string `json:"job_id"`
-	LeaseEpoch uint64 `json:"lease_epoch"`
-	Phase      string `json:"phase,omitempty"`
-	ElapsedS   *int64 `json:"elapsed_s,omitempty"`
+	JobID      string     `json:"job_id"`
+	LeaseEpoch uint64     `json:"lease_epoch"`
+	Phase      LeasePhase `json:"phase,omitempty"`
+	ElapsedS   *int64     `json:"elapsed_s,omitempty"`
 }
 
 // JobEpoch names one lease: a job at one epoch.
@@ -155,8 +177,13 @@ type Heartbeat struct {
 }
 
 // Marshal encodes the beat compactly, without HTML escaping, with empty
-// lists as [] (never null).
+// lists as [] (never null), enforcing closed wire enums such as LeasePhase.
 func (h Heartbeat) Marshal() ([]byte, error) {
+	for _, l := range h.Leases {
+		if l.Phase != "" && !ValidLeasePhase(l.Phase) {
+			return nil, fmt.Errorf("heartbeat: invalid lease phase %q", l.Phase)
+		}
+	}
 	if h.Leases == nil {
 		h.Leases = []BeatLease{}
 	}
@@ -247,6 +274,7 @@ var AllowedGrantEnv = []string{
 }
 
 // AllowedAgentGrantEnv lists environment variables permitted in JobKind::Agent grants.
+// Experimental Wave 2 (AR-5B) node-side forward contract.
 var AllowedAgentGrantEnv = []string{
 	"LANG", "TERM", "NO_COLOR", "SPAWN_AGENT_MODEL", "SPAWN_EXECUTION_ID",
 	"SPAWN_SESSION_ID", "SPAWN_TASK_ID", "SPAWN_MISSION_ID", "CLAUDE_MODEL",

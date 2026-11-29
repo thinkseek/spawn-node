@@ -219,13 +219,23 @@ func startAgentNode(n *node, customize func(*Options)) *Node {
 	return nil
 }
 
+func makePortableEngineScript(t *testing.T, name string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\necho \""+name+" 1.2.3\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestAgentDarwinDecoupledCapacityAndEndToEndGrant(t *testing.T) {
 	hc := startMockDaemonHerdr(t)
+	claudeBin := makePortableEngineScript(t, "claude")
 	enrolledSpec := []byte(`{"v":1,"name":"mac24","cell_id":"c0","labels":["darwin","arm64"],"resources_total":{"cores":12,"mem_mb":65536,"disk_mb":500000},"capacities_total":{"gate_sandbox":2,"agent_claude":2},"tmpfs_budget_mb":4096}`)
 	cfg := &Config{
 		Sandbox:      "namespace",
 		HerdrSocket:  hc.sock,
-		AgentEngines: map[string]string{"claude": "/bin/true"},
+		AgentEngines: map[string]string{"claude": claudeBin},
 	}
 	n := newCustomAgentNode(t, enrolledSpec, cfg)
 
@@ -340,6 +350,16 @@ func TestAgentDarwinDecoupledCapacityAndEndToEndGrant(t *testing.T) {
 	if poolMap["gate_sandbox"].Total != 0 || poolMap["agent_claude"].Total != 2 {
 		t.Fatalf("unexpected beat pools: %+v", poolMap)
 	}
+	for i, hb := range beatsCopy {
+		for _, bl := range hb.Leases {
+			if !proto.ValidLeasePhase(bl.Phase) {
+				t.Fatalf("beat[%d] emitted invalid lease phase %q (must match closed wire enum)", i, bl.Phase)
+			}
+		}
+		if _, err := hb.Marshal(); err != nil {
+			t.Fatalf("beat[%d].Marshal failed: %v", i, err)
+		}
+	}
 
 	// Verify mock spawn-hc invocations.
 	hc.mu.Lock()
@@ -389,11 +409,12 @@ func TestAgentDarwinDecoupledCapacityAndEndToEndGrant(t *testing.T) {
 }
 
 func TestAgentPartialEngineDegradationZeroesOnlyFailingPool(t *testing.T) {
+	claudeBin := makePortableEngineScript(t, "claude")
 	enrolledSpec := []byte(`{"v":1,"name":"mac24","cell_id":"c0","labels":["darwin","arm64"],"resources_total":{"cores":12,"mem_mb":65536,"disk_mb":500000},"capacities_total":{"gate_sandbox":2,"agent_claude":2,"agent_agy":2},"tmpfs_budget_mb":4096}`)
 	cfg := &Config{
 		Sandbox: "namespace",
 		AgentEngines: map[string]string{
-			"claude": "/bin/true",
+			"claude": claudeBin,
 			"agy":    "/nonexistent/agy",
 		},
 	}

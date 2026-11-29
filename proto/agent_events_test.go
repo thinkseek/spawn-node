@@ -225,3 +225,50 @@ func TestVerifyGrantAgentKindAndEnv(t *testing.T) {
 		t.Error("expected federated terminal in agent inputs to fail")
 	}
 }
+
+func TestHeartbeatLeasePhaseClosedWireEnum(t *testing.T) {
+	el := int64(5)
+	for _, valid := range []proto.LeasePhase{proto.PhaseFetching, proto.PhaseRunning, proto.PhaseCollecting} {
+		if !proto.ValidLeasePhase(valid) {
+			t.Fatalf("ValidLeasePhase(%q) = false, want true", valid)
+		}
+		hb := proto.Heartbeat{
+			V:          1,
+			CellID:     "c0",
+			State:      "active",
+			SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Leases: []proto.BeatLease{{
+				JobID:      "agent-01234567",
+				LeaseEpoch: 1,
+				Phase:      valid,
+				ElapsedS:   &el,
+			}},
+			Edge: proto.EdgeTimer,
+		}
+		if _, err := hb.Marshal(); err != nil {
+			t.Fatalf("Heartbeat.Marshal with valid phase %q failed: %v", valid, err)
+		}
+	}
+
+	for _, invalid := range []proto.LeasePhase{"starting", "running_turn", "draining", "flushing_events"} {
+		if proto.ValidLeasePhase(invalid) {
+			t.Fatalf("ValidLeasePhase(%q) = true, want false", invalid)
+		}
+		hb := proto.Heartbeat{
+			V:          1,
+			CellID:     "c0",
+			State:      "active",
+			SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			Leases: []proto.BeatLease{{
+				JobID:      "agent-01234567",
+				LeaseEpoch: 1,
+				Phase:      invalid,
+				ElapsedS:   &el,
+			}},
+			Edge: proto.EdgeTimer,
+		}
+		if _, err := hb.Marshal(); err == nil {
+			t.Fatalf("Heartbeat.Marshal accepted non-wire phase %q", invalid)
+		}
+	}
+}
