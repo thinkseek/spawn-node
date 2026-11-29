@@ -337,6 +337,10 @@ func TestRedactStringUpstreamGoldenAndOpusVectors(t *testing.T) {
 		{"rust_neg_rust_log", "RUST_LOG=debug ./run", "RUST_LOG=debug ./run"},
 		{"rust_neg_empty_assign", "PATH=/bin a==b KEY= x", "PATH=/bin a==b KEY= x"},
 		{"rust_neg_cjk_and_prompt", "命令失败：没有这个文件 ❯ ready", "命令失败：没有这个文件 ❯ ready"},
+		{"rust_cli_flags_eq", "--api_key=xyz --client-secret=q", "--api_key=" + r + " --client-secret=" + r},
+		{"rust_query_token_amp", "GET /cb?token=abc&page=2", "GET /cb?token=" + r + "&page=2"},
+		{"rust_export_quoted", `export GITHUB_TOKEN="abc def"; next`, `export GITHUB_TOKEN="` + r + `"; next`},
+		{"rust_aws_secret_assign", "AWS_SECRET_ACCESS_KEY=wJal", "AWS_SECRET_ACCESS_KEY=" + r},
 	}
 
 	for _, tc := range cases {
@@ -350,6 +354,27 @@ func TestRedactStringUpstreamGoldenAndOpusVectors(t *testing.T) {
 				t.Fatalf("RedactString not idempotent:\nonce:  %q\ntwice: %q", got, twice)
 			}
 		})
+	}
+}
+
+func TestRedactSplitPEMKeyAcrossChunks(t *testing.T) {
+	r := agentobs.Redacted
+	chunk1 := "before\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA=\n"
+	chunk2 := "AAAAC3NzaC1lZDI1NTE5AAAA\nBBBBBBBBBBBBBBBBBBBBBBBB\n-----END OPENSSH PRIVATE KEY-----\nafter"
+
+	c1 := agentobs.RedactString(chunk1)
+	c2 := agentobs.RedactString(chunk2)
+	if c1 != "before\n"+r+"\n" {
+		t.Fatalf("split PEM chunk1 = %q, want %q", c1, "before\n"+r+"\n")
+	}
+	if c2 != r+"\nafter" {
+		t.Fatalf("split PEM chunk2 = %q, want %q", c2, r+"\nafter")
+	}
+
+	proseAndEnd := "prose line\nAAAAC3NzaC1lZDI1NTE5AAAA\n-----END RSA PRIVATE KEY-----\n"
+	got := agentobs.RedactString(proseAndEnd)
+	if got != "prose line\n"+r+"\n" {
+		t.Fatalf("lone END with preceding prose = %q, want %q", got, "prose line\n"+r+"\n")
 	}
 }
 

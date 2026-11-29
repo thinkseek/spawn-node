@@ -179,6 +179,43 @@ func pemBlocks(text string) string {
 		out.WriteString(Redacted)
 		at = pos
 	}
+	return lonePEMEndBlocks(out.String())
+}
+
+// lonePEMEndBlocks catches the tail of a PEM private key whose BEGIN header scrolled off
+// or arrived in an earlier chunk, scrubbing contiguous base64/header lines immediately above END.
+func lonePEMEndBlocks(text string) string {
+	var out strings.Builder
+	cur := text
+	for {
+		endLoc := pemEndRE.FindStringIndex(cur)
+		if endLoc == nil {
+			out.WriteString(cur)
+			break
+		}
+		endStart, endStop := endLoc[0], endLoc[1]
+		cutStart := endStart
+		searchEnd := strings.LastIndexByte(cur[:endStart], '\n')
+		for searchEnd > 0 {
+			prevNL := strings.LastIndexByte(cur[:searchEnd], '\n')
+			prevLineStart := 0
+			if prevNL >= 0 {
+				prevLineStart = prevNL + 1
+			}
+			trimmed := strings.TrimSpace(cur[prevLineStart:searchEnd])
+			if trimmed == "" || !looksLikePEMBodyLine(trimmed) {
+				break
+			}
+			cutStart = prevLineStart
+			if prevNL < 0 {
+				break
+			}
+			searchEnd = prevNL
+		}
+		out.WriteString(cur[:cutStart])
+		out.WriteString(Redacted)
+		cur = cur[endStop:]
+	}
 	return out.String()
 }
 
@@ -386,7 +423,7 @@ func headers(text string) string {
 			nameLen++
 		}
 		isJSONQuotedKey := at > 0 && text[at-1] == '"' && at+nameLen < n && text[at+nameLen] == '"'
-		if boundary && !isJSONQuotedKey && nameLen > 0 && credentialHeader(text[at:at+nameLen]) {
+		if boundary && !isJSONQuotedKey && nameLen > 0 && text[at] != '-' && credentialHeader(text[at:at+nameLen]) {
 			start := at + nameLen
 			for start < n && strings.IndexByte(" \t\"'", text[start]) >= 0 {
 				start++
@@ -417,16 +454,18 @@ func headers(text string) string {
 						continue
 					}
 				} else {
-					// Preserve auth scheme word such as `Basic ` or `token `.
-					word := 0
-					for start+word < n && isASCIIAlpha(text[start+word]) {
-						word++
+					// Preserve auth scheme word (e.g. `Basic ` or `token `) only on Authorization headers.
+					if sep == ':' && (lowerName == "authorization" || lowerName == "proxy-authorization") {
+						word := 0
+						for start+word < n && isASCIIAlpha(text[start+word]) {
+							word++
+						}
+						if word > 0 && start+word+1 < n && text[start+word] == ' ' &&
+							!isASCIISpace(text[start+word+1]) && strings.IndexByte("\"'", text[start+word+1]) < 0 {
+							start += word + 1
+						}
 					}
-					if word > 0 && start+word+1 < n && text[start+word] == ' ' &&
-						!isASCIISpace(text[start+word+1]) && strings.IndexByte("\"'", text[start+word+1]) < 0 {
-						start += word + 1
-					}
-					end := valueEnd(text, start, "\"',;}")
+					end := valueEnd(text, start, "\"',;}&")
 					if end > start && text[start:end] != Redacted {
 						out = append(out, text[at:start]...)
 						out = append(out, Redacted...)

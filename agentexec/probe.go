@@ -23,6 +23,10 @@ type HerdrProbeResult struct {
 	Error      string `json:"error,omitempty"`
 }
 
+// DefaultEngineProbeTimeout bounds a single `<engine> --version` readiness check
+// under full-suite parallel load.
+const DefaultEngineProbeTimeout = 10 * time.Second
+
 // EngineProbeResult summarizes one agent CLI binary readiness check (version only;
 // zero credential files or env vars are ever inspected or reported).
 type EngineProbeResult struct {
@@ -135,7 +139,7 @@ func ProbeEngine(ctx context.Context, engine, binPath string) EngineProbeResult 
 	}
 	res.Binary = resolved
 
-	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	pCtx, cancel := context.WithTimeout(ctx, DefaultEngineProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(pCtx, resolved, "--version")
 	pathEnv := os.Getenv("PATH")
