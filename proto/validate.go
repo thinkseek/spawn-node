@@ -310,7 +310,8 @@ func ValidatePower(p *PowerTelemetry) error {
 }
 
 // ValidateHeartbeat validates required fields, digests, job IDs, power
-// bounds, and the optional build_sha/node_version.
+// bounds, the optional build_sha/node_version, and the optional readiness
+// and storage telemetry.
 func ValidateHeartbeat(hb Heartbeat) error {
 	if hb.V != 1 || hb.CellID == "" || !IsLowerHex(hb.SpecSHA256, 64) {
 		return errors.New("heartbeat: invalid v, cell_id, or spec_sha256")
@@ -346,6 +347,18 @@ func ValidateHeartbeat(hb Heartbeat) error {
 	}
 	if !ValidNodeVersion(hb.NodeVersion) {
 		return fmt.Errorf("heartbeat: node_version must be printable ASCII of at most %d bytes", MaxNodeVersionLen)
+	}
+	if err := ValidateUnready(hb.State, hb.UnreadyReasons); err != nil {
+		return err
+	}
+	if err := ValidateMemory(hb.Memory); err != nil {
+		return err
+	}
+	if err := ValidateDisks(hb.Disks); err != nil {
+		return err
+	}
+	if err := ValidateRootDiskMisuse(hb.RootDiskMisuse); err != nil {
+		return err
 	}
 	return ValidatePower(hb.Power)
 }

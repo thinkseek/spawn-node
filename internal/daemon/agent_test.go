@@ -157,6 +157,7 @@ func newCustomAgentNode(t *testing.T, specJSON []byte, cfg *Config) *node {
 		root:   root,
 		nodeID: res.NodeID,
 		cfg:    cfg,
+		host:   roomyHost(),
 	}
 	gw.OnSpec = func(env proto.Envelope, body []byte) fakegw.Reply {
 		n.mu.Lock()
@@ -203,6 +204,7 @@ func startAgentNode(n *node, customize func(*Options)) *Node {
 			},
 			Ready: func(d *Node) { n.ready <- d },
 		}
+		n.hermetic(&opts)
 		if customize != nil {
 			customize(&opts)
 		}

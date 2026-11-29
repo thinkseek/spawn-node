@@ -150,7 +150,7 @@ func TestWorkerPackagesDoNotImportListeners(t *testing.T) {
 }
 
 // TestWorkerPackagesDoNotImportFrontOrCoord enforces Defense #7 via `go list -deps`
-// across all 18 worker packages: zero direct or transitive dependency on front/,
+// across all 24 worker packages: zero direct or transitive dependency on front/,
 // coord/, database/*, or test packages (`testing`, `net/http/httptest`).
 func TestWorkerPackagesDoNotImportFrontOrCoord(t *testing.T) {
 	root := repoRoot(t)
@@ -175,6 +175,10 @@ func TestWorkerPackagesDoNotImportFrontOrCoord(t *testing.T) {
 		"./sync",
 		"./watchdog",
 		"./internal/daemon",
+		"./internal/hostdisk",
+		"./internal/hostmem",
+		"./internal/nodegc",
+		"./internal/readiness",
 		"./internal/transport",
 	}
 	for _, pkg := range workerPkgs {
@@ -199,7 +203,7 @@ func TestWorkerPackagesDoNotImportFrontOrCoord(t *testing.T) {
 				t.Errorf("worker package %s transitively imports forbidden database package %s", pkg, dep)
 			case dep == "testing" || strings.HasPrefix(dep, "testing/") || dep == "net/http/httptest":
 				t.Errorf("worker package %s transitively imports test-only package %s", pkg, dep)
-			case dep == module+"/internal/fakegw" || dep == module+"/internal/testrepo":
+			case dep == module+"/internal/fakegw" || dep == module+"/internal/testrepo" || dep == module+"/internal/fakehost":
 				t.Errorf("worker package %s transitively imports test helper package %s", pkg, dep)
 			}
 		}

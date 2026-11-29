@@ -129,7 +129,8 @@ func ValidLeasePhase(p LeasePhase) bool {
 }
 
 // BeatLease is one entry of a beat's `leases`. Phase and ElapsedS are
-// informational and are the first thing dropped when a beat nears 4 KiB.
+// informational and are dropped, after the beat's disk telemetry, when a
+// beat nears 4 KiB.
 type BeatLease struct {
 	JobID      string     `json:"job_id"`
 	LeaseEpoch uint64     `json:"lease_epoch"`
@@ -174,6 +175,17 @@ type Heartbeat struct {
 	// NodeVersion is the daemon's version string (printable ASCII, at most
 	// MaxNodeVersionLen bytes); omitted when unknown.
 	NodeVersion string `json:"node_version,omitempty"`
+	// UnreadyReasons, sorted, say why a running node takes no new grant;
+	// the state is then "draining". Omitted while the node is ready.
+	UnreadyReasons []UnreadyReason `json:"unready_reasons,omitempty"`
+	// Memory puts mem_total_bytes, mem_avail_bytes and
+	// ephemeral_ram_budget_bytes flat in the beat; nil omits all three
+	// (check it before reading them).
+	*Memory
+	// Disks and RootDiskMisuse are the host's storage telemetry, the first
+	// thing dropped when a beat nears 4 KiB.
+	Disks          []Disk          `json:"disks,omitempty"`
+	RootDiskMisuse *RootDiskMisuse `json:"root_disk_misuse,omitempty"`
 }
 
 // Marshal encodes the beat compactly, without HTML escaping, with empty

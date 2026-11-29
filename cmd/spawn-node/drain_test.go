@@ -213,6 +213,7 @@ func TestRunSignalsSIGUSR1DrainCompletesCleanly(t *testing.T) {
 		o.MinNextBeat = 20 * time.Millisecond
 		o.EdgeSpacing = 20 * time.Millisecond
 		o.FetchSleep = func(_ context.Context, _ time.Duration) bool { return true }
+		hermeticProbes(o)
 	}
 
 	exitCh := make(chan int, 1)
@@ -315,6 +316,7 @@ func TestRunSignalsSecondSIGTERMForcesAbort(t *testing.T) {
 		o.MinNextBeat = 20 * time.Millisecond
 		o.EdgeSpacing = 20 * time.Millisecond
 		o.FetchSleep = func(_ context.Context, _ time.Duration) bool { return true }
+		hermeticProbes(o)
 	}
 
 	exitCh := make(chan int, 1)
