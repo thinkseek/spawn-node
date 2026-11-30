@@ -225,42 +225,50 @@ func lonePEMEndBlocks(text string) string {
 	return out.String()
 }
 
-// longKeyRows redacts the rows of a key whose markers came in other reads:
-// a row whose token has pemLongRowMin+ characters and both upper- and
-// lower-case letters. Hex digests are single-case, so they stay.
+// longKeyRows redacts, in any text, each row whose token has pemLongRowMin+
+// characters and both upper- and lower-case letters: a key row whose markers
+// came in other reads, or a long path spelled only in base64 characters. Hex
+// digests are single-case, so they stay. It scans the text in place and copies
+// only from the first change; a text without such a row comes back as is.
 func longKeyRows(text string) string {
-	rows := strings.Split(text, "\n")
-	for i, row := range rows {
-		if !strings.ContainsFunc(row, unicode.IsUpper) || !strings.ContainsFunc(row, unicode.IsLower) {
-			continue
+	var out strings.Builder
+	done, at := 0, 0
+	for row := range strings.SplitSeq(text, "\n") {
+		if len(row) >= pemLongRowMin && strings.ContainsFunc(row, unicode.IsUpper) &&
+			strings.ContainsFunc(row, unicode.IsLower) && len(pemToken(row)) >= pemLongRowMin {
+			out.WriteString(text[done:at])
+			out.WriteString(Redacted)
+			done = at + len(row)
 		}
-		if tok := pemToken(row); len(tok) >= pemLongRowMin {
-			rows[i] = Redacted
-		}
+		at += len(row) + 1
 	}
-	return strings.Join(rows, "\n")
+	if done == 0 {
+		return text
+	}
+	out.WriteString(text[done:])
+	return out.String()
 }
 
 // A key row is redacted whole, gutter included. Next to a marker it needs
 // pemRowMin characters, except the key's short last row (touching END, or
 // ending a BEGIN run). Next to a lone marker any base64-shaped row counts,
-// a hex digest or a lone word included.
+// a hex digest or a lone word (numbered or not) included.
 const (
 	pemRowMin     = 8
 	pemLastRowMin = 2 // padding included
 	pemLongRowMin = 60
 )
 
-// gutterBars are the box bars a TUI draws: │ ┃ ║ |.
-const gutterBars = `\x{2502}\x{2503}\x{2551}|`
+// gutter is one character a TUI draws around a row: a space, a box bar
+// (│ ┃ ║ |) or the tool-result hook ⎿.
+const gutter = `\s\pZ\x{2502}\x{2503}\x{2551}|\x{23BF}`
 
 // pemRowRE matches a row that is one strict base64 token (group 1; = only as
-// padding at the end, at most two) inside a TUI gutter. The gutter shapes are
-// the observed ones only: spaces; a bar, also as a closing border; the
-// tool-result hook ⎿; and a line number followed by →, :, a tab, a bar or two
-// or more spaces (a terminal renders the tab of cat -n as spaces).
-var pemRowRE = regexp.MustCompile(`^(?:[\s\pZ\x{23BF}` + gutterBars + `]|[0-9]+(?:[\x{2192}:\t]|\s{2,}| ?[` + gutterBars + `]))*` +
-	`([A-Za-z0-9+/]+={0,2})[\s\pZ` + gutterBars + `]*$`)
+// padding at the end, at most two) inside a TUI gutter: gutter characters and
+// line numbers, a number followed by →, : or a gutter character. A terminal
+// renders the tab of cat -n as one to eight spaces.
+var pemRowRE = regexp.MustCompile(`^(?:[` + gutter + `]|[0-9]+[\x{2192}:` + gutter + `])*` +
+	`([A-Za-z0-9+/]+={0,2})[` + gutter + `]*$`)
 
 // pemToken returns the base64 token a row holds, or "" for any other row.
 func pemToken(row string) string {
