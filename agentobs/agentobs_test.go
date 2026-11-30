@@ -384,11 +384,13 @@ func TestRedactSplitPEMKeyAcrossChunks(t *testing.T) {
 func TestRedactSplitPEMWithTUIGutter(t *testing.T) {
 	const begin = "-----BEGIN OPENSSH PRIVATE KEY-----"
 	const end = "-----END OPENSSH PRIVATE KEY-----"
+	// Single-case rows: only the rule for rows next to a marker can catch
+	// them, since a row with no marker needs both letter cases.
 	body := []string{
-		"AAAAFAKEFAKEFAKEFAKEFAKEFAKEFAKE0001",
-		"AAAAFAKEFAKEFAKEFAKEFAKEFAKEFAKE0002",
-		"AAAAFAKEFAKEFAKEFAKEFAKEFAKEFAKE0003",
-		"AAAAFAKEFAKEFAKEFAKEFAKEFAKEFAKE0004",
+		"AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0001",
+		"AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0002",
+		"AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0003",
+		"AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0004",
 	}
 	// wrap draws the gutter around screen line s, numbered n; first marks the
 	// first visible line.
@@ -398,22 +400,36 @@ func TestRedactSplitPEMWithTUIGutter(t *testing.T) {
 	}{
 		{"spaces", func(_ bool, _ int, s string) string { return "    " + s }},
 		{"nbsp", func(_ bool, _ int, s string) string { return "\u00a0\u00a0" + s }}, // the old TrimSpace stripped it too
+		{"crlf", func(_ bool, _ int, s string) string { return s + "\r" }},
 		{"box-gutter", func(_ bool, _ int, s string) string { return "│ " + s }},
 		{"box-closed", func(_ bool, _ int, s string) string { return fmt.Sprintf("│ %-40s │", s) }},
+		{"heavy-box", func(_ bool, _ int, s string) string { return "┃ " + s + " ┃" }},
+		{"double-box", func(_ bool, _ int, s string) string { return "║ " + s + " ║" }},
+		{"ascii-box", func(_ bool, _ int, s string) string { return "| " + s + " |" }},
 		{"line-number", func(_ bool, n int, s string) string { return fmt.Sprintf("%6d→%s", n, s) }},
 		{"cat-n-tab", func(_ bool, n int, s string) string { return fmt.Sprintf("%6d\t%s", n, s) }},
+		{"cat-n-screen", func(_ bool, n int, s string) string { return fmt.Sprintf("%6d  %s", n, s) }},
+		{"bat", func(_ bool, n int, s string) string { return fmt.Sprintf("%4d │ %s", n, s) }},
+		{"grep-n", func(_ bool, n int, s string) string { return fmt.Sprintf("%d:%s", n, s) }},
 		{"hook-on-first-line", func(first bool, _ int, s string) string {
 			if first {
 				return "  ⎿  " + s
 			}
 			return "     " + s
 		}},
+		{"hook-and-number", func(first bool, n int, s string) string {
+			if first {
+				return fmt.Sprintf("  ⎿  %6d→%s", n, s)
+			}
+			return fmt.Sprintf("     %6d→%s", n, s)
+		}},
+		{"box-and-number", func(_ bool, n int, s string) string { return fmt.Sprintf("│ %4d→%-40s │", n, s) }},
 	}
 	for _, g := range gutters {
 		t.Run("split-deltas/"+g.name, func(t *testing.T) {
 			lines := append(append([]string{begin}, body...), end)
 			for i := range lines {
-				lines[i] = g.wrap(i == 0, i+1, lines[i])
+				lines[i] = g.wrap(i == 0, 98+i, lines[i]) // line numbers 98-103: two and three digits
 			}
 			d1 := agentobs.RedactString(strings.Join(lines[:3], "\n")) // BEGIN + 2 body lines
 			d2 := agentobs.RedactString(strings.Join(lines[3:], "\n")) // 2 body lines + END
@@ -425,7 +441,7 @@ func TestRedactSplitPEMWithTUIGutter(t *testing.T) {
 			// BEGIN scrolled off: the first visible line is a body line.
 			lines := append(append([]string{}, body...), end)
 			for i := range lines {
-				lines[i] = g.wrap(i == 0, i+2, lines[i])
+				lines[i] = g.wrap(i == 0, 99+i, lines[i])
 			}
 			if got := agentobs.RedactString(strings.Join(lines, "\n")); strings.Contains(got, "FAKE") {
 				t.Fatalf("key body survived redaction:\n%s", got)
@@ -434,21 +450,27 @@ func TestRedactSplitPEMWithTUIGutter(t *testing.T) {
 	}
 }
 
-// The gutter rule must not widen redaction: ordinary text behind a gutter,
-// right next to a lone BEGIN or END marker, stays exactly as it was.
+// Ordinary text stays as written, even behind a gutter right next to a lone
+// BEGIN or END marker. Near a lone marker the rule takes any base64-shaped
+// row, so a digest or a lone word there is redacted too: the rows cannot be
+// told apart without a marker on the other side.
 func TestRedactPEMGutterKeepsOrdinaryText(t *testing.T) {
 	r := agentobs.Redacted
 	ordinary := []string{
-		// a Go source listing shown through cat -n
+		// = is base64 padding only at the end, so these are not key rows
+		"│ BuildMode=Debug │",
+		"│ ===== │",
+		// a Go source listing: cat -n raw and on screen, and grep -n
 		"     3\tfunc isKey(line string) bool {",
-		"     4\t\treturn strings.HasPrefix(line, header)",
-		// a box-drawn table of words
+		"     4          return strings.HasPrefix(line, header)",
+		"12:func isKey(line string) bool {",
+		// tables, prose, a URL, a tool summary and a status line
 		"│ file        │ purpose      │",
-		"│ id_ed25519  │ deployment   │",
-		"│ 1234 │",
-		// line-numbered prose, a tool summary and a status line
+		"| name | value |",
 		"    12→ hello world, this is prose",
+		"https://example.com/keys/id_ed25519.pub",
 		"  ⎿  Read 40 lines",
+		"      7 passed", // uniq -c: one space between count and word is not a gutter
 		"• Explored",
 	}
 	for _, line := range ordinary {
@@ -457,6 +479,57 @@ func TestRedactPEMGutterKeepsOrdinaryText(t *testing.T) {
 		}
 		if got := agentobs.RedactString(line + "\n-----END RSA PRIVATE KEY-----"); got != line+"\n"+r {
 			t.Errorf("before a lone END, %q became %q", line, got)
+		}
+	}
+}
+
+// Next to a marker a key row needs 8+ characters; only the key's last row,
+// touching END or ending a BEGIN run, may be shorter (2+, padding included).
+func TestRedactPEMKeyRowLengths(t *testing.T) {
+	r := agentobs.Redacted
+	rows := "MIIBOg+BAA/B\nAKj34GkxFhD9\nQQ==" // two 12-character rows and the short last row
+	cases := []struct{ name, in, want string }{
+		{"after BEGIN", "-----BEGIN RSA PRIVATE KEY-----\n" + rows + "\nDone", r + "\nDone"},
+		// 1-character and 3+-padded rows are not valid base64 rows
+		{"one-character row", "11axQb4\nQ\n-----END RSA PRIVATE KEY-----", "11axQb4\nQ\n" + r},
+		{"three padding characters", "-----BEGIN RSA PRIVATE KEY-----\nAAAA====\nDone", r + "\nAAAA====\nDone"},
+		{"before END", "Done\n" + rows + "\n-----END RSA PRIVATE KEY-----", "Done\n" + r},
+	}
+	for _, c := range cases {
+		if got := agentobs.RedactString(c.in); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// With no marker in the text (a middle screen read of a key), a row is key
+// material only when it is one base64 token of 60+ characters with both
+// letter cases. Digests stay; a long camelCase identifier is taken too.
+func TestRedactLongKeyRowsWithoutMarker(t *testing.T) {
+	r := agentobs.Redacted
+	cases := []struct {
+		name     string
+		row      string
+		redacted bool
+	}{
+		{"git SHA", "1f9e0c2b7a4d5e6f8091a2b3c4d5e6f708192a3b", false},
+		{"sha256 hex", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", false},
+		{"sha256 hex, upper case", "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08", false},
+		{"44-char base64 digest", "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=", false},
+		{"59-char mixed-case token", strings.Repeat("Ab+/", 14) + "Ab1", false}, // 1 character short of the rule
+		{"60-char mixed-case token", strings.Repeat("Ab+/", 15), true},
+		// a base64 sha512 digest is 86 characters and mixed case: taken too
+		{"88-char base64 sha512 digest", "7iaw3Ur350mqGo7jwQrpkj9hiYB3Lkc/iBml1JQODbJ6wYX4oOHV+E+IvIh/1nsUNzLDBMxfqa2Ob1f1ACio/w==", true},
+		{"60-char camelCase identifier", "handleTerminalScreenDeltaRedactionForSplitPrivateKeyBodyRows", true},
+		{"64-char key row behind a gutter", "│ " + strings.Repeat("Rk9V", 16) + " │", true},
+	}
+	for _, c := range cases {
+		want := "before\n" + c.row + "\nafter"
+		if c.redacted {
+			want = "before\n" + r + "\nafter"
+		}
+		if got := agentobs.RedactString("before\n" + c.row + "\nafter"); got != want {
+			t.Errorf("%s: got %q, want %q", c.name, got, want)
 		}
 	}
 }
