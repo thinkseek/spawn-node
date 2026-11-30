@@ -106,6 +106,9 @@ type Config struct {
 	// Storage fills the beat's optional memory, disks and root_disk_misuse
 	// (called from the loop for every beat; it must not block).
 	Storage func() Storage
+	// Load1 optionally samples the host's 1-minute load average in milli-load
+	// (called from the loop for every beat; nil omits load1_milli).
+	Load1 func() (int64, error)
 
 	// Clocks and randomness (tests replace them).
 	WallNow func() time.Time // wall clock for ts_ms; default time.Now

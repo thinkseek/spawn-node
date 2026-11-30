@@ -28,6 +28,7 @@ import (
 	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
+	"github.com/thinkseek/spawn-node/internal/hostload"
 	"github.com/thinkseek/spawn-node/internal/hostmem"
 	"github.com/thinkseek/spawn-node/internal/nodegc"
 	"github.com/thinkseek/spawn-node/internal/readiness"
@@ -74,6 +75,7 @@ type Options struct {
 	// executor's MissingPrograms).
 	Disks     hostdisk.Host
 	Memory    func() (hostmem.Sample, error)
+	Load1     func() (int64, error)
 	ProbeGate func() []string
 	// Quotas are the store's per-namespace byte quotas (nil:
 	// cas.DefaultQuotas); disk pressure the sweep does not relieve leaves
@@ -421,6 +423,10 @@ func Run(ctx context.Context, o Options) error {
 	if n.memory == nil {
 		n.memory = hostmem.Read
 	}
+	loadProbe := o.Load1
+	if loadProbe == nil {
+		loadProbe = hostload.ReadMilli
+	}
 	n.baseQuotas = o.Quotas
 	if n.baseQuotas == nil {
 		n.baseQuotas = cas.DefaultQuotas
@@ -490,7 +496,7 @@ func Run(ctx context.Context, o Options) error {
 		Logf: logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
 		DrainTimeout: drainTimeout, Drain: o.Drain,
 		BuildSHA: buildinfo.SHA(), NodeVersion: buildinfo.Version,
-		Readiness: n.Readiness.Check, Storage: n.storageTelemetry,
+		Readiness: n.Readiness.Check, Storage: n.storageTelemetry, Load1: loadProbe,
 	})
 	if err != nil {
 		return err
