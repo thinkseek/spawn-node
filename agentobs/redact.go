@@ -251,8 +251,10 @@ func longKeyRows(text string) string {
 
 // A key row is redacted whole, gutter included. Next to a marker it needs
 // pemRowMin characters, except the key's short last row (touching END, or
-// ending a BEGIN run). Next to a lone marker any base64-shaped row counts,
-// a hex digest or a lone word (numbered or not) included.
+// ending a BEGIN run).
+// Limit: a row must not wrap; agent terminals are 200 columns wide.
+// Fails closed: any base64- or number-shaped row by a lone marker is taken,
+// and so is a markerless 60+ mixed-case one (for example a SHA-512 manifest).
 const (
 	pemRowMin     = 8
 	pemLastRowMin = 2 // padding included

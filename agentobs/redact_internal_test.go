@@ -5,8 +5,9 @@ import (
 	"testing"
 )
 
-// A log without a long key row comes back as is: no row slice and no copy, so
-// a 32 MiB log costs no extra memory (PR #27 review).
+// A log without a long key row comes back as is, with no row slice and no copy
+// (PR #27 review). A long padded mixed-case row of the row shape still costs
+// one small submatch allocation; these rows are short or single-case.
 func TestLongKeyRowsUnchangedLogDoesNotAllocate(t *testing.T) {
 	text := strings.Repeat("\n", 4096) + strings.Repeat("ok\n", 4096) +
 		strings.Repeat("a lower-case row long enough to pass the length check, and more\n", 64)

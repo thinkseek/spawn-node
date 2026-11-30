@@ -416,6 +416,8 @@ func TestRedactSplitPEMWithTUIGutter(t *testing.T) {
 		{"cat-n-in-bar", func(_ bool, n int, s string) string { return fmt.Sprintf("|%6d %s |", n, s) }},
 		{"less-N", func(_ bool, n int, s string) string { return fmt.Sprintf("%7d %s", n, s) }},
 		{"number-bar", func(_ bool, n int, s string) string { return fmt.Sprintf("%4d│%s", n, s) }},
+		{"zero-padded-number", func(_ bool, n int, s string) string { return fmt.Sprintf("%06d\t%s", n, s) }}, // nl -n rz
+		{"number-hook", func(_ bool, n int, s string) string { return fmt.Sprintf("%4d⎿ %s", n, s) }},
 		{"hook-on-first-line", func(first bool, _ int, s string) string {
 			if first {
 				return "  ⎿  " + s
@@ -477,6 +479,7 @@ func TestRedactPEMGutterKeepsOrdinaryText(t *testing.T) {
 		"https://example.com/keys/id_ed25519.pub",
 		"  ⎿  Read 40 lines",
 		"      7 passed, 0 failed",
+		"-2 ENOENT", // a signed number is not a line number
 		"• Explored",
 	}
 	for _, line := range ordinary {
@@ -507,6 +510,7 @@ func TestRedactPEMKeyRowLengths(t *testing.T) {
 		// documented scope: a number, one space and a short word next to a lone
 		// marker is the shape of a less -N key's short last row
 		{"numbered word before END", "      7 passed\n-----END RSA PRIVATE KEY-----", r},
+		{"numeric table before END", "12 304 78002451\n11 302 97032145\n-----END RSA PRIVATE KEY-----", r},
 	}
 	for _, c := range cases {
 		if got := agentobs.RedactString(c.in); got != c.want {
@@ -537,6 +541,7 @@ func TestRedactLongKeyRowsWithoutMarker(t *testing.T) {
 		{"uniq -c row", "      7 passed", false},
 		// a base64 sha512 digest is 86 characters and mixed case: taken too
 		{"88-char base64 sha512 digest", "7iaw3Ur350mqGo7jwQrpkj9hiYB3Lkc/iBml1JQODbJ6wYX4oOHV+E+IvIh/1nsUNzLDBMxfqa2Ob1f1ACio/w==", true},
+		{"SHA-512 manifest row (fails closed)", "12 304 7iaw3Ur350mqGo7jwQrpkj9hiYB3Lkc/iBml1JQODbJ6wYX4oOHV+E+IvIh/1nsUNzLDBMxfqa2Ob1f1ACio/w==", true},
 		{"60-char camelCase identifier", "handleTerminalScreenDeltaRedactionForSplitPrivateKeyBodyRows", true},
 		{"64-char key row behind a gutter", "│ " + strings.Repeat("Rk9V", 16) + " │", true},
 	}
@@ -551,6 +556,18 @@ func TestRedactLongKeyRowsWithoutMarker(t *testing.T) {
 				t.Errorf("%s in %q: got %q, want %q", c.name, in, got, want)
 			}
 		}
+	}
+}
+
+// Several markerless key rows among UTF-8 and CRLF rows: each is replaced at
+// its byte offset, and the text before, between and after them is kept.
+func TestRedactLongKeyRowsAmongUTF8AndCRLF(t *testing.T) {
+	r := agentobs.Redacted
+	key1, key2 := strings.Repeat("Rk9V", 16), strings.Repeat("U1lO", 16)
+	in := "naïve café ✓\r\n" + key1 + "\r\n│ résumé │\r\n" + key2 + "\r\ndone ✓"
+	want := "naïve café ✓\r\n" + r + "\n│ résumé │\r\n" + r + "\ndone ✓"
+	if got := agentobs.RedactString(in); got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
