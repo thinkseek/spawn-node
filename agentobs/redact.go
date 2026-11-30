@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -126,7 +127,8 @@ func isASCIIGraphic(b byte) bool {
 	return b >= 0x21 && b <= 0x7e
 }
 
-// pemBlocks redacts full or truncated PEM private key blocks.
+// pemBlocks redacts PEM private keys: a whole BEGIN...END block, the key rows
+// next to a lone BEGIN or END marker, and long key rows anywhere.
 func pemBlocks(text string) string {
 	var out strings.Builder
 	at := 0
@@ -146,8 +148,8 @@ func pemBlocks(text string) string {
 			continue
 		}
 
-		// Truncated PEM block without END marker: consume BEGIN line and any
-		// contiguous non-blank key/header lines up to a blank line or EOF.
+		// Truncated PEM block without END marker: consume the BEGIN line and
+		// the key rows after it; a short row is the key's last and ends the run.
 		pos := hdrEnd
 		if nl := strings.IndexByte(text[pos:], '\n'); nl >= 0 {
 			pos += nl + 1
@@ -159,14 +161,17 @@ func pemBlocks(text string) string {
 				} else {
 					line = text[pos:]
 				}
-				trimmed := strings.TrimSpace(line)
-				if trimmed == "" || !looksLikePEMBodyLine(trimmed) {
+				n := len(pemToken(line))
+				if n < pemLastRowMin {
 					break
 				}
 				if nextNL >= 0 {
 					pos += nextNL + 1
 				} else {
 					pos = len(text)
+				}
+				if n < pemRowMin {
+					break
 				}
 			}
 			// Keep trailing newline if we stopped at line end.
@@ -179,11 +184,11 @@ func pemBlocks(text string) string {
 		out.WriteString(Redacted)
 		at = pos
 	}
-	return lonePEMEndBlocks(out.String())
+	return longKeyRows(lonePEMEndBlocks(out.String()))
 }
 
 // lonePEMEndBlocks catches the tail of a PEM private key whose BEGIN header scrolled off
-// or arrived in an earlier chunk, scrubbing contiguous base64/header lines immediately above END.
+// or arrived in an earlier chunk, scrubbing the key rows immediately above END.
 func lonePEMEndBlocks(text string) string {
 	var out strings.Builder
 	cur := text
@@ -195,6 +200,7 @@ func lonePEMEndBlocks(text string) string {
 		}
 		endStart, endStop := endLoc[0], endLoc[1]
 		cutStart := endStart
+		minLen := pemLastRowMin // the row touching END may be the key's short last row
 		searchEnd := strings.LastIndexByte(cur[:endStart], '\n')
 		for searchEnd > 0 {
 			prevNL := strings.LastIndexByte(cur[:searchEnd], '\n')
@@ -202,10 +208,10 @@ func lonePEMEndBlocks(text string) string {
 			if prevNL >= 0 {
 				prevLineStart = prevNL + 1
 			}
-			trimmed := strings.TrimSpace(cur[prevLineStart:searchEnd])
-			if trimmed == "" || !looksLikePEMBodyLine(trimmed) {
+			if len(pemToken(cur[prevLineStart:searchEnd])) < minLen {
 				break
 			}
+			minLen = pemRowMin
 			cutStart = prevLineStart
 			if prevNL < 0 {
 				break
@@ -219,24 +225,59 @@ func lonePEMEndBlocks(text string) string {
 	return out.String()
 }
 
-func looksLikePEMBodyLine(trimmed string) bool {
-	if strings.HasPrefix(trimmed, "Proc-Type:") || strings.HasPrefix(trimmed, "DEK-Info:") {
-		return true
-	}
-	if strings.HasPrefix(trimmed, "...") || strings.HasPrefix(trimmed, "\u2026") {
-		return true
-	}
-	if len(trimmed) < 8 {
-		return false
-	}
-	for i := 0; i < len(trimmed); i++ {
-		c := trimmed[i]
-		if isASCIIAlnum(c) || c == '+' || c == '/' || c == '=' {
-			continue
+// longKeyRows redacts, in any text, each row whose token has pemLongRowMin+
+// characters and both upper- and lower-case letters: a key row whose markers
+// came in other reads, or a long path spelled only in base64 characters. Hex
+// digests are single-case, so they stay. It scans the text in place and copies
+// only from the first change; a text without such a row comes back as is.
+func longKeyRows(text string) string {
+	var out strings.Builder
+	done, at := 0, 0
+	for row := range strings.SplitSeq(text, "\n") {
+		if len(row) >= pemLongRowMin && strings.ContainsFunc(row, unicode.IsUpper) &&
+			strings.ContainsFunc(row, unicode.IsLower) && len(pemToken(row)) >= pemLongRowMin {
+			out.WriteString(text[done:at])
+			out.WriteString(Redacted)
+			done = at + len(row)
 		}
-		return false
+		at += len(row) + 1
 	}
-	return true
+	if done == 0 {
+		return text
+	}
+	out.WriteString(text[done:])
+	return out.String()
+}
+
+// A key row is redacted whole, gutter included. Next to a marker it needs
+// pemRowMin characters, except the key's short last row (touching END, or
+// ending a BEGIN run).
+// Limit: a row must not wrap; agent terminals are 200 columns wide.
+// Fails closed: any base64- or number-shaped row by a lone marker is taken,
+// and so is a markerless 60+ mixed-case one (for example a SHA-512 manifest).
+const (
+	pemRowMin     = 8
+	pemLastRowMin = 2 // padding included
+	pemLongRowMin = 60
+)
+
+// gutter is one character a TUI draws around a row: a space, a box bar
+// (│ ┃ ║ |) or the tool-result hook ⎿.
+const gutter = `\s\pZ\x{2502}\x{2503}\x{2551}|\x{23BF}`
+
+// pemRowRE matches a row that is one strict base64 token (group 1; = only as
+// padding at the end, at most two) inside a TUI gutter: gutter characters and
+// line numbers, a number followed by →, : or a gutter character. A terminal
+// renders the tab of cat -n as one to eight spaces.
+var pemRowRE = regexp.MustCompile(`^(?:[` + gutter + `]|[0-9]+[\x{2192}:` + gutter + `])*` +
+	`([A-Za-z0-9+/]+={0,2})[` + gutter + `]*$`)
+
+// pemToken returns the base64 token a row holds, or "" for any other row.
+func pemToken(row string) string {
+	if m := pemRowRE.FindStringSubmatch(row); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 type keyPrefixRule struct {
