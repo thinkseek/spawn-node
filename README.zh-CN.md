@@ -111,6 +111,8 @@ CGO_ENABLED=0 go build -trimpath \
 
 每个 unit 从 `~/.config/spawn/node-{edge,gw,out}.env` 读取可选覆盖配置。核心一侧随 `thinkseek/spawn` 发布。
 
+带 agent 的节点启动时会记一行 `herdr cgroup:`，说明 herdr-core 是否运行在 `spawn-node.service` 的 cgroup 之外。若在之外（例如在临时的 `hc-*` 用户 unit 里），停止或升级节点不会杀掉其 agent。这一行仅供参考：需 Linux 与 cgroup v2，通过 socket 的 `SO_PEERCRED` 读取。
+
 ## 构建与测试
 
 ```bash

@@ -111,6 +111,8 @@ User units in [`deploy/systemd/`](./deploy/systemd/), all free of database crede
 
 Each reads optional overrides from `~/.config/spawn/node-{edge,gw,out}.env`. The core side ships in `thinkseek/spawn`.
 
+At startup, a node with agents logs one `herdr cgroup:` line saying whether herdr-core runs outside `spawn-node.service`'s cgroup. Outside, for example in a transient `hc-*` user unit, stopping or upgrading the node spares its agents. This is informational only: Linux and cgroup v2, read via the socket's `SO_PEERCRED`.
+
 ## Build & test
 
 ```bash
