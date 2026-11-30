@@ -94,7 +94,7 @@ type rpcResponse struct {
 
 func (c *HerdrClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	if err := verifySocketOwnerAndMode(c.SocketPath, false); err != nil {
-		return nil, fmt.Errorf("herdr %s verify %s: %w", method, c.SocketPath, err)
+		return nil, socketCheckError(method, c.SocketPath, err)
 	}
 	timeout := c.Timeout
 	if timeout <= 0 {
@@ -106,7 +106,7 @@ func (c *HerdrClient) call(ctx context.Context, method string, params any) (json
 	var d net.Dialer
 	conn, err := d.DialContext(callCtx, "unix", c.SocketPath)
 	if err != nil {
-		return nil, fmt.Errorf("herdr %s connect %s: %w", method, c.SocketPath, err)
+		return nil, transportError(err, "herdr %s connect %s", method, c.SocketPath)
 	}
 	defer conn.Close()
 	if dl, ok := callCtx.Deadline(); ok {
@@ -124,7 +124,7 @@ func (c *HerdrClient) call(ctx context.Context, method string, params any) (json
 	}
 	reqBytes = append(reqBytes, '\n')
 	if _, err := conn.Write(reqBytes); err != nil {
-		return nil, fmt.Errorf("herdr %s write: %w", method, err)
+		return nil, transportError(err, "herdr %s write", method)
 	}
 
 	maxBytes := c.MaxResponseBytes
@@ -137,18 +137,21 @@ func (c *HerdrClient) call(ctx context.Context, method string, params any) (json
 		return nil, fmt.Errorf("herdr %s read: response exceeds %d bytes", method, maxBytes)
 	}
 	if err != nil && len(line) == 0 {
-		return nil, fmt.Errorf("herdr %s read: %w", method, err)
+		return nil, transportError(err, "herdr %s read", method)
 	}
 	var resp rpcResponse
-	if err := json.Unmarshal(line, &resp); err != nil {
-		return nil, fmt.Errorf("herdr %s decode: %w", method, err)
+	if derr := json.Unmarshal(line, &resp); derr != nil {
+		if err != nil { // cut off before its newline: the connection went
+			return nil, transportError(err, "herdr %s read", method)
+		}
+		return nil, fmt.Errorf("herdr %s decode: %w", method, derr)
 	}
 	if resp.Error != nil {
 		kind := resp.Error.Data.Kind
 		if kind == "" {
 			kind = "internal"
 		}
-		return nil, fmt.Errorf("herdr %s refused (%s): %s", method, kind, resp.Error.Message)
+		return nil, &HerdrRefusedError{Method: method, Code: resp.Error.Code, Kind: kind, Message: resp.Error.Message}
 	}
 	return resp.Result, nil
 }
@@ -228,6 +231,9 @@ func (c *HerdrClient) GetTerminal(ctx context.Context, addr string) (agentobs.He
 	if err != nil {
 		return agentobs.HerdrTerminalInfo{}, err
 	}
+	if !isJSONObject(res) {
+		return agentobs.HerdrTerminalInfo{}, errors.New("herdr terminal.get: result is not an object")
+	}
 	var raw struct {
 		Address  string `json:"address"`
 		Alive    *bool  `json:"alive"`
@@ -260,6 +266,9 @@ func (c *HerdrClient) GetTerminal(ctx context.Context, addr string) (agentobs.He
 		info.Alive = *raw.Running
 	default:
 		info.Alive = info.Exit == nil
+	}
+	if info.Alive && info.Exit == nil && info.PID <= 0 {
+		return agentobs.HerdrTerminalInfo{}, errors.New("herdr terminal.get: a live terminal without a pid")
 	}
 	return info, nil
 }

@@ -155,6 +155,9 @@ type Loop struct {
 	lifecycle *Lifecycle
 	exitCh    chan struct{}
 	exitOnce  sync.Once
+	// cycleMu is held through each cycle (spec, beat, answer, grants):
+	// Between runs its function only when no cycle is in flight.
+	cycleMu sync.Mutex
 
 	mu                sync.Mutex
 	seq               uint64
@@ -249,6 +252,39 @@ func (l *Loop) SetPools(pools proto.Pools) {
 	l.mu.Lock()
 	l.pools = append(proto.Pools(nil), pools...)
 	l.mu.Unlock()
+}
+
+// Between runs f between two cycles: never while a spec post, beat, its
+// answer or the grants it carried are in flight, so everything f changes
+// (spec, pools, grant policy) is seen whole by the next cycle and not at
+// all by the one before. f must not call Between.
+func (l *Loop) Between(f func()) {
+	l.cycleMu.Lock()
+	defer l.cycleMu.Unlock()
+	f()
+}
+
+// SetSpecPools replaces the registered spec and the pools together: a
+// beat names either both old or both new (see SetSpec).
+func (l *Loop) SetSpecPools(b []byte, pools proto.Pools) {
+	l.mu.Lock()
+	l.pools = append(proto.Pools(nil), pools...)
+	changed := proto.SHA256Hex(b) != proto.SHA256Hex(l.spec)
+	if changed {
+		l.spec = append([]byte(nil), b...)
+		l.specChanged = true
+	}
+	l.mu.Unlock()
+	if changed {
+		l.Notify(proto.EdgeSync)
+	}
+}
+
+// SpecPools reads the registered spec and pools under one lock (copies).
+func (l *Loop) SpecPools() ([]byte, proto.Pools) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]byte(nil), l.spec...), append(proto.Pools(nil), l.pools...)
 }
 
 func (l *Loop) getPools() proto.Pools {
@@ -668,6 +704,8 @@ func (l *Loop) Run(ctx context.Context) error {
 // for it (clock_skew, replay, beat_first), then the spec if the answer
 // asked for it.
 func (l *Loop) cycle(ctx context.Context, edge string) outcome {
+	l.cycleMu.Lock()
+	defer l.cycleMu.Unlock()
 	if l.takeSpecChanged() {
 		// Register a changed spec first, so the beat names a spec the
 		// ledger knows; on beat_first (or any failure) it goes after.
@@ -808,96 +846,6 @@ func (l *Loop) tsMs() uint64 {
 	off := l.offsetMs
 	l.mu.Unlock()
 	return uint64(l.cfg.WallNow().UnixMilli() + off)
-}
-
-// BuildBeat makes the beat body: the full form, then without the storage
-// telemetry, then also without phase and elapsed_s while it passes 4 KiB;
-// ok is false when even that does not fit. An unready node beats
-// "draining" with its reasons.
-func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
-	running, pending := l.cfg.Leases.Snapshot()
-	pools := l.getPools()
-	tmpfsFree := l.cfg.TmpfsTotalMB
-	for _, h := range running {
-		for name, n := range h.Cost {
-			if name == "tmpfs_mb" {
-				tmpfsFree -= n
-				continue
-			}
-			for i := range pools {
-				if pools[i].Name == name {
-					pools[i].Free -= n
-				}
-			}
-		}
-	}
-	unready := l.checkReadiness()
-	state := "idle"
-	if len(running)+len(pending) > 0 {
-		state = "active"
-	}
-	if l.isDraining() || len(unready) > 0 {
-		state = "draining"
-	}
-	st := l.storage()
-	hb := proto.Heartbeat{
-		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(l.Spec()),
-		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: l.cfg.TmpfsTotalMB},
-		LeaseResultsPending: pending, Edge: edge,
-		BuildSHA: l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
-		UnreadyReasons: unready, Memory: st.Memory, Disks: st.Disks, RootDiskMisuse: st.RootDiskMisuse,
-	}
-	if l.cfg.Power != nil {
-		l.mu.Lock()
-		usePending := l.hasPendingPower
-		var curPower *proto.PowerTelemetry
-		if usePending {
-			curPower = power.Clone(l.pendingPower)
-			l.hasPendingPower = false
-			l.pendingPower = nil
-		}
-		l.mu.Unlock()
-		if !usePending {
-			curPower = power.Clone(l.cfg.Power())
-		}
-		if err := proto.ValidatePower(curPower); err != nil {
-			return nil, false, err
-		}
-		l.mu.Lock()
-		l.lastPower = power.Clone(curPower)
-		l.hasLastPower = true
-		l.mu.Unlock()
-		hb.Power = curPower
-	}
-	if l.cfg.WarmBases != nil {
-		wb := l.cfg.WarmBases()
-		if len(wb) > 4 {
-			wb = wb[:4]
-		}
-		hb.WarmBases = wb
-	}
-	for _, h := range running {
-		el := int64(h.Elapsed / time.Second)
-		phase := h.Phase
-		if !proto.ValidLeasePhase(phase) {
-			phase = proto.PhaseRunning
-		}
-		hb.Leases = append(hb.Leases, proto.BeatLease{JobID: h.JobID, LeaseEpoch: h.LeaseEpoch, Phase: phase, ElapsedS: &el})
-	}
-	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
-		return body, err == nil, err
-	}
-	hb.Disks, hb.RootDiskMisuse = nil, nil
-	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
-		return body, err == nil, err
-	}
-	for i := range hb.Leases {
-		hb.Leases[i].Phase, hb.Leases[i].ElapsedS = "", nil
-	}
-	if body, err = hb.Marshal(); err != nil {
-		return nil, false, err
-	}
-	return body, len(body) <= proto.MaxHeartbeatBody, nil
 }
 
 // send sends one request and returns the answer only if its

@@ -68,6 +68,8 @@ Without `-ldflags`, `version` falls back to the VCS revision Go embeds, if any. 
 
 `root_min_free_gb`, `work_min_free_gb` and `mem_min_free_gb` set the readiness floors in GiB for "/", each filesystem holding node data, and available memory (defaults 4, 16 and max(2, RAM/16)). Under a floor the node beats `draining` with `unready_reasons` and takes no grant; at 5/4 of it the node is ready again. Under twice a floor the GC first sweeps abandoned agent scratch (`<job_id>.<epoch>` under `agent_work_root`), TMPDIR leftovers (`spawn-*`, `pr<digit>*`) and Spawn-owned Tier-0 tmpfs directories (`spawn-*`). It fails closed: it keeps anything a lease names, a live process uses (including mapped files) or a lock holds, anything holding a mount point, another filesystem or another user's file, and anything not provably unused (no `/proc`). Removal never follows a symlink or leaves the entry's filesystem. Every ten idle minutes the GC sweeps what has stood untouched for a day.
 
+`gc_quotas` overrides the store's per-namespace byte quotas (`artifacts`, `base-cache`). SIGHUP (`systemctl --user reload spawn-node`) re-reads `--config` as one transaction, applied between two beats: `labels`, `resources_total`, `capacities_total`, `versions`, `agent_engines`, `gate_cap_mb`, `min_free_gb`, the readiness floors and `gc_quotas` apply in place (`config.reloaded`). Any other key changed, or an unknown top-level key, refuses the whole reload (`config.reload_refused`). The reload fails instead (`config.reload_failed`) when the file is not exactly one valid JSON object, when a value has the wrong type or is out of range, when a typed nested object such as `resources_total` has an unknown field, when `min_free_gb` is over `gate_cap_mb`, or when the next heartbeat would pass its 4 KiB budget with the new configuration (new capacities, or the unready reasons new floors would bring). In both cases the running configuration is kept. These events name keys only, never values.
+
 `sandbox` is `namespace` (default) or `direct-unsafe` (no isolation; tests only). Static `linux/amd64` + `linux/arm64` release binaries with verified `SHA256SUMS` can be built via `./scripts/build-release.sh`; published builds are rolled out to nodes with `scripts/fleet-build-manifest.sh` and `scripts/fleet-sync-node.sh` in `thinkseek/spawn`.
 
 ## Security & isolation
@@ -98,13 +100,14 @@ Each rule is enforced by a test in `internal/guard` or the package that owns it.
 
 ## Systemd units
 
-User units in [`deploy/systemd/`](./deploy/systemd/), each memory-capped and free of database credentials:
+User units in [`deploy/systemd/`](./deploy/systemd/), all free of database credentials. The fronts are memory-capped; the worker daemon budgets its gates itself:
 
 | Unit | Runs | Memory |
 | --- | --- | --- |
 | `spawn-node-edge.service` | `front --serve edge` on `127.0.0.1:8787` | `GOMEMLIMIT=256MiB`, `MemoryMax=512M` |
 | `spawn-node-gw.service` | `front --serve node` on `127.0.0.1:18096` | `GOMEMLIMIT=256MiB`, `MemoryMax=512M` |
 | `spawn-node-out.service` | `front --serve outbound` on `%t/spawn/out.sock`; API key via `LoadCredential` | `GOMEMLIMIT=128MiB`, `MemoryMax=256M` |
+| `spawn-node.service` | `run` (the worker daemon); `KillMode=mixed`, `TimeoutStopSec=360`, SIGHUP reload | `GOMEMLIMIT=512MiB`, `MemoryMax=infinity` (gates budgeted by the node) |
 
 Each reads optional overrides from `~/.config/spawn/node-{edge,gw,out}.env`. The core side ships in `thinkseek/spawn`.
 
@@ -112,7 +115,7 @@ Each reads optional overrides from `~/.config/spawn/node-{edge,gw,out}.env`. The
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # all 29 packages
+CGO_ENABLED=0 go test -count=1 ./...     # all 33 packages with tests (36 in all)
 ```
 
 Race detector: `go test -race -count=1 ./...` on macOS. On Linux `-race` needs cgo, which the sandbox refuses, so leave out `sandbox` and the packages that import it:

@@ -68,6 +68,8 @@ CGO_ENABLED=0 go build -trimpath \
 
 `root_min_free_gb`、`work_min_free_gb` 与 `mem_min_free_gb` 分别设定 "/"、每个存放节点数据的文件系统和可用内存的就绪下限，单位 GiB（默认 4、16 与 max(2, RAM/16)）。低于下限时节点心跳为 `draining` 并附带 `unready_reasons`，不接受授权；回到下限的 5/4 时重新就绪。低于两倍下限时，GC 先清扫遗弃的 agent 工作目录（`agent_work_root` 下的 `<job_id>.<epoch>`）、TMPDIR 残留（`spawn-*`、`pr<数字>*`）以及 Spawn 自有的 Tier-0 tmpfs 目录（`spawn-*`）。GC 以 Fail-Closed 方式运行：凡是租约指名、活进程使用（包括内存映射的文件）或被锁持有的条目都会保留；内含挂载点、其他文件系统或其他用户文件的条目也会保留；无法证明未被使用（无 `/proc`）的条目同样保留。删除时从不跟随符号链接，也不会越出条目所在的文件系统。空闲时 GC 每十分钟清扫一次超过一天未改动的条目。
 
+`gc_quotas` 覆盖存储按命名空间的字节配额（`artifacts`、`base-cache`）。SIGHUP（`systemctl --user reload spawn-node`）把 `--config` 作为一个事务重新读取，并在两次心跳之间应用：`labels`、`resources_total`、`capacities_total`、`versions`、`agent_engines`、`gate_cap_mb`、`min_free_gb`、就绪下限与 `gc_quotas` 就地生效（`config.reloaded`）。其他任何键被改动，或文件含有未知的顶层键，整个重载被拒绝（`config.reload_refused`）。以下情况重载失败（`config.reload_failed`）：文件不是恰好一个合法 JSON 对象；某个值类型错误或超出范围；`resources_total` 这类有类型的嵌套对象含有未知字段；`min_free_gb` 超过 `gate_cap_mb`；新配置（新的容量，或新下限会带来的未就绪原因）会让下一次心跳超出 4 KiB 预算。两种情况都保留运行中的配置。这些事件只记录键名，从不记录值。
+
 `sandbox` 取 `namespace`（默认）或 `direct-unsafe`（无隔离，仅用于测试）。可通过 `./scripts/build-release.sh` 一键编译带完整 `SHA256SUMS` 校验文件的 `linux/amd64` + `linux/arm64` 静态二进制；已发布的构建通过 `thinkseek/spawn` 中的 `scripts/fleet-build-manifest.sh` 与 `scripts/fleet-sync-node.sh` 分发到节点。
 
 ## 安全与隔离
@@ -98,13 +100,14 @@ CGO_ENABLED=0 go build -trimpath \
 
 ## Systemd unit
 
-用户 unit 位于 [`deploy/systemd/`](./deploy/systemd/)，每个都限制内存且不含数据库凭据：
+用户 unit 位于 [`deploy/systemd/`](./deploy/systemd/)，均不含数据库凭据。前端 unit 限制内存；工作守护进程自行为 gate 分配预算：
 
 | Unit | 运行 | 内存 |
 | --- | --- | --- |
 | `spawn-node-edge.service` | `front --serve edge`，监听 `127.0.0.1:8787` | `GOMEMLIMIT=256MiB`、`MemoryMax=512M` |
 | `spawn-node-gw.service` | `front --serve node`，监听 `127.0.0.1:18096` | `GOMEMLIMIT=256MiB`、`MemoryMax=512M` |
 | `spawn-node-out.service` | `front --serve outbound`，监听 `%t/spawn/out.sock`；API key 经 `LoadCredential` 提供 | `GOMEMLIMIT=128MiB`、`MemoryMax=256M` |
+| `spawn-node.service` | `run`（工作守护进程）；`KillMode=mixed`、`TimeoutStopSec=360`、SIGHUP 重载配置 | `GOMEMLIMIT=512MiB`、`MemoryMax=infinity`（gate 由节点自行分配预算） |
 
 每个 unit 从 `~/.config/spawn/node-{edge,gw,out}.env` 读取可选覆盖配置。核心一侧随 `thinkseek/spawn` 发布。
 
@@ -112,7 +115,7 @@ CGO_ENABLED=0 go build -trimpath \
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # 全部 29 个包
+CGO_ENABLED=0 go test -count=1 ./...     # 全部 33 个含测试的包（共 36 个）
 ```
 
 竞态检测：macOS 上运行 `go test -race -count=1 ./...`。Linux 上 `-race` 需要 cgo，而沙箱拒绝 cgo，因此排除 `sandbox` 及导入它的包：
