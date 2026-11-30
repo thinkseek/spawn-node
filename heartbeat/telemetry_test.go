@@ -1,0 +1,104 @@
+package heartbeat
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+func TestLoad1AndMemAvailableInBeat(t *testing.T) {
+	plain := newHarness(t, opts{})
+	if hb, body := beatOf(t, plain); hb.Load1Milli != nil || hb.MemAvailableMB != nil ||
+		bytes.Contains(body, []byte(`"load1_milli"`)) || bytes.Contains(body, []byte(`"mem_available_mb"`)) {
+		t.Fatalf("beat without Load1/Storage carries telemetry fields: %s", body)
+	}
+
+	h := newHarness(t, opts{cfg: func(c *Config) {
+		c.Load1 = func() (int64, error) { return 2450, nil }
+		c.Storage = func() Storage {
+			return Storage{
+				Memory: &proto.Memory{
+					MemTotalBytes:           64 << 30,
+					MemAvailBytes:           (32 << 30) + (512 << 20), // 33280 MiB
+					EphemeralRAMBudgetBytes: 0,
+				},
+			}
+		}
+	}})
+	hb, body := beatOf(t, h)
+	if hb.Load1Milli == nil || *hb.Load1Milli != 2450 {
+		t.Fatalf("Load1Milli = %v, want 2450\n%s", hb.Load1Milli, body)
+	}
+	wantMemMB := int64(((32 << 30) + (512 << 20)) >> 20)
+	if hb.MemAvailableMB == nil || *hb.MemAvailableMB != wantMemMB {
+		t.Fatalf("MemAvailableMB = %v, want %d\n%s", hb.MemAvailableMB, wantMemMB, body)
+	}
+	if !h.loop.BeatFits(h.loop.Spec(), h.loop.getPools(), nil) {
+		t.Fatalf("BeatFits returned false for telemetry-enabled beat")
+	}
+
+	for _, tc := range []struct {
+		name string
+		fn   func() (int64, error)
+	}{
+		{"probe error", func() (int64, error) { return 0, errors.New("boom") }},
+		{"negative value", func() (int64, error) { return -5, nil }},
+		{"over MaxWireSize", func() (int64, error) { return proto.MaxWireSize + 1, nil }},
+	} {
+		t.Run("ignores "+tc.name, func(t *testing.T) {
+			bad := newHarness(t, opts{cfg: func(c *Config) { c.Load1 = tc.fn }})
+			got, raw := beatOf(t, bad)
+			if got.Load1Milli != nil || bytes.Contains(raw, []byte(`"load1_milli"`)) {
+				t.Fatalf("%s was not omitted: %s", tc.name, raw)
+			}
+		})
+	}
+}
+
+func TestBeatFitsAgreesWithBuildBeatWithTelemetry(t *testing.T) {
+	h := newHarness(t, opts{cfg: func(c *Config) {
+		c.Load1 = func() (int64, error) { return 9007199254740991, nil }
+		c.Storage = func() Storage {
+			return Storage{
+				Memory: &proto.Memory{
+					MemTotalBytes:           2 << 40,
+					MemAvailBytes:           1843 << 30,
+					EphemeralRAMBudgetBytes: 1331 << 30,
+				},
+			}
+		}
+	}})
+	spec := h.loop.Spec()
+	sawFit, sawOver := false, false
+	for _, n := range []int{0, 10, 40, 80, 120} {
+		var pools proto.Pools
+		for i := range n {
+			pools = append(pools, proto.Pool{Name: fmt.Sprintf("pool_%04d_padding", i), Free: 1, Total: 1})
+		}
+		fits := h.loop.BeatFits(spec, pools, nil)
+		h.loop.SetSpecPools(spec, pools)
+		body, built, err := h.loop.BuildBeat(proto.EdgeCompleted)
+		if err != nil || built != fits {
+			t.Fatalf("%d pools: BeatFits=%v BuildBeat=%v err=%v", n, fits, built, err)
+		}
+		if built {
+			if len(body) > proto.MaxHeartbeatBody {
+				t.Fatalf("%d pools: beat %d bytes > %d", n, len(body), proto.MaxHeartbeatBody)
+			}
+			if _, err := proto.ParseHeartbeat(body); err != nil {
+				t.Fatalf("%d pools: ParseHeartbeat: %v", n, err)
+			}
+			if !strings.Contains(string(body), `"load1_milli":9007199254740991`) {
+				t.Fatalf("%d pools: missing load1_milli in %s", n, body)
+			}
+		}
+		sawFit, sawOver = sawFit || fits, sawOver || !fits
+	}
+	if !sawFit || !sawOver {
+		t.Fatalf("did not cross 4 KiB budget (fit=%v over=%v)", sawFit, sawOver)
+	}
+}

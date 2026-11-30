@@ -360,6 +360,12 @@ func ValidateHeartbeat(hb Heartbeat) error {
 	if err := ValidateRootDiskMisuse(hb.RootDiskMisuse); err != nil {
 		return err
 	}
+	if hb.Load1Milli != nil && (*hb.Load1Milli < 0 || *hb.Load1Milli > MaxWireSize) {
+		return fmt.Errorf("heartbeat: load1_milli %d out of bounds", *hb.Load1Milli)
+	}
+	if hb.MemAvailableMB != nil && (*hb.MemAvailableMB < 0 || *hb.MemAvailableMB > MaxWireSize) {
+		return fmt.Errorf("heartbeat: mem_available_mb %d out of bounds", *hb.MemAvailableMB)
+	}
 	return ValidatePower(hb.Power)
 }
 
