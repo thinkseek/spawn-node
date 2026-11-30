@@ -11,12 +11,13 @@ import (
 
 // beatInputs are what a beat reports besides its spec and pools.
 type beatInputs struct {
-	running   []leases.Held
-	pending   []proto.JobEpoch
-	unready   []proto.UnreadyReason
-	storage   Storage
-	power     *proto.PowerTelemetry
-	warmBases []string
+	running    []leases.Held
+	pending    []proto.JobEpoch
+	unready    []proto.UnreadyReason
+	storage    Storage
+	load1Milli *int64
+	power      *proto.PowerTelemetry
+	warmBases  []string
 }
 
 // BuildBeat makes the beat body: the full form, then without the storage
@@ -54,6 +55,7 @@ func (l *Loop) liveInputs() (beatInputs, error) {
 	in.running, in.pending = l.cfg.Leases.Snapshot()
 	in.unready = l.checkReadiness()
 	in.storage = l.storage()
+	in.load1Milli = l.sampleLoad1()
 	if l.cfg.Power != nil {
 		l.mu.Lock()
 		usePending := l.hasPendingPower
@@ -114,8 +116,20 @@ func (l *Loop) quietInputs() beatInputs {
 	if proto.ValidatePower(in.power) != nil {
 		in.power = nil
 	}
+	in.load1Milli = l.sampleLoad1()
 	in.warmBases = l.warmBases()
 	return in
+}
+
+func (l *Loop) sampleLoad1() *int64 {
+	if l.cfg.Load1 == nil {
+		return nil
+	}
+	v, err := l.cfg.Load1()
+	if err != nil || v < 0 || v > proto.MaxWireSize {
+		return nil
+	}
+	return &v
 }
 
 func (l *Loop) warmBases() []string {
@@ -154,10 +168,16 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, in be
 		state = "draining"
 	}
 	st := in.storage
+	var memAvailMB *int64
+	if st.Memory != nil && st.Memory.MemAvailBytes >= 0 {
+		mb := st.Memory.MemAvailBytes >> 20
+		memAvailMB = &mb
+	}
 	hb := proto.Heartbeat{
 		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(specBody),
 		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: l.cfg.TmpfsTotalMB},
 		LeaseResultsPending: in.pending, Edge: edge,
+		Load1Milli: in.load1Milli, MemAvailableMB: memAvailMB,
 		BuildSHA: l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
 		UnreadyReasons: in.unready, Memory: st.Memory, Disks: st.Disks, RootDiskMisuse: st.RootDiskMisuse,
 		Power: in.power, WarmBases: in.warmBases,
