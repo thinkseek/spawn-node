@@ -30,3 +30,7 @@ func processStartID(pid int) (string, bool) {
 	}
 	return "darwin:" + norm, true
 }
+
+// processExited: Darwin has no cheap state probe; kill(pid, 0) and the
+// start time stand.
+func processExited(int) bool { return false }

@@ -105,6 +105,9 @@ type Executor struct {
 	inUseR  map[string]int
 	inUseW  map[string]int
 	tel     ExecutorTelemetry
+	// The gate's limits (config reload): new grants snapshot them at Start.
+	gateCapMB int64
+	minFreeGB int64
 
 	// beforeRelease (tests) runs just before a job's budget and slot
 	// return.
@@ -159,7 +162,7 @@ func New(cfg Config) (*Executor, error) {
 		return nil, err
 	}
 	return &Executor{cfg: cfg, slots: map[string]bool{}, mirrors: map[string]*mirror.Mirror{},
-		inUseR: map[string]int{}, inUseW: map[string]int{}}, nil
+		inUseR: map[string]int{}, inUseW: map[string]int{}, gateCapMB: cfg.GateCapMB, minFreeGB: cfg.MinFreeGB}, nil
 }
 
 // What a gate needs on its node besides git. In the gate's PATH: sh, which
@@ -289,10 +292,44 @@ func (e *Executor) use(r, w string, delta int) {
 // Charge is a grant's tmpfs charge in MB: cost.tmpfs_mb, or the gate's cap
 // plus 4 GiB of headroom when the grant names none.
 func (e *Executor) Charge(g *proto.Grant) int64 {
+	capMB, _ := e.Limits()
+	return charge(g, capMB)
+}
+
+func charge(g *proto.Grant, capMB int64) int64 {
 	if v, ok := g.Cost["tmpfs_mb"]; ok && v > 0 {
 		return v
 	}
-	return e.cfg.GateCapMB + HeadroomMB
+	return capMB + HeadroomMB
+}
+
+// SetLimits replaces gate_cap_mb and min_free_gb (0: the defaults) for
+// grants started from now on; running gates keep the limits they began
+// with.
+func (e *Executor) SetLimits(gateCapMB, minFreeGB int64) {
+	if gateCapMB == 0 {
+		gateCapMB = DefaultGateCapMB
+	}
+	if minFreeGB == 0 {
+		minFreeGB = DefaultMinFreeGB
+	}
+	e.mu.Lock()
+	e.gateCapMB, e.minFreeGB = gateCapMB, minFreeGB
+	e.mu.Unlock()
+}
+
+// FloorOverCap reports a free-space floor of floorGB GiB that does not
+// fit a capMB MiB cap (F4), without the overflow floorGB*1024 has for a
+// grant's huge SPAWN_GATE_MIN_FREE_GB.
+func FloorOverCap(floorGB, capMB int64) bool {
+	return floorGB > capMB/1024
+}
+
+// Limits are the gate_cap_mb and min_free_gb new grants get.
+func (e *Executor) Limits() (gateCapMB, minFreeGB int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.gateCapMB, e.minFreeGB
 }
 
 // Start accepts a grant: the budget and a slot are reserved now (or the
@@ -302,9 +339,10 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		return nil, fmt.Errorf("%w: kind %q is not run by this node yet", heartbeat.ErrRefused, g.Kind)
 	}
 	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
-	charge := e.Charge(g)
-	if charge < e.cfg.GateCapMB {
-		return nil, fmt.Errorf("%w: tmpfs_mb %d is below the gate's cap %d", heartbeat.ErrRefused, charge, e.cfg.GateCapMB)
+	capMB, minFree := e.Limits()
+	charge := charge(g, capMB)
+	if charge < capMB {
+		return nil, fmt.Errorf("%w: tmpfs_mb %d is below the gate's cap %d", heartbeat.ErrRefused, charge, capMB)
 	}
 	if err := e.cfg.Budget.Reserve(id, charge); err != nil {
 		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
@@ -320,7 +358,7 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &Job{e: e, g: g, id: id, dir: resultDir, slot: slot, charge: charge,
+	j := &Job{e: e, g: g, id: id, dir: resultDir, slot: slot, charge: charge, gateCapMB: capMB, minFreeGB: minFree,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), started: e.cfg.Now(), code: -1}
 	go j.run()
 	return j, nil
@@ -328,16 +366,20 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 
 // Job is one running gate; it implements leases.Job and leases.Canceler.
 type Job struct {
-	e       *Executor
-	g       *proto.Grant
-	id      string
-	dir     string
-	slot    string
-	charge  int64
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
-	started time.Time
+	e      *Executor
+	g      *proto.Grant
+	id     string
+	dir    string
+	slot   string
+	charge int64
+	// gateCapMB and minFreeGB are the executor's limits when the grant
+	// was accepted.
+	gateCapMB int64
+	minFreeGB int64
+	ctx       context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
+	started   time.Time
 
 	mu     sync.Mutex
 	pid    int
@@ -717,7 +759,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	e.use(r, w, 1)
 	*cleanups = append(*cleanups, func() { e.use(r, w, -1) })
 	// F4: the gate's free-space floor must fit in the cap.
-	minFree := e.cfg.MinFreeGB
+	minFree := j.minFreeGB
 	if v, ok := g.Env["SPAWN_GATE_MIN_FREE_GB"]; ok {
 		n, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || n < 0 {
@@ -725,8 +767,8 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		minFree = n
 	}
-	if minFree*1024 > e.cfg.GateCapMB {
-		return nil, wrap(result.WrapFloorOverCap, fmt.Errorf("floor %d GiB over the %d MiB cap", minFree, e.cfg.GateCapMB))
+	if FloorOverCap(minFree, j.gateCapMB) {
+		return nil, wrap(result.WrapFloorOverCap, fmt.Errorf("floor %d GiB over the %d MiB cap", minFree, j.gateCapMB))
 	}
 	slotDir := filepath.Join(e.cfg.WorkRoot, "w", j.slot)
 	if !filepath.IsAbs(slotDir) {
@@ -776,7 +818,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		"RUSTUP_HOME":            rustup,
 		"SPAWN_GATE_PG_BIN":      e.cfg.GatePGBin,
 		"SPAWN_GATE_VERDICT":     filepath.Join(slotDir, "o", "verdict"),
-		"SPAWN_GATE_MIN_FREE_GB": strconv.FormatInt(e.cfg.MinFreeGB, 10),
+		"SPAWN_GATE_MIN_FREE_GB": strconv.FormatInt(j.minFreeGB, 10),
 	}
 	if err := proto.CheckGrantEnv(g.Env); err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
@@ -794,7 +836,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
 	plan := &sandbox.Plan{
-		Slot: slotDir, TmpfsMB: e.cfg.GateCapMB,
+		Slot: slotDir, TmpfsMB: j.gateCapMB,
 		Mask:        append(append([]string(nil), e.cfg.ForbidReadable...), e.cfg.StateDir),
 		Mkdirs:      []string{"c", "t", "o"},
 		Untar:       untar,

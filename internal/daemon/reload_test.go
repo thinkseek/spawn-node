@@ -1,0 +1,340 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/thinkseek/spawn-node/agentexec"
+	"github.com/thinkseek/spawn-node/cas"
+	"github.com/thinkseek/spawn-node/internal/fakegw"
+	"github.com/thinkseek/spawn-node/internal/readiness"
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+// reloadNode starts a node whose configuration is the file it returns
+// (written from base), beating every 30 ms and recording beats and specs.
+func reloadNode(t *testing.T, base string) (*node, *Node, string) {
+	t.Helper()
+	return reloadNodeWith(t, base, nil)
+}
+
+// reloadNodeWith is reloadNode with onBeat called on each beat, after it
+// is recorded and before it is answered.
+func reloadNodeWith(t *testing.T, base string, onBeat func(proto.Heartbeat)) (*node, *Node, string) {
+	t.Helper()
+	n := newNode(t)
+	path := filepath.Join(t.TempDir(), "node.json")
+	writeConfig(t, path, base)
+	c, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.cfg = c
+	n.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
+		n.mu.Lock()
+		n.beats = append(n.beats, hb)
+		n.mu.Unlock()
+		if onBeat != nil {
+			onBeat(hb)
+		}
+		return n.gw.Ack(proto.Ack{NextBeatMs: 30, LeaseTTLS: 90})
+	}
+	d := n.startWith(func(o *Options) { o.ConfigPath = path })
+	n.beatsSince(0, 1)
+	return n, d, path
+}
+
+func writeConfig(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// configLines are the daemon's config.* event lines.
+func (n *node) configLines() []string {
+	n.logsMu.Lock()
+	defer n.logsMu.Unlock()
+	var out []string
+	for _, l := range strings.Split(n.logs.String(), "\n") {
+		if strings.HasPrefix(l, "config.") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func (n *node) lastSpec() map[string]json.RawMessage {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.specs) == 0 {
+		return nil
+	}
+	var m map[string]json.RawMessage
+	json.Unmarshal(n.specs[len(n.specs)-1], &m)
+	return m
+}
+
+func capOf(hb proto.Heartbeat, k string) (int64, bool) {
+	for _, p := range hb.Capacities {
+		if p.Name == k {
+			return p.Total, true
+		}
+	}
+	return 0, false
+}
+
+const baseConfig = `{"sandbox":"direct-unsafe","holds":{"pg":"16"}}`
+
+// A valid reload applies every reloadable key to the running daemon: the
+// spec and pools go out before the next beat, new grants get the new gate
+// limits, readiness the new floors, the GC the new quotas; the event names
+// keys only.
+func TestReloadAppliesReloadableKeys(t *testing.T) {
+	n, d, path := reloadNode(t, baseConfig)
+	writeConfig(t, path, `{"sandbox":"direct-unsafe","holds":{"pg":"16"},
+		"labels":["linux","tier:tmpfs-bwrap","zone-secretish-7"],
+		"capacities_total":{"gate_sandbox":3},
+		"resources_total":{"cores":16,"mem_mb":32000,"disk_mb":200000},
+		"gate_cap_mb":20480,"min_free_gb":4,
+		"root_min_free_gb":6,"work_min_free_gb":20,"mem_min_free_gb":3,
+		"gc_quotas":{"artifacts":1073741824}}`)
+	res := d.Reload(context.Background(), path)
+	want := []string{"capacities_total", "gate_cap_mb", "gc_quotas", "labels", "mem_min_free_gb",
+		"min_free_gb", "resources_total", "root_min_free_gb", "work_min_free_gb"}
+	if res.Event != EventReloaded || res.Generation != 1 || !slices.Equal(res.Keys, want) {
+		t.Fatalf("reload = %+v, want %s gen 1 keys %v", res, EventReloaded, want)
+	}
+	if capMB, minFree := d.Executor.Limits(); capMB != 20480 || minFree != 4 {
+		t.Fatalf("gate limits = %d MiB / %d GiB, want 20480 / 4", capMB, minFree)
+	}
+	if f := d.Readiness.Floors(); f != (readiness.Floors{Root: 6 * gib, Work: 20 * gib, Mem: 3 * gib}) {
+		t.Fatalf("floors = %+v", f)
+	}
+	q := d.gcPolicy().quotas
+	if q[cas.NSArtifacts] != 1<<30 || q[cas.NSBaseCache] != cas.DefaultQuotas[cas.NSBaseCache] {
+		t.Fatalf("quotas = %v", q)
+	}
+	n.waitBeat("pools with gate_sandbox 3", func(hb proto.Heartbeat) bool {
+		v, _ := capOf(hb, "gate_sandbox")
+		return v == 3
+	})
+	eventually(t, 5*time.Second, "spec with the new labels", func() bool {
+		return strings.Contains(string(n.lastSpec()["labels"]), "zone-secretish-7")
+	})
+	if d.Config().GateCapMB != 20480 || d.ReloadStats() != (ReloadStats{Generation: 1, Reloaded: 1}) {
+		t.Fatalf("config/stats not swapped: %+v %+v", d.Config(), d.ReloadStats())
+	}
+	lines := n.configLines()
+	if len(lines) != 1 || lines[0] != "config.reloaded generation=1 keys="+strings.Join(want, ",") {
+		t.Fatalf("config events = %q", lines)
+	}
+	for _, v := range []string{"zone-secretish-7", "20480", "1073741824"} {
+		if strings.Contains(lines[0], v) {
+			t.Fatalf("event leaks value %q: %s", v, lines[0])
+		}
+	}
+	// The same file again changes nothing but is still a clean reload.
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded || len(res.Keys) != 0 || res.Generation != 2 {
+		t.Fatalf("no-op reload = %+v", res)
+	}
+}
+
+// Any immutable key refuses the whole reload, even with reloadable keys
+// changed in the same file: the configuration in force stays as it was.
+func TestReloadRefusesImmutableAtomically(t *testing.T) {
+	n, d, path := reloadNode(t, baseConfig)
+	before := d.Config()
+	specs := func() int { n.mu.Lock(); defer n.mu.Unlock(); return len(n.specs) }
+	specsBefore := specs()
+	for _, tc := range []struct {
+		name, body string
+		keys       []string
+	}{
+		{"identity and paths", `{"sandbox":"namespace","holds":{"pg":"17"},"name":"other-node","cell_id":"c9",
+			"work_root":"/srv/secret-root","agent_work_root":"/srv/agent","herdr_socket":"/run/hc-secret.sock",
+			"forbid_readable_paths":["/data00/pg"],"drain_timeout":"9m",
+			"gate_cap_mb":20480,"labels":["linux","tier:tmpfs-bwrap","x"],"capacities_total":{"gate_sandbox":9}}`,
+			[]string{"agent_work_root", "cell_id", "drain_timeout", "forbid_readable_paths", "herdr_socket", "holds", "name", "sandbox", "work_root"}},
+		{"unknown key", `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"pg_dsn":"postgres://spawn:hunter2-secret@db/spawn","gate_cap_mb":20480}`,
+			[]string{"pg_dsn"}},
+		{"unknown and immutable", `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"name":"other-node","pg_dsn":"postgres://secret","gate_cap_mb":20480}`,
+			[]string{"name", "pg_dsn"}},
+		{"tier label", `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"labels":["linux","tier:other"],"gate_cap_mb":20480}`,
+			[]string{"tier"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeConfig(t, path, tc.body)
+			res := d.Reload(context.Background(), path)
+			if res.Event != EventReloadRefused || res.Generation != 0 || !slices.Equal(res.Keys, tc.keys) {
+				t.Fatalf("reload = %+v, want refused keys %v", res, tc.keys)
+			}
+			if d.Config() != before {
+				t.Fatal("configuration swapped despite refusal")
+			}
+			if capMB, minFree := d.Executor.Limits(); capMB != 16384 || minFree != 8 {
+				t.Fatalf("gate limits changed to %d / %d", capMB, minFree)
+			}
+			lines := n.configLines()
+			last := lines[len(lines)-1]
+			if !strings.HasPrefix(last, "config.reload_refused generation=0 keys="+strings.Join(tc.keys, ",")+":") {
+				t.Fatalf("event = %q", last)
+			}
+			for _, v := range []string{"secret", "other-node", "/srv", "20480", "9m"} {
+				if strings.Contains(last, v) {
+					t.Fatalf("event leaks value %q: %s", v, last)
+				}
+			}
+		})
+	}
+	n.beatsSince(n.beatCount(), 3)
+	if specs() != specsBefore {
+		t.Fatal("a refused reload posted a spec")
+	}
+	if v, _ := capOf(n.beatsSince(n.beatCount(), 1)[0], "gate_sandbox"); v != 2 {
+		t.Fatalf("pools changed by a refused reload: gate_sandbox %d", v)
+	}
+	if s := d.ReloadStats(); s != (ReloadStats{Refused: 4}) {
+		t.Fatalf("stats = %+v", s)
+	}
+}
+
+// A file that cannot be read, parsed or validated fails the reload with a
+// value-free reason; the daemon keeps beating on its configuration.
+func TestReloadFailedKeepsRunningConfig(t *testing.T) {
+	n, d, path := reloadNode(t, baseConfig)
+	before := d.Config()
+	for _, tc := range []struct{ body, reason string }{
+		{`{"labels": ["linux", `, "truncated JSON"},
+		{`{"labels": [linux]}`, "malformed JSON at offset"},
+		{`{"gate_cap_mb": "hunter2-secret"}`, "wrong type for gate_cap_mb (want int64)"},
+		{`{"labels": ["a"]}{"gate_cap_mb": "hunter2-secret"}`, "not exactly one JSON object"},
+		{`{"labels": ["a"]} {"pg_dsn": "hunter2-secret"}`, "not exactly one JSON object"},
+		{`{} hunter2-secret`, "not exactly one JSON object"},
+		{`null`, "not exactly one JSON object"},
+		{`["hunter2-secret"]`, "not exactly one JSON object"},
+		{`{"resources_total": {"cores": 4, "threads": 1}}`, "unknown key threads"},
+		{`{"drain_timeout": "hunter2-secret"}`, "invalid drain_timeout"},
+		{`{"gc_quotas": {"hunter2-secret": 5}}`, "invalid gc_quotas"},
+		{`{"min_free_gb": -1}`, "invalid min_free_gb"},
+		{`{"root_min_free_gb": 99999999}`, "invalid root_min_free_gb"},
+		{"", "truncated JSON"},
+	} {
+		writeConfig(t, path, tc.body)
+		res := d.Reload(context.Background(), path)
+		if res.Event != EventReloadFailed || !strings.HasPrefix(res.Reason, tc.reason) {
+			t.Fatalf("%s: reload = %+v, want failed %q", tc.body, res, tc.reason)
+		}
+	}
+	missing := filepath.Join(t.TempDir(), "gone.json")
+	if res := d.Reload(context.Background(), missing); res.Event != EventReloadFailed ||
+		res.Reason != "cannot read the config file: no such file or directory" {
+		t.Fatalf("missing file: %+v", res)
+	}
+	if d.Config() != before || d.ReloadStats() != (ReloadStats{Failed: 15}) {
+		t.Fatalf("config %p (was %p), stats %+v", d.Config(), before, d.ReloadStats())
+	}
+	for _, l := range n.configLines() {
+		if !strings.HasPrefix(l, "config.reload_failed generation=0 reason=") || strings.Contains(l, "hunter2") || strings.Contains(l, missing) {
+			t.Fatalf("bad event %q", l)
+		}
+	}
+	n.beatsSince(n.beatCount(), 2) // still beating
+}
+
+// Reload channel (SIGHUP) deliveries run reloads one at a time, beside
+// the beat loop, with no race.
+func TestReloadChannelRepeated(t *testing.T) {
+	n := newNode(t)
+	path := filepath.Join(t.TempDir(), "node.json")
+	writeConfig(t, path, baseConfig)
+	n.cfg, _ = LoadConfig(path)
+	ch := make(chan struct{})
+	d := n.startWith(func(o *Options) { o.ConfigPath, o.Reload = path, ch })
+	for i := 1; i <= 5; i++ {
+		writeConfig(t, path, `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"labels":["linux","tier:tmpfs-bwrap","l`+string(rune('0'+i))+`"]}`)
+		ch <- struct{}{}
+		eventually(t, 5*time.Second, "reload applied", func() bool { return d.ReloadStats().Reloaded == uint64(i) })
+	}
+	if got := d.Config().Labels; !reflect.DeepEqual(got, []string{"linux", "tier:tmpfs-bwrap", "l5"}) {
+		t.Fatalf("labels = %v", got)
+	}
+}
+
+// agent_engines reload probes the new engine and advertises its pool.
+func TestReloadAgentEngines(t *testing.T) {
+	bin := makePortableEngineScript(t, "claude")
+	enrolled := []byte(`{"v":1,"name":"mac24","cell_id":"c0","labels":["darwin"],"resources_total":{"cores":12,"mem_mb":65536,"disk_mb":500000},"capacities_total":{"gate_sandbox":1},"tmpfs_budget_mb":4096}`)
+	path := filepath.Join(t.TempDir(), "node.json")
+	writeConfig(t, path, `{"sandbox":"direct-unsafe","agent_engines":{"claude":"`+bin+`"}}`)
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := newCustomAgentNode(t, enrolled, cfg)
+	d := startAgentNode(n, func(o *Options) {
+		o.ConfigPath = path
+		o.ProbeHerdr = func(context.Context, string) agentexec.HerdrProbeResult {
+			return agentexec.HerdrProbeResult{OK: true, Generation: 1, Version: "herdr-0.9.0"}
+		}
+		o.ProbeEngine = func(_ context.Context, engine, b string) agentexec.EngineProbeResult {
+			return agentexec.EngineProbeResult{Engine: engine, OK: true, Binary: b, Version: engine + " 1.0"}
+		}
+	})
+	writeConfig(t, path, `{"sandbox":"direct-unsafe","agent_engines":{"claude":"`+bin+`","codex":"`+bin+`"},"capacities_total":{"gate_sandbox":1,"agent_claude":2}}`)
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded || !slices.Equal(res.Keys, []string{"agent_engines", "capacities_total"}) {
+		t.Fatalf("reload = %+v", res)
+	}
+	eventually(t, 5*time.Second, "spec with agent_codex", func() bool {
+		var sp struct {
+			Caps map[string]int64 `json:"capacities_total"`
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return len(n.specs) > 0 && json.Unmarshal(n.specs[len(n.specs)-1], &sp) == nil &&
+			sp.Caps["agent_codex"] == 1 && sp.Caps["agent_claude"] == 2
+	})
+	for _, l := range n.configLines() {
+		if strings.Contains(l, bin) {
+			t.Fatalf("event leaks engine path: %s", l)
+		}
+	}
+}
+
+// Every exported Config field has a JSON key, and every reloadable key is
+// one of them (a renamed field cannot silently become immutable-unchecked).
+func TestReloadKeysCoverConfig(t *testing.T) {
+	all := map[string]bool{}
+	for _, k := range changedKeys(&Config{}, &Config{}) {
+		t.Fatalf("empty configs differ at %s", k)
+	}
+	typ := reflect.TypeOf(Config{})
+	for i := range typ.NumField() {
+		f := typ.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "" || name == "-" {
+			t.Fatalf("Config.%s has no JSON key", f.Name)
+		}
+		all[name] = true
+	}
+	for k := range reloadableKeys {
+		if !all[k] {
+			t.Fatalf("reloadable key %q is not a Config key", k)
+		}
+	}
+	for k := range specKeys {
+		if !reloadableKeys[k] {
+			t.Fatalf("spec key %q is not reloadable", k)
+		}
+	}
+}

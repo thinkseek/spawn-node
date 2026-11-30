@@ -5,12 +5,13 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -40,125 +41,6 @@ import (
 	nodesync "github.com/thinkseek/spawn-node/sync"
 	"github.com/thinkseek/spawn-node/watchdog"
 )
-
-// Config is the node's configuration file (JSON). Every field is optional:
-// without one, the enrolled spec says what the node is.
-type Config struct {
-	// Spec facts (section 3.3); empty fields come from the enrolled spec.
-	Name          string               `json:"name"`
-	CellID        string               `json:"cell_id"`
-	Labels        []string             `json:"labels"`
-	Resources     *spec.Resources      `json:"resources_total"`
-	Capacities    spec.Ordered[int64]  `json:"capacities_total"`
-	TmpfsBudgetMB int64                `json:"tmpfs_budget_mb"`
-	Holds         map[string]string    `json:"holds"` // fixed at setup: pg (and toolchain)
-	Versions      spec.Ordered[string] `json:"versions"`
-
-	// Execution.
-	WorkRoot            string   `json:"work_root"`             // slots at <work_root>/w/<slot>
-	ForbidReadablePaths []string `json:"forbid_readable_paths"` // N252: /data00/spawn-postgres
-	GatePGBin           string   `json:"gate_pg_bin"`           // N252: /data00/spawn-toolchain/bin (F18)
-	GatePath            string   `json:"gate_path"`
-	RustupHome          string   `json:"rustup_home"`
-	GateCapMB           int64    `json:"gate_cap_mb"`
-	MinFreeGB           int64    `json:"min_free_gb"`
-	Tier                string   `json:"tier"`
-	// Sandbox: "namespace" (default, Linux) or "direct-unsafe" (no
-	// isolation at all: tests and development only).
-	Sandbox            string            `json:"sandbox"`
-	WebInstall         []string          `json:"web_install"`
-	ToolchainInstall   []string          `json:"toolchain_install"`
-	Git                string            `json:"git"`
-	DrainTimeout       string            `json:"drain_timeout,omitempty"`
-	HerdrSocket        string            `json:"herdr_socket,omitempty"`
-	AgentEngines       map[string]string `json:"agent_engines,omitempty"`
-	AgentWorkRoot      string            `json:"agent_work_root,omitempty"`
-	RootMinFreeGB      int64             `json:"root_min_free_gb,omitempty"` // readiness floors: see Floors
-	WorkMinFreeGB      int64             `json:"work_min_free_gb,omitempty"`
-	MemMinFreeGB       int64             `json:"mem_min_free_gb,omitempty"`
-	parsedDrainTimeout time.Duration     // populated by LoadConfig
-}
-
-// maxFloorGB bounds a readiness floor (1 PiB).
-const maxFloorGB = 1 << 20
-
-// Floors are the readiness floors in bytes: root_min_free_gb for "/",
-// work_min_free_gb for each filesystem holding node data, mem_min_free_gb
-// for available memory (0: the defaults, 4, 16 and max(2, RAM/16) GiB).
-// Under its floor a resource makes the node unready, taking no grant; at
-// 5/4 of it the node is ready again; under twice it the GC reclaims first.
-func (c *Config) Floors() readiness.Floors {
-	gib := func(v int64) uint64 { return uint64(max(v, 0)) << 30 }
-	return readiness.Floors{Root: gib(c.RootMinFreeGB), Work: gib(c.WorkMinFreeGB), Mem: gib(c.MemMinFreeGB)}
-}
-
-// WorkRoots are the gate executor's work_root (default: the state root)
-// and the agent executor's agent_work_root (default: <work_root>/agent-work).
-func (c *Config) WorkRoots(root string) (work, agent string) {
-	work = c.WorkRoot
-	if work == "" {
-		work = root
-	}
-	agent = c.AgentWorkRoot
-	if agent == "" {
-		agent = filepath.Join(work, "agent-work")
-	}
-	return work, agent
-}
-
-// ErrInvalidConfig marks a semantically invalid configuration field (mapped to exit code 2 by CLI).
-var ErrInvalidConfig = errors.New("invalid config")
-
-// ParsedDrainTimeout returns the validated drain timeout from LoadConfig (defaulting to heartbeat.DefaultDrainTimeout).
-func (c *Config) ParsedDrainTimeout() time.Duration {
-	if c != nil && c.parsedDrainTimeout > 0 {
-		return c.parsedDrainTimeout
-	}
-	return heartbeat.DefaultDrainTimeout
-}
-
-// LoadConfig reads a configuration file ("" is the empty configuration).
-func LoadConfig(path string) (*Config, error) {
-	c := &Config{parsedDrainTimeout: heartbeat.DefaultDrainTimeout}
-	if path == "" {
-		return c, nil
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	dec := json.NewDecoder(strings.NewReader(string(b)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(c); err != nil {
-		return nil, fmt.Errorf("config %s: %w", path, err)
-	}
-	d, err := ParseDrainTimeout(c.DrainTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("config %s: %w", path, err)
-	}
-	c.parsedDrainTimeout = d
-	for _, f := range []struct {
-		name string
-		gb   int64
-	}{{"root_min_free_gb", c.RootMinFreeGB}, {"work_min_free_gb", c.WorkMinFreeGB}, {"mem_min_free_gb", c.MemMinFreeGB}} {
-		if f.gb < 0 || f.gb > maxFloorGB {
-			return nil, fmt.Errorf("config %s: %w: %s %d must be 0 (the default) to %d GiB", path, ErrInvalidConfig, f.name, f.gb, maxFloorGB)
-		}
-	}
-	return c, nil
-}
-
-// ParseDrainTimeout validates a duration string from config ("" means use default).
-func ParseDrainTimeout(raw string) (time.Duration, error) {
-	if raw == "" {
-		return heartbeat.DefaultDrainTimeout, nil
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("%w: drain_timeout %q must be a positive duration", ErrInvalidConfig, raw)
-	}
-	return d, nil
-}
 
 // Options are what the command line and tests decide.
 type Options struct {
@@ -199,6 +81,10 @@ type Options struct {
 	Quotas map[string]int64
 	// Ready is called once everything is assembled.
 	Ready func(*Node)
+	// ConfigPath is the configuration file Reload re-reads ("": the empty
+	// configuration); each receive on Reload (SIGHUP) reloads it.
+	ConfigPath string
+	Reload     <-chan struct{}
 }
 
 // Node is the assembled daemon (exposed for tests).
@@ -230,11 +116,15 @@ type Node struct {
 	agentWork string
 	tmpDir    string
 
-	quotas     map[string]int64 // the store's full quotas
-	gcMu       sync.Mutex       // one GC pass at a time
-	gcKick     chan struct{}
-	pressureMu sync.Mutex
-	pressure   readiness.Pressure // asked for, not yet collected
+	policyMu sync.Mutex
+	gcPol    gcPolicy // swapped whole by a config reload
+	// afterGCPolicy (tests) runs right after a GC pass takes its policy.
+	afterGCPolicy atomic.Pointer[func()]
+	baseQuotas    map[string]int64 // Options.Quotas or cas.DefaultQuotas
+	gcMu          sync.Mutex       // one GC pass at a time
+	gcKick        chan struct{}
+	pressureMu    sync.Mutex
+	pressure      readiness.Pressure // asked for, not yet collected
 
 	telemetryMu     sync.Mutex
 	telemetryNotify chan struct{}
@@ -244,6 +134,19 @@ type Node struct {
 	syncMu          sync.Mutex
 	syncing         bool
 	syncErrs        int
+
+	// Config reload (reload.go); reloadMu guards cfg and agentRouted.
+	reloadMu    sync.Mutex
+	cfg         *Config
+	enrolled    []byte
+	tier        string
+	agentRouted bool
+	dataDirs    []string // readiness's work dirs at boot
+	gateOffered atomic.Bool
+	probeGate   func() []string // the gate executor's missing programs
+	reprobe     func(ctx context.Context, base *spec.Spec, c *Config) *spec.Spec
+	reloads     reloadCounters
+	logf        func(format string, a ...any)
 }
 
 // BaseSpec merges the configuration over the enrolled spec.
@@ -371,7 +274,8 @@ func Run(ctx context.Context, o Options) error {
 	}
 	nsSupported := sandboxSupportedFn()
 
-	n := &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir}
+	n := &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir,
+		cfg: c, enrolled: enrolled, tier: tierOf(base, c), logf: logf}
 	launcher := o.Launcher
 	if launcher == nil {
 		switch c.Sandbox {
@@ -400,11 +304,18 @@ func Run(ctx context.Context, o Options) error {
 
 	var agentPoll bool
 	n.baseMu.Lock()
-	effSpec := prepareEffectiveSpec(ctx, n.base, c, nsSupported, o.Launcher == nil, probeHerdrFn, probeEngineFn, logf)
+	effSpec := prepareEffectiveSpec(ctx, n.base, c, nsSupported, o.Launcher == nil, probeHerdrFn, probeEngineFn,
+		func(what, detail string) { logf("agent probe: %s: %s", what, detail) })
 	n.base = effSpec
 	agentCaps := agentCapacitiesFromSpec(effSpec)
 	agentPoll = len(agentCaps) > 0 || len(c.AgentEngines) > 0 || o.HerdrClient != nil
 	n.baseMu.Unlock()
+	n.reprobe = func(ctx context.Context, base *spec.Spec, c *Config) *spec.Spec {
+		// A reload logs what the probe decided, never its detail (paths
+		// from the file, an engine's own output).
+		return prepareEffectiveSpec(ctx, base, c, nsSupported, o.Launcher == nil, probeHerdrFn, probeEngineFn,
+			func(what, _ string) { logf("config reload: agent probe: %s", what) })
+	}
 	n.Budget = watchdog.NewBudget(base.TmpfsBudgetMB)
 	n.Watchdog = watchdog.New(watchdog.HostProbe{})
 	n.Watchdog.Logf = logf
@@ -510,10 +421,11 @@ func Run(ctx context.Context, o Options) error {
 	if n.memory == nil {
 		n.memory = hostmem.Read
 	}
-	n.quotas = o.Quotas
-	if n.quotas == nil {
-		n.quotas = cas.DefaultQuotas
+	n.baseQuotas = o.Quotas
+	if n.baseQuotas == nil {
+		n.baseQuotas = cas.DefaultQuotas
 	}
+	n.gcPol = gcPolicy{quotas: c.Quotas(n.baseQuotas), floors: c.Floors()}
 	n.agentWork, n.tmpDir = agentWorkRoot, filepath.Clean(os.TempDir())
 	n.keep = []string{o.Root, workRoot, agentWorkRoot}
 	n.placement = []hostdisk.Path{
@@ -526,12 +438,14 @@ func Run(ctx context.Context, o Options) error {
 		n.placement = append(n.placement, hostdisk.Path{Name: proto.PathAgentWorkRoot, Dir: agentWorkRoot})
 		workDirs = append(workDirs, agentWorkRoot)
 	}
-	probeGate := o.ProbeGate
-	if probeGate == nil {
-		probeGate = n.Executor.MissingPrograms
+	n.probeGate = o.ProbeGate
+	if n.probeGate == nil {
+		n.probeGate = n.Executor.MissingPrograms
 	}
 	gateCap, _ := effSpec.CapacitiesTotal.Get("gate_sandbox")
-	gateOffered := gateCap > 0
+	n.gateOffered.Store(gateCap > 0)
+	n.dataDirs = slices.Clone(workDirs)
+	n.gcPol.workDirs = slices.Clone(workDirs)
 	n.gcKick = make(chan struct{}, 1)
 	n.Readiness = readiness.New(readiness.Config{
 		Floors:   c.Floors(),
@@ -539,10 +453,10 @@ func Run(ctx context.Context, o Options) error {
 		Statfs:   n.disks.Statfs,
 		Memory:   n.memory,
 		Missing: func() []string {
-			if !gateOffered {
+			if !n.gateOffered.Load() {
 				return nil
 			}
-			return probeGate()
+			return n.probeGate()
 		},
 		OnPressure: n.kickGC,
 		Logf:       logf,
@@ -624,6 +538,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	if agentPoll {
 		n.Router.Agent = n.AgentExecutor
+		n.agentRouted = true
 	}
 	if err := n.refreshSpec(); err != nil {
 		return err
@@ -631,7 +546,8 @@ func Run(ctx context.Context, o Options) error {
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(5)
+	wg.Add(6)
+	go func() { defer wg.Done(); n.reloadLoop(bg, o.Reload, o.ConfigPath) }()
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
 	go func() { defer wg.Done(); n.AgentPusher.Run(bg) }()
 	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
@@ -646,15 +562,16 @@ func Run(ctx context.Context, o Options) error {
 // refreshSpec builds the spec from the base and what the node holds now,
 // and hands it to the loop (posted before the next beat when it changed).
 func (n *Node) refreshSpec() error {
+	// Held through publication so a sync refresh and a config reload
+	// racing here never publish an older base last.
 	n.baseMu.Lock()
+	defer n.baseMu.Unlock()
 	sp := n.base.WithHolds(n.Syncer.Holds())
-	n.baseMu.Unlock()
 	b, err := sp.Marshal()
 	if err != nil {
 		return err
 	}
-	n.Loop.SetSpec(b)
-	n.Loop.SetPools(sp.Pools())
+	n.Loop.SetSpecPools(b, sp.Pools())
 	return nil
 }
 
@@ -680,7 +597,7 @@ func prepareEffectiveSpec(
 	defaultLauncher bool,
 	probeHerdrFn func(context.Context, string) agentexec.HerdrProbeResult,
 	probeEngineFn func(context.Context, string, string) agentexec.EngineProbeResult,
-	logf func(string, ...any),
+	note func(what, detail string), // what is fixed text and engine names; detail may quote config values
 ) *spec.Spec {
 	out := base.Clone()
 	capMap := map[string]int64{}
@@ -739,7 +656,7 @@ func prepareEffectiveSpec(
 
 		hp := probeHerdrFn(ctx, c.HerdrSocket)
 		if !hp.OK {
-			logf("agent probe: spawn-hc unavailable (%s); zeroing all agent capacities", hp.Error)
+			note("spawn-hc unavailable; zeroing all agent capacities", hp.Error)
 			for _, k := range order {
 				if isAgentCapacityKey(k) {
 					capMap[k] = 0
@@ -755,7 +672,11 @@ func prepareEffectiveSpec(
 			for _, eng := range engines {
 				ep := probeEngineFn(ctx, eng, engineSet[eng])
 				if !ep.OK {
-					logf("agent probe: engine %s unavailable (%s); zeroing agent_%s", eng, ep.Error, eng)
+					name := eng
+					if !proto.ValidEngine(name) {
+						name = "?"
+					}
+					note("engine "+name+" unavailable; zeroing agent_"+name, ep.Error)
 					setCap("agent_"+eng, 0)
 					continue
 				}
@@ -804,9 +725,12 @@ func (n *Node) needSync(ctx context.Context, need map[string]string, logf func(s
 			logf("need_sync: %v", err)
 		}
 		if changed {
-			if err := n.refreshSpec(); err != nil {
-				logf("spec: %v", err)
-			}
+			// Between beats, like a reload: a cycle posts and names one spec.
+			n.Loop.Between(func() {
+				if err := n.refreshSpec(); err != nil {
+					logf("spec: %v", err)
+				}
+			})
 		}
 	}()
 }
@@ -936,8 +860,13 @@ func (n *Node) GCOnce(p readiness.Pressure, logf func(string, ...any)) {
 	for name := range held {
 		cfg.Leases = append(cfg.Leases, name)
 	}
+	pol := n.gcPolicy() // one policy for the whole pass (a copy)
+	if f := n.afterGCPolicy.Load(); f != nil {
+		(*f)()
+	}
+	isRelieved := func(p readiness.Pressure) bool { return n.Readiness.RelievedAt(pol.floors, pol.workDirs, p) }
 	if p.Any() {
-		cfg.Enough = func() bool { return n.Readiness.Relieved(p) }
+		cfg.Enough = func() bool { return isRelieved(p) }
 	}
 	sw := nodegc.Sweep(cfg)
 	if p.Any() || sw.Reclaimed+sw.Failed > 0 {
@@ -948,10 +877,11 @@ func (n *Node) GCOnce(p readiness.Pressure, logf func(string, ...any)) {
 	if len(sw.Removed) > 0 {
 		logf("gc: removed %q", sw.Removed) // the first nodegc.MaxListed: an audit trail of what went
 	}
-	quotas := n.quotas
-	if p.Disk && !n.Readiness.Relieved(readiness.Pressure{Disk: true}) {
-		quotas = make(map[string]int64, len(n.quotas))
-		for ns, q := range n.quotas {
+	quotas := pol.quotas
+	if p.Disk && !isRelieved(readiness.Pressure{Disk: true}) {
+		full := quotas
+		quotas = make(map[string]int64, len(full))
+		for ns, q := range full {
 			quotas[ns] = q / pressureQuotaDivisor
 		}
 	}
@@ -968,6 +898,25 @@ func (n *Node) GCOnce(p readiness.Pressure, logf func(string, ...any)) {
 	if rm := n.Syncer.GC(n.Executor.InUse()); len(rm) > 0 {
 		logf("gc: removed versions %v", rm)
 	}
+}
+
+// gcPolicy is what one GC pass measures against: the store's full quotas
+// (gc_quotas over baseQuotas), the readiness floors and the node data
+// directories, taken together.
+type gcPolicy struct {
+	quotas   map[string]int64
+	floors   readiness.Floors
+	workDirs []string
+}
+
+// gcPolicy is the policy in force, copied: a pass holds it unchanged.
+func (n *Node) gcPolicy() gcPolicy {
+	n.policyMu.Lock()
+	defer n.policyMu.Unlock()
+	p := n.gcPol
+	p.quotas = maps.Clone(p.quotas)
+	p.workDirs = slices.Clone(p.workDirs)
+	return p
 }
 
 // sweepCause names what a sweep ran for, as logged.

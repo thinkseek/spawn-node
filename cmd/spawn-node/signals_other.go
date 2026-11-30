@@ -17,3 +17,7 @@ func defaultRunSignalSource() (<-chan os.Signal, func()) {
 func isDrainOnlySignal(os.Signal) bool {
 	return false
 }
+
+func isReloadSignal(os.Signal) bool {
+	return false
+}

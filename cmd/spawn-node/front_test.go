@@ -186,13 +186,15 @@ func TestSystemdUnitsIsolationAndFrontCLIParity(t *testing.T) {
 	for _, p := range matches {
 		gotUnits = append(gotUnits, filepath.Base(p))
 	}
+	// The fronts, audited here; spawn-node.service (the worker daemon,
+	// `spawn-node run`) is audited by internal/guard.
 	wantUnits := []string{
 		"spawn-node-edge.service",
 		"spawn-node-gw.service",
 		"spawn-node-out.service",
 	}
-	if !reflect.DeepEqual(gotUnits, wantUnits) {
-		t.Fatalf("systemd unit set = %v, want %v", gotUnits, wantUnits)
+	if allUnits := append(append([]string(nil), wantUnits...), "spawn-node.service"); !reflect.DeepEqual(gotUnits, allUnits) {
+		t.Fatalf("systemd unit set = %v, want %v", gotUnits, allUnits)
 	}
 
 	type unitExpectation struct {
