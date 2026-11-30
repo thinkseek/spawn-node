@@ -146,8 +146,8 @@ func pemBlocks(text string) string {
 			continue
 		}
 
-		// Truncated PEM block without END marker: consume BEGIN line and any
-		// contiguous non-blank key/header lines up to a blank line or EOF.
+		// Truncated PEM block without END marker: consume the BEGIN line and
+		// the key lines after it, up to the first other line or EOF.
 		pos := hdrEnd
 		if nl := strings.IndexByte(text[pos:], '\n'); nl >= 0 {
 			pos += nl + 1
@@ -159,8 +159,7 @@ func pemBlocks(text string) string {
 				} else {
 					line = text[pos:]
 				}
-				trimmed := strings.TrimSpace(line)
-				if trimmed == "" || !looksLikePEMBodyLine(trimmed) {
+				if !looksLikePEMBodyLine(line) {
 					break
 				}
 				if nextNL >= 0 {
@@ -183,7 +182,7 @@ func pemBlocks(text string) string {
 }
 
 // lonePEMEndBlocks catches the tail of a PEM private key whose BEGIN header scrolled off
-// or arrived in an earlier chunk, scrubbing contiguous base64/header lines immediately above END.
+// or arrived in an earlier chunk, scrubbing the key lines immediately above END.
 func lonePEMEndBlocks(text string) string {
 	var out strings.Builder
 	cur := text
@@ -202,8 +201,7 @@ func lonePEMEndBlocks(text string) string {
 			if prevNL >= 0 {
 				prevLineStart = prevNL + 1
 			}
-			trimmed := strings.TrimSpace(cur[prevLineStart:searchEnd])
-			if trimmed == "" || !looksLikePEMBodyLine(trimmed) {
+			if !looksLikePEMBodyLine(cur[prevLineStart:searchEnd]) {
 				break
 			}
 			cutStart = prevLineStart
@@ -219,7 +217,19 @@ func lonePEMEndBlocks(text string) string {
 	return out.String()
 }
 
-func looksLikePEMBodyLine(trimmed string) bool {
+// tuiGutterRE matches the gutter a terminal UI draws around one line of file or
+// tool output. Its shapes are a closed set: spaces, a box bar (U+2502, also as
+// a closing border), the tool-result hook (U+23BF), and a line number ending in
+// an arrow (U+2192, file-read tools) or a tab (cat -n).
+var tuiGutterRE = regexp.MustCompile(`^(?:[\s\pZ\x{2502}\x{23BF}]|[0-9]+[\x{2192}\t])+|[\s\pZ\x{2502}]+$`)
+
+// looksLikePEMBodyLine is the one rule both partial-key paths use: a line is
+// key material when, with its TUI gutter removed, it is a single base64 token
+// of 8 or more characters (a Proc-Type:/DEK-Info: header or a "..." elision
+// also counts). A key line is redacted whole, gutter included, so a marker and
+// its key lines collapse into one [REDACTED], as a complete BEGIN...END block does.
+func looksLikePEMBodyLine(line string) bool {
+	trimmed := tuiGutterRE.ReplaceAllString(line, "")
 	if strings.HasPrefix(trimmed, "Proc-Type:") || strings.HasPrefix(trimmed, "DEK-Info:") {
 		return true
 	}

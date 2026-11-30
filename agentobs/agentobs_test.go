@@ -378,6 +378,89 @@ func TestRedactSplitPEMKeyAcrossChunks(t *testing.T) {
 	}
 }
 
+// Issue #24: a key shown through a TUI gutter and split across screen reads.
+// agentexec redacts each screen delta, then the joined log again; no body line
+// may survive either partial-key path (BEGIN without END, END without BEGIN).
+func TestRedactSplitPEMWithTUIGutter(t *testing.T) {
+	const begin = "-----BEGIN OPENSSH PRIVATE KEY-----"
+	const end = "-----END OPENSSH PRIVATE KEY-----"
+	body := []string{
+		"AAAAFAKEFAKEFAKEFAKEFAKEFAKEFAKE0001",
+		"AAAAFAKEFAKEFAKEFAKEFAKEFAKEFAKE0002",
+		"AAAAFAKEFAKEFAKEFAKEFAKEFAKEFAKE0003",
+		"AAAAFAKEFAKEFAKEFAKEFAKEFAKEFAKE0004",
+	}
+	// wrap draws the gutter around screen line s, numbered n; first marks the
+	// first visible line.
+	gutters := []struct {
+		name string
+		wrap func(first bool, n int, s string) string
+	}{
+		{"spaces", func(_ bool, _ int, s string) string { return "    " + s }},
+		{"nbsp", func(_ bool, _ int, s string) string { return "\u00a0\u00a0" + s }}, // the old TrimSpace stripped it too
+		{"box-gutter", func(_ bool, _ int, s string) string { return "│ " + s }},
+		{"box-closed", func(_ bool, _ int, s string) string { return fmt.Sprintf("│ %-40s │", s) }},
+		{"line-number", func(_ bool, n int, s string) string { return fmt.Sprintf("%6d→%s", n, s) }},
+		{"cat-n-tab", func(_ bool, n int, s string) string { return fmt.Sprintf("%6d\t%s", n, s) }},
+		{"hook-on-first-line", func(first bool, _ int, s string) string {
+			if first {
+				return "  ⎿  " + s
+			}
+			return "     " + s
+		}},
+	}
+	for _, g := range gutters {
+		t.Run("split-deltas/"+g.name, func(t *testing.T) {
+			lines := append(append([]string{begin}, body...), end)
+			for i := range lines {
+				lines[i] = g.wrap(i == 0, i+1, lines[i])
+			}
+			d1 := agentobs.RedactString(strings.Join(lines[:3], "\n")) // BEGIN + 2 body lines
+			d2 := agentobs.RedactString(strings.Join(lines[3:], "\n")) // 2 body lines + END
+			if log := agentobs.RedactString(d1 + "\n" + d2); strings.Contains(log, "FAKE") {
+				t.Fatalf("key body survived redaction:\n%s", log)
+			}
+		})
+		t.Run("lone-end/"+g.name, func(t *testing.T) {
+			// BEGIN scrolled off: the first visible line is a body line.
+			lines := append(append([]string{}, body...), end)
+			for i := range lines {
+				lines[i] = g.wrap(i == 0, i+2, lines[i])
+			}
+			if got := agentobs.RedactString(strings.Join(lines, "\n")); strings.Contains(got, "FAKE") {
+				t.Fatalf("key body survived redaction:\n%s", got)
+			}
+		})
+	}
+}
+
+// The gutter rule must not widen redaction: ordinary text behind a gutter,
+// right next to a lone BEGIN or END marker, stays exactly as it was.
+func TestRedactPEMGutterKeepsOrdinaryText(t *testing.T) {
+	r := agentobs.Redacted
+	ordinary := []string{
+		// a Go source listing shown through cat -n
+		"     3\tfunc isKey(line string) bool {",
+		"     4\t\treturn strings.HasPrefix(line, header)",
+		// a box-drawn table of words
+		"│ file        │ purpose      │",
+		"│ id_ed25519  │ deployment   │",
+		"│ 1234 │",
+		// line-numbered prose, a tool summary and a status line
+		"    12→ hello world, this is prose",
+		"  ⎿  Read 40 lines",
+		"• Explored",
+	}
+	for _, line := range ordinary {
+		if got := agentobs.RedactString("-----BEGIN RSA PRIVATE KEY-----\n" + line); got != r+"\n"+line {
+			t.Errorf("after a lone BEGIN, %q became %q", line, got)
+		}
+		if got := agentobs.RedactString(line + "\n-----END RSA PRIVATE KEY-----"); got != line+"\n"+r {
+			t.Errorf("before a lone END, %q became %q", line, got)
+		}
+	}
+}
+
 func TestTailUTF8AndOutputDeltaSummaryKeepsTail(t *testing.T) {
 	// Multi-byte UTF-8 boundary check: "é" is 2 bytes, "中" is 3 bytes.
 	s := strings.Repeat("a", 10) + "中" + strings.Repeat("b", 5)
