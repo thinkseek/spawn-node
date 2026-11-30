@@ -378,6 +378,237 @@ func TestRedactSplitPEMKeyAcrossChunks(t *testing.T) {
 	}
 }
 
+// Issue #24: a key shown through a TUI gutter and split across screen reads.
+// agentexec redacts each screen delta, then the joined log again; no body line
+// may survive either partial-key path (BEGIN without END, END without BEGIN).
+func TestRedactSplitPEMWithTUIGutter(t *testing.T) {
+	const begin = "-----BEGIN OPENSSH PRIVATE KEY-----"
+	const end = "-----END OPENSSH PRIVATE KEY-----"
+	// Single-case rows: only the rule for rows next to a marker can catch
+	// them, since a row with no marker needs both letter cases.
+	body := []string{
+		"AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0001",
+		"AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0002",
+		"AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0003",
+		"AAAA+FAKE/FAKEFAKEFAKEFAKEFAKEFAKE0004",
+	}
+	// wrap draws the gutter around screen line s, numbered n; first marks the
+	// first visible line.
+	gutters := []struct {
+		name string
+		wrap func(first bool, n int, s string) string
+	}{
+		{"spaces", func(_ bool, _ int, s string) string { return "    " + s }},
+		{"nbsp", func(_ bool, _ int, s string) string { return "\u00a0\u00a0" + s }}, // the old TrimSpace stripped it too
+		{"crlf", func(_ bool, _ int, s string) string { return s + "\r" }},
+		{"box-gutter", func(_ bool, _ int, s string) string { return "│ " + s }},
+		{"box-closed", func(_ bool, _ int, s string) string { return fmt.Sprintf("│ %-40s │", s) }},
+		{"heavy-box", func(_ bool, _ int, s string) string { return "┃ " + s + " ┃" }},
+		{"double-box", func(_ bool, _ int, s string) string { return "║ " + s + " ║" }},
+		{"ascii-box", func(_ bool, _ int, s string) string { return "| " + s + " |" }},
+		{"line-number", func(_ bool, n int, s string) string { return fmt.Sprintf("%6d→%s", n, s) }},
+		{"cat-n-tab", func(_ bool, n int, s string) string { return fmt.Sprintf("%6d\t%s", n, s) }},
+		{"cat-n-screen", func(_ bool, n int, s string) string { return fmt.Sprintf("%6d  %s", n, s) }},
+		{"bat", func(_ bool, n int, s string) string { return fmt.Sprintf("%4d │ %s", n, s) }},
+		{"grep-n", func(_ bool, n int, s string) string { return fmt.Sprintf("%d:%s", n, s) }},
+		// cat -n's tab after a number ending at column 7 renders as one space
+		{"cat-n-wide-number", func(_ bool, n int, s string) string { return fmt.Sprintf("%d %s", 1_000_000+n, s) }},
+		{"cat-n-in-bar", func(_ bool, n int, s string) string { return fmt.Sprintf("|%6d %s |", n, s) }},
+		{"less-N", func(_ bool, n int, s string) string { return fmt.Sprintf("%7d %s", n, s) }},
+		{"number-bar", func(_ bool, n int, s string) string { return fmt.Sprintf("%4d│%s", n, s) }},
+		{"zero-padded-number", func(_ bool, n int, s string) string { return fmt.Sprintf("%06d\t%s", n, s) }}, // nl -n rz
+		{"number-hook", func(_ bool, n int, s string) string { return fmt.Sprintf("%4d⎿ %s", n, s) }},
+		{"hook-on-first-line", func(first bool, _ int, s string) string {
+			if first {
+				return "  ⎿  " + s
+			}
+			return "     " + s
+		}},
+		{"hook-and-number", func(first bool, n int, s string) string {
+			if first {
+				return fmt.Sprintf("  ⎿  %6d→%s", n, s)
+			}
+			return fmt.Sprintf("     %6d→%s", n, s)
+		}},
+		{"box-and-number", func(_ bool, n int, s string) string { return fmt.Sprintf("│ %4d→%-40s │", n, s) }},
+	}
+	for _, g := range gutters {
+		t.Run("split-deltas/"+g.name, func(t *testing.T) {
+			lines := append(append([]string{begin}, body...), end)
+			for i := range lines {
+				lines[i] = g.wrap(i == 0, 98+i, lines[i]) // line numbers 98-103: two and three digits
+			}
+			d1 := agentobs.RedactString(strings.Join(lines[:3], "\n")) // BEGIN + 2 body lines
+			d2 := agentobs.RedactString(strings.Join(lines[3:], "\n")) // 2 body lines + END
+			if log := agentobs.RedactString(d1 + "\n" + d2); strings.Contains(log, "FAKE") {
+				t.Fatalf("key body survived redaction:\n%s", log)
+			}
+		})
+		t.Run("lone-end/"+g.name, func(t *testing.T) {
+			// BEGIN scrolled off: the first visible line is a body line.
+			lines := append(append([]string{}, body...), end)
+			for i := range lines {
+				lines[i] = g.wrap(i == 0, 99+i, lines[i])
+			}
+			if got := agentobs.RedactString(strings.Join(lines, "\n")); strings.Contains(got, "FAKE") {
+				t.Fatalf("key body survived redaction:\n%s", got)
+			}
+		})
+	}
+}
+
+// Ordinary text stays as written, even behind a gutter right next to a lone
+// BEGIN or END marker. Near a lone marker the rule takes any base64-shaped
+// row, so a digest or a lone word (numbered or not) there is redacted too: the
+// rows cannot be told apart without a marker on the other side.
+func TestRedactPEMGutterKeepsOrdinaryText(t *testing.T) {
+	r := agentobs.Redacted
+	ordinary := []string{
+		// = is base64 padding only at the end, so these are not key rows
+		"│ BuildMode=Debug │",
+		"│ ===== │",
+		// a Go source listing: cat -n raw and on screen, and grep -n
+		"     3\tfunc isKey(line string) bool {",
+		"     4          return strings.HasPrefix(line, header)",
+		"12:func isKey(line string) bool {",
+		// tables, prose, a URL, a tool summary and a status line
+		"│ file        │ purpose      │",
+		"| name | value |",
+		"    12→ hello world, this is prose",
+		"    12 hello world, this is prose",
+		"https://example.com/keys/id_ed25519.pub",
+		"  ⎿  Read 40 lines",
+		"      7 passed, 0 failed",
+		"-2 ENOENT", // a signed number is not a line number
+		"• Explored",
+	}
+	for _, line := range ordinary {
+		if got := agentobs.RedactString("-----BEGIN RSA PRIVATE KEY-----\n" + line); got != r+"\n"+line {
+			t.Errorf("after a lone BEGIN, %q became %q", line, got)
+		}
+		if got := agentobs.RedactString(line + "\n-----END RSA PRIVATE KEY-----"); got != line+"\n"+r {
+			t.Errorf("before a lone END, %q became %q", line, got)
+		}
+	}
+}
+
+// Next to a marker a key row needs 8+ characters; only the key's last row,
+// touching END or ending a BEGIN run, may be shorter (2+, padding included).
+func TestRedactPEMKeyRowLengths(t *testing.T) {
+	r := agentobs.Redacted
+	rows := "MIIBOg+BAA/B\nAKj34GkxFhD9\nQQ==" // two 12-character rows and the short last row
+	cases := []struct{ name, in, want string }{
+		{"after BEGIN", "-----BEGIN RSA PRIVATE KEY-----\n" + rows + "\nDone", r + "\nDone"},
+		// 1-character and 3+-padded rows are not valid base64 rows
+		{"one-character row", "11axQb4\nQ\n-----END RSA PRIVATE KEY-----", "11axQb4\nQ\n" + r},
+		{"three padding characters", "-----BEGIN RSA PRIVATE KEY-----\nAAAA====\nDone", r + "\nAAAA====\nDone"},
+		{"before END", "Done\n" + rows + "\n-----END RSA PRIVATE KEY-----", "Done\n" + r},
+		// interior rows need 8+ characters: 8 is taken, 7 stops the scan
+		{"8-character rows after BEGIN", "-----BEGIN RSA PRIVATE KEY-----\nAKj34Gkx\nMIIBOg+B\nQQ==\nDone", r + "\nDone"},
+		{"8-character rows before END", "Done\nAKj34Gkx\nMIIBOg+B\nQQ==\n-----END RSA PRIVATE KEY-----", "Done\n" + r},
+		{"7-character row before END", "Done\nAKj34Gk\nMIIBOg+B\nQQ==\n-----END RSA PRIVATE KEY-----", "Done\nAKj34Gk\n" + r},
+		// documented scope: a number, one space and a short word next to a lone
+		// marker is the shape of a less -N key's short last row
+		{"numbered word before END", "      7 passed\n-----END RSA PRIVATE KEY-----", r},
+		{"numeric table before END", "12 304 78002451\n11 302 97032145\n-----END RSA PRIVATE KEY-----", r},
+	}
+	for _, c := range cases {
+		if got := agentobs.RedactString(c.in); got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// With no marker in the text (a middle screen read of a key), a row is key
+// material only when it is one base64 token of 60+ characters, padding
+// included, with both letter cases. Digests and short numbered rows stay; a
+// long camelCase identifier is taken too.
+func TestRedactLongKeyRowsWithoutMarker(t *testing.T) {
+	r := agentobs.Redacted
+	cases := []struct {
+		name     string
+		row      string
+		redacted bool
+	}{
+		{"git SHA", "1f9e0c2b7a4d5e6f8091a2b3c4d5e6f708192a3b", false},
+		{"sha256 hex", "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", false},
+		{"sha256 hex, upper case", "9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08", false},
+		{"44-char base64 digest", "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=", false},
+		{"59-char mixed-case token", strings.Repeat("Ab+/", 14) + "Ab1", false}, // 1 character short of the rule
+		{"60-char mixed-case token", strings.Repeat("Ab+/", 15), true},
+		{"60 characters with padding", strings.Repeat("Ab+/", 14) + "Ab==", true},
+		{"numbered short row", "12 apples", false},
+		{"uniq -c row", "      7 passed", false},
+		// a base64 sha512 digest is 86 characters and mixed case: taken too
+		{"88-char base64 sha512 digest", "7iaw3Ur350mqGo7jwQrpkj9hiYB3Lkc/iBml1JQODbJ6wYX4oOHV+E+IvIh/1nsUNzLDBMxfqa2Ob1f1ACio/w==", true},
+		{"SHA-512 manifest row (fails closed)", "12 304 7iaw3Ur350mqGo7jwQrpkj9hiYB3Lkc/iBml1JQODbJ6wYX4oOHV+E+IvIh/1nsUNzLDBMxfqa2Ob1f1ACio/w==", true},
+		{"60-char camelCase identifier", "handleTerminalScreenDeltaRedactionForSplitPrivateKeyBodyRows", true},
+		{"64-char key row behind a gutter", "│ " + strings.Repeat("Rk9V", 16) + " │", true},
+	}
+	for _, c := range cases {
+		// the row first, in the middle, and last with no newline after it
+		for _, in := range []string{c.row + "\nafter", "before\n" + c.row + "\nafter", "before\n" + c.row} {
+			want := in
+			if c.redacted {
+				want = strings.Replace(in, c.row, r, 1)
+			}
+			if got := agentobs.RedactString(in); got != want {
+				t.Errorf("%s in %q: got %q, want %q", c.name, in, got, want)
+			}
+		}
+	}
+}
+
+// Several markerless key rows among UTF-8 and CRLF rows: each is replaced at
+// its byte offset, and the text before, between and after them is kept.
+func TestRedactLongKeyRowsAmongUTF8AndCRLF(t *testing.T) {
+	r := agentobs.Redacted
+	key1, key2 := strings.Repeat("Rk9V", 16), strings.Repeat("U1lO", 16)
+	in := "naïve café ✓\r\n" + key1 + "\r\n│ résumé │\r\n" + key2 + "\r\ndone ✓"
+	want := "naïve café ✓\r\n" + r + "\n│ résumé │\r\n" + r + "\ndone ✓"
+	if got := agentobs.RedactString(in); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// RedactString on a log at the result cap, as agentexec redacts it at finish.
+// Run with GOMEMLIMIT=512MiB, as spawn-node.service does.
+func BenchmarkRedactStringMaxLog(b *testing.B) {
+	fill := func(lines ...string) string {
+		unit := strings.Join(lines, "\n") + "\n"
+		return strings.Repeat(unit, proto.MaxResultLog/len(unit)+1)[:proto.MaxResultLog]
+	}
+	for _, c := range []struct {
+		name string
+		log  func() string
+	}{
+		{"blank-lines", func() string { return strings.Repeat("\n", proto.MaxResultLog) }},
+		{"mixed-text", func() string {
+			return fill("⏺ Read the redaction code and the failing test.",
+				"  ⎿  Read 778 lines (ctrl+r to expand)",
+				"     12→func pemBlocks(text string) string {",
+				"│ file        │ purpose                        │",
+				"commit 1f9e0c2b7a4d5e6f8091a2b3c4d5e6f708192a3b",
+				"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08  spawn-node",
+				"ok  \tgithub.com/thinkseek/spawn-node/agentobs\t0.591s",
+				`{"event":"output_delta","summary":"Build finished in 12.3 s","origins":["herdr_pty"]}`,
+				"See https://github.com/thinkseek/spawn-node/pull/27 for the review.",
+				"")
+		}},
+		{"200-char-lines", func() string {
+			return fill(strings.Repeat("The Quick brown Fox jumps over the lazy Dog. ", 5)[:199])
+		}},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			log := c.log()
+			b.SetBytes(int64(len(log)))
+			for b.Loop() {
+				_ = agentobs.RedactString(log)
+			}
+		})
+	}
+}
+
 func TestTailUTF8AndOutputDeltaSummaryKeepsTail(t *testing.T) {
 	// Multi-byte UTF-8 boundary check: "é" is 2 bytes, "中" is 3 bytes.
 	s := strings.Repeat("a", 10) + "中" + strings.Repeat("b", 5)
