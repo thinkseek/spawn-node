@@ -593,8 +593,13 @@ func recoverIfTaken(ctx context.Context, c Config, r *identity.Replacement, pinn
 		return nil, false, nil
 	}
 	if r.TokenHash == "" {
-		// A staging from before token_hash, taken: the receipt names the
-		// token of the run that finishes it.
+		// A staging from before token_hash, taken: the acceptance is made
+		// durable first (primary.pub), so an interrupted run is finished
+		// offline by the next one (finishAccepted), never probed or sent
+		// again; only then the receipt's token, this run's, is staged.
+		if err := c.State.StageAcceptedPrimary(pinned); err != nil {
+			return nil, false, commitIncomplete(err)
+		}
 		r.TokenHash = tokenHash
 		if err := c.State.StageReplacement(r); err != nil {
 			return nil, false, commitIncomplete(err)
