@@ -257,7 +257,8 @@ func (o WrapOptions) handBack(ctx context.Context, status int) error {
 }
 
 // writeReport copies at most MaxAgentReport bytes of src (cut back to a
-// whole UTF-8 sequence, invalid bytes dropped) to dst; no src is an empty report. A symlink is
+// whole UTF-8 sequence, invalid bytes and NUL bytes dropped: the ledger's
+// jsonb refuses \u0000) to dst; no src is an empty report. A symlink is
 // never followed out of the workspace: it is no report.
 func writeReport(src, dst string) error {
 	var b []byte
@@ -275,6 +276,7 @@ func writeReport(src, dst string) error {
 			b = b[:len(b)-1] // a sequence the cut split
 		}
 		b = []byte(strings.ToValidUTF8(string(b), "")) // only ever shrinks
+		b = bytes.ReplaceAll(b, []byte{0}, nil)        // so does this
 	}
 	return os.WriteFile(dst, b, 0o600)
 }

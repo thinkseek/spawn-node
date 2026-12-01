@@ -321,3 +321,48 @@ func TestPersistedResultChecksFiles(t *testing.T) {
 		t.Fatal("a log not matching its meta counted")
 	}
 }
+
+// A stray NUL in the agent's report never costs it its committed bundle:
+// the wrapper drops it writing out/report, and the node drops one an
+// agent wrote there itself, so the result is delivered with a report that
+// meets the wire contract (no NUL).
+func TestReportNULDroppedNotFatal(t *testing.T) {
+	root := t.TempDir()
+	src := filepath.Join(root, "report.md")
+	_ = os.WriteFile(src, []byte("did\x00 it\x00\n"), 0o600)
+	dst := filepath.Join(root, "report")
+	if err := writeReport(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(dst); string(got) != "did it\n" {
+		t.Fatalf("wrapper report %q", got)
+	}
+
+	jobDir := filepath.Join(root, "job.1")
+	out := OutDir(jobDir)
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bundle := []byte("bundle")
+	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	b, _ := json.Marshal(Handoff{Base: base, Head: head, BundleBytes: int64(len(bundle)), BundleSHA256: proto.SHA256Hex(bundle)})
+	_ = os.WriteFile(filepath.Join(out, HandoffFile), b, 0o600)
+	_ = os.WriteFile(filepath.Join(out, BundleFile), bundle, 0o600)
+	_ = os.WriteFile(filepath.Join(out, ReportFile), []byte("\x00written by the agent\x00\n"), 0o600)
+	resDir := filepath.Join(root, "result")
+	_ = os.MkdirAll(resDir, 0o700)
+	ret, _, err := handBack(jobDir, resDir, base)
+	if err != nil {
+		t.Fatalf("a NUL in the report discarded the hand-back: %v", err)
+	}
+	if ret.Report != "written by the agent\n" || ret.Head != head {
+		t.Fatalf("agent_return %+v", ret)
+	}
+	line, err := result.Meta{V: 1, JobID: "agent-0123456789", LeaseEpoch: 1, LogSHA256: proto.EmptySHA256Hex, AgentReturn: ret}.Marshal()
+	if err != nil || strings.Contains(string(line), `\u0000`) {
+		t.Fatalf("meta %s %v", line, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(resDir, result.BundleFile)); string(got) != "bundle" {
+		t.Fatal("bundle not delivered")
+	}
+}

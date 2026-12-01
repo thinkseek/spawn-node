@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -99,6 +100,11 @@ func (a *AgentReturn) Validate() error {
 	if len(a.Report) > proto.MaxAgentReport || !utf8.ValidString(a.Report) {
 		return errors.New("agent_return: report over 64 KiB or not UTF-8")
 	}
+	// The ledger stores the metadata as PostgreSQL jsonb, which refuses
+	// \u0000 (22P05): a NUL would wedge the lease's result delivery.
+	if strings.IndexByte(a.Report, 0) >= 0 {
+		return errors.New("agent_return: report contains a NUL byte")
+	}
 	return nil
 }
 
@@ -132,8 +138,9 @@ type Meta struct {
 
 // Marshal is the single metadata line (no newline): compact, no HTML
 // escaping, every JSON rule of section 2.2, under 256 KiB. An agent's
-// report (at most 64 KiB raw) can escape to six times that (\u0000 per
-// control byte): when it would push the line over 256 KiB the report is
+// report (at most 64 KiB raw, no NUL: see AgentReturn.Validate) can escape
+// to six times that (\u001f per other control byte): when it would push
+// the line over 256 KiB the report is
 // cut on a UTF-8 boundary and ends in ReportTruncated, so a finished
 // result always has its metadata.
 func (m Meta) Marshal() ([]byte, error) {
