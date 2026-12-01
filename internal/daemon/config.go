@@ -26,12 +26,14 @@ import (
 // without one, the enrolled spec says what the node is.
 type Config struct {
 	// Spec facts (section 3.3); empty fields come from the enrolled spec.
-	Name          string               `json:"name"`
-	CellID        string               `json:"cell_id"`
-	Labels        []string             `json:"labels"`
-	Resources     *spec.Resources      `json:"resources_total"`
-	Capacities    spec.Ordered[int64]  `json:"capacities_total"`
-	TmpfsBudgetMB int64                `json:"tmpfs_budget_mb"`
+	Name       string              `json:"name"`
+	CellID     string              `json:"cell_id"`
+	Labels     []string            `json:"labels"`
+	Resources  *spec.Resources     `json:"resources_total"`
+	Capacities spec.Ordered[int64] `json:"capacities_total"`
+	// TmpfsBudgetMB: nil (omitted) keeps the enrolled spec's budget; a
+	// value, 0 included, replaces it. Reloadable.
+	TmpfsBudgetMB *int64               `json:"tmpfs_budget_mb"`
 	Holds         map[string]string    `json:"holds"` // fixed at setup: pg (and toolchain)
 	Versions      spec.Ordered[string] `json:"versions"`
 
@@ -279,6 +281,9 @@ func (c *Config) validate() error {
 		if f.gb < 0 || f.gb > maxFloorGB {
 			return invalidField(f.name, "%s %d must be 0 (the default) to %d GiB", f.name, f.gb, maxFloorGB)
 		}
+	}
+	if c.TmpfsBudgetMB != nil && *c.TmpfsBudgetMB < 0 {
+		return invalidField("tmpfs_budget_mb", "tmpfs_budget_mb %d must be 0 or positive", *c.TmpfsBudgetMB)
 	}
 	if c.GateCapMB < 0 {
 		return invalidField("gate_cap_mb", "gate_cap_mb %d must be 0 (the default) or positive", c.GateCapMB)

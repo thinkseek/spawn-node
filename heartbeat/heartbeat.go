@@ -62,8 +62,8 @@ type Config struct {
 	Spec    []byte // the registered spec's exact bytes
 
 	Pools        proto.Pools // totals; Free is computed from the lease table
-	TmpfsTotalMB int64
-	Draining     bool // the node's own wish to take no work
+	TmpfsTotalMB int64       // the initial total; SetSpecPoolsTmpfs replaces it
+	Draining     bool        // the node's own wish to take no work
 	// DrainTimeout bounds graceful epoch drain (default DefaultDrainTimeout = 5m;
 	// negative values fail closed in New).
 	DrainTimeout time.Duration
@@ -180,6 +180,7 @@ type Loop struct {
 	pendingEdge       string
 	edgeCh            chan struct{}
 	pools             proto.Pools
+	tmpfsTotal        int64 // tmpfs_budget_mb total advertised and checked by fits
 	spec              []byte
 	specChanged       bool
 	lastPower         *proto.PowerTelemetry
@@ -245,8 +246,9 @@ func New(cfg Config) (*Loop, error) {
 		cfg: cfg, nodeID: proto.KeyID(cfg.Key.Public().(ed25519.PublicKey)),
 		lifecycle: lifecycle, exitCh: make(chan struct{}),
 		nextBeat: DefaultNextBeat, leaseTTL: 90 * time.Second, edgeCh: make(chan struct{}, 1),
-		pools: append(proto.Pools(nil), cfg.Pools...),
-		spec:  append([]byte(nil), cfg.Spec...),
+		pools:      append(proto.Pools(nil), cfg.Pools...),
+		tmpfsTotal: cfg.TmpfsTotalMB,
+		spec:       append([]byte(nil), cfg.Spec...),
 	}, nil
 }
 
@@ -270,8 +272,22 @@ func (l *Loop) Between(f func()) {
 // SetSpecPools replaces the registered spec and the pools together: a
 // beat names either both old or both new (see SetSpec).
 func (l *Loop) SetSpecPools(b []byte, pools proto.Pools) {
+	l.setSpecPools(b, pools, nil)
+}
+
+// SetSpecPoolsTmpfs is SetSpecPools that also replaces the tmpfs budget
+// total (tmpfs_budget_mb) beats advertise and grants are checked against,
+// all under one lock: a beat names the old three or the new three.
+func (l *Loop) SetSpecPoolsTmpfs(b []byte, pools proto.Pools, tmpfsTotalMB int64) {
+	l.setSpecPools(b, pools, &tmpfsTotalMB)
+}
+
+func (l *Loop) setSpecPools(b []byte, pools proto.Pools, tmpfsTotalMB *int64) {
 	l.mu.Lock()
 	l.pools = append(proto.Pools(nil), pools...)
+	if tmpfsTotalMB != nil {
+		l.tmpfsTotal = *tmpfsTotalMB
+	}
 	changed := proto.SHA256Hex(b) != proto.SHA256Hex(l.spec)
 	if changed {
 		l.spec = append([]byte(nil), b...)
@@ -285,9 +301,21 @@ func (l *Loop) SetSpecPools(b []byte, pools proto.Pools) {
 
 // SpecPools reads the registered spec and pools under one lock (copies).
 func (l *Loop) SpecPools() ([]byte, proto.Pools) {
+	b, pools, _ := l.specPoolsTmpfs()
+	return b, pools
+}
+
+// TmpfsTotalMB is the tmpfs budget total in force.
+func (l *Loop) TmpfsTotalMB() int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]byte(nil), l.spec...), append(proto.Pools(nil), l.pools...)
+	return l.tmpfsTotal
+}
+
+func (l *Loop) specPoolsTmpfs() ([]byte, proto.Pools, int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]byte(nil), l.spec...), append(proto.Pools(nil), l.pools...), l.tmpfsTotal
 }
 
 func (l *Loop) getPools() proto.Pools {
@@ -1073,12 +1101,13 @@ func (l *Loop) fits(cost map[string]int64) bool {
 			used[k] += v
 		}
 	}
+	pools, tmpfsTotal := l.getPools(), l.TmpfsTotalMB()
 	for k, v := range cost {
 		var total int64 = -1
 		if k == "tmpfs_mb" {
-			total = l.cfg.TmpfsTotalMB
+			total = tmpfsTotal
 		}
-		for _, p := range l.getPools() {
+		for _, p := range pools {
 			if p.Name == k {
 				total = p.Total
 			}

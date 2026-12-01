@@ -79,7 +79,29 @@ func (b *Budget) Release(id string) {
 	delete(b.used, id)
 }
 
-// Free is what is not reserved.
+// SetTotal replaces the budget's total (a config reload). Reservations
+// already held are kept as they are, even when they now exceed the new
+// total: no running job is refunded or killed, and new reservations fit
+// only once enough of them are released. A negative total is refused.
+func (b *Budget) SetTotal(totalMB int64) error {
+	if totalMB < 0 {
+		return fmt.Errorf("tmpfs budget: negative total %d", totalMB)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.total = totalMB
+	return nil
+}
+
+// Total is the budget's total.
+func (b *Budget) Total() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.total
+}
+
+// Free is what is not reserved (0 when reservations held from before a
+// smaller total exceed it).
 func (b *Budget) Free() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -87,7 +109,7 @@ func (b *Budget) Free() int64 {
 	for _, v := range b.used {
 		free -= v
 	}
-	return free
+	return max(free, 0)
 }
 
 // Probe reads the host.

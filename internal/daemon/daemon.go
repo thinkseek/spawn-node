@@ -172,8 +172,8 @@ func BaseSpec(enrolled []byte, c *Config) (*spec.Spec, error) {
 	if c.Capacities != nil {
 		s.CapacitiesTotal = c.Capacities
 	}
-	if c.TmpfsBudgetMB != 0 {
-		s.TmpfsBudgetMB = c.TmpfsBudgetMB
+	if c.TmpfsBudgetMB != nil {
+		s.TmpfsBudgetMB = *c.TmpfsBudgetMB
 	}
 	if c.Versions != nil {
 		s.Versions = c.Versions

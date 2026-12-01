@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -120,6 +121,13 @@ type Config struct {
 	Spec    []byte           // the spec's exact bytes (a JSON object)
 	Now     func() time.Time // default time.Now
 	Timeout time.Duration    // default 10 s
+	// Replace re-enrolls a node whose primary.pub is already pinned (by
+	// default that is ErrAlreadyEnrolled): a fresh node key is made in
+	// memory and node.key, spec.json and primary.pub are replaced only
+	// after the gateway's signed 200 is verified. Any failure before that
+	// leaves all three as they were (the boot counter still advances,
+	// which only ever moves it forward).
+	Replace bool
 }
 
 // Result is what a successful enrollment pinned.
@@ -141,7 +149,8 @@ type RefusedError struct {
 
 func (e *RefusedError) Error() string { return fmt.Sprintf("enroll refused: %d %s", e.Status, e.Code) }
 
-// Enroll runs the whole of section 2.5 step 2–3 on the node.
+// Enroll runs the whole of section 2.5 step 2–3 on the node (see
+// Config.Replace for a node already enrolled).
 func Enroll(ctx context.Context, c Config) (*Result, error) {
 	if c.Now == nil {
 		c.Now = time.Now
@@ -149,7 +158,8 @@ func Enroll(ctx context.Context, c Config) (*Result, error) {
 	if c.Timeout == 0 {
 		c.Timeout = 10 * time.Second
 	}
-	if c.State.HasPrimary() {
+	replace := c.State.HasPrimary()
+	if replace && !c.Replace {
 		return nil, ErrAlreadyEnrolled
 	}
 	if len(c.Spec) > proto.MaxSpecBody || !bytes.HasPrefix(c.Spec, []byte("{")) {
@@ -158,7 +168,14 @@ func Enroll(ctx context.Context, c Config) (*Result, error) {
 	if err := proto.ValidateJSON(c.Spec); err != nil {
 		return nil, fmt.Errorf("spec: %w", err)
 	}
-	priv, err := c.State.LoadOrCreateKey()
+	var priv ed25519.PrivateKey
+	var err error
+	if replace {
+		// Kept in memory until the gateway's signed 200 is verified.
+		_, priv, err = ed25519.GenerateKey(rand.Reader)
+	} else {
+		priv, err = c.State.LoadOrCreateKey()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -210,6 +227,13 @@ func Enroll(ctx context.Context, c Config) (*Result, error) {
 	}
 	if res.Status != 200 {
 		return nil, &RefusedError{res.Status, ans.Error}
+	}
+	if replace {
+		// The gateway now knows the new key: write it first, then the
+		// spec, then primary.pub last (as in a first enrollment).
+		if err := c.State.WriteKey(priv); err != nil {
+			return nil, err
+		}
 	}
 	if err := identity.WriteFileDurable(c.State.Dir+"/"+SpecFile, c.Spec, 0o600); err != nil {
 		return nil, err

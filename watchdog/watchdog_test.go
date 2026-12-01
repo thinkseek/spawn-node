@@ -196,3 +196,35 @@ func TestParseShmem(t *testing.T) {
 		t.Fatal("no Shmem line accepted")
 	}
 }
+
+// SetTotal moves the total without touching reservations: lowered under
+// what is held, nothing is free and nothing new fits until enough is
+// released; a negative total is refused and changes nothing.
+func TestBudgetSetTotalKeepsReservations(t *testing.T) {
+	b := NewBudget(65536)
+	if err := b.Reserve("a", 20480); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetTotal(16384); err != nil {
+		t.Fatal(err)
+	}
+	if b.Total() != 16384 || b.Free() != 0 {
+		t.Fatalf("free %d of %d", b.Free(), b.Total())
+	}
+	if err := b.Reserve("b", 1); !errors.Is(err, ErrInsufficient) {
+		t.Fatalf("reserve on an over-committed budget: %v", err)
+	}
+	if err := b.SetTotal(-1); err == nil || b.Total() != 16384 {
+		t.Fatalf("negative total: %v, total %d", err, b.Total())
+	}
+	b.Release("a")
+	if b.Free() != 16384 {
+		t.Fatalf("free %d after release", b.Free())
+	}
+	if err := b.Reserve("b", 16384); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetTotal(32768); err != nil || b.Free() != 16384 {
+		t.Fatalf("raised: %v, free %d", err, b.Free())
+	}
+}

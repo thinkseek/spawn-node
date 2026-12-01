@@ -101,15 +101,24 @@ func (s *State) LoadOrCreateKey() (ed25519.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	der, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return nil, err
-	}
-	data := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-	if err := WriteFileDurable(s.path(KeyFile), data, 0o600); err != nil {
+	if err := s.WriteKey(priv); err != nil {
 		return nil, err
 	}
 	return priv, nil
+}
+
+// WriteKey replaces node.key with priv (PKCS#8 PEM, 0600, written
+// atomically and fsynced), whatever was there.
+func (s *State) WriteKey(priv ed25519.PrivateKey) error {
+	if len(priv) != ed25519.PrivateKeySize {
+		return errors.New("node key: want an Ed25519 private key")
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return err
+	}
+	data := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	return WriteFileDurable(s.path(KeyFile), data, 0o600)
 }
 
 // LoadKey reads node.key.
