@@ -363,6 +363,9 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 				ErrReplacementPending, identity.ReplaceDir, identity.SpecFile, identity.ReplaceDir)
 		}
 		if res, done, err := recoverIfTaken(ctx, c, r, pinned); done || err != nil {
+			if errors.Is(err, ErrCommitIncomplete) {
+				return nil, err
+			}
 			if err != nil {
 				return nil, keptCandidate(err)
 			}
@@ -389,6 +392,9 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 	bootID := r.BootID
 	r.PinPrefix = tokenPin // r.Spec is c.Spec: fresh, or checked equal above
 	if err := c.State.StageReplacement(r); err != nil {
+		if _, serr := os.Lstat(filepath.Join(c.State.Dir, identity.ReplaceDir)); serr == nil {
+			return nil, keptCandidate(err) // whatever is staged stays uncommitted
+		}
 		return nil, err
 	}
 	ans, err := sendEnroll(ctx, c, r.Key, bootID, pinned)
@@ -407,6 +413,9 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 			// yet, an earlier request still in flight may commit it, so
 			// the key is never dropped here: only the operator abandons it.
 			if res, done, perr := recoverIfTaken(ctx, c, r, pinned); done || perr != nil {
+				if errors.Is(perr, ErrCommitIncomplete) {
+					return nil, perr
+				}
 				if perr != nil {
 					return nil, keptCandidate(errors.Join(err, perr))
 				}
@@ -419,21 +428,38 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		// A signed 4xx for a key generated in this run, never sent before:
 		// nothing can commit it, nothing to recover.
 		if derr := c.State.DiscardReplacement(); derr != nil {
-			return nil, errors.Join(err, derr)
+			return nil, keptCandidate(errors.Join(err, derr))
 		}
 		return nil, err
 	}
 	if err := c.State.CommitReplacement(ans.primary); err != nil {
-		return nil, err
+		return nil, commitIncomplete(err)
 	}
 	return ans.result(r.Key, bootID), nil
 }
 
-// ErrReplacementPending marks every re-enrollment that ends with a staged
-// candidate kept in state/replace-pending (the gateway may have accepted
-// it, or may yet): refused, or not finished. errors.Is holds for all of
-// them; only a run that discards or commits the staging returns without it.
+// ErrReplacementPending marks a re-enrollment that ends with an
+// uncommitted candidate kept in state/replace-pending (the gateway may
+// have accepted it, or may yet): refused to protect it, or not finished
+// (no answer, an unverified or 5xx one, a probe or staging failure). The
+// operator may retry, or remove the staging to abandon the candidate.
+// Errors before anything is staged (input, the lease table, an unreadable
+// staging) carry their own errors, and a candidate the primary accepted
+// whose commit did not finish is ErrCommitIncomplete, never this.
 var ErrReplacementPending = errors.New("re-enrollment not completed: a candidate key is kept in state/" + identity.ReplaceDir)
+
+// ErrCommitIncomplete: the primary accepted the candidate but publishing
+// it (identity.CommitReplacement) did not finish. The staging holds the
+// only copy of the accepted key and must not be removed: a retry of the
+// same re-enrollment finishes it, and so does the next start once the
+// commit marker is written.
+var ErrCommitIncomplete = errors.New("re-enrollment accepted by the primary but not finished")
+
+func commitIncomplete(err error) error {
+	return fmt.Errorf("%w (%w): do NOT remove state/%s, it holds the accepted key; "+
+		"retry enroll --replace with the same token and spec to finish it (once state/%s/%s exists, the next start finishes it too)",
+		ErrCommitIncomplete, err, identity.ReplaceDir, identity.ReplaceDir, identity.CommittedFile)
+}
 
 // keptCandidate is err for a re-enrollment that keeps its staged
 // candidate: the next run probes it before anything else.
@@ -454,7 +480,7 @@ func recoverIfTaken(ctx context.Context, c Config, r *identity.Replacement, pinn
 		return nil, false, nil
 	}
 	if err := c.State.CommitReplacement(pinned); err != nil {
-		return nil, false, err
+		return nil, false, commitIncomplete(err)
 	}
 	return &Result{NodeID: identity.NodeID(r.Key), BootID: r.BootID, PrimaryKeyID: proto.KeyID(pinned), Recovered: true}, true, nil
 }

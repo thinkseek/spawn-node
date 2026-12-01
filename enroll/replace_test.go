@@ -921,3 +921,89 @@ func TestEnrollReplaceRetryKeepsTheSentSpec(t *testing.T) {
 		t.Fatalf("spec.json %s, want spec A", b)
 	}
 }
+
+// blockLiveSpec makes the live spec.json a non-empty directory, so the
+// roll-forward's rename onto it fails after the commit marker (a crash or
+// I/O error mid-commit); unblock restores a file there.
+func blockLiveSpec(t *testing.T, e *env) (unblock func()) {
+	t.Helper()
+	live := filepath.Join(e.state.Dir, enroll.SpecFile)
+	if err := os.Remove(live); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(live, "blocker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.RemoveAll(live); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func assertCommitIncomplete(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, enroll.ErrCommitIncomplete) || errors.Is(err, enroll.ErrReplacementPending) {
+		t.Fatalf("error %v: want ErrCommitIncomplete and not ErrReplacementPending", err)
+	}
+	if !strings.Contains(err.Error(), "do NOT remove") || strings.Contains(err.Error(), "to abandon") {
+		t.Fatalf("error %q: must warn against removing the staging, never advise it", err)
+	}
+}
+
+// The primary accepted the candidate (a recovery probe answered 200) but
+// the commit fails part way: the error warns not to remove the staging,
+// which holds the only copy of the accepted key, and the next Open
+// finishes the commit.
+func TestEnrollReplaceCommitFailureAfterRecovery(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	e.gw.OnEnroll = lostAnswer
+	c := e.cfg
+	c.Replace = true
+	if _, err := enroll.Enroll(context.Background(), c); err == nil {
+		t.Fatal("a lost answer enrolled")
+	}
+	seen := e.gw.Seen()
+	accepted := seen[len(seen)-1].Env.NodeID
+	unblock := blockLiveSpec(t, e)
+	_, err := enroll.Enroll(context.Background(), c) // the probe finds it taken
+	assertCommitIncomplete(t, err)
+	unblock()
+	finishByOpen(t, e, accepted)
+}
+
+// The same when the enrollment's own signed 200 is followed by a failed
+// commit.
+func TestEnrollReplaceCommitFailureAfterAccept(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	unblock := blockLiveSpec(t, e)
+	c := e.cfg
+	c.Replace = true
+	_, err := enroll.Enroll(context.Background(), c)
+	assertCommitIncomplete(t, err)
+	seen := e.gw.Seen()
+	accepted := seen[len(seen)-1].Env.NodeID
+	unblock()
+	finishByOpen(t, e, accepted)
+}
+
+// finishByOpen reopens the state directory: the committed replacement
+// rolls forward, node.key becomes the accepted candidate (nodeID).
+func finishByOpen(t *testing.T, e *env, nodeID string) {
+	t.Helper()
+	dir := e.state.Dir
+	e.state.Close()
+	st, err := identity.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if k, err := st.LoadKey(); err != nil || identity.NodeID(k) != nodeID {
+		t.Fatalf("node.key is not the accepted candidate %s after Open (%v)", nodeID, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, identity.ReplaceDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging left after Open: %v", err)
+	}
+}

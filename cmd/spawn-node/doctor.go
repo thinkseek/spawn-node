@@ -316,7 +316,7 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	if minFreeGB == 0 {
 		minFreeGB = executor.DefaultMinFreeGB
 	}
-	tmpfsBudgetMB, tmpfsSource, gateOffered := resolveTmpfsBudget(cfg, stateDir)
+	tmpfsBudgetMB, tmpfsSource, gateOffered, _ := resolveTmpfsBudget(cfg, stateDir) // an unreadable spec: tmpfsBudgetIssue
 
 	rep := &gateReadinessReport{
 		ConfigPath:          cfgPath,
@@ -449,22 +449,44 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	return rep
 }
 
+// readEnrolledSpec reads state/spec.json (nil, nil when there is none).
+// Anything but a regular file there (a FIFO, a symlink, a directory) is
+// an error before any read, so doctor never blocks opening a FIFO.
+func readEnrolledSpec(stateDir string) ([]byte, error) {
+	p := filepath.Join(stateDir, enroll.SpecFile)
+	fi, err := os.Lstat(p)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("state/%s is not a regular file (%s)", enroll.SpecFile, fi.Mode().Type())
+	}
+	return os.ReadFile(p)
+}
+
 // resolveTmpfsBudget is the tmpfs budget the daemon would run with: the
 // enrolled spec (state/spec.json) with the config laid over it, as
 // daemon.BaseSpec merges them (an omitted key inherits, an explicit 0
 // replaces), and whether gate_sandbox is offered (capacity > 0) there.
-// Without a readable enrolled spec it is the config's own value, or
-// "unset" when the config omits it.
-func resolveTmpfsBudget(cfg *daemon.Config, stateDir string) (mb int64, source string, gateOffered bool) {
-	if enrolled, err := os.ReadFile(filepath.Join(stateDir, enroll.SpecFile)); err == nil {
-		if base, err := daemon.BaseSpec(enrolled, cfg); err == nil {
+// Without an enrolled spec it is the config's own value, or "unset" when
+// the config omits it. An enrolled spec that cannot be read or merged
+// (the daemon would not start on it) is err, with the config's own values.
+func resolveTmpfsBudget(cfg *daemon.Config, stateDir string) (mb int64, source string, gateOffered bool, err error) {
+	enrolled, err := readEnrolledSpec(stateDir)
+	if err == nil && enrolled != nil {
+		base, berr := daemon.BaseSpec(enrolled, cfg)
+		if berr == nil {
 			source = "enrolled"
 			if cfg.TmpfsBudgetMB != nil {
 				source = "config"
 			}
 			gate, _ := base.CapacitiesTotal.Get("gate_sandbox")
-			return base.TmpfsBudgetMB, source, gate > 0
+			return base.TmpfsBudgetMB, source, gate > 0, nil
 		}
+		err = fmt.Errorf("state/%s: %v", enroll.SpecFile, berr)
 	}
 	for _, kv := range cfg.Capacities {
 		if kv.K == "gate_sandbox" && kv.V > 0 {
@@ -472,20 +494,24 @@ func resolveTmpfsBudget(cfg *daemon.Config, stateDir string) (mb int64, source s
 		}
 	}
 	if cfg.TmpfsBudgetMB == nil {
-		return 0, "unset", gateOffered
+		return 0, "unset", gateOffered, err
 	}
-	return *cfg.TmpfsBudgetMB, "config", gateOffered
+	return *cfg.TmpfsBudgetMB, "config", gateOffered, err
 }
 
 // tmpfsBudgetIssue checks the effective tmpfs_budget_mb as daemon.Run
 // does at every start, whatever the node offers ("" when in range or
 // unset). Without a config it is the enrolled spec's, as the daemon runs
-// it with an empty configuration.
+// it with an empty configuration. An enrolled spec the daemon could not
+// read or merge is an issue too.
 func tmpfsBudgetIssue(cfg *daemon.Config, stateDir string) string {
 	if cfg == nil {
 		cfg = &daemon.Config{}
 	}
-	mb, source, _ := resolveTmpfsBudget(cfg, stateDir)
+	mb, source, _, err := resolveTmpfsBudget(cfg, stateDir)
+	if err != nil {
+		return fmt.Sprintf("the enrolled spec cannot be read or merged (%v): the daemon will not start", err)
+	}
 	if source == "unset" || daemon.CheckTmpfsBudget(mb) == nil {
 		return ""
 	}
@@ -498,7 +524,7 @@ func tmpfsBudgetIssue(cfg *daemon.Config, stateDir string) string {
 // merges it with (capacities_total omitted inherits gate_sandbox).
 func doctorScopes(cfg *daemon.Config, stateDir string) (hasGate, hasAgent bool) {
 	hasAgent = configHasAgent(cfg)
-	_, _, enrolledGate := resolveTmpfsBudget(cfg, stateDir)
+	_, _, enrolledGate, _ := resolveTmpfsBudget(cfg, stateDir) // an unreadable spec: tmpfsBudgetIssue
 	return !hasAgent || configHasGate(cfg) || enrolledGate, hasAgent
 }
 
