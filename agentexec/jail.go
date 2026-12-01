@@ -3,6 +3,7 @@ package agentexec
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -74,6 +75,10 @@ type Launch struct {
 	Extra   []string  // paths bound read-write besides (absolute)
 	Visible []string  // paths the launch needs to read: refused if a mask hides one
 	Masks   []string  // masks of this launch besides the jail's (the spawn-hc socket directory)
+	// Env is the whole environment inside the jail: bwrap clears what it
+	// inherited (spawn-hc's own environment) and sets these, sorted;
+	// TMPDIR is always the scratch's.
+	Env map[string]string
 }
 
 // Scratch is the job's writable scratch: <dir>/l0 (a tmpfs) or <dir>/l1.
@@ -234,6 +239,12 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	a = append(a, "--bind", out, out, "--bind", l.Home, l.Home)
 	for _, p := range l.Extra {
 		a = append(a, "--bind", p, p)
+	}
+	a = append(a, "--clearenv")
+	for _, k := range slices.Sorted(maps.Keys(l.Env)) {
+		if k != "TMPDIR" && l.Env[k] != "" {
+			a = append(a, "--setenv", k, l.Env[k])
+		}
 	}
 	return append(a, "--setenv", "TMPDIR", filepath.Join(scratch, "tmp"), "--chdir", scratch), nil
 }

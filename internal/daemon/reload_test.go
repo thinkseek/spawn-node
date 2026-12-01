@@ -500,7 +500,11 @@ func TestReloadKeepsRetiredEngineHomeMasked(t *testing.T) {
 	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
 		t.Fatalf("reload to %s: %+v", h2, res)
 	}
-	if !slices.Contains(masks, h1) || !slices.Contains(forbid, h1) || !slices.Contains(masks, parentB) || slices.Contains(masks, parentA) {
+	// The homes in force are canonical (round 13, P1-4): their parents are
+	// masked as they resolve.
+	rA, _ := filepath.EvalSymlinks(parentA)
+	rB, _ := filepath.EvalSymlinks(parentB)
+	if !slices.Contains(masks, h1) || !slices.Contains(forbid, h1) || !slices.Contains(masks, rB) || slices.Contains(masks, rA) {
 		t.Fatalf("masks after moving the home: %v (forbid %v)", masks, forbid)
 	}
 	// Back to h1: h1 is in force again (its parent masked, the home bound
@@ -509,7 +513,7 @@ func TestReloadKeepsRetiredEngineHomeMasked(t *testing.T) {
 	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
 		t.Fatalf("reload back to %s: %+v", h1, res)
 	}
-	if slices.Contains(forbid, h1) || !slices.Contains(forbid, h2) || !slices.Contains(masks, parentA) {
+	if slices.Contains(forbid, h1) || !slices.Contains(forbid, h2) || !slices.Contains(masks, rA) {
 		t.Fatalf("masks after moving it back: %v (forbid %v)", masks, forbid)
 	}
 }
@@ -751,5 +755,122 @@ func TestReloadRebuildsJailWhenEngineHomeSymlinkTargetChanges(t *testing.T) {
 	}
 	if seen := d.engineHomesSeen(); !slices.Contains(seen, ra) || !slices.Contains(seen, rb) || !slices.Contains(seen, alias) {
 		t.Fatalf("homes masked in gates %v", seen)
+	}
+}
+
+// Review round 13 (P2-4): a reload with the configuration unchanged whose
+// staged jail has another version (bwrap repaired) builds and publishes
+// the spec again with it; one with the same version does not.
+func TestReloadRepublishesSpecWhenJailVersionChanges(t *testing.T) {
+	h := filepath.Join(t.TempDir(), "claude")
+	if err := os.MkdirAll(h, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d, path, _ := homesReloadNode(t, homesCfg(h))
+	var versions []string
+	d.reloadMu.Lock()
+	before := d.jailVersion
+	reprobe := d.reprobe
+	d.reprobe = func(ctx context.Context, base *spec.Spec, c *Config, v string) (*spec.Spec, map[string]string) {
+		versions = append(versions, v)
+		return reprobe(ctx, base, c, v)
+	}
+	d.reloadMu.Unlock()
+	if before == "bwrap 0.11.0" {
+		t.Fatalf("boot jail version %q", before)
+	}
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload: %+v", res)
+	}
+	if !slices.Equal(versions, []string{"bwrap 0.11.0"}) {
+		t.Fatalf("spec probed with %v", versions)
+	}
+	d.reloadMu.Lock()
+	v := d.jailVersion
+	d.reloadMu.Unlock()
+	if v != "bwrap 0.11.0" {
+		t.Fatalf("jail version in force %q", v)
+	}
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded || len(versions) != 1 {
+		t.Fatalf("same version: %+v, probed %v", res, versions)
+	}
+}
+
+// Review round 13 (P1-5): a running lease of any kind (here a gate, whose
+// plan masks the homes of its start) blocks moving an engine home.
+func TestReloadRefusesEngineHomeChangeWhileGateRunning(t *testing.T) {
+	h1, h2 := filepath.Join(t.TempDir(), "claude"), filepath.Join(t.TempDir(), "claude")
+	for _, h := range []string{h1, h2} {
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, path, _ := homesReloadNode(t, homesCfg(h1))
+	je := proto.JobEpoch{JobID: "gate-0123456789", LeaseEpoch: 1}
+	if err := d.Leases.Add(&proto.Grant{JobID: je.JobID, LeaseEpoch: 1, Kind: "gate"}, proto.SignedGrant{}, "test", nil, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, path, homesCfg(h2))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonHomesInUse {
+		t.Fatalf("home moved under a running gate: %+v", res)
+	}
+	d.Leases.MarkFinished(je, 0)
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("home moved with nothing running: %+v", res)
+	}
+}
+
+// Review round 13 (P1-4): engine homes are resolved once, at boot and when
+// a reload is staged: what is checked and jailed is what is committed. An
+// alias retargeted after staging (here while the jail is built) changes
+// nothing of the reload; the next reload stages its new target.
+func TestReloadCommitsHomesAsResolvedAtStaging(t *testing.T) {
+	ta, tb := filepath.Join(t.TempDir(), "claude-a"), filepath.Join(t.TempDir(), "claude-b")
+	for _, h := range []string{ta, tb} {
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ra, _ := filepath.EvalSymlinks(ta)
+	rb, _ := filepath.EvalSymlinks(tb)
+	alias := filepath.Join(t.TempDir(), "claude-home")
+	if err := os.Symlink(ta, alias); err != nil {
+		t.Fatal(err)
+	}
+	retarget := func(to string) {
+		_ = os.Remove(alias)
+		if err := os.Symlink(to, alias); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, d, path := reloadNode(t, homesCfg(alias))
+	if got := d.AgentExecutor.EngineHomes()["claude"]; got != ra {
+		t.Fatalf("home in force at boot %q, want %q", got, ra)
+	}
+	var jailed []string
+	race := true
+	d.reloadMu.Lock()
+	d.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
+		jailed = append(jailed, c.AgentEngineHomes["claude"])
+		if race {
+			race = false
+			retarget(tb) // after the homes were resolved for this reload
+		}
+		return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
+	}
+	d.unattended = func(*spec.Spec, *Config) bool { return false }
+	d.rootPaths = func(*Config) []string { return nil }
+	d.reloadMu.Unlock()
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload: %+v", res)
+	}
+	if got := d.AgentExecutor.EngineHomes()["claude"]; got != ra || !slices.Equal(jailed, []string{ra}) {
+		t.Fatalf("committed %q, jailed %v; want both %q", got, jailed, ra)
+	}
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload after the retarget: %+v", res)
+	}
+	if got := d.AgentExecutor.EngineHomes()["claude"]; got != rb || jailed[len(jailed)-1] != rb {
+		t.Fatalf("committed %q, jailed %v; want %q", got, jailed, rb)
 	}
 }

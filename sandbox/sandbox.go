@@ -99,10 +99,20 @@ type Plan struct {
 	Slot    string   `json:"slot"`     // absolute mount point
 	TmpfsMB int64    `json:"tmpfs_mb"` // the outer tmpfs cap; 0: the slot is an L1 directory, no tmpfs
 	Mask    []string `json:"mask"`     // directories: ro000 + assertion
-	// MaskFiles are regular files hidden behind an empty read-only file
-	// (a credential file: ~/.netrc, ~/.git-credentials); a missing one
-	// passes.
-	MaskFiles   []string      `json:"mask_files,omitempty"`
+	// OptionalMasks are paths hidden if they exist when the sandbox is
+	// made: each resolved then (a symlink's target as of that moment), a
+	// directory behind an empty ro000 tmpfs, anything else (a file, a
+	// socket) behind an empty read-only file. One that holds the slot or a
+	// Keep path is not masked whole (a gate needs what is below it).
+	OptionalMasks []string `json:"optional_masks,omitempty"`
+	// Shield, when set, is a directory (the node's home) hidden whole
+	// behind an empty read-only tmpfs: of it only the slot and the Keep
+	// paths below it are bound back. Anything made below it later stays
+	// hidden.
+	Shield string `json:"shield,omitempty"`
+	// Keep are the paths the gate reads (its mirror, CAS root, toolchain,
+	// PATH): never hidden by Shield or an optional mask.
+	Keep        []string      `json:"keep,omitempty"`
 	Mkdirs      []string      `json:"mkdirs"` // relative to the slot
 	Untar       []Untar       `json:"untar"`
 	Materialize []Materialize `json:"materialize,omitempty"`
@@ -158,9 +168,24 @@ func (p *Plan) Validate() error {
 			return fmt.Errorf("plan: mask %q", m)
 		}
 	}
-	for _, m := range p.MaskFiles {
+	for _, m := range p.OptionalMasks {
 		if !filepath.IsAbs(m) || filepath.Clean(m) != m || m == "/" {
-			return fmt.Errorf("plan: mask file %q", m)
+			return fmt.Errorf("plan: optional mask %q", m)
+		}
+	}
+	for _, k := range p.Keep {
+		if !filepath.IsAbs(k) || filepath.Clean(k) != k {
+			return fmt.Errorf("plan: keep %q", k)
+		}
+	}
+	if p.Shield != "" {
+		if !filepath.IsAbs(p.Shield) || filepath.Clean(p.Shield) != p.Shield || p.Shield == "/" {
+			return fmt.Errorf("plan: shield %q", p.Shield)
+		}
+		for _, k := range append([]string{p.Slot}, p.Keep...) {
+			if WithinDir(k, p.Shield) {
+				return fmt.Errorf("plan: shield %q is %q or below it", p.Shield, k)
+			}
 		}
 	}
 	if len(p.Argv) == 0 {
@@ -426,4 +451,9 @@ func parseStatus(b []byte) (Outcome, bool) {
 		}
 	}
 	return last, ok
+}
+
+// WithinDir reports p is dir or below it (both clean and absolute).
+func WithinDir(dir, p string) bool {
+	return p == dir || dir == "/" || strings.HasPrefix(p, dir+"/")
 }

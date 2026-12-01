@@ -75,12 +75,20 @@ func TestJailArgv(t *testing.T) {
 	j := Jail{Bwrap: "/usr/bin/bwrap", Empty: empty, EmptyDir: emptyDir, Masks: []string{state, link, key, cred, cas, agentRoot, homes, filepath.Join(root, "missing")},
 		Logf: func(f string, a ...any) { logs = append(logs, f) }}
 	l := Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 32768}, Dir: dir, Home: home, Self: self, Mirror: mirror,
-		Base: strings.Repeat("a", 40), Engine: []string{"claude", "-p", "hi"}}
+		Base: strings.Repeat("a", 40), Engine: []string{"claude", "-p", "hi"},
+		Env: map[string]string{"PATH": "/usr/bin:/bin", "HOME": home, "EMPTY": "", "TMPDIR": "/elsewhere", "A_FIRST": "x y"}}
 	argv, err := j.Argv(l)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := strings.Join(argv, " ")
+	// Review round 13 (P1-6): nothing of spawn-hc's environment crosses
+	// the jail: bwrap clears it and sets the launch's, sorted (an empty
+	// value dropped), TMPDIR always the scratch's, all before the command.
+	wantEnv := "--clearenv --setenv A_FIRST x y --setenv HOME " + home + " --setenv PATH /usr/bin:/bin --setenv TMPDIR " + dir + "/l0/tmp --chdir " + dir + "/l0 -- "
+	if !strings.Contains(s, wantEnv) || strings.Count(s, "--clearenv") != 1 || strings.Contains(s, "EMPTY") {
+		t.Fatalf("environment: %s", s)
+	}
 	if !strings.HasPrefix(s, "/usr/bin/bwrap --ro-bind / / --dev /dev --ro-bind "+emptyDir+" /dev/shm --remount-ro /dev --proc /proc --die-with-parent --unshare-pid --unshare-ipc ") {
 		t.Fatalf("prefix: %s", s)
 	}

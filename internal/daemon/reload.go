@@ -134,7 +134,7 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 			EventReloadRefused, gen, joinKeys(refused))
 		return ReloadResult{Event: EventReloadRefused, Generation: gen, Keys: refused}
 	}
-	st := &stagedReload{next: next, jailVersion: n.jailVersion}
+	st := &stagedReload{next: next, jailVersion: n.jailVersion, homes: canonicalHomes(next.AgentEngineHomes)}
 	// Zero writes to "/" (§1.5) holds for every generation: a reload that
 	// offers unattended capacity (gates turned on through
 	// capacities_total, agent homes, ...) is checked as boot is.
@@ -154,6 +154,15 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 		if reason := n.stageJail(ctx, st); reason != "" {
 			return n.reloadFailed(reason)
 		}
+	}
+	// A jail repaired or lost with the configuration's map unchanged (bwrap
+	// fixed, a home now on disk) changes what the spec advertises
+	// (versions["agent-jail"], the agent capacities): published again.
+	if !needSpec && st.jailVersion != n.jailVersion {
+		if base, err = BaseSpec(n.enrolled, next); err != nil {
+			return n.reloadFailed("enrolled spec unreadable")
+		}
+		needSpec = true
 	}
 	if needSpec {
 		st.eff, st.engines = n.reprobe(ctx, base, next, st.jailVersion)
@@ -187,6 +196,9 @@ type stagedReload struct {
 	swapJail    bool
 	jail        *agentexec.Jail
 	jailVersion string
+	// homes is next's engine homes resolved once (canonicalHomes): what
+	// is checked, jailed and committed.
+	homes map[string]string
 }
 
 // stageJail validates new engine homes before anything is applied: clear
@@ -194,8 +206,10 @@ type stagedReload struct {
 // them (their parents masked) that passes the probe again. A jail in
 // force is never lost to a reload: one that does not probe fails it.
 func (n *Node) stageJail(ctx context.Context, st *stagedReload) (reason string) {
-	next := st.next
-	if n.homeConflict != nil && n.homeConflict(next) != nil {
+	// Checked and jailed: the homes as resolved once (st.homes), so an
+	// alias retargeted meanwhile changes nothing of what is committed.
+	next := withHomes(st.next, st.homes)
+	if n.homeConflict != nil && (n.homeConflict(st.next) != nil || n.homeConflict(next) != nil) {
 		return reasonHomesOverlap
 	}
 	if n.buildJail == nil {
@@ -216,7 +230,7 @@ const (
 	reasonTmpfsBad     = "the tmpfs budget would be out of bounds; nothing applied"
 	reasonDataOnRoot   = "the reloaded configuration offers unattended capacity with node data on the root device; nothing applied"
 	reasonJailProbe    = "the agent jail does not probe with the new agent_engine_homes; nothing applied"
-	reasonHomesInUse   = "agent_engine_homes changed while an agent job runs; nothing applied (reload once none runs)"
+	reasonHomesInUse   = "agent_engine_homes changed while a job runs or settles; nothing applied (reload once none runs)"
 	reasonHomesOverlap = "agent_engine_homes overlap node data, a spawn-hc socket, a masked path or each other; nothing applied"
 )
 
@@ -265,10 +279,11 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	if !n.Loop.BeatFitsTmpfs(body, pools, tmpfsTotal, n.Readiness.Preview(next.Floors(), previewDirs, missing)) {
 		return reasonBeatTooBig
 	}
-	// A running agent job holds the jail it started with: engine homes in
-	// any other form (moved, added, retargeted) wait until none runs.
-	nextHomes := engineHomeForms(next.AgentEngineHomes)
-	if !slices.Equal(nextHomes, n.activeHomes) && n.agentLeaseRunning() {
+	// A job still running holds the masks (a gate's plan) or the jail (an
+	// agent's) it started with: engine homes in any other form (moved,
+	// added, retargeted) wait until none runs.
+	nextHomes := engineHomeForms(st.homes)
+	if !slices.Equal(nextHomes, n.activeHomes) && n.jobsActive() {
 		return reasonHomesInUse
 	}
 	// Nothing below can fail.
@@ -280,11 +295,12 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 		n.AgentExecutor.UpdateEngines(st.engines)
 	}
 	n.noteEngineHomes(next.AgentEngineHomes) // committed: retired ones stay hidden
+	n.noteEngineHomes(st.homes)
 	if st.swapJail {
-		n.AgentExecutor.UpdateRuntime(next.AgentEngineHomes, st.jail)
+		n.AgentExecutor.UpdateRuntime(st.homes, st.jail)
 		n.jailVersion = st.jailVersion
 	} else {
-		n.AgentExecutor.UpdateEngineHomes(next.AgentEngineHomes)
+		n.AgentExecutor.UpdateEngineHomes(st.homes)
 	}
 	n.Executor.SetGateSlots(gateCap)
 	if routeAgent {

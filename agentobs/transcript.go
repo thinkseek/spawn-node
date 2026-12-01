@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -49,7 +48,8 @@ type SessionTailer struct {
 	session   string
 	project   string // the <p> of projects/<p>/<session>.jsonl once found
 	offset    int64
-	skipping  bool // inside a line over MaxUsageLineBytes: dropped up to its '\n'
+	last      os.FileInfo // the transcript's fstat at the last poll (its identity)
+	skipping  bool        // inside a line over MaxUsageLineBytes: dropped up to its '\n'
 	seen      map[string]bool
 	key       func(UsageLine) string
 }
@@ -101,44 +101,55 @@ func stepErr(path string, err error) error {
 	return err
 }
 
+// findBatch is how many entries of projects/ find reads at a time.
+const findBatch = 256
+
 // find looks for the transcript: projects/<p>/<session>.jsonl, <p> a real
-// directory (not a symlink), the file a regular one. Not there yet (no
-// projects/, no such file) is (false, nil); a failure to look is an error.
-func (t *SessionTailer) find(cfg *os.File) (bool, error) {
+// directory (not a symlink), the file a regular one, reading projects/ in
+// batches of findBatch until deadline. Not there (no projects/, no such
+// file) is (false, true, nil); a search the deadline cut is (false, false,
+// nil) and starts over at the next poll; a failure to look is an error.
+func (t *SessionTailer) find(cfg *os.File, deadline time.Time) (found, searched bool, err error) {
 	if !sessionRE.MatchString(t.session) {
-		return false, fmt.Errorf("transcript: session id %q", t.session)
+		return false, false, fmt.Errorf("transcript: session id %q", t.session)
 	}
 	projects, err := openStep(cfg, "projects", true)
 	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
+		return false, true, nil
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer projects.Close()
-	ents, err := projects.ReadDir(-1)
-	if err != nil {
-		return false, err
-	}
-	slices.SortFunc(ents, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
-	for _, e := range ents {
-		if !e.IsDir() {
-			continue
+	for {
+		if time.Now().After(deadline) {
+			return false, false, nil
 		}
-		f, err := t.openIn(projects, e.Name())
-		switch {
-		case err == nil:
-			f.Close()
-			t.project = e.Name()
-			return true, nil
-		case errors.Is(err, fs.ErrNotExist):
-		case errors.Is(err, ErrTranscript) && !errors.Is(err, errNotFile):
-			// projects/<p> is no real directory (now): not this one.
-		default:
-			return false, err
+		ents, err := projects.ReadDir(findBatch)
+		if errors.Is(err, io.EOF) {
+			return false, true, nil
+		}
+		if err != nil {
+			return false, false, err
+		}
+		for _, e := range ents {
+			if !e.IsDir() {
+				continue
+			}
+			f, err := t.openIn(projects, e.Name())
+			switch {
+			case err == nil:
+				f.Close()
+				t.project = e.Name()
+				return true, true, nil
+			case errors.Is(err, fs.ErrNotExist):
+			case errors.Is(err, ErrTranscript) && !errors.Is(err, errNotFile):
+				// projects/<p> is no real directory (now): not this one.
+			default:
+				return false, false, err
+			}
 		}
 	}
-	return false, nil
 }
 
 // errNotFile marks a transcript that is there but no regular file.
@@ -193,10 +204,11 @@ func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err 
 		return nil, false, err
 	}
 	defer cfg.Close()
+	deadline := time.Now().Add(MaxPollTime)
 	if t.project == "" {
-		found, err := t.find(cfg)
+		found, searched, err := t.find(cfg, deadline)
 		if err != nil || !found {
-			return nil, err == nil, err
+			return nil, err == nil && searched, err
 		}
 	}
 	f, fi, err := t.open(cfg)
@@ -204,10 +216,12 @@ func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err 
 		return nil, false, err
 	}
 	defer f.Close()
-	if fi.Size() < t.offset {
-		t.offset, t.skipping = 0, false // replaced: seen keeps a line from counting twice
+	if fi.Size() < t.offset || (t.last != nil && !os.SameFile(t.last, fi)) {
+		// Replaced (shorter, or another file: device and inode): read
+		// from its start; seen keeps a line from counting twice.
+		t.offset, t.skipping = 0, false
 	}
-	deadline := time.Now().Add(MaxPollTime)
+	t.last = fi
 	budget := int64(MaxPollBytes)
 	var out []UsageLine
 	add := func(rl []byte) {

@@ -365,7 +365,7 @@ func (j *Job) r2EngineArgv() []string {
 
 // r2Argv holds the base in the mirror and returns what spawn-hc starts:
 // agent-wrap around the engine, inside the jail where the node has one.
-func (j *Job) r2Argv() ([]string, error) {
+func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 	st, in := j.r2, j.in
 	if j.e.cfg.Mirrors == nil {
 		return nil, errors.New("no mirror on this node")
@@ -382,7 +382,7 @@ func (j *Job) r2Argv() ([]string, error) {
 			return nil, err
 		}
 	}
-	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, Self: self, Mirror: mirror, Base: in.Workspace.Base, Engine: j.r2EngineArgv()}
+	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, Self: self, Mirror: mirror, Base: in.Workspace.Base, Engine: j.r2EngineArgv(), Env: env}
 	if st.jail == nil {
 		return WrapArgv(l), nil
 	}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -504,16 +505,19 @@ func (s *planSpy) Start(ctx context.Context, p *sandbox.Plan, stdout, stderr io.
 	return s.Direct.Start(ctx, p, stdout, stderr)
 }
 
-// Review round 12 (P1-3): a gate's plan masks the node home's credential
-// directories (a symlinked one at its target) and files, $XDG_CONFIG_HOME's
-// herdr and gh, and every engine home the node reports (active and
-// retired); the toolchain (RUSTUP_HOME, CARGO_HOME) stays unmasked.
+// Review rounds 12-13 (P1-1, P1-3): a gate's plan shields the node's
+// home whole (keeping what the gate reads below it: its toolchain), and
+// masks, as given and as they resolve, the home's credentials (a
+// symlinked one at its target too), $XDG_CONFIG_HOME's herdr and gh,
+// spawn-hc's socket directories, $XDG_RUNTIME_DIR, /run/user/<uid>, the
+// temporary directories and every engine home the node reports (active
+// and retired); the toolchain (RUSTUP_HOME, CARGO_HOME) is never masked.
 func TestGatePlanMasksNodeCredentialsAndEngineHomes(t *testing.T) {
 	h := newHarness(t)
 	home, _ := filepath.EvalSymlinks(t.TempDir())
 	elsewhere, _ := filepath.EvalSymlinks(t.TempDir())
 	xdg := filepath.Join(home, "xdg")
-	for _, d := range []string{".ssh", ".aws", ".rustup", ".cargo", ".config/gh", "xdg/herdr", "xdg/gh"} {
+	for _, d := range []string{".ssh", ".rustup", ".cargo", "xdg/herdr", "run"} {
 		if err := os.MkdirAll(filepath.Join(home, d), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -523,15 +527,13 @@ func TestGatePlanMasksNodeCredentialsAndEngineHomes(t *testing.T) {
 	if err := os.Symlink(claudeReal, filepath.Join(home, ".claude")); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(home, ".netrc"), []byte("x"), 0o600)
-	_ = os.WriteFile(filepath.Join(home, ".git-credentials"), []byte("x"), 0o600)
 	active, retired := filepath.Join(elsewhere, "active"), filepath.Join(elsewhere, "retired")
-	_ = os.MkdirAll(active, 0o700)
-	_ = os.MkdirAll(retired, 0o700)
 	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(home, "run"))
 	spy := &planSpy{}
 	h.exec.cfg.Launcher, h.exec.cfg.Home = spy, home
-	h.exec.cfg.ExtraMasks = func() []string { return []string{active, retired, filepath.Join(elsewhere, "gone")} }
+	h.exec.cfg.HerdrSocket = filepath.Join(elsewhere, "hc", "herdr.sock")
+	h.exec.cfg.ExtraMasks = func() []string { return []string{active, retired} }
 	ctl := h.controller(fakeGate{}, nil)
 	g := h.grant(1, ctl, 60, nil)
 	j, err := h.exec.Start(g, h.dir(g))
@@ -545,19 +547,35 @@ func TestGatePlanMasksNodeCredentialsAndEngineHomes(t *testing.T) {
 	if plan == nil {
 		t.Fatal("no plan launched")
 	}
-	for _, want := range []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".aws"), filepath.Join(home, ".config/gh"),
-		claudeReal, filepath.Join(xdg, "herdr"), filepath.Join(xdg, "gh"), active, retired} {
-		if !slices.Contains(plan.Mask, want) {
-			t.Errorf("mask lacks %s: %v", want, plan.Mask)
-		}
+	// The home is shielded whole; a slot below it is bound back (still
+	// shielded). A home that is a kept path, or below one, cannot be.
+	if plan.Shield != home {
+		t.Errorf("shield %q, want %q", plan.Shield, home)
 	}
-	if want := []string{filepath.Join(home, ".netrc"), filepath.Join(home, ".git-credentials")}; !slices.Equal(plan.MaskFiles, want) {
-		t.Errorf("mask files %v, want %v", plan.MaskFiles, want)
+	if got := gateShield(home, filepath.Join(home, "w", "g00"), nil); got != home {
+		t.Errorf("shield %q for a slot below the home", got)
+	}
+	if got := gateShield(home, "/data/w/g00", []string{home}); got != "" {
+		t.Errorf("shield %q over a kept home", got)
+	}
+	if got := gateShield(home, "/data/w/g00", []string{"/", "/usr/bin"}); got != "" {
+		t.Errorf("shield %q below a kept path", got)
+	}
+	for _, want := range []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".netrc"), filepath.Join(home, ".git-credentials"),
+		filepath.Join(home, ".claude"), claudeReal, filepath.Join(home, ".config", "gh") /* missing: masked if it appears */, filepath.Join(xdg, "herdr"),
+		filepath.Join(xdg, "gh"), filepath.Join(elsewhere, "hc"), filepath.Join(home, "run"), filepath.Join(home, "run", "herdr-core"),
+		"/run/user/" + strconv.Itoa(os.Getuid()), filepath.Clean(os.TempDir()), "/tmp", active, retired} {
+		if !slices.Contains(plan.OptionalMasks, want) {
+			t.Errorf("optional masks lack %s: %v", want, plan.OptionalMasks)
+		}
 	}
 	for _, keep := range []string{filepath.Join(home, ".rustup"), filepath.Join(home, ".cargo")} {
-		if slices.Contains(plan.Mask, keep) {
-			t.Errorf("the toolchain %s is masked", keep)
+		if slices.Contains(plan.OptionalMasks, keep) || !slices.Contains(plan.Keep, keep) {
+			t.Errorf("the toolchain %s: masked or not kept (keep %v)", keep, plan.Keep)
 		}
+	}
+	if plan.Clone == nil || !slices.Contains(plan.Keep, plan.Clone.Mirror) {
+		t.Errorf("the mirror is not kept: %v", plan.Keep)
 	}
 	env := strings.Join(plan.Env, "\n")
 	if !strings.Contains(env, "RUSTUP_HOME="+filepath.Join(home, ".rustup")) || !strings.Contains(env, "CARGO_HOME="+filepath.Join(home, ".cargo")) {
@@ -565,5 +583,26 @@ func TestGatePlanMasksNodeCredentialsAndEngineHomes(t *testing.T) {
 	}
 	if err := plan.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Review round 13 (P1-5): a gate is in flight from its start until its
+// slot is released (its plan's masks are those of its start).
+func TestGateInFlightUntilRelease(t *testing.T) {
+	h := newHarness(t)
+	var atRelease int
+	h.exec.beforeRelease = func(*Job) { atRelease = h.exec.InFlight() }
+	ctl := h.controller(fakeGate{}, map[string]testrepo.File{"scripts/rsi/gate.sh": {Body: "#!/bin/sh\nexit 0\n", Exec: true}})
+	g := h.grant(1, ctl, 60, nil)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := h.exec.InFlight(); n != 1 {
+		t.Fatalf("in flight after Start: %d", n)
+	}
+	h.wait(j.(*Job))
+	if atRelease != 1 || h.exec.InFlight() != 0 {
+		t.Fatalf("in flight at release %d, after %d", atRelease, h.exec.InFlight())
 	}
 }

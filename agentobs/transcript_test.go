@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -246,5 +247,56 @@ func TestSessionTailerStepsNeverFollowSymlinks(t *testing.T) {
 	}
 	if got, _, err := tl2.Poll(true); len(got) != 0 || !errors.Is(err, ErrTranscript) {
 		t.Fatalf("a project directory swapped for a symlink: %+v err=%v", got, err)
+	}
+}
+
+// Review round 13 (P2-3): a transcript replaced by another file (another
+// inode) as long or longer is read from its start, not from the old
+// offset; lines already seen are not counted twice.
+func TestSessionTailerReplacedFileReadFromStart(t *testing.T) {
+	_, file, tl := tailerFixture(t)
+	if err := os.WriteFile(file, []byte(usageLine("msg_1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := poll(t, tl, false); len(got) != 1 {
+		t.Fatalf("first poll %+v", got)
+	}
+	tmp := file + ".new"
+	if err := os.WriteFile(tmp, []byte(usageLine("msg_2")+usageLine("msg_1")+usageLine("msg_3")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, file); err != nil {
+		t.Fatal(err)
+	}
+	got := poll(t, tl, false)
+	if len(got) != 2 || got[0].MessageID != "msg_2" || got[1].MessageID != "msg_3" {
+		t.Fatalf("after the replacement %+v", got)
+	}
+}
+
+// Review round 13 (P2-3): the search for the transcript reads projects/ in
+// batches and stops at the poll's deadline (not complete; the next poll
+// searches again); with time left it finds the transcript among many.
+func TestSessionTailerFindBounded(t *testing.T) {
+	cfg, file, tl := tailerFixture(t)
+	for i := 0; i < 3*findBatch; i++ {
+		if err := os.Mkdir(filepath.Join(cfg, "projects", "d"+strconv.Itoa(i)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(file, []byte(usageLine("msg_1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := tl.openConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, searched, err := tl.find(c, time.Now().Add(-time.Second))
+	c.Close()
+	if found || searched || err != nil {
+		t.Fatalf("past the deadline: found=%v searched=%v err=%v", found, searched, err)
+	}
+	if got := poll(t, tl, true); len(got) != 1 || got[0].MessageID != "msg_1" {
+		t.Fatalf("with time left: %+v", got)
 	}
 }

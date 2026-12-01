@@ -137,7 +137,8 @@ type Meta struct {
 }
 
 // Validate is upstream's ResultMeta::validate on a metadata line already
-// decoded: v 1; seconds, stdout_bytes and log_bytes not negative,
+// decoded: v 1; a job_id of the job-id form (proto.ValidJobID); a
+// verdict_raw of at most MaxVerdict bytes; seconds, stdout_bytes and log_bytes not negative,
 // log_bytes at most proto.MaxResultLog and stdout_bytes at most
 // log_bytes; log_sha256 64 lowercase hex; not both an exit code and a
 // signal, an exit code 0..255, a signal 1..128; not both timed_out and
@@ -149,6 +150,10 @@ func (m Meta) Validate() error {
 	switch {
 	case m.V != 1:
 		return errors.New("meta: v is not 1")
+	case !proto.ValidJobID(m.JobID):
+		return errors.New("meta: job_id is not a job id")
+	case m.VerdictRaw != nil && len(*m.VerdictRaw) > MaxVerdict:
+		return errors.New("meta: verdict_raw over 64 KiB")
 	case m.Seconds < 0 || m.StdoutBytes < 0 || m.LogBytes < 0:
 		return errors.New("meta: a negative size or duration")
 	case m.LogBytes > proto.MaxResultLog || m.StdoutBytes > m.LogBytes:

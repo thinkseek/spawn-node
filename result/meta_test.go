@@ -18,7 +18,7 @@ func TestMetaValidate(t *testing.T) {
 	n := func(v int) *int { return &v }
 	ret := &AgentReturn{Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40), BundleBytes: 3, BundleSHA256: strings.Repeat("c", 64)}
 	ok := func(mod func(*Meta)) Meta {
-		m := Meta{V: 1, ExitCode: n(0), StdoutBytes: 2, LogBytes: 5, LogSHA256: strings.Repeat("d", 64)}
+		m := Meta{V: 1, JobID: "agent-0123456789", ExitCode: n(0), StdoutBytes: 2, LogBytes: 5, LogSHA256: strings.Repeat("d", 64)}
 		mod(&m)
 		return m
 	}
@@ -36,6 +36,10 @@ func TestMetaValidate(t *testing.T) {
 		"exit with return":     {ok(func(m *Meta) { m.AgentReturn = ret }), true},
 		"log at the limit":     {ok(func(m *Meta) { m.LogBytes = proto.MaxResultLog }), true},
 		"v 2":                  {ok(func(m *Meta) { m.V = 2 }), false},
+		"no job_id":            {ok(func(m *Meta) { m.JobID = "" }), false},
+		"job_id not an id":     {ok(func(m *Meta) { m.JobID = "a/b" }), false},
+		"verdict at 64 KiB":    {ok(func(m *Meta) { v := strings.Repeat("v", MaxVerdict); m.VerdictRaw = &v }), true},
+		"verdict over 64 KiB":  {ok(func(m *Meta) { v := strings.Repeat("v", MaxVerdict+1); m.VerdictRaw = &v }), false},
 		"negative seconds":     {ok(func(m *Meta) { m.Seconds = -1 }), false},
 		"negative stdout":      {ok(func(m *Meta) { m.StdoutBytes = -1 }), false},
 		"negative log":         {ok(func(m *Meta) { m.LogBytes, m.StdoutBytes = -1, -1 }), false},
