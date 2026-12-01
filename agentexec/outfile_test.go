@@ -310,14 +310,26 @@ func TestPersistedResultChecksFiles(t *testing.T) {
 		t.Fatal("a result without its bundle counted")
 	}
 	_ = os.WriteFile(filepath.Join(dir, result.BundleFile), bundle, 0o600)
-	if code, ok := PersistedResult(dir, "agent-0123456789", 5); !ok || code != 4 {
+	// Round 8 (P1-2): agent_return persisted without the job's usage
+	// acknowledgement is never a result.
+	jobDir, other := t.TempDir(), t.TempDir()
+	if _, ok := PersistedResult(dir, "agent-0123456789", 5); ok {
+		t.Fatal("an agent_return without any job directory counted")
+	}
+	if _, ok := PersistedResult(dir, "agent-0123456789", 5, other, jobDir); ok {
+		t.Fatal("an agent_return without usage.acked counted")
+	}
+	if err := markUsageAcked(jobDir); err != nil {
+		t.Fatal(err)
+	}
+	if code, ok := PersistedResult(dir, "agent-0123456789", 5, other, jobDir); !ok || code != 4 {
 		t.Fatalf("complete result: %d %v", code, ok)
 	}
-	if _, ok := PersistedResult(dir, "agent-0123456789", 6); ok {
+	if _, ok := PersistedResult(dir, "agent-0123456789", 6, jobDir); ok {
 		t.Fatal("another epoch's result counted")
 	}
 	_ = os.WriteFile(filepath.Join(dir, "log"), []byte("tampered\n"), 0o600)
-	if _, ok := PersistedResult(dir, "agent-0123456789", 5); ok {
+	if _, ok := PersistedResult(dir, "agent-0123456789", 5, jobDir); ok {
 		t.Fatal("a log not matching its meta counted")
 	}
 }

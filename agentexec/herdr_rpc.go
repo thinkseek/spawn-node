@@ -178,6 +178,10 @@ func (c *HerdrClient) callCtx(ctx context.Context, method string, params any, ct
 	return resp.Result, nil
 }
 
+// HerdrListTimeout bounds one terminal.list: spawn-hc waits up to 3 s for
+// its remote peers before it answers with its local panes.
+const HerdrListTimeout = 5 * time.Second
+
 // HelloResult is spawn-hc's `hello` answer: its wire generation (which
 // `server.status` does not carry), its version and its core.
 type HelloResult struct {

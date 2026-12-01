@@ -24,8 +24,9 @@ import (
 // confirmed. A restart reconciles what it lists (ReconcileDetached).
 const LaunchesFile = "agent-launches.json"
 
-// ReconcileTimeout bounds one startup reconciliation of a detached launch.
-const ReconcileTimeout = 5 * time.Second
+// ReconcileTimeout bounds one startup reconciliation of a detached launch
+// (room for a full HerdrListTimeout listing, the kill and its proof).
+const ReconcileTimeout = 10 * time.Second
 
 // launchRecord is one launch in LaunchesFile.
 type launchRecord struct {
@@ -211,7 +212,7 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 	}
 	client, _ := e.herdrClient() // unreachable: nothing can be confirmed through it
 	if lister, ok := client.(LabeledLister); ok {
-		lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		lctx, cancel := context.WithTimeout(ctx, HerdrListTimeout)
 		panes, err := lister.ListTerminalLabels(lctx)
 		cancel()
 		if err != nil {
@@ -279,8 +280,10 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 // pane of it. Only panes of this endpoint labelled with this very launch
 // are killed: a recorded address now naming another pane (reused) or
 // another machine's is let go, and the launch's pane looked for by label.
-// A launch none of whose panes was ever seen is not confirmed within its
-// pending window (terminal.run may still start one). It returns the
+// Within its pending window (terminal.run may still start a pane, or a
+// pane spawn-hc registered then dropped may still spawn) a launch is
+// confirmed only by a pane of it seen and positively reported finished;
+// none seen, or one gone from spawn-hc (not_found), is no proof. It returns the
 // record (its pane address as found) and the panes of the launch seen.
 func (e *Executor) reconcileOne(ctx context.Context, client HerdrAPI, r launchRecord) (launchRecord, []string, bool) {
 	lister, _ := client.(LabeledLister)
@@ -307,8 +310,9 @@ func (e *Executor) reconcileOne(ctx context.Context, client HerdrAPI, r launchRe
 		}
 		found, err := e.cfg.ReapJobProcesses(ReapQuery{Markers: r.markers(), MinStartTick: r.MinStartTick})
 		procsGone := (err == nil && found == 0) || errors.Is(err, ErrNoProcessScan)
-		pending := len(seen) == 0 && e.inPendingWindow(r)
-		if procsGone && !pidAlive && clean && !pending && panesEnded(ctx, client, mine) {
+		inWindow := e.inPendingWindow(r)
+		pending := len(seen) == 0 && inWindow
+		if procsGone && !pidAlive && clean && !pending && panesEnded(ctx, client, seen, inWindow) {
 			return r, seen, true
 		}
 		if !sleepCtx(ctx, 200*time.Millisecond) {
@@ -335,7 +339,7 @@ func (e *Executor) launchPanes(ctx context.Context, lister LabeledLister, r *lau
 	if lister == nil {
 		return nil, false // nothing can be verified: no kill by address, no confirmation
 	}
-	lctx, cancel := context.WithTimeout(ctx, time.Second)
+	lctx, cancel := context.WithTimeout(ctx, HerdrListTimeout)
 	panes, err := lister.ListTerminalLabels(lctx)
 	cancel()
 	if err != nil {
@@ -367,14 +371,16 @@ func (e *Executor) launchPanes(ctx context.Context, lister LabeledLister, r *lau
 	return mine, clean
 }
 
-// panesEnded reports every one of addrs finished or gone in spawn-hc.
-func panesEnded(ctx context.Context, client HerdrAPI, addrs []string) bool {
+// panesEnded reports every one of addrs finished in spawn-hc, or (past
+// the pending window only: strict) gone from it.
+func panesEnded(ctx context.Context, client HerdrAPI, addrs []string, strict bool) bool {
 	for _, a := range addrs {
 		gctx, cancel := context.WithTimeout(ctx, time.Second)
 		info, err := client.GetTerminal(gctx, a)
 		cancel()
 		switch {
-		case err == nil && !info.Alive, IsNotFound(err):
+		case err == nil && !info.Alive:
+		case IsNotFound(err) && !strict:
 		default:
 			return false
 		}
@@ -405,7 +411,11 @@ func (e *Executor) holdTainted(r launchRecord) launchRecord {
 		if r.ScratchTier == tiers.L0.String() && r.ScratchMB > 0 {
 			ask.Tier = tiers.L0
 		}
-		t.ForceHold(id, ask, r.ScratchRoot)
+		root := r.ScratchRoot
+		if ask.Tier == tiers.L1 && root == "" && r.JobDir != "" {
+			root = t.RootForPath(r.JobDir) // a record from before scratch_root
+		}
+		t.ForceHold(id, ask, root)
 	}
 	if e.cfg.Watchdog != nil && r.ShmemBytes > 0 {
 		e.cfg.Watchdog.Watch(id, r.ShmemBytes, func(string) {})

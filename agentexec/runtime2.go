@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -521,7 +522,7 @@ const RecoveredLog = "spawn-node: the node restarted after the agent handed its 
 // a log saying so) and returns the engine's exit status; an error when
 // there is no complete, acknowledged hand-back (nothing is written then).
 func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (int, error) {
-	if code, ok := PersistedResult(resultDir, g.JobID, g.LeaseEpoch); ok {
+	if code, ok := PersistedResult(resultDir, g.JobID, g.LeaseEpoch, jobDir); ok {
 		return code, nil
 	}
 	in, err := proto.ParseAgentGrantInputs(g.Inputs)
@@ -698,8 +699,10 @@ func usageAcked(jobDir string) bool {
 // that lease, its log matching log_bytes and log_sha256, and, when it
 // returns a bundle, the bundle matching its size and digest. Such a result
 // (completed, sandbox_failed, inputs_missing, ...) was written before a
-// restart and is kept verbatim.
-func PersistedResult(resultDir, jobID string, epoch uint64) (int, bool) {
+// restart and is kept verbatim. One returning the agent's work
+// (agent_return) counts only when one of jobDirs holds its durable usage
+// acknowledgement (UsageAckedFile): never published unacknowledged.
+func PersistedResult(resultDir, jobID string, epoch uint64, jobDirs ...string) (int, bool) {
 	m, err := result.ReadMeta(resultDir)
 	if err != nil || m.JobID != jobID || m.LeaseEpoch != epoch {
 		return 0, false
@@ -709,6 +712,9 @@ func PersistedResult(resultDir, jobID string, epoch uint64) (int, bool) {
 	}
 	if r := m.AgentReturn; r != nil && r.BundleBytes > 0 &&
 		!fileMatches(filepath.Join(resultDir, result.BundleFile), r.BundleBytes, r.BundleSHA256) {
+		return 0, false
+	}
+	if m.AgentReturn != nil && !slices.ContainsFunc(jobDirs, usageAcked) {
 		return 0, false
 	}
 	if m.ExitCode == nil {
