@@ -76,6 +76,17 @@ func (b *Budget) Reserve(id string, mb int64) error {
 	return nil
 }
 
+// Hold charges mb to id unconditionally (clamped to [0, MaxTmpfsBudgetMB]),
+// whatever the total: a reservation a previous run of the node made and
+// may still be in use, restored at startup. Used may then exceed Total
+// (Free is 0). A charge id already holds is raised to mb, never lowered.
+func (b *Budget) Hold(id string, mb int64) {
+	mb = min(max(mb, 0), proto.MaxTmpfsBudgetMB)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.used[id] = max(b.used[id], mb)
+}
+
 // Release refunds id's reservation.
 func (b *Budget) Release(id string) {
 	b.mu.Lock()

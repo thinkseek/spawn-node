@@ -16,14 +16,18 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/internal/transport"
+	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
+	"github.com/thinkseek/spawn-node/tiers"
 )
 
 // TestMain lets the test binary stand in for spawn-node: the executor runs
@@ -128,6 +132,7 @@ var (
 	r2Wrap   func(p *procHerdr) HerdrAPI
 	r2Config func(c *Config)
 	r2Grant  func(g *proto.Grant)
+	r2Start  func(j *Job) // the job, once started
 )
 
 // r2EngineExtra is shell the fake engine runs after it wrote its
@@ -464,6 +469,9 @@ func runR2WithGateway(t *testing.T, gw *r2Gateway, reply func(w http.ResponseWri
 	if err != nil {
 		t.Fatal(err)
 	}
+	if r2Start != nil {
+		r2Start(job.(*Job))
+	}
 	select {
 	case <-job.Done():
 	case <-time.After(60 * time.Second):
@@ -725,5 +733,142 @@ func TestRuntime2UnconfirmedExitDeliversNothing(t *testing.T) {
 	defer gw.mu.Unlock()
 	if gw.acked || strings.Contains(meta, `"agent_return"`) || !strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) {
 		t.Fatalf("unconfirmed exit: acked=%v meta=%s", gw.acked, meta)
+	}
+}
+
+// earlyHerdr runs the engine to its end (its hand-back on disk) inside
+// terminal.run, then answers as then decides.
+type earlyHerdr struct {
+	*procHerdr
+	then func(ctx context.Context, addr string) (string, error)
+}
+
+// ListTerminalLabels lists the engine's pane, labelled as terminal.run
+// asked: a settle finds it without terminal.run's answer.
+func (h *earlyHerdr) ListTerminalLabels(context.Context) ([]LabeledTerminal, error) {
+	h.procHerdr.mu.Lock()
+	defer h.procHerdr.mu.Unlock()
+	if h.procHerdr.cmd == nil {
+		return nil, nil
+	}
+	return []LabeledTerminal{{Address: "a-term", Labels: h.procHerdr.req.Labels}}, nil
+}
+
+func (h *earlyHerdr) RunTerminal(ctx context.Context, req RunTerminalReq) (string, error) {
+	addr, err := h.procHerdr.RunTerminal(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	for {
+		if info, _ := h.procHerdr.GetTerminal(ctx, addr); info.Exit != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return h.then(ctx, addr)
+}
+
+var metaBeforeSettle atomic.Bool
+
+// Round 7 (P1-4): a job that ends around its launch (the lease ending
+// while terminal.run is in flight, terminal.run failing, the lease ending
+// right after it answered) settles first and never returns the hand-back
+// its engine left on disk: no agent_return, no usage.acked.
+func TestRuntime2EarlyEndsNeverReturnHandBack(t *testing.T) {
+	for name, tc := range map[string]struct {
+		then func(j *Job) func(ctx context.Context, addr string) (string, error)
+	}{
+		"lease ended during terminal.run": {func(j *Job) func(context.Context, string) (string, error) {
+			return func(_ context.Context, addr string) (string, error) {
+				j.Cancel(leases.KillFenced)
+				time.Sleep(200 * time.Millisecond) // the answer comes late
+				if _, err := os.Stat(filepath.Join(j.dir, result.MetaFile)); err == nil {
+					metaBeforeSettle.Store(true) // written while the pane was unaccounted for
+				}
+				return addr, nil
+			}
+		}},
+		"terminal.run failed": {func(*Job) func(context.Context, string) (string, error) {
+			return func(context.Context, string) (string, error) {
+				return "", &HerdrRefusedError{Method: "terminal.run", Kind: "internal", Message: "flush_saved failed"}
+			}
+		}},
+		"lease ended right after terminal.run": {func(j *Job) func(context.Context, string) (string, error) {
+			return func(_ context.Context, addr string) (string, error) {
+				j.Cancel(leases.KillFenced)
+				return addr, nil
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			jobc := make(chan *Job, 1)
+			var handBack atomic.Bool
+			r2Wrap = func(p *procHerdr) HerdrAPI {
+				return &earlyHerdr{procHerdr: p, then: func(ctx context.Context, addr string) (string, error) {
+					j := <-jobc
+					if _, err := os.Stat(filepath.Join(OutDir(j.r2.dir), HandoffFile)); err == nil {
+						handBack.Store(true)
+					}
+					return tc.then(j)(ctx, addr)
+				}}
+			}
+			r2Start = func(j *Job) { jobc <- j }
+			r2Config = func(c *Config) { onlyPaneKills(c); c.SettleTimeout = 500 * time.Millisecond }
+			t.Cleanup(func() { r2Wrap, r2Start, r2Config = nil, nil, nil })
+			var gw r2Gateway
+			meta, _, _ := runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+				ackPush(push, sign)
+			})
+			if !handBack.Load() {
+				t.Fatal("the engine left no hand-back: the test proves nothing")
+			}
+			if metaBeforeSettle.Swap(false) {
+				t.Fatal("meta.json was written before the launch settled")
+			}
+			gw.mu.Lock()
+			defer gw.mu.Unlock()
+			if meta == "" || strings.Contains(meta, `"agent_return"`) || gw.acked {
+				t.Fatalf("acked=%v meta=%s", gw.acked, meta)
+			}
+		})
+	}
+}
+
+// launchSpy reads LaunchesFile as terminal.run starts.
+type launchSpy struct {
+	*procHerdr
+	path string
+	seen []map[string]any
+}
+
+func (l *launchSpy) RunTerminal(ctx context.Context, req RunTerminalReq) (string, error) {
+	b, _ := os.ReadFile(l.path)
+	_ = json.Unmarshal(b, &l.seen)
+	return l.procHerdr.RunTerminal(ctx, req)
+}
+
+// Round 7 (P1-5c): a launch's record names its scratch: tier, size and
+// the L1 root its job directory is under, written before terminal.run.
+func TestRuntime2LaunchRecordsScratchRoot(t *testing.T) {
+	l1, _ := filepath.EvalSymlinks(t.TempDir())
+	path := filepath.Join(t.TempDir(), LaunchesFile)
+	spy := &launchSpy{path: path}
+	r2Wrap = func(p *procHerdr) HerdrAPI { spy.procHerdr = p; return spy }
+	r2Config = func(c *Config) {
+		c.LaunchesPath = path
+		c.Tiers = tiers.New(tiers.Config{L1CapMB: 1 << 20, L1Roots: []string{l1}, FloorL1: func() uint64 { return 0 },
+			Statfs: func(string) (hostdisk.Usage, error) {
+				return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
+			}})
+	}
+	r2Grant = func(g *proto.Grant) { g.Cost[tiers.KeyL1] = 64 }
+	t.Cleanup(func() { r2Wrap, r2Config, r2Grant = nil, nil, nil })
+	var gw r2Gateway
+	runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		ackPush(push, sign)
+	})
+	if len(spy.seen) != 1 || spy.seen[0]["scratch_root"] != l1 || spy.seen[0]["scratch_tier"] != "l1" ||
+		spy.seen[0]["scratch_mb"] != float64(64) || spy.seen[0]["created_at_ms"] == nil {
+		t.Fatalf("record at terminal.run: %+v", spy.seen)
 	}
 }

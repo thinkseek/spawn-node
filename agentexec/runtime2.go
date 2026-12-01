@@ -124,6 +124,7 @@ func newSessionID() (string, error) {
 type r2 struct {
 	ask        tiers.Ask
 	reserved   bool   // the tier lease is held
+	root       string // the L1 root the job directory is under ("": none)
 	dir        string // the job directory
 	home       string // the engine home
 	jail       *Jail  // the jail in force at admission (nil: none)
@@ -241,6 +242,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		}
 		st.reserved, root = true, lease.Root
 	}
+	st.root = root
 	agentRoot, err := e.agentDirRoot(root)
 	if err != nil {
 		undo()

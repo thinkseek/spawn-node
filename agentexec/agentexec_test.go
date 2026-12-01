@@ -96,8 +96,10 @@ func (s *mockHerdrServer) serveConn(c net.Conn) {
 		s.calls = append(s.calls, req.Method)
 		var res any
 		switch req.Method {
+		case "hello":
+			res = map[string]any{"generation": 1, "version": "0.1.22", "core": map[string]any{"id": "herdr-core", "name": "herdr-core"}}
 		case "server.status":
-			res = map[string]any{"generation": 1, "session": "spawn", "version": "herdr-0.9.0"}
+			res = map[string]any{"session": "spawn", "version": "herdr-0.9.0"}
 		case "terminal.list":
 			res = []string{"a-agent01"}
 		case "terminal.run":
@@ -177,7 +179,7 @@ func TestProbeHerdrAndEngine(t *testing.T) {
 	hCtx, hCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	hp := agentexec.ProbeHerdr(hCtx, srv.sock)
 	hCancel()
-	if !hp.OK || hp.Generation != 1 || hp.Version != "herdr-0.9.0" {
+	if !hp.OK || hp.Generation != 1 || hp.Version != "0.1.22" {
 		t.Fatalf("ProbeHerdr = %+v", hp)
 	}
 

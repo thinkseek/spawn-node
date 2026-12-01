@@ -68,8 +68,9 @@ func labelsServer(t *testing.T, list any, gets map[string]any) string {
 
 // P1-3: the client reads each pane's labels from terminal.list, falling
 // back to terminal.get for a pane listed without them; a pane whose labels
-// stay unknown is reported with nil labels, and a get that fails fails the
-// listing (never a silently clean answer).
+// stay unknown is reported with nil labels. Round 7: a get that fails
+// keeps the pane, labels unknown (never a silently clean answer), and the
+// scan goes on.
 func TestListTerminalLabels(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -91,8 +92,8 @@ func TestListTerminalLabels(t *testing.T) {
 		t.Fatalf("listing = %+v", got)
 	}
 	bad := labelsServer(t, []any{"a-gone"}, nil)
-	if _, err := agentexec.NewHerdrClient(bad).ListTerminalLabels(ctx); err == nil {
-		t.Fatal("a pane whose terminal.get failed was listed clean")
+	if got, err := agentexec.NewHerdrClient(bad).ListTerminalLabels(ctx); err != nil || len(got) != 1 || got[0].Labels != nil {
+		t.Fatalf("a pane whose terminal.get failed: %+v %v", got, err)
 	}
 	var _ agentexec.LabeledLister = agentexec.NewHerdrClient(sock)
 }
@@ -193,18 +194,45 @@ func TestHerdrClientFinishedKillAndNotFound(t *testing.T) {
 }
 
 // P1-1: labels listed empty are looked up with terminal.get too.
-func TestListTerminalLabelsEmptyLabelsFallBack(t *testing.T) {
+// Round 7 (P1-2): herdr-core lists a pane without labels as "labels": {}:
+// known, none, no terminal.get. Absent or null labels fall back to
+// terminal.get; one that says not_found is skipped, one that fails stays
+// with unknown labels; a matching pane later in the listing is returned.
+func TestListTerminalLabelsEmptyAndFailedFallBack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	sock, _ := rpcServer(t, func(m string, _ map[string]any) (any, map[string]any) {
+	sock, methods := rpcServer(t, func(m string, p map[string]any) (any, map[string]any) {
 		if m == "terminal.list" {
-			return []any{map[string]any{"address": "a-1", "labels": map[string]string{}}}, nil
+			return []any{
+				map[string]any{"address": "a-empty", "labels": map[string]string{}},
+				map[string]any{"address": "a-vanished", "labels": nil},
+				map[string]any{"address": "a-broken"},
+				map[string]any{"address": "a-mine", "labels": map[string]string{"spawn_launch": "n"}},
+			}, nil
 		}
-		return map[string]any{"address": "a-1", "alive": true, "pid": 3, "labels": map[string]string{"spawn_launch": "n"}}, nil
+		switch p["terminal"] {
+		case "a-vanished":
+			return nil, map[string]any{"code": -32001, "message": "no such terminal", "data": map[string]any{"kind": "not_found"}}
+		case "a-broken":
+			return nil, map[string]any{"code": -32603, "message": "boom", "data": map[string]any{"kind": "internal"}}
+		}
+		return nil, map[string]any{"code": -32603, "message": "unexpected get"}
 	})
 	got, err := agentexec.NewHerdrClient(sock).ListTerminalLabels(ctx)
-	if err != nil || len(got) != 1 || got[0].Labels["spawn_launch"] != "n" {
+	if err != nil || len(got) != 3 {
 		t.Fatalf("listing = %+v %v", got, err)
+	}
+	if got[0].Address != "a-empty" || got[0].Labels == nil || len(got[0].Labels) != 0 {
+		t.Fatalf("{} labels: %+v", got[0])
+	}
+	if got[1].Address != "a-broken" || got[1].Labels != nil {
+		t.Fatalf("a failed fallback: %+v", got[1])
+	}
+	if got[2].Address != "a-mine" || got[2].Labels["spawn_launch"] != "n" {
+		t.Fatalf("the pane after them: %+v", got[2])
+	}
+	if gets := slices.DeleteFunc(methods(), func(m string) bool { return m != "terminal.get" }); len(gets) != 2 {
+		t.Fatalf("terminal.get calls %v: {} must not fall back", gets)
 	}
 }
 
@@ -254,5 +282,52 @@ func TestHerdrClientDecodesHolderLost(t *testing.T) {
 	info, err := agentexec.NewHerdrClient(sock).GetTerminal(ctx, "a-1")
 	if err != nil || info.Alive || info.Exit != nil || info.Signal != nil || info.Reason != "holder_lost" || info.State != "finished" {
 		t.Fatalf("holder_lost record: %+v %v", info, err)
+	}
+}
+
+// N252 (spawn-hc 0.1.22): server.status carries no generation; hello
+// does. ProbeHerdr reads it there: generation 1 is ready (its version
+// from hello, else from server.status), another one fails cleanly.
+func TestProbeHerdrReadsGenerationFromHello(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		hello      map[string]any
+		ok         bool
+		version    string
+		generation int
+	}{
+		{"0.1.22", map[string]any{"generation": 1, "version": "0.1.22", "core": map[string]any{"id": "c1", "name": "herdr-core"}}, true, "0.1.22", 1},
+		{"no hello version", map[string]any{"generation": 1}, true, "status-version", 1},
+		{"another generation", map[string]any{"generation": 2, "version": "0.2.0"}, false, "0.2.0", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sock, methods := rpcServer(t, func(m string, _ map[string]any) (any, map[string]any) {
+				switch m {
+				case "hello":
+					return tc.hello, nil
+				case "server.status":
+					return map[string]any{"session": "spawn", "version": "status-version"}, nil // no generation
+				case "terminal.list":
+					return []any{}, nil
+				}
+				return nil, map[string]any{"code": -32601, "message": "method not found"}
+			})
+			got := agentexec.ProbeHerdr(ctx, sock)
+			if got.OK != tc.ok || got.Generation != tc.generation || got.Version != tc.version {
+				t.Fatalf("ProbeHerdr = %+v", got)
+			}
+			if !tc.ok && got.Error != "wire generation 2, want 1" {
+				t.Fatalf("error %q", got.Error)
+			}
+			if tc.ok && !slices.Equal(methods(), []string{"hello", "server.status", "terminal.list"}) {
+				t.Fatalf("calls %v", methods())
+			}
+		})
+	}
+	hc := agentexec.NewHerdrClient("/nonexistent.sock")
+	if _, err := hc.Hello(context.Background()); err == nil {
+		t.Fatal("hello on no socket")
 	}
 }

@@ -178,6 +178,35 @@ func (c *HerdrClient) callCtx(ctx context.Context, method string, params any, ct
 	return resp.Result, nil
 }
 
+// HelloResult is spawn-hc's `hello` answer: its wire generation (which
+// `server.status` does not carry), its version and its core.
+type HelloResult struct {
+	Generation int
+	Version    string
+	CoreID     string
+	CoreName   string
+}
+
+// Hello calls `hello`, where spawn-hc names its wire generation.
+func (c *HerdrClient) Hello(ctx context.Context) (HelloResult, error) {
+	res, err := c.call(ctx, "hello", map[string]any{})
+	if err != nil {
+		return HelloResult{}, err
+	}
+	var raw struct {
+		Generation int    `json:"generation"`
+		Version    string `json:"version"`
+		Core       struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"core"`
+	}
+	if err := json.Unmarshal(res, &raw); err != nil {
+		return HelloResult{}, fmt.Errorf("herdr hello parse: %w", err)
+	}
+	return HelloResult{Generation: raw.Generation, Version: raw.Version, CoreID: raw.Core.ID, CoreName: raw.Core.Name}, nil
+}
+
 // ServerStatus queries `server.status` on the spawn-hc daemon.
 func (c *HerdrClient) ServerStatus(ctx context.Context) (ServerStatus, error) {
 	res, err := c.call(ctx, "server.status", map[string]any{})
@@ -260,8 +289,18 @@ type LabeledLister interface {
 	ListTerminalLabels(ctx context.Context) ([]LabeledTerminal, error)
 }
 
+// isLocalTerminalAddr reports an address of a pane on this spawn-hc: not
+// empty, not machine-qualified ("machine/t7" is another machine's).
+func isLocalTerminalAddr(addr string) bool {
+	return addr != "" && !strings.Contains(addr, "/")
+}
+
 // ListTerminalLabels calls `terminal.list` and, for a pane it lists
-// without labels, `terminal.get`; any failure fails the listing.
+// without a labels field (absent or null), `terminal.get`. Labels listed
+// as {} are known: none. A pane whose terminal.get says not_found is gone
+// (skipped); one whose terminal.get fails otherwise stays listed with
+// unknown labels (nil), the scan going on. Only the listing itself (or an
+// entry it cannot parse) fails it.
 func (c *HerdrClient) ListTerminalLabels(ctx context.Context) ([]LabeledTerminal, error) {
 	res, err := c.call(ctx, "terminal.list", map[string]any{})
 	if err != nil {
@@ -296,19 +335,15 @@ func (c *HerdrClient) ListTerminalLabels(ctx context.Context) ([]LabeledTerminal
 		if addr == "" {
 			return nil, errors.New("herdr terminal.list: an entry without an address")
 		}
-		if len(e.Labels) == 0 {
+		if e.Labels == nil {
 			g, err := c.call(ctx, "terminal.get", map[string]any{"terminal": addr})
-			if err != nil {
-				return nil, err
+			if IsNotFound(err) {
+				continue // gone since the listing
 			}
 			var got entry
-			if err := json.Unmarshal(g, &got); err != nil {
-				return nil, fmt.Errorf("herdr terminal.get parse: %w", err)
+			if err == nil && json.Unmarshal(g, &got) == nil {
+				e.Labels = got.Labels // still nil (unknown) when it has none
 			}
-			e.Labels = got.Labels
-		}
-		if len(e.Labels) == 0 {
-			e.Labels = nil // still unknown
 		}
 		out = append(out, LabeledTerminal{Address: addr, Labels: e.Labels})
 	}

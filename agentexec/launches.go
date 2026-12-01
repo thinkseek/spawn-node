@@ -40,8 +40,12 @@ type launchRecord struct {
 	JobDir       string           `json:"job_dir,omitempty"`
 	ScratchTier  string           `json:"scratch_tier,omitempty"` // "l0", "l1"; "" without a scratch ask
 	ScratchMB    int64            `json:"scratch_mb,omitempty"`
-	ShmemBytes   int64            `json:"shmem_bytes,omitempty"` // the watchdog charge
+	ScratchRoot  string           `json:"scratch_root,omitempty"` // the L1 root of its directory
+	ShmemBytes   int64            `json:"shmem_bytes,omitempty"`  // the watchdog charge
 	Tainted      bool             `json:"tainted,omitempty"`
+	// CreatedAtMs is when the launch was recorded, before terminal.run
+	// (UTC unix ms; 0: unknown, taken as within the pending window).
+	CreatedAtMs int64 `json:"created_at_ms,omitempty"`
 }
 
 func (r launchRecord) key() proto.JobEpoch {
@@ -70,11 +74,11 @@ func (j *Job) record() launchRecord {
 	r := launchRecord{
 		JobID: j.g.JobID, LeaseEpoch: j.g.LeaseEpoch, Launch: j.launch,
 		HerdrAddr: j.herdrAddr, HerdrPID: j.herdrPID, HerdrStartID: j.herdrStartID,
-		MinStartTick: j.minStartTick, Charges: maps.Clone(j.charges),
+		MinStartTick: j.minStartTick, Charges: maps.Clone(j.charges), CreatedAtMs: j.launchedMs,
 	}
 	j.mu.Unlock()
 	if st := j.r2; st != nil {
-		r.JobDir = st.dir
+		r.JobDir, r.ScratchRoot = st.dir, st.root
 		if st.ask.MB > 0 {
 			r.ScratchTier, r.ScratchMB = st.ask.Tier.String(), st.ask.MB
 			if st.ask.Tier == tiers.L0 {
@@ -214,13 +218,23 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 			e.cfg.Logf("startup: list spawn-hc panes: %v", err)
 		}
 		for _, p := range panes {
+			if !isLocalTerminalAddr(p.Address) {
+				continue // another machine's pane
+			}
 			epoch, perr := strconv.ParseUint(p.Labels["spawn_job_epoch"], 10, 64)
 			r := launchRecord{JobID: p.Labels["spawn_job_id"], LeaseEpoch: epoch, Launch: p.Labels["spawn_launch"], HerdrAddr: p.Address}
 			if r.JobID == "" || r.Launch == "" || perr != nil {
 				continue
 			}
-			if _, known := recs[r.key()]; !known {
+			known, ok := recs[r.key()]
+			switch {
+			case !ok && leased != nil && leased(r.key()):
+				// a lease still held: not a launch left behind
+			case !ok:
 				recs[r.key()] = r // a launch no record names (a crash before the write)
+			case known.HerdrAddr == "" && known.owns(p.Labels):
+				known.HerdrAddr = p.Address // the pane terminal.run never reported
+				recs[r.key()] = known
 			}
 		}
 	}
@@ -232,13 +246,15 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 			continue
 		}
 		rctx, cancel := context.WithTimeout(ctx, ReconcileTimeout)
-		confirmed := e.reconcileOne(rctx, client, r)
+		r, panes, confirmed := e.reconcileOne(rctx, client, r)
 		cancel()
 		if confirmed {
-			if rm, ok := client.(TerminalRemover); ok && r.HerdrAddr != "" {
-				rmctx, rmcancel := context.WithTimeout(ctx, 2*time.Second)
-				_ = rm.RemoveTerminal(rmctx, r.HerdrAddr)
-				rmcancel()
+			if rm, ok := client.(TerminalRemover); ok {
+				for _, a := range panes { // verified panes of this launch only
+					rmctx, rmcancel := context.WithTimeout(ctx, 2*time.Second)
+					_ = rm.RemoveTerminal(rmctx, a)
+					rmcancel()
+				}
 			}
 			e.cfg.Logf("startup: agent %s@%d left by the last run: stopped", r.JobID, r.LeaseEpoch)
 			delete(recs, je)
@@ -259,12 +275,27 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 
 // reconcileOne kills a detached launch and reports its exit confirmed: no
 // live process carries its identity (where the host can scan), its
-// recorded pid is gone, and spawn-hc shows no live pane of it.
-func (e *Executor) reconcileOne(ctx context.Context, client HerdrAPI, r launchRecord) bool {
+// recorded pid is gone, and spawn-hc lists, every label known, no live
+// pane of it. Only panes of this endpoint labelled with this very launch
+// are killed: a recorded address now naming another pane (reused) or
+// another machine's is let go, and the launch's pane looked for by label.
+// A launch none of whose panes was ever seen is not confirmed within its
+// pending window (terminal.run may still start one). It returns the
+// record (its pane address as found) and the panes of the launch seen.
+func (e *Executor) reconcileOne(ctx context.Context, client HerdrAPI, r launchRecord) (launchRecord, []string, bool) {
+	lister, _ := client.(LabeledLister)
+	var seen []string
+	if !isLocalTerminalAddr(r.HerdrAddr) {
+		r.HerdrAddr = ""
+	}
 	for {
-		if client != nil && r.HerdrAddr != "" {
+		mine, clean := e.launchPanes(ctx, lister, &r)
+		for _, a := range mine {
+			if !slices.Contains(seen, a) {
+				seen = append(seen, a)
+			}
 			kctx, cancel := context.WithTimeout(ctx, time.Second)
-			_ = client.KillTerminal(kctx, r.HerdrAddr)
+			_ = client.KillTerminal(kctx, a)
 			cancel()
 		}
 		pidAlive := false
@@ -276,45 +307,75 @@ func (e *Executor) reconcileOne(ctx context.Context, client HerdrAPI, r launchRe
 		}
 		found, err := e.cfg.ReapJobProcesses(ReapQuery{Markers: r.markers(), MinStartTick: r.MinStartTick})
 		procsGone := (err == nil && found == 0) || errors.Is(err, ErrNoProcessScan)
-		if procsGone && !pidAlive && paneAbsent(ctx, client, r) {
-			return true
+		pending := len(seen) == 0 && e.inPendingWindow(r)
+		if procsGone && !pidAlive && clean && !pending && panesEnded(ctx, client, mine) {
+			return r, seen, true
 		}
 		if !sleepCtx(ctx, 200*time.Millisecond) {
-			return false
+			return r, seen, false
 		}
 	}
 }
 
-// paneAbsent reports spawn-hc confirming no live pane of the launch: its
-// recorded pane finished, or neither its record nor a labelled pane of it
-// remains (every pane's labels known).
-func paneAbsent(ctx context.Context, client HerdrAPI, r launchRecord) bool {
-	if client == nil {
-		return false
+// inPendingWindow reports a launch recorded less than PendingLaunchWindow
+// ago (or at an unknown time).
+func (e *Executor) inPendingWindow(r launchRecord) bool {
+	if r.CreatedAtMs <= 0 {
+		return true
 	}
-	if r.HerdrAddr != "" {
-		gctx, cancel := context.WithTimeout(ctx, time.Second)
-		info, err := client.GetTerminal(gctx, r.HerdrAddr)
-		cancel()
-		switch {
-		case err == nil && !info.Alive:
-			return true
-		case err == nil, !IsNotFound(err):
-			return false
-		}
-	}
-	lister, ok := client.(LabeledLister)
-	if !ok {
-		return false
+	return e.cfg.Now().Sub(time.UnixMilli(r.CreatedAtMs)) < e.cfg.PendingLaunchWindow
+}
+
+// launchPanes lists spawn-hc's panes and returns those of this endpoint
+// labelled with r's launch, and whether the listing is clean: it
+// succeeded and every local pane's labels are known. r.HerdrAddr is kept
+// only while it names one of them (else cleared: reused, or gone), and set
+// to the first found when empty.
+func (e *Executor) launchPanes(ctx context.Context, lister LabeledLister, r *launchRecord) ([]string, bool) {
+	if lister == nil {
+		return nil, false // nothing can be verified: no kill by address, no confirmation
 	}
 	lctx, cancel := context.WithTimeout(ctx, time.Second)
 	panes, err := lister.ListTerminalLabels(lctx)
 	cancel()
 	if err != nil {
-		return false
+		return nil, false
 	}
+	var mine []string
+	clean, addrSeen := true, false
 	for _, p := range panes {
-		if p.Labels == nil || r.owns(p.Labels) {
+		if !isLocalTerminalAddr(p.Address) {
+			continue
+		}
+		switch {
+		case p.Labels == nil:
+			clean = false
+			addrSeen = addrSeen || p.Address == r.HerdrAddr // unverified: kept, never killed
+		case r.owns(p.Labels):
+			mine = append(mine, p.Address)
+			addrSeen = addrSeen || p.Address == r.HerdrAddr
+		case p.Address == r.HerdrAddr:
+			e.cfg.Logf("startup: agent %s: pane %s now carries another launch: left alone", r.id(), p.Address)
+		}
+	}
+	if !addrSeen {
+		r.HerdrAddr = ""
+	}
+	if r.HerdrAddr == "" && len(mine) > 0 {
+		r.HerdrAddr = mine[0]
+	}
+	return mine, clean
+}
+
+// panesEnded reports every one of addrs finished or gone in spawn-hc.
+func panesEnded(ctx context.Context, client HerdrAPI, addrs []string) bool {
+	for _, a := range addrs {
+		gctx, cancel := context.WithTimeout(ctx, time.Second)
+		info, err := client.GetTerminal(gctx, a)
+		cancel()
+		switch {
+		case err == nil && !info.Alive, IsNotFound(err):
+		default:
 			return false
 		}
 	}
@@ -338,20 +399,13 @@ func (e *Executor) holdTainted(r launchRecord) launchRecord {
 	e.faults = append(e.faults, f)
 	e.mu.Unlock()
 	if t := e.cfg.Tiers; t != nil {
-		var err error
-		if r.ScratchMB > 0 {
-			tier := tiers.L0
-			if r.ScratchTier == tiers.L1.String() {
-				tier = tiers.L1
-			}
-			_, err = t.Reserve(id, tiers.Ask{Tier: tier, MB: r.ScratchMB})
+		// Unconditionally, its full size, on its own root: it may still
+		// use them, whatever the caps or the pressure now.
+		ask := tiers.Ask{Tier: tiers.L1, MB: r.ScratchMB}
+		if r.ScratchTier == tiers.L0.String() && r.ScratchMB > 0 {
+			ask.Tier = tiers.L0
 		}
-		if (r.ScratchMB == 0 || err != nil) && len(t.Roots()) > 0 {
-			_, err = t.Admit(id) // at least its job directory stays held
-		}
-		if err != nil {
-			e.cfg.Logf("agent %s: hold its scratch: %v", id, err)
-		}
+		t.ForceHold(id, ask, r.ScratchRoot)
 	}
 	if e.cfg.Watchdog != nil && r.ShmemBytes > 0 {
 		e.cfg.Watchdog.Watch(id, r.ShmemBytes, func(string) {})

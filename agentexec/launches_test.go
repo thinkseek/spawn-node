@@ -16,8 +16,11 @@ import (
 
 	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/tiers"
+	"github.com/thinkseek/spawn-node/watchdog"
 )
 
 type launchRec struct {
@@ -289,5 +292,153 @@ func TestReconcileDetachedSeesOtherLabelledPane(t *testing.T) {
 	}
 	if w := exec.Withheld(nil); w["agent_claude"] != 1 || len(exec.Faults()) != 1 {
 		t.Fatalf("withheld %v faults %v", w, exec.Faults())
+	}
+}
+
+// writeRecord writes LaunchesFile holding the one launch rec (JSON fields).
+func writeRecord(t *testing.T, rec map[string]any) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), agentexec.LaunchesFile)
+	base := map[string]any{"job_id": "agent-old01", "lease_epoch": 2, "launch": "nonce-old",
+		"charges": map[string]int64{"agent_claude": 1}, "tainted": true}
+	for k, v := range rec {
+		base[k] = v
+	}
+	b, _ := json.Marshal([]map[string]any{base})
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func reconcile(t *testing.T, exec *agentexec.Executor, within time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), within)
+	defer cancel()
+	if err := exec.ReconcileDetached(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Round 7 (P1-5a): a record without a pane address (terminal.run never
+// answered) whose pane spawn-hc lists: the pane is adopted (its address
+// merged into the record), killed and removed once it ended.
+func TestReconcileAdoptsListedPaneOfAddresslessRecord(t *testing.T) {
+	path := writeRecord(t, map[string]any{"created_at_ms": time.Now().UnixMilli()})
+	api := newDetachedHerdr(true, map[string]map[string]string{"t4": launchLabels("agent-old01", "2", "nonce-old")})
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.LaunchesPath = path })
+	reconcile(t, exec, 2*time.Second)
+	if !slices.Contains(api.killed, "t4") || !slices.Contains(api.removed, "t4") {
+		t.Fatalf("killed %v removed %v", api.killed, api.removed)
+	}
+	if recs := readLaunches(t, path); len(recs) != 0 || len(exec.Withheld(nil)) != 0 {
+		t.Fatalf("records %+v withheld %v", recs, exec.Withheld(nil))
+	}
+}
+
+// Round 7 (P1-5a): a record without a pane address, recorded within the
+// pending window (or at an unknown time), with nothing listed and no
+// process found, is not taken as gone: terminal.run may still start its
+// pane. Past the window it is.
+func TestReconcilePendingLaunchWindow(t *testing.T) {
+	for name, tc := range map[string]struct {
+		created any
+		held    bool
+	}{
+		"within the window": {time.Now().UnixMilli(), true},
+		"unknown time":      {nil, true},
+		"past the window":   {time.Now().Add(-time.Minute).UnixMilli(), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := map[string]any{"job_dir": "/x/agent-old01.2"}
+			if tc.created != nil {
+				rec["created_at_ms"] = tc.created
+			}
+			path := writeRecord(t, rec)
+			api := newDetachedHerdr(true, map[string]map[string]string{})
+			exec := newSettleExec(t, api, func(c *agentexec.Config) { c.LaunchesPath = path })
+			start := time.Now()
+			reconcile(t, exec, 500*time.Millisecond)
+			held := exec.Withheld(nil)["agent_claude"] == 1 && exec.HeldJobDirs()["agent-old01.2"]
+			if held != tc.held {
+				t.Fatalf("held %v (withheld %v dirs %v) want %v", held, exec.Withheld(nil), exec.HeldJobDirs(), tc.held)
+			}
+			if tc.held && time.Since(start) < 400*time.Millisecond {
+				t.Fatalf("gave up after %v: the pane was not looked for", time.Since(start))
+			}
+			if recs := readLaunches(t, path); (len(recs) == 1) != tc.held {
+				t.Fatalf("records %+v", recs)
+			}
+		})
+	}
+}
+
+// Round 7 (P1-5b): only this endpoint's panes of this very launch are
+// killed or removed: another machine's pane ("machine/t7", even labelled
+// like it) and a recorded local address now reused by another launch are
+// left alone (t1 runs a lease still held). With neither its pane nor a process of it left past its
+// window, the launch is confirmed.
+func TestReconcileLeavesRemoteAndReusedPanes(t *testing.T) {
+	path := writeRecord(t, map[string]any{"herdr_addr": "t1", "created_at_ms": time.Now().Add(-time.Minute).UnixMilli()})
+	api := newDetachedHerdr(true, map[string]map[string]string{
+		"machine/t7": launchLabels("agent-old01", "2", "nonce-old"),
+		"t1":         launchLabels("agent-other1", "9", "nonce-other"),
+	})
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.LaunchesPath = path })
+	// t1 now runs a lease still held (the address was reused by it).
+	leased := func(je proto.JobEpoch) bool { return je == proto.JobEpoch{JobID: "agent-other1", LeaseEpoch: 9} }
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := exec.ReconcileDetached(ctx, leased); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.killed) != 0 || len(api.removed) != 0 {
+		t.Fatalf("killed %v removed %v", api.killed, api.removed)
+	}
+	if recs := readLaunches(t, path); len(recs) != 0 {
+		t.Fatalf("records %+v", recs)
+	}
+}
+
+// Round 7 (P1-5c): a tainted launch restored under a smaller cap and with
+// no room keeps its full scratch charged, an L1 one on its own root.
+func TestReconcileRestoresScratchUnconditionally(t *testing.T) {
+	statfs := func(p string) (hostdisk.Usage, error) {
+		if p == "/gone" {
+			return hostdisk.Usage{}, errors.New("unmeasurable")
+		}
+		return hostdisk.Usage{TotalBytes: 1 << 40, AvailBytes: 1 << 30}, nil // 1 GiB: under any ask here
+	}
+	for name, tc := range map[string]struct {
+		rec  map[string]any
+		tier tiers.Tier
+	}{
+		"l0": {map[string]any{"scratch_tier": "l0", "scratch_mb": 4096}, tiers.L0},
+		"l1": {map[string]any{"scratch_tier": "l1", "scratch_mb": 8192, "scratch_root": "/data07"}, tiers.L1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeRecord(t, tc.rec)
+			tr := tiers.New(tiers.Config{L0: watchdog.NewBudget(1024), NoRAMBound: true, L1CapMB: 2048,
+				L1Roots: []string{"/data01", "/data07"}, Statfs: statfs})
+			api := newDetachedHerdr(false, map[string]map[string]string{"t3": launchLabels("agent-old01", "2", "nonce-old")})
+			exec := newSettleExec(t, api, func(c *agentexec.Config) { c.LaunchesPath = path; c.Tiers = tr })
+			reconcile(t, exec, 300*time.Millisecond)
+			l0, l1 := tr.Free()
+			switch tc.tier {
+			case tiers.L0:
+				if tr.L0().Used() != 4096 || l0.Free != 0 {
+					t.Fatalf("L0 used %d free %+v", tr.L0().Used(), l0)
+				}
+			case tiers.L1:
+				if id, ok := tr.NewestL1On([]string{"/data07"}); !ok || id != "agent-old01.2" || l1.Free != 0 {
+					t.Fatalf("L1 hold on /data07: %q %v, free %+v", id, ok, l1)
+				}
+			}
+			tr.Exclusive(func(held func(string) bool) {
+				if !held("agent-old01.2") {
+					t.Error("the job directory is not held")
+				}
+			})
+		})
 	}
 }
