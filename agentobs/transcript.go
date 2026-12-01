@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -29,21 +30,24 @@ const (
 // sessionRE is a session id safe as a file name.
 var sessionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
-// ErrTranscript is a transcript the tailer refuses to read (not a regular
-// file: a FIFO, a device, a socket), or a projects/ that is no directory.
+// ErrTranscript is a transcript the tailer refuses to read: a step of its
+// path (the config directory, projects/, the project, the file) that is a
+// symlink, or not a directory (the file: not a regular file, as a FIFO).
 var ErrTranscript = errors.New("transcript: not a regular file")
 
 // SessionTailer follows one Claude Code session transcript,
 // <configDir>/projects/*/<session>.jsonl, from its start, and yields each
-// usage line once (by its key). The config directory is the engine's: the
-// transcript is opened inside it only (os.Root: no symlink out of it, none
-// as the file itself), non-blocking, and read only when fstat says it is a
-// regular file; each Poll reads at most MaxPollBytes for at most
+// usage line once (by its key). The config directory and everything in it
+// are the engine's to write: each step below configDir's parent (the
+// node's) is opened on its own, never following a symlink and never
+// blocking (openStep: on Linux openat from the directory before), and
+// checked a directory, or a regular file for the transcript, before
+// anything is read; each Poll reads at most MaxPollBytes for at most
 // MaxPollTime.
 type SessionTailer struct {
 	configDir string
 	session   string
-	rel       string // projects/<p>/<session>.jsonl once found
+	project   string // the <p> of projects/<p>/<session>.jsonl once found
 	offset    int64
 	skipping  bool // inside a line over MaxUsageLineBytes: dropped up to its '\n'
 	seen      map[string]bool
@@ -53,48 +57,66 @@ type SessionTailer struct {
 // NewSessionTailer follows session's transcript under configDir (a Claude
 // config directory: ~/.claude, or CLAUDE_CONFIG_DIR). key dedups lines.
 func NewSessionTailer(configDir, session string, key func(UsageLine) string) *SessionTailer {
-	return &SessionTailer{configDir: configDir, session: session, seen: map[string]bool{}, key: key}
+	return &SessionTailer{configDir: filepath.Clean(configDir), session: session, seen: map[string]bool{}, key: key}
 }
 
 // Path is the transcript once found ("" before).
 func (t *SessionTailer) Path() string {
-	if t.rel == "" {
+	if t.project == "" {
 		return ""
 	}
-	return t.configDir + string(os.PathSeparator) + t.rel
+	return filepath.Join(t.configDir, "projects", t.project, t.session+".jsonl")
 }
 
-// find looks for the transcript: projects/<dir>/<session>.jsonl, <dir> a
-// real directory (not a symlink), the file a regular one. Not there yet
-// (no projects/, no such file) is (false, nil); a failure to look is an
-// error.
-func (t *SessionTailer) find(root *os.Root) (bool, error) {
+// openConfigDir opens configDir: its parent as it resolves (the node's),
+// then configDir itself as a step (no symlink, a directory).
+func (t *SessionTailer) openConfigDir() (*os.File, error) {
+	parent, err := os.OpenFile(filepath.Dir(t.configDir), os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	return openStep(parent, filepath.Base(t.configDir), true)
+}
+
+// checkStep keeps f, a step just opened, when it is what was asked (a
+// directory, else a regular file); otherwise f is closed and the step is
+// ErrTranscript.
+func checkStep(f *os.File, dir bool) (*os.File, error) {
+	fi, err := f.Stat()
+	if err == nil && (dir && fi.IsDir() || !dir && fi.Mode().IsRegular()) {
+		return f, nil
+	}
+	f.Close()
+	return nil, fmt.Errorf("%w: %s", ErrTranscript, f.Name())
+}
+
+// stepErr maps an open's failure: a symlink (O_NOFOLLOW) or a non
+// directory (O_DIRECTORY) is ErrTranscript; anything else (not there) as
+// it is.
+func stepErr(path string, err error) error {
+	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EMLINK) {
+		return fmt.Errorf("%w: %s", ErrTranscript, path)
+	}
+	return err
+}
+
+// find looks for the transcript: projects/<p>/<session>.jsonl, <p> a real
+// directory (not a symlink), the file a regular one. Not there yet (no
+// projects/, no such file) is (false, nil); a failure to look is an error.
+func (t *SessionTailer) find(cfg *os.File) (bool, error) {
 	if !sessionRE.MatchString(t.session) {
 		return false, fmt.Errorf("transcript: session id %q", t.session)
 	}
-	// projects/ is opened only once Lstat says it is a directory, and then
-	// non-blocking and checked again on the open file: a FIFO (or one
-	// swapped in) never blocks supervision or the final drain.
-	fi, err := root.Lstat("projects")
+	projects, err := openStep(cfg, "projects", true)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if !fi.IsDir() {
-		return false, fmt.Errorf("%w: projects", ErrTranscript)
-	}
-	d, err := root.OpenFile("projects", os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return false, err
-	}
-	if dfi, err := d.Stat(); err != nil || !dfi.IsDir() {
-		d.Close()
-		return false, fmt.Errorf("%w: projects", ErrTranscript)
-	}
-	ents, err := d.ReadDir(-1)
-	d.Close()
+	defer projects.Close()
+	ents, err := projects.ReadDir(-1)
 	if err != nil {
 		return false, err
 	}
@@ -103,32 +125,55 @@ func (t *SessionTailer) find(root *os.Root) (bool, error) {
 		if !e.IsDir() {
 			continue
 		}
-		rel := "projects/" + e.Name() + "/" + t.session + ".jsonl"
-		fi, err := root.Lstat(rel)
+		f, err := t.openIn(projects, e.Name())
 		switch {
-		case err == nil && fi.Mode().IsRegular():
-			t.rel = rel
-			return true, nil
 		case err == nil:
-			return false, fmt.Errorf("%w: %s", ErrTranscript, rel)
-		case !errors.Is(err, fs.ErrNotExist):
+			f.Close()
+			t.project = e.Name()
+			return true, nil
+		case errors.Is(err, fs.ErrNotExist):
+		case errors.Is(err, ErrTranscript) && !errors.Is(err, errNotFile):
+			// projects/<p> is no real directory (now): not this one.
+		default:
 			return false, err
 		}
 	}
 	return false, nil
 }
 
-// open opens the transcript without blocking or following a symlink and
-// checks it is a regular file before anything is read.
-func (t *SessionTailer) open(root *os.Root) (*os.File, os.FileInfo, error) {
-	f, err := root.OpenFile(t.rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+// errNotFile marks a transcript that is there but no regular file.
+var errNotFile = errors.New("not a regular file")
+
+// openIn opens <project>/<session>.jsonl under projects, step by step.
+func (t *SessionTailer) openIn(projects *os.File, project string) (*os.File, error) {
+	pd, err := openStep(projects, project, true)
+	if err != nil {
+		return nil, err
+	}
+	defer pd.Close()
+	f, err := openStep(pd, t.session+".jsonl", false)
+	if errors.Is(err, ErrTranscript) {
+		return nil, fmt.Errorf("%w (%w)", err, errNotFile)
+	}
+	return f, err
+}
+
+// open opens the transcript found, every step again (a step swapped for
+// a symlink or a FIFO since is refused), and returns it with its fstat.
+func (t *SessionTailer) open(cfg *os.File) (*os.File, os.FileInfo, error) {
+	projects, err := openStep(cfg, "projects", true)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer projects.Close()
+	f, err := t.openIn(projects, t.project)
 	if err != nil {
 		return nil, nil, err
 	}
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
+	if err != nil {
 		f.Close()
-		return nil, nil, fmt.Errorf("%w: %s", ErrTranscript, t.rel)
+		return nil, nil, err
 	}
 	return f, fi, nil
 }
@@ -140,33 +185,21 @@ func (t *SessionTailer) open(root *os.Root) (*os.File, os.FileInfo, error) {
 // yet is complete). With drain, a last line without its '\n' at the end is
 // read too.
 func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err error) {
-	// os.OpenRoot opens configDir blocking: it is opened only once it is
-	// a directory (its parent is the node's, not the engine's to swap).
-	cfi, err := os.Stat(t.configDir)
+	cfg, err := t.openConfigDir()
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) && t.rel == "" {
+		if errors.Is(err, fs.ErrNotExist) && t.project == "" {
 			return nil, true, nil
 		}
 		return nil, false, err
 	}
-	if !cfi.IsDir() {
-		return nil, false, fmt.Errorf("%w: %s is no directory", ErrTranscript, t.configDir)
-	}
-	root, err := os.OpenRoot(t.configDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) && t.rel == "" {
-			return nil, true, nil
-		}
-		return nil, false, err
-	}
-	defer root.Close()
-	if t.rel == "" {
-		found, err := t.find(root)
+	defer cfg.Close()
+	if t.project == "" {
+		found, err := t.find(cfg)
 		if err != nil || !found {
 			return nil, err == nil, err
 		}
 	}
-	f, fi, err := t.open(root)
+	f, fi, err := t.open(cfg)
 	if err != nil {
 		return nil, false, err
 	}

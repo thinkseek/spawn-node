@@ -194,3 +194,57 @@ func TestSessionTailerProjectsFIFODoesNotBlock(t *testing.T) {
 		})
 	}
 }
+
+// Review round 12 (P2-4): every step of the transcript's path is opened
+// without following a symlink: a config directory that is a symlink is
+// refused (its tail is the node's to resolve first), and a transcript
+// replaced by a symlink after it was found is never read through it.
+func TestSessionTailerStepsNeverFollowSymlinks(t *testing.T) {
+	host := filepath.Join(t.TempDir(), "host")
+	if err := os.MkdirAll(filepath.Join(host, "projects", "p"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	session := "0b4c3e5a-6f1d-4a3b-9c7e-2d5f8a1b0c9d"
+	leak := filepath.Join(host, "projects", "p", session+".jsonl")
+	if err := os.WriteFile(leak, []byte(usageLine("leak")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key := func(u UsageLine) string { return u.MessageID }
+	link := filepath.Join(t.TempDir(), "claude")
+	if err := os.Symlink(host, link); err != nil {
+		t.Fatal(err)
+	}
+	if got, complete, err := NewSessionTailer(link, session, key).Poll(true); len(got) != 0 || complete || !errors.Is(err, ErrTranscript) {
+		t.Fatalf("a symlinked config directory: %+v complete=%v err=%v", got, complete, err)
+	}
+
+	_, file, tl := tailerFixture(t)
+	if err := os.WriteFile(file, []byte(usageLine("msg_1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := poll(t, tl, false); len(got) != 1 || got[0].MessageID != "msg_1" {
+		t.Fatalf("first poll %+v", got)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(leak, file); err != nil {
+		t.Fatal(err)
+	}
+	if got, complete, err := tl.Poll(true); len(got) != 0 || complete || !errors.Is(err, ErrTranscript) {
+		t.Fatalf("a transcript swapped for a symlink: %+v complete=%v err=%v", got, complete, err)
+	}
+	// The project directory swapped for a symlink to the host's: refused too.
+	cfg, file2, tl2 := tailerFixture(t)
+	_ = os.WriteFile(file2, []byte(usageLine("msg_1")), 0o600)
+	poll(t, tl2, false)
+	if err := os.RemoveAll(filepath.Join(cfg, "projects", "p")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(host, "projects", "p"), filepath.Join(cfg, "projects", "p")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := tl2.Poll(true); len(got) != 0 || !errors.Is(err, ErrTranscript) {
+		t.Fatalf("a project directory swapped for a symlink: %+v err=%v", got, err)
+	}
+}

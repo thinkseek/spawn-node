@@ -15,7 +15,7 @@ import (
 // The agent jail (AR-5C §4.1; probe H5's rules, bwrap 0.9.0, herdr 0.9.5):
 //
 //	bwrap --ro-bind / / --dev /dev --ro-bind <empty dir> /dev/shm --remount-ro /dev
-//	      --proc /proc --die-with-parent --unshare-pid
+//	      --proc /proc --die-with-parent --unshare-pid --unshare-ipc
 //	      <masks> <writable binds> --setenv TMPDIR <scratch>/tmp --chdir <scratch>
 //	      -- <spawn-node> agent-wrap --dir <scratch> --out <dir>/out
 //	         --mirror <mirror> --base <base> -- <engine argv>
@@ -24,6 +24,8 @@ import (
 //     foreground process group and herdr's agent.get stops finding it.
 //   - Never --unshare-net: the engine calls its model API.
 //   - --unshare-pid: the engine cannot signal any host process.
+//   - --unshare-ipc: no System V or POSIX IPC object of the host (or of
+//     another job) is reachable.
 //   - No writable mount outside the job's charged scratch: every RAM the
 //     engine can write is the L0 tmpfs (--size, charged) or its L1
 //     directory. /dev (bwrap's own tmpfs) is remounted read-only and
@@ -187,7 +189,7 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	}
 	a := []string{j.Bwrap, "--ro-bind", "/", "/",
 		"--dev", "/dev", "--ro-bind", j.EmptyDir, "/dev/shm", "--remount-ro", "/dev",
-		"--proc", "/proc", "--die-with-parent", "--unshare-pid"}
+		"--proc", "/proc", "--die-with-parent", "--unshare-pid", "--unshare-ipc"}
 	scratch := l.Scratch()
 	out := OutDir(l.Dir)
 	binds := append([]string{scratch, out, l.Home}, l.Extra...)

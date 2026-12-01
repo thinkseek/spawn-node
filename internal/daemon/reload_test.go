@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -627,5 +628,128 @@ func TestJailMasksSymlinkedHomeTargetParent(t *testing.T) {
 	d.reloadMu.Unlock()
 	if !slices.Contains(roots, links) || !slices.Contains(roots, filepath.Dir(realResolved)) {
 		t.Fatalf("engine home roots %v lack %s or %s", roots, links, filepath.Dir(realResolved))
+	}
+}
+
+// homesReloadNode boots a reload node on cfg with a jail builder that
+// records what each build masks.
+func homesReloadNode(t *testing.T, cfg string) (*Node, string, func() (roots, forbid []string, builds int)) {
+	t.Helper()
+	_, d, path := reloadNode(t, cfg)
+	var (
+		mu            sync.Mutex
+		roots, forbid []string
+		builds        int
+	)
+	d.reloadMu.Lock()
+	d.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
+		m := d.jailMasks(c)
+		mu.Lock()
+		roots, forbid, builds = m.EngineHomeRoots, m.ForbidReadable, builds+1
+		mu.Unlock()
+		return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
+	}
+	d.unattended = func(*spec.Spec, *Config) bool { return false }
+	d.rootPaths = func(*Config) []string { return nil }
+	d.reloadMu.Unlock()
+	return d, path, func() ([]string, []string, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return roots, forbid, builds
+	}
+}
+
+func homesCfg(h string) string {
+	return `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{"claude":"` + h + `"}}`
+}
+
+// Review round 12 (P1-4): while an agent lease runs, a reload that moves
+// an engine home is refused (the running job keeps the jail it started
+// with); one that keeps the homes applies; once no agent runs, the move
+// applies.
+func TestReloadRefusesEngineHomeChangeWhileAgentRunning(t *testing.T) {
+	h1, h2 := filepath.Join(t.TempDir(), "claude"), filepath.Join(t.TempDir(), "claude")
+	for _, h := range []string{h1, h2} {
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, path, _ := homesReloadNode(t, homesCfg(h1))
+	je := proto.JobEpoch{JobID: "agent-0123456789", LeaseEpoch: 1}
+	if err := d.Leases.Add(&proto.Grant{JobID: je.JobID, LeaseEpoch: 1, Kind: proto.JobKindAgent}, proto.SignedGrant{}, "test", nil, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, path, homesCfg(h2))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonHomesInUse {
+		t.Fatalf("home moved under a running agent: %+v", res)
+	}
+	if got := d.Config().AgentEngineHomes["claude"]; got != h1 {
+		t.Fatalf("home in force %s", got)
+	}
+	writeConfig(t, path, homesCfg(h1))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("same homes under a running agent: %+v", res)
+	}
+	d.Leases.MarkFinished(je, 0)
+	writeConfig(t, path, homesCfg(h2))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("home moved with no agent running: %+v", res)
+	}
+	// The moved home is now the one in force: under a new running agent
+	// the same homes apply again.
+	if err := d.Leases.Add(&proto.Grant{JobID: "agent-0123456790", LeaseEpoch: 1, Kind: proto.JobKindAgent}, proto.SignedGrant{}, "test", nil, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("the homes in force under a running agent: %+v", res)
+	}
+}
+
+// Review round 12 (P1-4): a symlinked engine home retargeted on disk (the
+// configuration unchanged) rebuilds the jail on reload: the new target's
+// parent is masked, the old target is retired (forbidden, and masked in
+// gates); under a running agent the retarget is refused.
+func TestReloadRebuildsJailWhenEngineHomeSymlinkTargetChanges(t *testing.T) {
+	ta, tb := filepath.Join(t.TempDir(), "claude-a"), filepath.Join(t.TempDir(), "claude-b")
+	for _, h := range []string{ta, tb} {
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ra, _ := filepath.EvalSymlinks(ta)
+	rb, _ := filepath.EvalSymlinks(tb)
+	alias := filepath.Join(t.TempDir(), "claude-home")
+	if err := os.Symlink(ta, alias); err != nil {
+		t.Fatal(err)
+	}
+	d, path, built := homesReloadNode(t, homesCfg(alias))
+	retarget := func(to string) {
+		_ = os.Remove(alias)
+		if err := os.Symlink(to, alias); err != nil {
+			t.Fatal(err)
+		}
+	}
+	je := proto.JobEpoch{JobID: "agent-0123456789", LeaseEpoch: 1}
+	if err := d.Leases.Add(&proto.Grant{JobID: je.JobID, LeaseEpoch: 1, Kind: proto.JobKindAgent}, proto.SignedGrant{}, "test", nil, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	retarget(tb)
+	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonHomesInUse {
+		t.Fatalf("retarget under a running agent: %+v", res)
+	}
+	d.Leases.MarkFinished(je, 0)
+	_, _, before := built()
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("retarget: %+v", res)
+	}
+	roots, forbid, after := built()
+	if after == before {
+		t.Fatal("the jail was not rebuilt for an unchanged map")
+	}
+	if !slices.Contains(roots, filepath.Dir(rb)) || !slices.Contains(forbid, ra) || slices.Contains(forbid, rb) {
+		t.Fatalf("roots %v forbid %v (new %s, old %s)", roots, forbid, rb, ra)
+	}
+	if seen := d.engineHomesSeen(); !slices.Contains(seen, ra) || !slices.Contains(seen, rb) || !slices.Contains(seen, alias) {
+		t.Fatalf("homes masked in gates %v", seen)
 	}
 }

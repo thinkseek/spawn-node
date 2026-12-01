@@ -266,3 +266,17 @@ func TestReadVerdictRejectsSymlinkAndFIFO(t *testing.T) {
 		t.Fatalf("FIFO verdict should be rejected without blocking, got (%q, %v)", b, ok)
 	}
 }
+
+// Review round 12 (P1-3): mask files are absolute, clean and not "/".
+func TestPlanMaskFilesValidated(t *testing.T) {
+	for _, m := range []string{"rel/.netrc", "/a/../.netrc", "/", "/home/u/"} {
+		p := Plan{Slot: "/w/g00", Argv: []string{"sh"}, Verdict: "o/verdict", MaskFiles: []string{m}}
+		if err := p.Validate(); err == nil {
+			t.Errorf("mask file %q validated", m)
+		}
+	}
+	p := Plan{Slot: "/w/g00", Argv: []string{"sh"}, Verdict: "o/verdict", MaskFiles: []string{"/home/u/.netrc"}}
+	if err := p.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

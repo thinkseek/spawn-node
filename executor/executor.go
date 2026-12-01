@@ -77,6 +77,9 @@ type Config struct {
 
 	ForbidReadable []string // masked ro000 and asserted unreadable
 	StateDir       string   // masked too (the node key)
+	// ExtraMasks, when set, names more directories each gate masks (the
+	// node's engine homes, active and retired), asked at each start.
+	ExtraMasks func() []string
 
 	// The gate's environment (the node sets these itself; a grant may not).
 	Path       string
@@ -962,6 +965,16 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if e.cfg.StateDir == "" {
 		plan.Mask = plan.Mask[:len(plan.Mask)-1]
 	}
+	// The gate's HOME is its slot: the node's own credentials (and its
+	// engine homes) are masked, its toolchain (RUSTUP_HOME, CARGO_HOME)
+	// stays readable.
+	var extra []string
+	if e.cfg.ExtraMasks != nil {
+		extra = e.cfg.ExtraMasks()
+	}
+	dirs, files := gateMasks(e.cfg.Home, os.Getenv("XDG_CONFIG_HOME"), extra)
+	plan.Mask = append(plan.Mask, dirs...)
+	plan.MaskFiles = files
 	if w != "" {
 		if nm := filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules"); isDir(nm) {
 			plan.Binds = append(plan.Binds, sandbox.Bind{Src: nm, Dst: "c/web/node_modules"})
@@ -1178,4 +1191,55 @@ func (j *Job) finishWith(meta result.Meta, code string, o *sandbox.Outcome, info
 		j.code = *meta.ExitCode
 	}
 	j.mu.Unlock()
+}
+
+// homeCredentialDirs and homeCredentialFiles are what of the node's home a
+// gate never reads (its own HOME is in its slot).
+var (
+	homeCredentialDirs  = []string{".ssh", ".gnupg", ".aws", ".docker", ".kube", ".config/gh", ".claude", ".codex", ".spawn-node"}
+	homeCredentialFiles = []string{".netrc", ".git-credentials"}
+)
+
+// gateMasks are the directories and files a gate masks beyond the node's
+// forbidden paths: the node home's credentials, $XDG_CONFIG_HOME's herdr
+// and gh (default ~/.config), and extra (engine homes). Each is masked as
+// it resolves (a symlink's target), by kind: a directory in dirs, a
+// regular file in files; a missing one is left out.
+func gateMasks(home, xdgConfig string, extra []string) (dirs, files []string) {
+	var cands []string
+	if home != "" {
+		for _, d := range homeCredentialDirs {
+			cands = append(cands, filepath.Join(home, d))
+		}
+		for _, f := range homeCredentialFiles {
+			cands = append(cands, filepath.Join(home, f))
+		}
+		if xdgConfig == "" {
+			xdgConfig = filepath.Join(home, ".config")
+		}
+	}
+	if xdgConfig != "" {
+		cands = append(cands, filepath.Join(xdgConfig, "herdr"), filepath.Join(xdgConfig, "gh"))
+	}
+	cands = append(cands, extra...)
+	seen := map[string]bool{}
+	for _, c := range cands {
+		if !filepath.IsAbs(c) {
+			continue
+		}
+		r, err := filepath.EvalSymlinks(c)
+		if err != nil || r == "/" || seen[r] {
+			continue
+		}
+		seen[r] = true
+		fi, err := os.Stat(r)
+		switch {
+		case err != nil:
+		case fi.IsDir():
+			dirs = append(dirs, r)
+		case fi.Mode().IsRegular():
+			files = append(files, r)
+		}
+	}
+	return dirs, files
 }

@@ -1,39 +1,80 @@
 package result
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/thinkseek/spawn-node/proto"
 )
 
-// Review round 11 (P2-7): ValidOutcome is upstream ResultMeta::validate's
-// outcome rule: one of an exit code 0..255 and a signal 1..128, not both
-// timed_out and self_fenced, some outcome, a valid agent_return.
-func TestMetaValidOutcome(t *testing.T) {
+// Review rounds 11 (P2-7) and 12 (P2-3): Validate is upstream
+// ResultMeta::validate: v 1, sizes and seconds not negative, log_bytes
+// bounded and at least stdout_bytes, a 64-hex log digest, one of an exit
+// code 0..255 and a signal 1..128, not both timed_out and self_fenced,
+// some outcome, a valid agent_return.
+func TestMetaValidate(t *testing.T) {
 	n := func(v int) *int { return &v }
 	ret := &AgentReturn{Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40), BundleBytes: 3, BundleSHA256: strings.Repeat("c", 64)}
+	ok := func(mod func(*Meta)) Meta {
+		m := Meta{V: 1, ExitCode: n(0), StdoutBytes: 2, LogBytes: 5, LogSHA256: strings.Repeat("d", 64)}
+		mod(&m)
+		return m
+	}
 	for name, tc := range map[string]struct {
 		m    Meta
 		want bool
 	}{
-		"exit 0":               {Meta{ExitCode: n(0)}, true},
-		"exit 255":             {Meta{ExitCode: n(255)}, true},
-		"signal 1":             {Meta{Signal: n(1)}, true},
-		"signal 128":           {Meta{Signal: n(128)}, true},
-		"timed_out":            {Meta{TimedOut: true}, true},
-		"self_fenced":          {Meta{SelfFenced: true}, true},
-		"wrapper error":        {Meta{WrapperError: WrapSandboxFailed}, true},
-		"exit with return":     {Meta{ExitCode: n(0), AgentReturn: ret}, true},
-		"exit -1":              {Meta{ExitCode: n(-1)}, false},
-		"exit 256":             {Meta{ExitCode: n(256)}, false},
-		"signal 0":             {Meta{Signal: n(0)}, false},
-		"signal 129":           {Meta{Signal: n(129)}, false},
-		"exit and signal":      {Meta{ExitCode: n(0), Signal: n(9)}, false},
-		"timed_out and fenced": {Meta{TimedOut: true, SelfFenced: true}, false},
-		"no outcome":           {Meta{}, false},
-		"invalid return":       {Meta{ExitCode: n(0), AgentReturn: &AgentReturn{Base: "x"}}, false},
+		"exit 0":               {ok(func(*Meta) {}), true},
+		"exit 255":             {ok(func(m *Meta) { m.ExitCode = n(255) }), true},
+		"signal 1":             {ok(func(m *Meta) { m.ExitCode, m.Signal = nil, n(1) }), true},
+		"signal 128":           {ok(func(m *Meta) { m.ExitCode, m.Signal = nil, n(128) }), true},
+		"timed_out":            {ok(func(m *Meta) { m.ExitCode, m.TimedOut = nil, true }), true},
+		"self_fenced":          {ok(func(m *Meta) { m.ExitCode, m.SelfFenced = nil, true }), true},
+		"wrapper error":        {ok(func(m *Meta) { m.ExitCode, m.WrapperError = nil, WrapSandboxFailed }), true},
+		"exit with return":     {ok(func(m *Meta) { m.AgentReturn = ret }), true},
+		"log at the limit":     {ok(func(m *Meta) { m.LogBytes = proto.MaxResultLog }), true},
+		"v 2":                  {ok(func(m *Meta) { m.V = 2 }), false},
+		"negative seconds":     {ok(func(m *Meta) { m.Seconds = -1 }), false},
+		"negative stdout":      {ok(func(m *Meta) { m.StdoutBytes = -1 }), false},
+		"negative log":         {ok(func(m *Meta) { m.LogBytes, m.StdoutBytes = -1, -1 }), false},
+		"log over the limit":   {ok(func(m *Meta) { m.LogBytes = proto.MaxResultLog + 1 }), false},
+		"stdout over log":      {ok(func(m *Meta) { m.StdoutBytes = 6 }), false},
+		"digest not hex":       {ok(func(m *Meta) { m.LogSHA256 = strings.Repeat("D", 64) }), false},
+		"digest short":         {ok(func(m *Meta) { m.LogSHA256 = "abc" }), false},
+		"exit -1":              {ok(func(m *Meta) { m.ExitCode = n(-1) }), false},
+		"exit 256":             {ok(func(m *Meta) { m.ExitCode = n(256) }), false},
+		"signal 0":             {ok(func(m *Meta) { m.ExitCode, m.Signal = nil, n(0) }), false},
+		"signal 129":           {ok(func(m *Meta) { m.ExitCode, m.Signal = nil, n(129) }), false},
+		"exit and signal":      {ok(func(m *Meta) { m.Signal = n(9) }), false},
+		"timed_out and fenced": {ok(func(m *Meta) { m.ExitCode, m.TimedOut, m.SelfFenced = nil, true, true }), false},
+		"no outcome":           {ok(func(m *Meta) { m.ExitCode = nil }), false},
+		"invalid return":       {ok(func(m *Meta) { m.AgentReturn = &AgentReturn{Base: "x"} }), false},
 	} {
-		if got := tc.m.ValidOutcome(); got != tc.want {
-			t.Errorf("%s: ValidOutcome %v, want %v", name, got, tc.want)
+		if err := tc.m.Validate(); (err == nil) != tc.want {
+			t.Errorf("%s: Validate %v, want valid %v", name, err, tc.want)
+		}
+	}
+}
+
+// Review round 12 (P2-3): a meta.json saying "wrapper_error": "" (which
+// decoding reads as absent) is refused by ReadMeta; one without the key,
+// or with a code, reads.
+func TestReadMetaRefusesEmptyWrapperError(t *testing.T) {
+	const base = `{"v":1,"job_id":"j","lease_epoch":1,"exit_code":0,"signal":null,"timed_out":false,"self_fenced":false,"seconds":0,"verdict_raw":null,"stdout_bytes":0,"log_bytes":0,"log_sha256":"` + proto.EmptySHA256Hex + `"`
+	for body, want := range map[string]bool{
+		base + `}`: false,
+		base + `,"wrapper_error":"sandbox_failed"}`: false,
+		base + `,"wrapper_error":""}`:               true,
+		base + `,"wrapper_error" : "" }`:            true,
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, MetaFile), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadMeta(dir); (err != nil) != want {
+			t.Errorf("%s: ReadMeta %v, want refused %v", body, err, want)
 		}
 	}
 }

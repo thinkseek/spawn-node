@@ -40,7 +40,7 @@ func bwrapOrSkip(t *testing.T) string {
 // node.key reads empty, / is read-only (EROFS on a host-writable path),
 // /dev/shm and /tmp are empty, the spawn-hc socket is unreachable, the L0
 // tmpfs takes a small write and then ENOSPC past --size, a host PID
-// cannot be signalled, another engine's home is hidden, the job's out
+// cannot be signalled, the IPC namespace is not the host's, another engine's home is hidden, the job's out
 // directory is writable. Mutation: without the state mask node.key is
 // readable, and the check says so.
 func TestRealJailIsolation(t *testing.T) {
@@ -110,6 +110,10 @@ func TestRealJailIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	hostPID := os.Getpid()
+	hostIPC, err := os.Readlink("/proc/self/ns/ipc")
+	if err != nil {
+		t.Fatal(err)
+	}
 	// A live spawn-hc socket in a herdr-core directory: masked, the
 	// engine cannot reach it (an unjailed pane).
 	sockDir := mk("run/herdr-core")
@@ -122,7 +126,8 @@ func TestRealJailIsolation(t *testing.T) {
 	// The root-write probe targets a directory the user may write on the
 	// host (the test root, not a jail bind): only the read-only "/" stops
 	// it, and the error must be EROFS, not a permission error.
-	check := `r=$1; key=$2; other=$3; hostpid=$4; hostrw=$5; sock=$6
+	check := `r=$1; key=$2; other=$3; hostpid=$4; hostrw=$5; sock=$6; hostipc=$7
+[ "$(readlink /proc/self/ns/ipc)" = "$hostipc" ] && echo host-ipc-shared >>"$r"
 [ -s "$key" ] && echo key-readable >>"$r"
 if err=$( { : >"$hostrw/root-write"; } 2>&1 ); then echo root-writable >>"$r"
 else case $err in *"Read-only file system"*) ;; *) echo "root-write-not-erofs: $err" >>"$r";; esac; fi
@@ -157,7 +162,7 @@ echo done >>"$r"
 		_ = os.RemoveAll(filepath.Join(out, HandoffFile))
 		j := Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: append(masks, "/tmp", "/dev/shm", homes)}
 		argv, err := j.Argv(Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 4}, Dir: dir, Home: home, Self: self, Mirror: mirror, Base: baseCommit,
-			Engine: []string{"/bin/sh", script, res, key, other, strconv.Itoa(hostPID), root, sock}, Visible: []string{script},
+			Engine: []string{"/bin/sh", script, res, key, other, strconv.Itoa(hostPID), root, sock, hostIPC}, Visible: []string{script},
 			Masks: HerdrMaskDirs(sock, nil)})
 		if err != nil {
 			t.Fatal(err)

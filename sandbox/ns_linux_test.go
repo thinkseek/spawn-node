@@ -40,10 +40,15 @@ func userNamespacesWork(t *testing.T) {
 }
 
 // The real Tier 1 helper: sized tmpfs, ro000 masks that stay unreadable and
-// cannot be chmod-ed open, every capability dropped, no_new_privs, the gate
+// cannot be chmod-ed open, every capability dropped, no_new_privs, an IPC
+// namespace of its own (Review round 12, P1-2), the gate
 // as a child, and the verdict read before the namespace ends.
 func TestNamespaceSandbox(t *testing.T) {
 	userNamespacesWork(t)
+	hostIPC, err := os.Readlink("/proc/self/ns/ipc")
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := t.TempDir()
 	slot := filepath.Join(root, "w", "g00")
 	secret := filepath.Join(root, "secret")
@@ -61,13 +66,14 @@ func TestNamespaceSandbox(t *testing.T) {
 		`cat "$STATE/node.key" 2>/dev/null && echo LEAK-state`,
 		`chmod 755 "$SECRET" 2>/dev/null && echo LEAK-chmod`,
 		`grep -E '^(CapEff|CapPrm|CapBnd|CapAmb|NoNewPrivs)' /proc/self/status`,
+		`[ "$(readlink /proc/self/ns/ipc)" = "$HOSTIPC" ] && echo LEAK-ipc-namespace`,
 		`printf '{"v":1,"verdict":"accepted"}\n' > o/verdict`,
 		`exit 0`,
 	}, "\n")
 	plan := &Plan{
 		Slot: slot, TmpfsMB: 64, Mask: []string{secret, state, filepath.Join(root, "missing")},
 		Mkdirs: []string{"o", "t"}, Argv: []string{"sh", "-c", script},
-		Env:     []string{"PATH=/usr/bin:/bin", "SLOT=" + slot, "SECRET=" + secret, "STATE=" + state},
+		Env:     []string{"PATH=/usr/bin:/bin", "SLOT=" + slot, "SECRET=" + secret, "STATE=" + state, "HOSTIPC=" + hostIPC},
 		Verdict: "o/verdict",
 	}
 	exe, _ := os.Executable()
@@ -349,5 +355,42 @@ func TestNamespaceL1SlotConfinesWritesToSlot(t *testing.T) {
 		if _, err := os.Stat(p); err == nil {
 			t.Fatalf("%s was written", p)
 		}
+	}
+}
+
+// Review round 12 (P1-3): a credential file in MaskFiles reads empty and
+// cannot be written inside the sandbox (a missing one passes), the empty
+// file's source is gone from the slot, and the host file is untouched; a
+// MaskFiles entry that is a directory fails the job closed.
+func TestNamespaceMaskFiles(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	slot := filepath.Join(root, "g02")
+	os.MkdirAll(slot, 0o700)
+	netrc := filepath.Join(root, "home", ".netrc")
+	os.MkdirAll(filepath.Dir(netrc), 0o700)
+	os.WriteFile(netrc, []byte("machine x password LEAK"), 0o600)
+	script := `cat "$NETRC"; echo "size=$(wc -c <"$NETRC")"; ( echo x >"$NETRC" ) 2>/dev/null && echo LEAK-writable; ls -A "$SLOT"; echo RAN`
+	run := func(files []string) (Outcome, string) {
+		plan := &Plan{Slot: slot, TmpfsMB: 16, MaskFiles: files, Argv: []string{"sh", "-c", script},
+			Env: []string{"PATH=/usr/bin:/bin", "NETRC=" + netrc, "SLOT=" + slot}, Verdict: "v"}
+		exe, _ := os.Executable()
+		var out bytes.Buffer
+		p, err := Namespace{Exe: exe}.Start(context.Background(), plan, &out, &out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-p.Done()
+		return p.Outcome(), out.String()
+	}
+	o, s := run([]string{netrc, filepath.Join(root, "home", ".git-credentials")})
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "size=0") || strings.Contains(s, ".spawn-node-mask-empty") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+	if b, _ := os.ReadFile(netrc); string(b) != "machine x password LEAK" {
+		t.Fatalf("host file changed: %q", b)
+	}
+	if o, s := run([]string{filepath.Dir(netrc)}); o.WrapperError != ErrMount || o.Started || strings.Contains(s, "RAN") {
+		t.Fatalf("a directory as a mask file: %+v %q", o, s)
 	}
 }

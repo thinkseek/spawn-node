@@ -123,14 +123,18 @@ func newSessionID() (string, error) {
 
 // r2 is a runtime-2 job's own state.
 type r2 struct {
-	ask        tiers.Ask
-	reserved   bool   // the tier lease is held
-	root       string // the L1 root the job directory is under ("": none)
-	dir        string // the job directory
-	home       string // the engine home
-	jail       *Jail  // the jail in force at admission (nil: none)
-	configDir  string // Claude's config directory ("": not a Claude engine)
-	setConfig  bool   // CLAUDE_CONFIG_DIR = configDir
+	ask       tiers.Ask
+	reserved  bool   // the tier lease is held
+	root      string // the L1 root the job directory is under ("": none)
+	dir       string // the job directory
+	home      string // the engine home
+	jail      *Jail  // the jail in force at admission (nil: none)
+	configDir string // Claude's config directory ("": not a Claude engine)
+	setConfig bool   // CLAUDE_CONFIG_DIR = configDir
+	// tailDir is configDir under the home as it resolves (an operator's
+	// symlinked home): the tailer follows no symlink of its own below
+	// the home's parent.
+	tailDir    string
 	session    string // the native session id the engine writes
 	unattended bool
 	release    func() // the mirror hold
@@ -267,6 +271,10 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	}
 	if claudeEngine(in.Engine) {
 		st.configDir, st.setConfig = ClaudeConfigDir(home)
+		st.tailDir = st.configDir
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			st.tailDir, _ = ClaudeConfigDir(r)
+		}
 		st.session = in.ResumeNativeSessionID
 		if st.session == "" {
 			if st.session, err = newSessionID(); err != nil {
@@ -403,7 +411,7 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 		return true, nil
 	}
 	if st.tailer == nil {
-		st.tailer = agentobs.NewSessionTailer(st.configDir, st.session, j.usageKey)
+		st.tailer = agentobs.NewSessionTailer(st.tailDir, st.session, j.usageKey)
 	}
 	lines, complete, err := st.tailer.Poll(drain)
 	for _, u := range lines {
@@ -717,7 +725,7 @@ func usageAcked(jobDir string) bool {
 // never out/, which the jail can write): never published unacknowledged.
 func PersistedResult(resultDir, jobID string, epoch uint64, jobDirs ...string) (int, bool) {
 	m, err := result.ReadMeta(resultDir)
-	if err != nil || m.JobID != jobID || m.LeaseEpoch != epoch || !m.ValidOutcome() {
+	if err != nil || m.JobID != jobID || m.LeaseEpoch != epoch || m.Validate() != nil {
 		return 0, false
 	}
 	if !fileMatches(filepath.Join(resultDir, "log"), m.LogBytes, m.LogSHA256) {
