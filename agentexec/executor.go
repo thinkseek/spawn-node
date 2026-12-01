@@ -19,6 +19,7 @@ import (
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
+	"github.com/thinkseek/spawn-node/tiers"
 )
 
 const (
@@ -69,8 +70,28 @@ type Config struct {
 
 	HerdrSocket string
 	Herdr       HerdrAPI // optional injected client (tests)
-	Pusher      *agentobs.Pusher
-	Cursors     *agentobs.CursorStore
+
+	// Agent runtime 2 (grants with a workspace, AR-5C §4.3).
+	//
+	// Jail starts engines under bwrap; nil on a node without one, which
+	// then runs attended runtime-2 grants only, unjailed.
+	Jail *Jail
+	// Self is the spawn-node binary agent-wrap runs from ("": this one).
+	Self string
+	// EngineHomes is one engine home per engine: a login made on this
+	// machine, never copied. A runtime-2 grant for an engine without one
+	// is refused (executor_missing). Reloadable (UpdateEngineHomes).
+	EngineHomes map[string]string
+	// Tiers reserves a job's tmpfs_mb (L0) or scratch_mb (L1) and places
+	// its directory under <L1>/spawn-node/agent.
+	Tiers *tiers.Tiers
+	// Mirrors holds a workspace's base in the node's mirror.
+	Mirrors Mirrors
+	// Watchdog kills a tier's newest job under W3 or D2.
+	Watchdog TierWatchdog
+
+	Pusher  *agentobs.Pusher
+	Cursors *agentobs.CursorStore
 
 	// BlindWindow bounds how long spawn-hc may be unreachable while the
 	// agent's own process (pid + start_id) is verifiably alive before a
@@ -94,6 +115,7 @@ type Executor struct {
 	capacities map[string]int64
 	used       map[string]int64
 	engines    map[string]string
+	homes      map[string]string
 }
 
 // New constructs a new Agent Executor.
@@ -138,7 +160,20 @@ func New(cfg Config) (*Executor, error) {
 		used:       map[string]int64{},
 	}
 	e.UpdateEngines(cfg.Engines)
+	e.UpdateEngineHomes(cfg.EngineHomes)
 	return e, nil
+}
+
+// UpdateEngineHomes replaces the engine homes (config reload); a running
+// job keeps the home it started with.
+func (e *Executor) UpdateEngineHomes(homes map[string]string) {
+	m := make(map[string]string, len(homes))
+	for k, v := range homes {
+		m[k] = v
+	}
+	e.mu.Lock()
+	e.homes = m
+	e.mu.Unlock()
 }
 
 // UpdateEngines replaces the explicit binary per engine (config reload);
@@ -241,6 +276,24 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	if err := proto.CheckGrantEnvForKind(proto.JobKindAgent, g.Env); err != nil {
 		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
 	}
+	if in.Workspace != nil {
+		client, err := e.herdrClient()
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+		}
+		j, err := e.startRuntime2(g, in, resultDir)
+		if err != nil {
+			return nil, err
+		}
+		j.client = client
+		go j.run()
+		return j, nil
+	}
+	if e.cfg.Jail != nil {
+		// Runtime 1 runs the engine in place, unjailed: never on a node
+		// that jails its engines.
+		return nil, fmt.Errorf("%w: a jailed node runs agent grants with a workspace only", heartbeat.ErrRefused)
+	}
 	workDir, err := e.resolveWorkDir(g, in)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
@@ -257,16 +310,22 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		e.release(charges)
 		return nil, err
 	}
+	j := e.newJob(g, in, resultDir, workDir, charges, bin)
+	j.client = client
+	go j.run()
+	return j, nil
+}
+
+func (e *Executor) newJob(g *proto.Grant, in proto.AgentGrantInputs, resultDir, workDir string, charges map[string]int64, bin string) *Job {
 	localTerm := in.Terminal
 	if localTerm == "" {
 		localTerm = LocalTerminalName(g.JobID)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &Job{
+	return &Job{
 		e:         e,
 		g:         g,
 		in:        in,
-		client:    client,
 		dir:       resultDir,
 		workDir:   workDir,
 		localTerm: localTerm,
@@ -281,8 +340,6 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		phase:     proto.PhaseFetching,
 		logBuf:    boundedTailBuffer{max: e.cfg.MaxLogBytes},
 	}
-	go j.run()
-	return j, nil
 }
 
 // Job is one active supervised `JobKind::Agent` lease implementing leases.Job,
@@ -297,6 +354,7 @@ type Job struct {
 	localTerm string
 	charges   map[string]int64
 	engineBin string // agent_engines[engine] when the slot was reserved ("": PATH)
+	r2        *r2    // runtime 2 (a workspace grant); nil: runtime 1
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -450,6 +508,9 @@ func (j *Job) buildWorkerEnv(tmpDir string) ([]string, map[string]string, error)
 	} else if h := os.Getenv("HOME"); h != "" {
 		envMap["HOME"] = h
 	}
+	if j.r2 != nil {
+		j.r2Env(envMap)
+	}
 	for k, v := range j.g.Env {
 		envMap[k] = v
 	}
@@ -534,6 +595,7 @@ func (j *Job) emitObservation(fidelity, eventKind, summary string, origins []str
 func (j *Job) run() {
 	defer func() {
 		j.e.release(j.charges)
+		j.r2Done()
 		close(j.done)
 		r := j.getReason()
 		if r != leases.KillFenced && r != leases.KillRevoked && r != leases.KillDrainTimeout {
@@ -542,7 +604,9 @@ func (j *Job) run() {
 	}()
 
 	tmpDir := filepath.Join(j.workDir, ".tmp")
-	_ = os.MkdirAll(tmpDir, 0o700)
+	if j.r2 == nil {
+		_ = os.MkdirAll(tmpDir, 0o700)
+	}
 	_, envMap, err := j.buildWorkerEnv(tmpDir)
 	if err != nil {
 		j.appendLog("env error: " + err.Error())
@@ -550,7 +614,20 @@ func (j *Job) run() {
 		return
 	}
 
-	argv := j.engineArgv()
+	var argv []string
+	if j.r2 != nil {
+		if argv, err = j.r2Argv(); err != nil {
+			j.appendLog("workspace: " + err.Error())
+			wrap := result.WrapInputsMissing
+			if errors.Is(err, ErrMaskHides) {
+				wrap = result.WrapSandboxFailed
+			}
+			j.finishResult(nil, wrap, nil)
+			return
+		}
+	} else {
+		argv = j.engineArgv()
+	}
 	addr, err := j.client.RunTerminal(j.ctx, RunTerminalReq{
 		Argv: argv,
 		Cwd:  j.workDir,
@@ -583,7 +660,7 @@ func (j *Job) run() {
 		"lease_epoch": j.g.LeaseEpoch,
 	})
 
-	if j.in.InitialPrompt != "" {
+	if j.in.InitialPrompt != "" && (j.r2 == nil || !j.r2.unattended) {
 		if err := j.client.SendText(j.ctx, addr, j.in.InitialPrompt); err != nil {
 			j.appendLog("initial prompt send failed: " + err.Error())
 		}
@@ -687,6 +764,7 @@ func (j *Job) run() {
 	// poll samples the terminal once; it reports whether supervision ends.
 	poll := func() bool {
 		finished, c, aborted := sampleTerminal()
+		j.tailUsage(false)
 		blindWake.arm(&outage, j.e.cfg.Now())
 		if !finished {
 			return false
@@ -705,12 +783,11 @@ func (j *Job) run() {
 			lk := j.latestKey
 			j.mu.Unlock()
 			handoff = &result.AgentHandoff{
-				HandoffReason:           "drain_completed",
-				Terminal:                j.localTerm,
-				Engine:                  j.in.Engine,
-				NativeSessionID:         ns,
-				WorkspaceSnapshotDigest: j.in.SnapshotDigest,
-				LatestKey:               lk,
+				HandoffReason:   "drain_completed",
+				Terminal:        j.localTerm,
+				Engine:          j.in.Engine,
+				NativeSessionID: ns,
+				LatestKey:       lk,
 			}
 		}
 		return true
@@ -759,12 +836,11 @@ loop:
 				"handoff_reason": "drain",
 			})
 			handoff = &result.AgentHandoff{
-				HandoffReason:           "drain",
-				Terminal:                j.localTerm,
-				Engine:                  j.in.Engine,
-				NativeSessionID:         ns,
-				WorkspaceSnapshotDigest: j.in.SnapshotDigest,
-				LatestKey:               lk,
+				HandoffReason:   "drain",
+				Terminal:        j.localTerm,
+				Engine:          j.in.Engine,
+				NativeSessionID: ns,
+				LatestKey:       lk,
 			}
 			j.forceTerminate()
 			break loop
@@ -786,8 +862,21 @@ loop:
 	}
 
 	j.setPhase(proto.PhaseCollecting)
+	j.tailUsage(true) // the run is over: its last message too
 	if j.e.cfg.Pusher != nil {
-		flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		wait := 3 * time.Second
+		if j.r2 != nil && j.r2.usageSent {
+			// The last usage push must be acknowledged before the job is
+			// consumed, so the cost fold has seen every message.
+			wait = UsageAckWait
+			j.mu.Lock()
+			dl := j.drainDeadline
+			j.mu.Unlock()
+			if !dl.IsZero() {
+				wait = min(wait, max(dl.Sub(j.e.cfg.Now())-DefaultDrainCutoffReserve, time.Second))
+			}
+		}
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), wait)
 		if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
 			j.logf("flush events on finish: %v", err)
 		}
@@ -834,6 +923,22 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 	}
 
 	reason := j.getReason()
+	if w := killedFor(reason); w != "" && wrapErr == "" {
+		wrapErr = w
+	}
+	var ret *result.AgentReturn
+	if j.r2 != nil {
+		r, err := j.agentReturn()
+		switch {
+		case err == nil:
+			ret = r
+		case wrapErr == "" && reason == "" && !errors.Is(err, os.ErrNotExist):
+			j.logf("agent return: %v", err)
+			wrapErr = result.WrapSandboxFailed
+		case wrapErr == "" && reason == "":
+			wrapErr = result.WrapSandboxFailed // the wrapper handed nothing back
+		}
+	}
 	elapsed := j.e.cfg.Now().Sub(j.started)
 	if elapsed < 0 {
 		elapsed = 0
@@ -858,6 +963,7 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		},
 		WrapperError: wrapErr,
 		AgentHandoff: handoff,
+		AgentReturn:  ret,
 	}
 	line, err := meta.Marshal()
 	if err != nil {

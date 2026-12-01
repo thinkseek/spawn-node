@@ -128,8 +128,8 @@ func TestSelfDrainAndRecoveryEndToEnd(t *testing.T) {
 			func(n *node) { n.host.SetAvail(n.root, gib) },
 			func(n *node) { n.host.SetAvail(n.root, 18*gib) },
 			func(n *node) { n.host.SetAvail(n.root, 20*gib) }},
-		{"memory", proto.UnreadyMemLow, // default floor max(2 GiB, 64 GiB/16) = 4 GiB
-			setMem(gib), setMem(4*gib + gib/2), setMem(5 * gib)},
+		{"memory", proto.UnreadyMemLow, // W2: default floor max(4 GiB, 64 GiB/16) = 4 GiB, clears at 8 GiB
+			setMem(gib), setMem(7 * gib), setMem(8 * gib)},
 		{"gate executor", proto.UnreadyExecutorMissing,
 			setMissing("bwrap", "cargo"), nil, setMissing()},
 	} {
@@ -163,7 +163,7 @@ func TestSelfDrainAndRecoveryEndToEnd(t *testing.T) {
 			}
 			if c.between != nil {
 				c.between(n)
-				steady("over the floor, under 5/4 of it")
+				steady("over the floor, under where it clears")
 			}
 
 			c.back(n)

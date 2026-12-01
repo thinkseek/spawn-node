@@ -1,0 +1,363 @@
+// Package tiers is the node's storage-tier contract (AR-5C §1): where a
+// job's scratch lives and how much of each tier is free.
+//
+//   - L0 is RAM: a job's own sized tmpfs (a gate's sandbox tmpfs, an
+//     agent's `bwrap --size --tmpfs`). The cost key tmpfs_mb names it.
+//   - L1 is a directory on an NVMe data mount (l1_roots), what L0 spills
+//     into. The cost key scratch_mb names it.
+//
+// The budget is computed on the node, cgroup-aware (hostmem.Read):
+//
+//	T  = min(MemTotal, memory.max)
+//	A  = min(MemAvailable, memory.max - memory.current)
+//	B  = max(0, A - max(32 GiB, T/4))
+//	R0 = Σ tmpfs_mb held;  R1 = Σ scratch_mb held
+//	L0 free = max(0, min(l0_cap - R0, B/MiB - R0))
+//	L1 free = max(0, min(l1_cap - R1, (statfs(L1).avail - F_L1)/MiB - R1))
+//
+// The L0 ledger is the watchdog's Budget (its total is tmpfs_budget_mb,
+// which is l0_cap: one knob, hot-reloadable), so the gate executor and the
+// agent executor share one R0.
+package tiers
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+
+	"github.com/thinkseek/spawn-node/internal/hostdisk"
+	"github.com/thinkseek/spawn-node/internal/hostmem"
+	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/watchdog"
+)
+
+const (
+	mib = 1 << 20
+	gib = 1 << 30
+)
+
+// Tier is where a job's scratch lives (a closed sum: L0 | L1).
+type Tier uint8
+
+const (
+	L0 Tier = iota // RAM: the job's own sized tmpfs
+	L1             // a directory on an L1 data mount
+)
+
+// Cost keys naming the tiers. A grant carries the chosen cost: the node
+// routes by key.
+const (
+	KeyL0 = "tmpfs_mb"
+	KeyL1 = "scratch_mb"
+)
+
+func (t Tier) String() string {
+	if t == L1 {
+		return "l1"
+	}
+	return "l0"
+}
+
+// Key is the cost key of t.
+func (t Tier) Key() string {
+	if t == L1 {
+		return KeyL1
+	}
+	return KeyL0
+}
+
+// Ask is one job's scratch: its tier and size in MiB.
+type Ask struct {
+	Tier Tier
+	MB   int64
+}
+
+// ErrBothTiers: a cost names both tiers (the control plane grants one).
+var ErrBothTiers = errors.New("tiers: a cost names both tmpfs_mb and scratch_mb")
+
+// Of reads cost's tier: tmpfs_mb is L0, scratch_mb is L1; ok is false
+// when it names neither (or names one at 0).
+func Of(cost map[string]int64) (a Ask, ok bool, err error) {
+	l0, l1 := cost[KeyL0], cost[KeyL1]
+	switch {
+	case l0 > 0 && l1 > 0:
+		return Ask{}, false, ErrBothTiers
+	case l0 > 0:
+		return Ask{L0, l0}, true, nil
+	case l1 > 0:
+		return Ask{L1, l1}, true, nil
+	}
+	return Ask{}, false, nil
+}
+
+// ErrNoRoom is a reservation the tier cannot hold now.
+var ErrNoRoom = errors.New("tiers: no room")
+
+// Config is one node's tiers.
+type Config struct {
+	// L0 is the L0 ledger (its total is l0_cap_mb, i.e. tmpfs_budget_mb).
+	L0 *watchdog.Budget
+	// L1CapMB bounds what L1 jobs may reserve in all (0: no L1 tier).
+	L1CapMB int64
+	// L1Roots are the L1 data mounts, in preference order.
+	L1Roots []string
+	// Memory samples T and A (nil or an error: B is 0, L0 is closed).
+	Memory func() (hostmem.Sample, error)
+	// NoRAMBound: L0 slots are not RAM (the direct-unsafe launcher puts a
+	// gate in a plain directory: tests and development), so B does not
+	// bound L0, only its cap does. W3 still reads memory.
+	NoRAMBound bool
+	// Statfs measures an L1 root (an error: that root is skipped).
+	Statfs func(path string) (hostdisk.Usage, error)
+	// FloorL1 is F_L1 in bytes, the readiness floor of node data.
+	FloorL1 func() uint64
+}
+
+// Lease is one job's reservation.
+type Lease struct {
+	Ask
+	// Root is the L1 root the job's directory goes under ("" for L0).
+	Root string
+	seq  uint64
+}
+
+// Tiers accounts both tiers.
+type Tiers struct {
+	cfg Config
+
+	mu    sync.Mutex
+	l1Cap int64
+	roots []string
+	held  map[string]Lease
+	seq   uint64
+}
+
+// New makes the tiers of cfg (a nil L0 is an empty budget).
+func New(cfg Config) *Tiers {
+	if cfg.L0 == nil {
+		cfg.L0 = watchdog.NewBudget(0)
+	}
+	return &Tiers{cfg: cfg, l1Cap: max(cfg.L1CapMB, 0), roots: slices.Clone(cfg.L1Roots), held: map[string]Lease{}}
+}
+
+// L0 is the L0 ledger (shared with the gate executor's watchdog).
+func (t *Tiers) L0() *watchdog.Budget { return t.cfg.L0 }
+
+// SetL1 replaces l1_cap_mb and l1_roots (a config reload); leases held keep
+// their root.
+func (t *Tiers) SetL1(capMB int64, roots []string) {
+	t.mu.Lock()
+	t.l1Cap, t.roots = max(capMB, 0), slices.Clone(roots)
+	t.mu.Unlock()
+}
+
+// Roots are the L1 roots in force.
+func (t *Tiers) Roots() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.roots)
+}
+
+// l0Room is what B lets L0 hold, in MiB.
+func (t *Tiers) l0Room() uint64 {
+	if t.cfg.NoRAMBound {
+		return uint64(proto.MaxTmpfsBudgetMB)
+	}
+	b, _, _ := t.budgetB()
+	return b / mib
+}
+
+// budgetB is B in bytes: 0 when memory cannot be measured (fail-closed).
+func (t *Tiers) budgetB() (uint64, hostmem.Sample, bool) {
+	if t.cfg.Memory == nil {
+		return 0, hostmem.Sample{}, false
+	}
+	s, err := t.cfg.Memory()
+	if err != nil {
+		return 0, hostmem.Sample{}, false
+	}
+	return s.EphemeralBudget(), s, true
+}
+
+// best is the L1 root with the most room above F_L1, and that room in
+// bytes (ok false when no root can be measured).
+func (t *Tiers) best(roots []string) (root string, room uint64, ok bool) {
+	if t.cfg.Statfs == nil {
+		return "", 0, false
+	}
+	var floor uint64
+	if t.cfg.FloorL1 != nil {
+		floor = t.cfg.FloorL1()
+	}
+	for _, r := range roots {
+		u, err := t.cfg.Statfs(r)
+		if err != nil {
+			continue
+		}
+		var left uint64
+		if u.AvailBytes > floor {
+			left = u.AvailBytes - floor
+		}
+		if !ok || left > room {
+			root, room, ok = r, left, true
+		}
+	}
+	return root, room, ok
+}
+
+// sums are R0 and R1 (R0 is the L0 ledger's: a gate charge counts).
+func (t *Tiers) sums() (r0, r1 int64) {
+	for _, l := range t.held {
+		if l.Tier == L1 {
+			r1 += l.MB
+		}
+	}
+	return t.cfg.L0.Used(), r1
+}
+
+func clampFree(capMB, held int64, roomMB uint64) int64 {
+	free := capMB - held
+	if r := int64(min(roomMB, uint64(proto.MaxWireSize))) - held; r < free {
+		free = r
+	}
+	return max(free, 0)
+}
+
+// Free is the beat's tmpfs_budget_mb and scratch_budget_mb: each tier's
+// free MiB (§1.2) and its cap.
+func (t *Tiers) Free() (l0, l1 proto.FreeTotal) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r0, r1 := t.sums()
+	l0Cap := t.cfg.L0.Total()
+	l0 = proto.FreeTotal{Free: clampFree(l0Cap, r0, t.l0Room()), Total: l0Cap}
+	l1 = proto.FreeTotal{Total: t.l1Cap}
+	if _, room, ok := t.best(t.roots); ok {
+		l1.Free = clampFree(t.l1Cap, r1, room/mib)
+	}
+	return l0, l1
+}
+
+// Reserve holds a's scratch for job id, or refuses with ErrNoRoom:
+//   - L0 (W1): the L0 ledger takes it within l0_cap, and B/MiB − R0 must
+//     hold it too;
+//   - L1: within l1_cap, on the root with the most room above F_L1.
+func (t *Tiers) Reserve(id string, a Ask) (Lease, error) {
+	if a.MB <= 0 || a.MB > proto.MaxTmpfsBudgetMB {
+		return Lease{}, fmt.Errorf("tiers: %s %d MiB out of bounds", a.Tier.Key(), a.MB)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, dup := t.held[id]; dup {
+		return Lease{}, fmt.Errorf("tiers: %s already holds a reservation", id)
+	}
+	r0, r1 := t.sums()
+	t.seq++
+	l := Lease{Ask: a, seq: t.seq}
+	switch a.Tier {
+	case L0:
+		room := int64(min(t.l0Room(), uint64(proto.MaxWireSize)))
+		if a.MB > room-r0 {
+			return Lease{}, fmt.Errorf("%w: L0 (W1): %d MiB asked, the ephemeral RAM budget leaves %d MiB", ErrNoRoom, a.MB, max(room-r0, 0))
+		}
+		if err := t.cfg.L0.Reserve(id, a.MB); err != nil {
+			return Lease{}, fmt.Errorf("%w: L0: %v", ErrNoRoom, err)
+		}
+	case L1:
+		root, room, ok := t.best(t.roots)
+		if !ok {
+			return Lease{}, fmt.Errorf("%w: L1: no l1_roots can be measured", ErrNoRoom)
+		}
+		if free := clampFree(t.l1Cap, r1, room/mib); a.MB > free {
+			return Lease{}, fmt.Errorf("%w: L1: %d MiB asked, %d free", ErrNoRoom, a.MB, free)
+		}
+		l.Root = root
+	default:
+		return Lease{}, fmt.Errorf("tiers: tier %d", a.Tier)
+	}
+	t.held[id] = l
+	return l, nil
+}
+
+// Release refunds id's reservation (no-op when it holds none).
+func (t *Tiers) Release(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	l, ok := t.held[id]
+	if !ok {
+		return
+	}
+	delete(t.held, id)
+	if l.Tier == L0 {
+		t.cfg.L0.Release(id)
+	}
+}
+
+// Newest is the most recently reserved job on tier (the watchdog's
+// victim: W3 for L0, D2 for L1).
+func (t *Tiers) Newest(tier Tier) (id string, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var seq uint64
+	for k, l := range t.held {
+		if l.Tier == tier && l.seq > seq {
+			id, seq, ok = k, l.seq, true
+		}
+	}
+	return id, ok
+}
+
+// Pressure is the watchdog's reading (§1.3): W3 (memory under its
+// pre-OOM floor) and D2 (the L1 root under half its floor).
+type Pressure struct {
+	PreOOM bool // W3
+	L1Kill bool // D2
+}
+
+// Pressure measures W3 and D2 now: D2 only for the roots L1 jobs hold.
+func (t *Tiers) Pressure() Pressure {
+	var p Pressure
+	if _, s, ok := t.budgetB(); ok {
+		p.PreOOM = PreOOM(s)
+	}
+	if t.cfg.Statfs == nil {
+		return p
+	}
+	var floor uint64
+	if t.cfg.FloorL1 != nil {
+		floor = t.cfg.FloorL1()
+	}
+	t.mu.Lock()
+	roots := map[string]bool{}
+	for _, l := range t.held {
+		if l.Tier == L1 {
+			roots[l.Root] = true
+		}
+	}
+	t.mu.Unlock()
+	for r := range roots {
+		if u, err := t.cfg.Statfs(r); err == nil && L1Kill(u.AvailBytes, floor) {
+			p.L1Kill = true
+		}
+	}
+	return p
+}
+
+// Watch adapts t to the watchdog's tier rules.
+func Watch(t *Tiers) watchdog.Tiers { return watch{t} }
+
+type watch struct{ t *Tiers }
+
+func (w watch) PreOOM() bool                   { return w.t.Pressure().PreOOM }
+func (w watch) L1Kill() bool                   { return w.t.Pressure().L1Kill }
+func (w watch) NewestL0() (id string, ok bool) { return w.t.Newest(L0) }
+func (w watch) NewestL1() (id string, ok bool) { return w.t.Newest(L1) }
+
+// Best is the L1 root with the most room above F_L1 now.
+func (t *Tiers) Best() (string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	root, _, ok := t.best(t.roots)
+	return root, ok
+}

@@ -216,6 +216,9 @@ func (s *Submitter) Submit(ctx context.Context, je proto.JobEpoch) (Outcome, err
 		LeaseEpoch uint64 `json:"lease_epoch"`
 		SelfFenced bool   `json:"self_fenced"`
 		LogBytes   int64  `json:"log_bytes"`
+		Return     *struct {
+			BundleBytes int64 `json:"bundle_bytes"`
+		} `json:"agent_return"`
 	}
 	if err := json.Unmarshal(meta, &m); err != nil {
 		return Abandon, err
@@ -238,13 +241,33 @@ func (s *Submitter) Submit(ctx context.Context, je proto.JobEpoch) (Outcome, err
 	if fi.Size() != m.LogBytes || fi.Size() > proto.MaxResultLog {
 		return Abandon, fmt.Errorf("log is %d bytes, metadata says %d", fi.Size(), m.LogBytes)
 	}
+	// An agent's bundle follows the log: the meta line, the log, the
+	// bundle (bundle_bytes of it; none when 0).
+	parts := []io.Reader{bytes.NewReader(meta), bytes.NewReader([]byte{'\n'}), log}
+	size := int64(len(meta)) + 1 + fi.Size()
+	if m.Return != nil && m.Return.BundleBytes > 0 {
+		bundle, err := os.Open(filepath.Join(dir, BundleFile))
+		if err != nil {
+			return Abandon, err
+		}
+		defer bundle.Close()
+		bi, err := bundle.Stat()
+		if err != nil {
+			return Abandon, err
+		}
+		if bi.Size() != m.Return.BundleBytes || bi.Size() > proto.MaxResultBundle {
+			return Abandon, fmt.Errorf("bundle is %d bytes, metadata says %d", bi.Size(), m.Return.BundleBytes)
+		}
+		parts = append(parts, bundle)
+		size += bi.Size()
+	}
 	target := "/node/v1/jobs/" + je.JobID + "/result"
 	req, err := s.Signer.NewRequest("POST", target, append(append([]byte(nil), meta...), '\n'))
 	if err != nil {
 		return Abandon, err
 	}
-	body := io.MultiReader(bytes.NewReader(meta), bytes.NewReader([]byte{'\n'}), log)
-	res, err := s.Gateway.PostStream(ctx, req, body, int64(len(meta))+1+fi.Size(), s.NoProgress, proto.MaxResponseBody)
+	body := io.MultiReader(parts...)
+	res, err := s.Gateway.PostStream(ctx, req, body, size, s.NoProgress, proto.MaxResponseBody)
 	if err != nil {
 		s.recordTransportError()
 		return Retry, err

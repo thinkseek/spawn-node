@@ -97,7 +97,7 @@ type Bind struct {
 // Plan is everything the helper does, decided by the daemon.
 type Plan struct {
 	Slot        string        `json:"slot"`     // absolute mount point
-	TmpfsMB     int64         `json:"tmpfs_mb"` // the outer tmpfs cap
+	TmpfsMB     int64         `json:"tmpfs_mb"` // the outer tmpfs cap; 0: the slot is an L1 directory, no tmpfs
 	Mask        []string      `json:"mask"`     // ro000 + assertion
 	Mkdirs      []string      `json:"mkdirs"`   // relative to the slot
 	Untar       []Untar       `json:"untar"`
@@ -114,6 +114,9 @@ type Plan struct {
 func (p *Plan) Validate() error {
 	if !filepath.IsAbs(p.Slot) || filepath.Clean(p.Slot) != p.Slot {
 		return fmt.Errorf("plan: slot %q", p.Slot)
+	}
+	if p.TmpfsMB < 0 {
+		return fmt.Errorf("plan: tmpfs_mb %d", p.TmpfsMB)
 	}
 	if err := CheckZeroDatabaseEnv(p.Env); err != nil {
 		return err

@@ -12,13 +12,16 @@ import (
 
 func TestLoad1AndMemAvailableInBeat(t *testing.T) {
 	plain := newHarness(t, opts{})
-	if hb, body := beatOf(t, plain); hb.Load1Milli != nil || hb.MemAvailableMB != nil ||
-		bytes.Contains(body, []byte(`"load1_milli"`)) || bytes.Contains(body, []byte(`"mem_available_mb"`)) {
+	if hb, body := beatOf(t, plain); hb.Load1Milli != nil || hb.ScratchBudgetMB != nil ||
+		bytes.Contains(body, []byte(`"load1_milli"`)) || bytes.Contains(body, []byte(`"scratch_budget_mb"`)) {
 		t.Fatalf("beat without Load1/Storage carries telemetry fields: %s", body)
 	}
 
 	h := newHarness(t, opts{cfg: func(c *Config) {
 		c.Load1 = func() (int64, error) { return 2450, nil }
+		c.Tiers = func() (l0, l1 proto.FreeTotal) {
+			return proto.FreeTotal{Free: 1 << 40, Total: 1 << 40}, proto.FreeTotal{Free: 4096, Total: 8192}
+		}
 		c.Storage = func() Storage {
 			return Storage{
 				Memory: &proto.Memory{
@@ -33,9 +36,12 @@ func TestLoad1AndMemAvailableInBeat(t *testing.T) {
 	if hb.Load1Milli == nil || *hb.Load1Milli != 2450 {
 		t.Fatalf("Load1Milli = %v, want 2450\n%s", hb.Load1Milli, body)
 	}
-	wantMemMB := int64(((32 << 30) + (512 << 20)) >> 20)
-	if hb.MemAvailableMB == nil || *hb.MemAvailableMB != wantMemMB {
-		t.Fatalf("MemAvailableMB = %v, want %d\n%s", hb.MemAvailableMB, wantMemMB, body)
+	// mem_available_mb is dead (AR-5C §1.4): mem_avail_bytes carries it.
+	if bytes.Contains(body, []byte(`"mem_available_mb"`)) || hb.Memory == nil || hb.Memory.MemAvailBytes != (32<<30)+(512<<20) {
+		t.Fatalf("memory telemetry: %s", body)
+	}
+	if hb.ScratchBudgetMB == nil || *hb.ScratchBudgetMB != (proto.FreeTotal{Free: 4096, Total: 8192}) {
+		t.Fatalf("ScratchBudgetMB = %v\n%s", hb.ScratchBudgetMB, body)
 	}
 	if !h.loop.BeatFits(h.loop.Spec(), h.loop.getPools(), nil) {
 		t.Fatalf("BeatFits returned false for telemetry-enabled beat")

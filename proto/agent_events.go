@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // ErrBodyTooLarge is returned by ParseAgentEventsPush when the payload exceeds MaxAgentEventsBody.
@@ -64,17 +65,43 @@ type AgentEventsAnswer struct {
 // AgentGrantInputs is the typed `Grant.Inputs` payload for `JobKindAgent`.
 // Experimental Wave 2 (AR-5B) node-side forward contract.
 type AgentGrantInputs struct {
-	Engine                string `json:"engine"`
-	Terminal              string `json:"terminal,omitempty"`
-	WorkspaceRef          string `json:"workspace_ref,omitempty"`
-	SnapshotDigest        string `json:"snapshot_digest,omitempty"`
-	WorkingDir            string `json:"working_dir,omitempty"`
-	PromptMode            string `json:"prompt_mode,omitempty"`
-	InitialPrompt         string `json:"initial_prompt,omitempty"`
-	ResumeNativeSessionID string `json:"resume_native_session_id,omitempty"`
-	Model                 string `json:"model,omitempty"`
-	TurnTimeoutS          int64  `json:"turn_timeout_s,omitempty"`
-	HerdrSession          string `json:"herdr_session,omitempty"`
+	Engine   string `json:"engine"`
+	Terminal string `json:"terminal,omitempty"`
+	// Workspace is the runtime-2 workspace (D3): the node clones Base
+	// from its mirror of Repo into the job's own tier. Nil: the engine
+	// runs in WorkingDir under agent_work_root (attended, the operator's
+	// own checkout).
+	Workspace             *AgentWorkspace `json:"workspace,omitempty"`
+	WorkingDir            string          `json:"working_dir,omitempty"`
+	PromptMode            string          `json:"prompt_mode,omitempty"`
+	InitialPrompt         string          `json:"initial_prompt,omitempty"`
+	ResumeNativeSessionID string          `json:"resume_native_session_id,omitempty"`
+	Model                 string          `json:"model,omitempty"`
+	TurnTimeoutS          int64           `json:"turn_timeout_s,omitempty"`
+	HerdrSession          string          `json:"herdr_session,omitempty"`
+}
+
+// AgentWorkspace is a runtime-2 agent's workspace: a repository the node
+// mirrors and the commit the agent starts from.
+type AgentWorkspace struct {
+	Repo string `json:"repo"`
+	Base string `json:"base"`
+}
+
+var (
+	workspaceRepoRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	commitRE        = regexp.MustCompile(`^[0-9a-f]{40}$`)
+)
+
+// Validate checks a workspace: a plain repository name and a 40-hex base.
+func (w AgentWorkspace) Validate() error {
+	if !workspaceRepoRE.MatchString(w.Repo) || strings.Contains(w.Repo, "..") {
+		return fmt.Errorf("agent inputs: workspace repo %q", w.Repo)
+	}
+	if !commitRE.MatchString(w.Base) {
+		return fmt.Errorf("agent inputs: workspace base %q is not a 40-hex commit", w.Base)
+	}
+	return nil
 }
 
 var engineRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -209,6 +236,14 @@ func ParseAgentGrantInputs(raw json.RawMessage) (AgentGrantInputs, error) {
 	case "", "interactive", "oneshot", "resume":
 	default:
 		return AgentGrantInputs{}, fmt.Errorf("agent inputs: invalid prompt_mode %q", in.PromptMode)
+	}
+	if in.Workspace != nil {
+		if err := in.Workspace.Validate(); err != nil {
+			return AgentGrantInputs{}, err
+		}
+		if in.WorkingDir != "" {
+			return AgentGrantInputs{}, errors.New("agent inputs: workspace and working_dir are exclusive")
+		}
 	}
 	return in, nil
 }

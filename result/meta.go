@@ -29,6 +29,9 @@ const (
 	WrapPopulateFailed        = "populate_failed"
 	WrapSandboxFailed         = "sandbox_failed"
 	WrapTmpfsBudgetExceeded   = "tmpfs_budget_exceeded"
+	// WrapScratchBudgetExceeded: the watchdog killed an L1 job because its
+	// data mount fell under half its floor (D2); it is requeued elsewhere.
+	WrapScratchBudgetExceeded = "scratch_budget_exceeded"
 	WrapUnsupported           = "unsupported_kind"
 	// WrapAgentDrained marks a JobKind::Agent lease interrupted by cooperative Epoch Drain for handoff.
 	// Experimental Wave 2 (AR-5B) node-side outcome code.
@@ -59,13 +62,45 @@ type Env struct {
 // Experimental Wave 2 (AR-5B) node-side forward contract: upstream
 // spawn-node-proto@6462c993 ResultMeta ignores unknown fields until Wave 2 lands.
 type AgentHandoff struct {
-	HandoffReason           string `json:"handoff_reason,omitempty"`
-	Terminal                string `json:"terminal,omitempty"`
-	Engine                  string `json:"engine,omitempty"`
-	NativeSessionID         string `json:"native_session_id,omitempty"`
-	WorkspaceSnapshotDigest string `json:"workspace_snapshot_digest,omitempty"`
-	LatestKey               string `json:"latest_key,omitempty"`
+	HandoffReason   string `json:"handoff_reason,omitempty"`
+	Terminal        string `json:"terminal,omitempty"`
+	Engine          string `json:"engine,omitempty"`
+	NativeSessionID string `json:"native_session_id,omitempty"`
+	LatestKey       string `json:"latest_key,omitempty"`
 }
+
+// AgentReturn is what a runtime-2 agent hands back (AR-5C §2.9): the
+// commit it started from, the commit it ended on, the git bundle
+// base..head that carries the work (0 bytes and the empty file's SHA-256
+// when head == base), and its report (.spawn/report.md, at most 64 KiB).
+// The bundle follows the log in the result body.
+type AgentReturn struct {
+	Base         string `json:"base"`
+	Head         string `json:"head"`
+	BundleBytes  int64  `json:"bundle_bytes"`
+	BundleSHA256 string `json:"bundle_sha256"`
+	Report       string `json:"report"`
+}
+
+// Validate checks the contract's bounds.
+func (a *AgentReturn) Validate() error {
+	if !proto.IsLowerHex(a.Base, 40) || !proto.IsLowerHex(a.Head, 40) {
+		return errors.New("agent_return: base and head must be 40 lowercase hex")
+	}
+	if a.BundleBytes < 0 || a.BundleBytes > proto.MaxResultBundle || (a.Head == a.Base) != (a.BundleBytes == 0) {
+		return errors.New("agent_return: bundle_bytes out of bounds (0 exactly when head == base)")
+	}
+	if !proto.IsLowerHex(a.BundleSHA256, 64) {
+		return errors.New("agent_return: bundle_sha256 must be 64 lowercase hex")
+	}
+	if len(a.Report) > proto.MaxAgentReport || !utf8.ValidString(a.Report) {
+		return errors.New("agent_return: report over 64 KiB or not UTF-8")
+	}
+	return nil
+}
+
+// BundleFile is the agent's bundle in a result directory.
+const BundleFile = "bundle"
 
 // Meta is the metadata line, fields in the order of section 3.5 (the
 // golden fixture result.meta.json). The four trailing fields are omitted
@@ -89,12 +124,18 @@ type Meta struct {
 	WrapperError string        `json:"wrapper_error,omitempty"`
 	Telemetry    *Telemetry    `json:"telemetry,omitempty"`
 	AgentHandoff *AgentHandoff `json:"agent_handoff,omitempty"`
+	AgentReturn  *AgentReturn  `json:"agent_return,omitempty"`
 }
 
 // Marshal is the single metadata line (no newline): compact, no HTML
 // escaping, every JSON rule of section 2.2, under 256 KiB.
 func (m Meta) Marshal() ([]byte, error) {
 	m.V = 1
+	if m.AgentReturn != nil {
+		if err := m.AgentReturn.Validate(); err != nil {
+			return nil, err
+		}
+	}
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)

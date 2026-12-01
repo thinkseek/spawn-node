@@ -32,7 +32,7 @@ var reloadableKeys = map[string]bool{
 	"labels": true, "resources_total": true, "capacities_total": true, "versions": true,
 	"agent_engines": true, "gate_cap_mb": true, "min_free_gb": true,
 	"root_min_free_gb": true, "work_min_free_gb": true, "mem_min_free_gb": true,
-	"gc_quotas": true, "tmpfs_budget_mb": true,
+	"gc_quotas": true, "tmpfs_budget_mb": true, "agent_engine_homes": true,
 }
 
 // specKeys rebuild the advertised spec (BaseSpec, agent probes) and are
@@ -219,6 +219,8 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	n.gateOffered.Store(gateCap > 0)
 	n.AgentExecutor.UpdateCapacities(agentCaps)
 	n.AgentExecutor.UpdateEngines(next.AgentEngines)
+	n.AgentExecutor.UpdateEngineHomes(next.AgentEngineHomes)
+	n.Executor.SetGateSlots(gateCap)
 	if routeAgent {
 		n.agentRouted = true
 		n.Router.SetAgent(n.AgentExecutor)

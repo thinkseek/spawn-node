@@ -1,0 +1,272 @@
+package agentexec
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"unicode/utf8"
+
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+// The in-jail wrapper, `spawn-node agent-wrap` (AR-5C §4.2):
+//
+//  1. git clone --shared --no-checkout <mirror> D/ws; checkout --detach <base>
+//  2. run the engine in the same process group (no setsid, no setpgid: the
+//     pane's foreground group is where herdr finds the engine), its
+//     standard streams on the PTY, HUP/INT/TERM forwarded to it;
+//  3. when it exits: stage everything but .spawn and commit --no-verify
+//     when anything is staged; bundle <base>..HEAD into O/bundle when HEAD
+//     moved; copy .spawn/report.md (at most 64 KiB) to O/report; write
+//     O/handoff.json {base, head, bundle_bytes, bundle_sha256};
+//  4. exit with the engine's status.
+//
+// A failure before the engine starts exits WrapFailedExit without a
+// handoff.json: the executor reports it as a wrapper error.
+
+// Files in a job's out directory.
+const (
+	HandoffFile = "handoff.json"
+	ReportFile  = "report"
+	BundleFile  = "bundle"
+)
+
+// WrapFailedExit is agent-wrap's status when it could not start the
+// engine (or could not hand back its work).
+const WrapFailedExit = 125
+
+// Handoff is O/handoff.json.
+type Handoff struct {
+	Base         string `json:"base"`
+	Head         string `json:"head"`
+	BundleBytes  int64  `json:"bundle_bytes"`
+	BundleSHA256 string `json:"bundle_sha256"`
+}
+
+// WrapOptions is agent-wrap's command line.
+type WrapOptions struct {
+	Dir    string   // D: the job's scratch (L0 tmpfs or L1)
+	Out    string   // O: the job's out directory
+	Mirror string   // the bare mirror
+	Base   string   // the commit the workspace starts at
+	Git    string   // git ("": git on PATH)
+	Engine []string // the engine's argv
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+}
+
+// ParseWrapArgs reads `agent-wrap --dir D --out O --mirror M --base B
+// [--git G] -- <engine argv>`.
+func ParseWrapArgs(args []string) (WrapOptions, error) {
+	fs := flag.NewFlagSet("agent-wrap", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var o WrapOptions
+	fs.StringVar(&o.Dir, "dir", "", "")
+	fs.StringVar(&o.Out, "out", "", "")
+	fs.StringVar(&o.Mirror, "mirror", "", "")
+	fs.StringVar(&o.Base, "base", "", "")
+	fs.StringVar(&o.Git, "git", "", "")
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	o.Engine = fs.Args()
+	for _, p := range []string{o.Dir, o.Out, o.Mirror} {
+		if !filepath.IsAbs(p) {
+			return o, fmt.Errorf("agent-wrap: --dir, --out and --mirror must be absolute")
+		}
+	}
+	if !proto.IsLowerHex(o.Base, 40) {
+		return o, errors.New("agent-wrap: --base must be a 40-hex commit")
+	}
+	if len(o.Engine) == 0 {
+		return o, errors.New("agent-wrap: no engine after --")
+	}
+	return o, nil
+}
+
+// Workspace is D/ws.
+func (o WrapOptions) Workspace() string { return filepath.Join(o.Dir, "ws") }
+
+func (o WrapOptions) git(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	bin := o.Git
+	if bin == "" {
+		bin = "git"
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return out, fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, firstLineLimited(stderr.String(), 200))
+	}
+	return out, nil
+}
+
+// Wrap runs the wrapper and returns the process status.
+func Wrap(o WrapOptions) int {
+	if o.Stdin == nil {
+		o.Stdin = os.Stdin
+	}
+	if o.Stdout == nil {
+		o.Stdout = os.Stdout
+	}
+	if o.Stderr == nil {
+		o.Stderr = os.Stderr
+	}
+	fail := func(format string, a ...any) int {
+		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: "+format+"\n", a...)
+		return WrapFailedExit
+	}
+	ctx := context.Background()
+	if err := os.MkdirAll(filepath.Join(o.Dir, "tmp"), 0o700); err != nil {
+		return fail("%v", err)
+	}
+	ws := o.Workspace()
+	if _, err := o.git(ctx, o.Dir, "clone", "--quiet", "--shared", "--no-checkout", o.Mirror, ws); err != nil {
+		return fail("%v", err)
+	}
+	if _, err := o.git(ctx, ws, "checkout", "--quiet", "--detach", o.Base); err != nil {
+		return fail("%v", err)
+	}
+	status := runEngine(o, ws)
+	if err := o.handBack(ctx); err != nil {
+		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: hand back: %v\n", err)
+		return WrapFailedExit
+	}
+	return status
+}
+
+// runEngine runs the engine in this process group with the PTY as its
+// standard streams, forwarding HUP, INT and TERM; its status (128+signal
+// when a signal ended it).
+func runEngine(o WrapOptions, ws string) int {
+	cmd := exec.Command(o.Engine[0], o.Engine[1:]...)
+	cmd.Dir = ws
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = o.Stdin, o.Stdout, o.Stderr
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: start %s: %v\n", o.Engine[0], err)
+		return 127
+	}
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case s := <-sigs:
+				_ = cmd.Process.Signal(s)
+			case <-done:
+				return
+			}
+		}
+	}()
+	err := cmd.Wait()
+	close(done)
+	if err == nil {
+		return 0
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal())
+		}
+		return ee.ExitCode()
+	}
+	return 127
+}
+
+// handBack commits the engine's work, bundles base..HEAD, copies the
+// report and writes handoff.json (last: its presence means the rest is
+// complete).
+func (o WrapOptions) handBack(ctx context.Context) error {
+	ws := o.Workspace()
+	if _, err := o.git(ctx, ws, "add", "-A", "--", ".", ":(exclude).spawn"); err != nil {
+		return err
+	}
+	if _, err := o.git(ctx, ws, "diff", "--cached", "--quiet"); err != nil {
+		if _, err := o.git(ctx, ws, "commit", "--quiet", "--no-verify", "-m", "spawn agent: uncommitted work at exit"); err != nil {
+			return err
+		}
+	}
+	headOut, err := o.git(ctx, ws, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	head := strings.TrimSpace(string(headOut))
+	if !proto.IsLowerHex(head, 40) {
+		return fmt.Errorf("HEAD %q", head)
+	}
+	h := Handoff{Base: o.Base, Head: head, BundleSHA256: hex.EncodeToString(sha256.New().Sum(nil))}
+	bundle := filepath.Join(o.Out, BundleFile)
+	_ = os.Remove(bundle)
+	if head != o.Base {
+		if _, err := o.git(ctx, ws, "bundle", "create", "--quiet", bundle, o.Base+".."+"HEAD"); err != nil {
+			return err
+		}
+		f, err := os.Open(bundle)
+		if err != nil {
+			return err
+		}
+		sum := sha256.New()
+		n, err := io.Copy(sum, f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+		if n > proto.MaxResultBundle {
+			return fmt.Errorf("bundle of %d bytes over %d", n, proto.MaxResultBundle)
+		}
+		h.BundleBytes, h.BundleSHA256 = n, hex.EncodeToString(sum.Sum(nil))
+	}
+	if err := writeReport(filepath.Join(ws, ".spawn", "report.md"), filepath.Join(o.Out, ReportFile)); err != nil {
+		return err
+	}
+	b, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(o.Out, HandoffFile+".part")
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(o.Out, HandoffFile))
+}
+
+// writeReport copies at most MaxAgentReport bytes of src (cut back to a
+// whole UTF-8 sequence, invalid bytes dropped) to dst; no src is an empty report. A symlink is
+// never followed out of the workspace: it is no report.
+func writeReport(src, dst string) error {
+	var b []byte
+	if fi, err := os.Lstat(src); err == nil && fi.Mode().IsRegular() {
+		f, err := os.Open(src)
+		if err != nil {
+			return err
+		}
+		b, err = io.ReadAll(io.LimitReader(f, proto.MaxAgentReport))
+		f.Close()
+		if err != nil {
+			return err
+		}
+		for i := 0; i < utf8.UTFMax-1 && len(b) > 0 && !utf8.Valid(b); i++ {
+			b = b[:len(b)-1] // a sequence the cut split
+		}
+		b = []byte(strings.ToValidUTF8(string(b), "")) // only ever shrinks
+	}
+	return os.WriteFile(dst, b, 0o600)
+}

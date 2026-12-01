@@ -23,8 +23,20 @@ type beatInputs struct {
 	load1Milli *int64
 	power      *proto.PowerTelemetry
 	warmBases  []string
-	tmpfsUsed  int64 // the local budget's reservations (see Config.TmpfsUsed)
-	worstFree  bool  // BeatFits: every free count at its widest possible value
+	tmpfsUsed  int64     // the local budget's reservations (see Config.TmpfsUsed)
+	tiers      *tierFree // Config.Tiers' sample (nil: static budget)
+	worstFree  bool      // BeatFits: every free count at its widest possible value
+}
+
+// tierFree is one sample of the storage tiers.
+type tierFree struct{ l0, l1 proto.FreeTotal }
+
+func (l *Loop) sampleTiers() *tierFree {
+	if l.cfg.Tiers == nil {
+		return nil
+	}
+	l0, l1 := l.cfg.Tiers()
+	return &tierFree{l0, l1}
 }
 
 // BuildBeat makes the beat body: the full form, then without the storage
@@ -138,6 +150,7 @@ func (l *Loop) liveInputs() (beatInputs, error) {
 	}
 	in.warmBases = l.warmBases()
 	in.tmpfsUsed = l.tmpfsUsed()
+	in.tiers = l.sampleTiers()
 	return in, nil
 }
 
@@ -178,6 +191,7 @@ func (l *Loop) quietInputs() beatInputs {
 	in.load1Milli = l.sampleLoad1()
 	in.warmBases = l.warmBases()
 	in.tmpfsUsed = l.tmpfsUsed()
+	in.tiers = l.sampleTiers()
 	return in
 }
 
@@ -222,6 +236,9 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 	var declaredTmpfs big.Int
 	for _, h := range in.running {
 		for name, n := range h.Cost {
+			if in.tiers != nil && name == "scratch_mb" {
+				continue // the tiers' free is net of it
+			}
 			if name == "tmpfs_mb" {
 				declaredTmpfs.Add(&declaredTmpfs, big.NewInt(n))
 				continue
@@ -254,12 +271,26 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 	reserved := clampInt64(&declaredTmpfs)
 	free := new(big.Int).Sub(big.NewInt(tmpfsTotal), big.NewInt(max(reserved, in.tmpfsUsed)))
 	tmpfsFree := min(max(clampInt64(free), 0), max(tmpfsTotal, 0))
+	var scratch *proto.FreeTotal
+	if in.tiers != nil {
+		// Dynamic (§1.2): the tiers' L0 free is already net of what every
+		// lease holds and bounded by the ephemeral RAM budget.
+		tmpfsFree = min(max(in.tiers.l0.Free, 0), tmpfsFree)
+		if in.tiers.l1.Total > 0 {
+			l1 := in.tiers.l1
+			l1.Free = min(max(l1.Free, 0), l1.Total)
+			scratch = &l1
+		}
+	}
 	if in.worstFree {
 		// The widest each free count can be once any subset of what is
 		// held is released: tmpfs is held within [0, total], so its total;
 		// a pool's anywhere between its two ends, with the total and the
 		// current value in between.
 		tmpfsFree = max(tmpfsTotal, 0)
+		if scratch != nil {
+			scratch.Free = scratch.Total
+		}
 		for i := range pools {
 			pools[i].Free = widest(pools[i].Free, pools[i].Total, ends[i][0], ends[i][1])
 		}
@@ -272,17 +303,13 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 		state = "draining"
 	}
 	st := in.storage
-	var memAvailMB *int64
-	if st.Memory != nil && st.Memory.MemAvailBytes >= 0 {
-		mb := st.Memory.MemAvailBytes >> 20
-		memAvailMB = &mb
-	}
 	hb := proto.Heartbeat{
 		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(specBody),
 		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: tmpfsTotal},
+		ScratchBudgetMB:     scratch,
 		LeaseResultsPending: in.pending, Edge: edge,
-		Load1Milli: in.load1Milli, MemAvailableMB: memAvailMB,
-		BuildSHA: l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
+		Load1Milli: in.load1Milli,
+		BuildSHA:   l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
 		UnreadyReasons: in.unready, Memory: st.Memory, Disks: st.Disks, RootDiskMisuse: st.RootDiskMisuse,
 		Power: in.power, WarmBases: in.warmBases,
 	}

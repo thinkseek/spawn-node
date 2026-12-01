@@ -160,6 +160,7 @@ type entry struct {
 	seq    uint64
 	killed bool
 	full   bool
+	fill   int // the most of its slot seen used, in percent
 }
 
 type exited struct {
@@ -176,7 +177,14 @@ type Watchdog struct {
 	Now      func() time.Time
 	Logf     func(format string, a ...any)
 
+	// Tiers, when set, adds the storage-tier rules (AR-5C §1.3): W3
+	// pre-OOM kills the newest L0 job (Reason), D2 kills the newest L1 job
+	// (ReasonScratch). Set it before Run.
+	Tiers Tiers
+
 	mu       sync.Mutex
+	killers  map[string]func(reason string) // jobs watched for the tier rules only
+	victims  map[string]bool                // tier victims not yet gone
 	jobs     map[string]*entry
 	exits    []exited
 	baseline int64
@@ -223,11 +231,23 @@ func (w *Watchdog) Add(j Job) {
 	w.jobs[j.ID] = &entry{Job: j, added: w.Now(), seq: w.seq}
 }
 
+// Fill is the most of id's slot seen used, in percent (0: never
+// measured): a gate that fails at OverflowPct or more ran out of L0.
+func (w *Watchdog) Fill(id string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if e, ok := w.jobs[id]; ok {
+		return e.fill
+	}
+	return 0
+}
+
 // Remove stops watching a job whose namespace is gone; its charge still
 // counts for the grace window.
 func (w *Watchdog) Remove(id string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	delete(w.victims, id)
 	if e, ok := w.jobs[id]; ok {
 		delete(w.jobs, id)
 		w.exits = append(w.exits, exited{e.ChargeBytes, w.Now(), e.killed})
@@ -236,6 +256,13 @@ func (w *Watchdog) Remove(id string) {
 
 // Tick is one check; it returns the id of a job it killed, if any.
 func (w *Watchdog) Tick() string {
+	if id := w.tierTick(); id != "" {
+		return id
+	}
+	return w.shmemTick()
+}
+
+func (w *Watchdog) shmemTick() string {
 	shmem, err := w.Probe.Shmem()
 	w.mu.Lock()
 	now := w.Now()
@@ -285,6 +312,10 @@ func (w *Watchdog) Tick() string {
 
 	for _, e := range jobs {
 		if used, size, err := w.Probe.Slot(e.Pid, e.Slot); err == nil && size > 0 {
+			pct := int(min(used*100/size, 100))
+			w.mu.Lock()
+			e.fill = max(e.fill, pct)
+			w.mu.Unlock()
 			full := used*100 > size*95
 			if full && !e.full {
 				w.Logf("watchdog: %s: slot %d%% full; left alone (the gate sees ENOSPC)", e.ID, used*100/size)

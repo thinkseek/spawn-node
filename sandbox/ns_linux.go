@@ -184,10 +184,13 @@ func RunInit() int {
 	if err := syscall.Mount("none", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return fail(ErrMount, "make / private: %v", err)
 	}
-	// 2. The sized tmpfs on the slot.
-	if err := syscall.Mount("tmpfs", plan.Slot, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV,
-		"size="+strconv.FormatInt(plan.TmpfsMB, 10)+"m,mode=0700"); err != nil {
-		return fail(ErrMount, "tmpfs on %s: %v", plan.Slot, err)
+	// 2. The sized tmpfs on the slot (L0); a slot of tmpfs_mb 0 is the
+	// job's own directory on an L1 data mount, used as it is.
+	if plan.TmpfsMB > 0 {
+		if err := syscall.Mount("tmpfs", plan.Slot, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV,
+			"size="+strconv.FormatInt(plan.TmpfsMB, 10)+"m,mode=0700"); err != nil {
+			return fail(ErrMount, "tmpfs on %s: %v", plan.Slot, err)
+		}
 	}
 	// 3. ro000 masks, then the assertion.
 	for _, m := range plan.Mask {

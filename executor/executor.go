@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ import (
 	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/sandbox"
 	nodesync "github.com/thinkseek/spawn-node/sync"
+	"github.com/thinkseek/spawn-node/tiers"
 	"github.com/thinkseek/spawn-node/watchdog"
 )
 
@@ -65,6 +67,13 @@ type Config struct {
 	Budget   *watchdog.Budget
 	Watchdog *watchdog.Watchdog // nil: none
 	Git      string
+	// Tiers, when set, reserves a gate's tmpfs_mb on L0 (W1: within the
+	// ephemeral RAM budget too) and its scratch_mb on L1, where the gate's
+	// slot is a directory <L1>/spawn-node/gate/<job>.<epoch> (Backing Dir).
+	// Its L0 ledger must be Budget.
+	Tiers *tiers.Tiers
+	// Cores sizes the gate's build jobs (0: runtime.NumCPU()).
+	Cores int
 
 	ForbidReadable []string // masked ro000 and asserted unreadable
 	StateDir       string   // masked too (the node key)
@@ -108,6 +117,7 @@ type Executor struct {
 	// The gate's limits (config reload): new grants snapshot them at Start.
 	gateCapMB int64
 	minFreeGB int64
+	gateSlots int64 // gate_sandbox total (SetGateSlots)
 
 	// beforeRelease (tests) runs just before a job's budget and slot
 	// return.
@@ -293,10 +303,10 @@ func (e *Executor) use(r, w string, delta int) {
 // plus 4 GiB of headroom when the grant names none.
 func (e *Executor) Charge(g *proto.Grant) int64 {
 	capMB, _ := e.Limits()
-	return charge(g, capMB)
+	return chargeOf(g, capMB)
 }
 
-func charge(g *proto.Grant, capMB int64) int64 {
+func chargeOf(g *proto.Grant, capMB int64) int64 {
 	if v, ok := g.Cost["tmpfs_mb"]; ok && v > 0 {
 		return v
 	}
@@ -317,6 +327,44 @@ func (e *Executor) SetLimits(gateCapMB, minFreeGB int64) {
 	e.gateCapMB, e.minFreeGB = gateCapMB, minFreeGB
 	e.mu.Unlock()
 }
+
+// SetGateSlots sets gate_sandbox's total, which sizes each gate's build
+// jobs (SPAWN_GATE_JOBS = cores / slots).
+func (e *Executor) SetGateSlots(n int64) {
+	e.mu.Lock()
+	e.gateSlots = n
+	e.mu.Unlock()
+}
+
+// SizedEnv is what the node sets for a gate's parallelism (§4.6), before
+// the grant's env: SPAWN_GATE_BUILD_JOBS = SPAWN_GATE_JOBS =
+// max(1, cores / gate_sandbox total), SPAWN_GATE_HOST_JOBS = cores.
+func SizedEnv(cores int, slots int64) map[string]string {
+	cores = max(cores, 1)
+	per := int64(cores)
+	if slots > 0 {
+		per = max(int64(cores)/slots, 1)
+	}
+	jobs := strconv.FormatInt(per, 10)
+	return map[string]string{
+		"SPAWN_GATE_BUILD_JOBS": jobs,
+		"SPAWN_GATE_JOBS":       jobs,
+		"SPAWN_GATE_HOST_JOBS":  strconv.Itoa(cores),
+	}
+}
+
+// Backing is a gate slot's storage (a closed sum): Tmpfs, the job's own
+// sized tmpfs (L0), or Dir, a directory on an L1 data mount.
+type Backing interface{ isBacking() }
+
+// Tmpfs is an L0 slot: a tmpfs of SizeMB MiB mounted on the slot.
+type Tmpfs struct{ SizeMB int64 }
+
+// Dir is an L1 slot: the directory Path itself.
+type Dir struct{ Path string }
+
+func (Tmpfs) isBacking() {}
+func (Dir) isBacking()   {}
 
 // FloorOverCap reports a free-space floor of floorGB GiB that does not
 // fit a capMB MiB cap (F4), without the overflow floorGB*1024 has for a
@@ -340,41 +388,74 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	}
 	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
 	capMB, minFree := e.Limits()
-	charge := charge(g, capMB)
-	if charge > proto.MaxTmpfsBudgetMB { // its bytes (charge << 20) would not fit int64
-		return nil, fmt.Errorf("%w: tmpfs_mb %d over %d", heartbeat.ErrRefused, charge, int64(proto.MaxTmpfsBudgetMB))
-	}
-	if charge < capMB {
-		return nil, fmt.Errorf("%w: tmpfs_mb %d is below the gate's cap %d", heartbeat.ErrRefused, charge, capMB)
-	}
-	if err := e.cfg.Budget.Reserve(id, charge); err != nil {
+	ask, hasAsk, err := tiers.Of(g.Cost)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+	}
+	var backing Backing
+	var charge int64
+	if hasAsk && ask.Tier == tiers.L1 {
+		// Spilled to L1 (scratch_mb): a directory, no tmpfs.
+		if e.cfg.Tiers == nil {
+			return nil, fmt.Errorf("%w: scratch_mb on a node without storage tiers", heartbeat.ErrRefused)
+		}
+		lease, err := e.cfg.Tiers.Reserve(id, ask)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+		}
+		backing = Dir{Path: filepath.Join(lease.Root, "spawn-node", "gate", id)}
+	} else {
+		charge = chargeOf(g, capMB)
+		if charge > proto.MaxTmpfsBudgetMB { // its bytes (charge << 20) would not fit int64
+			return nil, fmt.Errorf("%w: tmpfs_mb %d over %d", heartbeat.ErrRefused, charge, int64(proto.MaxTmpfsBudgetMB))
+		}
+		if charge < capMB {
+			return nil, fmt.Errorf("%w: tmpfs_mb %d is below the gate's cap %d", heartbeat.ErrRefused, charge, capMB)
+		}
+		if e.cfg.Tiers != nil {
+			_, err = e.cfg.Tiers.Reserve(id, tiers.Ask{Tier: tiers.L0, MB: charge})
+		} else {
+			err = e.cfg.Budget.Reserve(id, charge)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+		}
+		backing = Tmpfs{SizeMB: capMB}
 	}
 	slot, ok := e.takeSlot()
 	if !ok {
-		e.cfg.Budget.Release(id)
+		e.releaseTier(id)
 		return nil, fmt.Errorf("%w: no free slot", heartbeat.ErrRefused)
 	}
 	if err := os.MkdirAll(resultDir, 0o700); err != nil {
-		e.cfg.Budget.Release(id)
+		e.releaseTier(id)
 		e.freeSlot(slot)
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &Job{e: e, g: g, id: id, dir: resultDir, slot: slot, charge: charge, gateCapMB: capMB, minFreeGB: minFree,
+	j := &Job{e: e, g: g, id: id, dir: resultDir, slot: slot, charge: charge, backing: backing, gateCapMB: capMB, minFreeGB: minFree,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), started: e.cfg.Now(), code: -1}
 	go j.run()
 	return j, nil
 }
 
+// releaseTier refunds job id's reservation on whichever tier holds it.
+func (e *Executor) releaseTier(id string) {
+	if e.cfg.Tiers != nil {
+		e.cfg.Tiers.Release(id)
+	}
+	e.cfg.Budget.Release(id)
+}
+
 // Job is one running gate; it implements leases.Job and leases.Canceler.
 type Job struct {
-	e      *Executor
-	g      *proto.Grant
-	id     string
-	dir    string
-	slot   string
-	charge int64
+	e       *Executor
+	g       *proto.Grant
+	id      string
+	dir     string
+	slot    string
+	charge  int64
+	backing Backing
 	// gateCapMB and minFreeGB are the executor's limits when the grant
 	// was accepted.
 	gateCapMB int64
@@ -549,7 +630,7 @@ func (j *Job) run() {
 		if e.beforeRelease != nil {
 			e.beforeRelease(j)
 		}
-		e.cfg.Budget.Release(j.id)
+		e.releaseTier(j.id)
 		e.freeSlot(j.slot)
 		close(j.done)
 		if e.cfg.OnFinished != nil &&
@@ -770,10 +851,21 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		minFree = n
 	}
-	if FloorOverCap(minFree, j.gateCapMB) {
-		return nil, wrap(result.WrapFloorOverCap, fmt.Errorf("floor %d GiB over the %d MiB cap", minFree, j.gateCapMB))
-	}
+	tmpfsMB := int64(0)
 	slotDir := filepath.Join(e.cfg.WorkRoot, "w", j.slot)
+	switch b := j.backing.(type) {
+	case Tmpfs:
+		if FloorOverCap(minFree, j.gateCapMB) {
+			return nil, wrap(result.WrapFloorOverCap, fmt.Errorf("floor %d GiB over the %d MiB cap", minFree, j.gateCapMB))
+		}
+		tmpfsMB = b.SizeMB
+	case Dir:
+		// L1: the slot is the job's own directory on the data mount,
+		// made empty now and removed when the job ends.
+		slotDir = b.Path
+		_ = cas.RemoveTree(slotDir)
+		*cleanups = append(*cleanups, func() { _ = cas.RemoveTree(slotDir) })
+	}
 	if !filepath.IsAbs(slotDir) {
 		abs, err := filepath.Abs(slotDir)
 		if err != nil {
@@ -784,7 +876,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if err := os.MkdirAll(slotDir, 0o700); err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
-	if !e.cfg.Launcher.Isolated() {
+	if _, isDir := j.backing.(Dir); !isDir && !e.cfg.Launcher.Isolated() {
 		// No tmpfs: the slot is a plain directory that must start empty.
 		_ = cas.RemoveTree(slotDir)
 		if err := os.MkdirAll(slotDir, 0o700); err != nil {
@@ -823,6 +915,16 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		"SPAWN_GATE_VERDICT":     filepath.Join(slotDir, "o", "verdict"),
 		"SPAWN_GATE_MIN_FREE_GB": strconv.FormatInt(j.minFreeGB, 10),
 	}
+	cores := e.cfg.Cores
+	if cores <= 0 {
+		cores = runtime.NumCPU()
+	}
+	e.mu.Lock()
+	slots := e.gateSlots
+	e.mu.Unlock()
+	for k, v := range SizedEnv(cores, slots) {
+		envm[k] = v
+	}
 	if err := proto.CheckGrantEnv(g.Env); err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
@@ -839,7 +941,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
 	plan := &sandbox.Plan{
-		Slot: slotDir, TmpfsMB: j.gateCapMB,
+		Slot: slotDir, TmpfsMB: tmpfsMB,
 		Mask:        append(append([]string(nil), e.cfg.ForbidReadable...), e.cfg.StateDir),
 		Mkdirs:      []string{"c", "t", "o"},
 		Untar:       untar,
@@ -925,7 +1027,11 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 	j.pid = proc.Pid()
 	j.mu.Unlock()
 	if e.cfg.Watchdog != nil && j.pid > 0 {
-		e.cfg.Watchdog.Add(watchdog.Job{ID: j.id, Pid: j.pid, Slot: p.plan.Slot, ChargeBytes: j.charge << 20, Kill: j.kill})
+		if _, onL1 := j.backing.(Dir); onL1 {
+			e.cfg.Watchdog.Watch(j.id, j.kill) // D2 only: it holds no tmpfs
+		} else {
+			e.cfg.Watchdog.Add(watchdog.Job{ID: j.id, Pid: j.pid, Slot: p.plan.Slot, ChargeBytes: j.charge << 20, Kill: j.kill})
+		}
 	}
 	// A cancel that arrived while launching still kills the group.
 	if j.ctx.Err() != nil && j.getReason() != "" {
@@ -949,8 +1055,11 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 	// SIGKILL the whole group now, before the watchdog forgets the job and
 	// before the budget and the slot return.
 	j.killGroup()
+	fill := 0
 	if e.cfg.Watchdog != nil {
+		fill = e.cfg.Watchdog.Fill(j.id)
 		e.cfg.Watchdog.Remove(j.id)
+		e.cfg.Watchdog.Unwatch(j.id)
 	}
 	j.setPhase("collecting")
 	o := proc.Outcome()
@@ -961,8 +1070,14 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 		return
 	}
 	code := o.WrapperError
-	if r := j.getReason(); r == watchdog.Reason {
+	if r := j.getReason(); r == watchdog.Reason || r == watchdog.ReasonScratch {
 		code = r
+	}
+	if code == "" && Overflowed(o, fill) {
+		// L0 overflow: the gate failed with its tmpfs (nearly) full; it is
+		// requeued on L1 (scratch_mb), never judged.
+		j.logf("gate failed with its tmpfs %d%% full: %s", fill, result.WrapTmpfsBudgetExceeded)
+		code = result.WrapTmpfsBudgetExceeded
 	}
 	if code == "" && !o.Started {
 		code = result.WrapSandboxFailed
@@ -971,6 +1086,17 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 		j.logf("sandbox: %s %s", code, o.Detail)
 	}
 	j.finishWith(meta, code, &o, &info)
+}
+
+// OverflowPct is how full a gate's tmpfs is, at least, when a failure
+// counts as its L0 budget exceeded.
+const OverflowPct = 99
+
+// Overflowed reports a gate that ran and failed (any exit other than 0,
+// or a signal) with its tmpfs at least OverflowPct full.
+func Overflowed(o sandbox.Outcome, fillPct int) bool {
+	failed := o.Signal != nil || o.ExitCode != nil && *o.ExitCode != 0
+	return o.Started && failed && fillPct >= OverflowPct
 }
 
 // finish writes a result for a job whose gate never ran (empty log).

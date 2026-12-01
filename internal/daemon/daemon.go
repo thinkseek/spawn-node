@@ -40,6 +40,7 @@ import (
 	"github.com/thinkseek/spawn-node/sandbox"
 	"github.com/thinkseek/spawn-node/spec"
 	nodesync "github.com/thinkseek/spawn-node/sync"
+	"github.com/thinkseek/spawn-node/tiers"
 	"github.com/thinkseek/spawn-node/watchdog"
 )
 
@@ -65,9 +66,11 @@ type Options struct {
 	// TelemetryFlushInterval rate-limits background telemetry.json writes (zero: defaultTelemetryFlushInterval).
 	TelemetryFlushInterval time.Duration
 	// Agent readiness and platform hooks (primarily for tests).
-	SandboxSupported       func() bool
-	ProbeHerdr             func(ctx context.Context, sock string) agentexec.HerdrProbeResult
-	ProbeEngine            func(ctx context.Context, engine, bin string) agentexec.EngineProbeResult
+	SandboxSupported func() bool
+	ProbeHerdr       func(ctx context.Context, sock string) agentexec.HerdrProbeResult
+	ProbeEngine      func(ctx context.Context, engine, bin string) agentexec.EngineProbeResult
+	// ProbeJail replaces the agent jail's smoke probe (tests; nil: run it).
+	ProbeJail              func(ctx context.Context, p agentexec.JailProbe) (string, error)
 	HerdrClient            agentexec.HerdrAPI
 	AgentEventPollInterval time.Duration
 	// Storage and gate probes behind readiness, the beat's telemetry and
@@ -103,6 +106,7 @@ type Node struct {
 	Router        *KindRouter
 	Submitter     *result.Submitter
 	Budget        *watchdog.Budget
+	Tiers         *tiers.Tiers
 	Watchdog      *watchdog.Watchdog
 	Readiness     *readiness.Monitor
 	baseMu        sync.Mutex
@@ -308,10 +312,27 @@ func Run(ctx context.Context, o Options) error {
 		probeEngineFn = agentexec.ProbeEngine
 	}
 	workRoot, agentWorkRoot := c.WorkRoots(o.Root)
+	home, _ := os.UserHomeDir()
+	scratch := o.Root
+	if len(c.L1Roots) > 0 {
+		scratch = c.L1Roots[0]
+	}
+	jailMasks := agentexec.MaskSet{
+		StateDir: st.Dir, CAS: store.Root, Results: n.results, AgentRoot: agentWorkRoot,
+		GateJobs: filepath.Join(workRoot, "w"), ConfigFile: o.ConfigPath, ForbidReadable: c.ForbidReadablePaths,
+		Home: home, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
+	}
+	for _, r := range c.L1Roots {
+		jailMasks.EngineHomeRoots = append(jailMasks.EngineHomeRoots, filepath.Join(r, "spawn-node"))
+	}
+	for _, h := range c.AgentEngineHomes {
+		jailMasks.EngineHomeRoots = append(jailMasks.EngineHomeRoots, filepath.Dir(h))
+	}
+	jail, jailVersion := jailSetup(ctx, c, nsSupported, o.Launcher == nil, st.Dir, scratch, jailMasks, o.ProbeJail, logf)
 
 	var agentPoll bool
 	n.baseMu.Lock()
-	effSpec := prepareEffectiveSpec(ctx, n.base, c, nsSupported, o.Launcher == nil, probeHerdrFn, probeEngineFn,
+	effSpec := prepareEffectiveSpec(ctx, n.base, c, nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
 		func(what, detail string) { logf("agent probe: %s: %s", what, detail) })
 	n.base = effSpec
 	agentCaps := agentCapacitiesFromSpec(effSpec)
@@ -320,12 +341,33 @@ func Run(ctx context.Context, o Options) error {
 	n.reprobe = func(ctx context.Context, base *spec.Spec, c *Config) *spec.Spec {
 		// A reload logs what the probe decided, never its detail (paths
 		// from the file, an engine's own output).
-		return prepareEffectiveSpec(ctx, base, c, nsSupported, o.Launcher == nil, probeHerdrFn, probeEngineFn,
+		return prepareEffectiveSpec(ctx, base, c, nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
 			func(what, _ string) { logf("config reload: agent probe: %s", what) })
 	}
 	n.Budget = watchdog.NewBudget(base.TmpfsBudgetMB)
+	n.disks, n.memory = o.Disks, o.Memory
+	if n.disks == nil {
+		n.disks = hostdisk.Local{}
+	}
+	if n.memory == nil {
+		n.memory = hostmem.Read
+	}
+	// The storage tiers (§1.2): L0 is the tmpfs budget's ledger, bounded
+	// by the cgroup-aware ephemeral RAM budget; L1 the data mounts, above
+	// the readiness floor of node data (F_L1).
+	n.Tiers = tiers.New(tiers.Config{
+		L0: n.Budget, L1CapMB: c.L1CapMB, L1Roots: c.L1Roots, Memory: n.memory, Statfs: n.disks.Statfs,
+		NoRAMBound: !launcher.Isolated(),
+		FloorL1: func() uint64 {
+			if n.Readiness == nil {
+				return readiness.DefaultWorkFloor
+			}
+			return n.Readiness.Floors().Work
+		},
+	})
 	n.Watchdog = watchdog.New(watchdog.HostProbe{})
 	n.Watchdog.Logf = logf
+	n.Watchdog.Tiers = tiers.Watch(n.Tiers)
 	if watchdog.Supported() {
 		if err := n.Watchdog.Baseline(); err != nil {
 			logf("watchdog: %v", err)
@@ -354,6 +396,19 @@ func Run(ctx context.Context, o Options) error {
 	}
 	defer n.Leases.Close()
 	n.Submitter.Leases = n.Leases
+	if len(c.L1Roots) > 0 {
+		running, pending := n.Leases.Snapshot()
+		held := map[string]bool{}
+		for _, h := range running {
+			held[fmt.Sprintf("%s.%d", h.JobID, h.LeaseEpoch)] = true
+		}
+		for _, je := range pending {
+			held[fmt.Sprintf("%s.%d", je.JobID, je.LeaseEpoch)] = true
+		}
+		if rm := SweepJobDirs(c.L1Roots, held); len(rm) > 0 {
+			logf("startup: removed %d job directories no lease holds", len(rm))
+		}
+	}
 
 	fetcher := &artifacts.Fetcher{
 		Store:       store,
@@ -372,12 +427,11 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	home, _ := os.UserHomeDir()
 	host, _ := os.Hostname()
 	holds := n.Syncer.Holds()
 	n.Executor, err = executor.New(executor.Config{
 		Root: o.Root, WorkRoot: workRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
-		Launcher: launcher, Budget: n.Budget, Watchdog: n.Watchdog, Git: c.Git,
+		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, Watchdog: n.Watchdog, Git: c.Git,
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir,
 		Path: c.GatePath, Home: home, RustupHome: c.RustupHome, GatePGBin: c.GatePGBin,
 		GateCapMB: c.GateCapMB, MinFreeGB: c.MinFreeGB,
@@ -421,13 +475,6 @@ func Run(ctx context.Context, o Options) error {
 	defer func() { _ = n.PersistTelemetry() }()
 	defer func() { stopBG(); wg.Wait(); n.syncWG.Wait() }()
 
-	n.disks, n.memory = o.Disks, o.Memory
-	if n.disks == nil {
-		n.disks = hostdisk.Local{}
-	}
-	if n.memory == nil {
-		n.memory = hostmem.Read
-	}
 	loadProbe := o.Load1
 	if loadProbe == nil {
 		loadProbe = hostload.ReadMilli
@@ -455,6 +502,24 @@ func Run(ctx context.Context, o Options) error {
 	}
 	gateCap, _ := effSpec.CapacitiesTotal.Get("gate_sandbox")
 	n.gateOffered.Store(gateCap > 0)
+	n.Executor.SetGateSlots(gateCap)
+	// Zero writes to "/" (§1.5): a node offering unattended capacity (gates
+	// on L1 roots, or the agent jail) refuses to start with node data on
+	// the root device.
+	if (gateCap > 0 && len(c.L1Roots) > 0) || jail != nil {
+		paths := append([]string{st.Dir, workRoot, agentWorkRoot, store.Root, n.results}, c.L1Roots...)
+		for _, h := range c.AgentEngineHomes {
+			paths = append(paths, h)
+		}
+		onRoot, err := RootWrites(n.disks, paths)
+		if err != nil {
+			return &heartbeat.ExitError{Code: ExitRootWrite, Reason: "root-write check: " + err.Error()}
+		}
+		if len(onRoot) > 0 {
+			return &heartbeat.ExitError{Code: ExitRootWrite, Reason: fmt.Sprintf("node data on the root device (%s): move it to a data mount", strings.Join(onRoot, ", "))}
+		}
+	}
+	workDirs = append(workDirs, c.L1Roots...)
 	n.dataDirs = slices.Clone(workDirs)
 	n.gcPol.workDirs = slices.Clone(workDirs)
 	n.gcKick = make(chan struct{}, 1)
@@ -484,7 +549,7 @@ func Run(ctx context.Context, o Options) error {
 
 	n.Loop, err = heartbeat.New(heartbeat.Config{
 		Gateway: o.Gateway, Key: key, BootID: bootID, Primary: primary, CellID: initCell, Spec: enrolled,
-		Pools: initPools, TmpfsTotalMB: initTmpfs, TmpfsUsed: n.Budget.Used, Leases: n.Leases, Runner: runner,
+		Pools: initPools, TmpfsTotalMB: initTmpfs, TmpfsUsed: n.Budget.Used, Tiers: n.Tiers.Free, Leases: n.Leases, Runner: runner,
 		OnNeedSync: func(need map[string]string) {
 			if n.Loop != nil && n.Loop.State() != heartbeat.WorkerRunning {
 				return
@@ -538,6 +603,11 @@ func Run(ctx context.Context, o Options) error {
 		Herdr:          o.HerdrClient,
 		Pusher:         n.AgentPusher,
 		Cursors:        n.AgentCursors,
+		Jail:           jail,
+		EngineHomes:    c.AgentEngineHomes,
+		Tiers:          n.Tiers,
+		Mirrors:        n.Executor,
+		Watchdog:       n.Watchdog,
 		Logf:           logf,
 		OnFinished: func(proto.JobEpoch) {
 			n.MarkTelemetryDirty()
@@ -606,6 +676,7 @@ func prepareEffectiveSpec(
 	c *Config,
 	nsSupported bool,
 	defaultLauncher bool,
+	jailVersion string, // versions["agent-jail"]: "" off Linux, always
 	probeHerdrFn func(context.Context, string) agentexec.HerdrProbeResult,
 	probeEngineFn func(context.Context, string, string) agentexec.EngineProbeResult,
 	note func(what, detail string), // what is fixed text and engine names; detail may quote config values
@@ -662,8 +733,15 @@ func prepareEffectiveSpec(
 			verMap[k] = v
 		}
 		for _, kv := range out.Versions {
+			if kv.K == agentexec.AgentJailVersion {
+				continue // only the probe says it (never off Linux)
+			}
 			setVer(kv.K, kv.V)
 		}
+		// AR-5C: this node runs agent runtime 2 (workspace grants), jailed
+		// where the probe passed.
+		setVer(agentexec.AgentRuntime, agentexec.AgentRuntimeVersion)
+		setVer(agentexec.AgentJailVersion, jailVersion)
 
 		hp := probeHerdrFn(ctx, c.HerdrSocket)
 		if !hp.OK {
