@@ -1,0 +1,136 @@
+package result
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/thinkseek/spawn-node/internal/fakegw"
+	"github.com/thinkseek/spawn-node/internal/transport"
+	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+// GO_RESULT_META_AGENT (AR-5C §2.9): a runtime-2 agent's metadata line,
+// byte for byte, with its agent_return.
+func TestGoResultMetaAgent(t *testing.T) {
+	want, err := os.ReadFile("../testdata/ar5c/go_result_meta_agent.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+	m := Meta{
+		JobID: "agent-0123456789abcdef", LeaseEpoch: 1, ExitCode: &zero, Seconds: 812,
+		StdoutBytes: 5, LogBytes: 5, LogSHA256: "d117fa006ba9208500b2930ce69cbde436c647afa917cb7396a9bc9111a46dd2",
+		Env: &Env{Host: "n252", Node: "n252", Tier: "tmpfs-bwrap"},
+		AgentReturn: &AgentReturn{
+			Base: "5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c", Head: "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d",
+			BundleBytes: 1234, BundleSHA256: "1e6ed65d77d6364eeaed5a745ba5c4985ae2b700dd85d7cf7f027bdf294a33fc",
+			Report: "Fixed the flaky test.\n",
+		},
+	}
+	got, err := m.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("GO_RESULT_META_AGENT:\n%s\nwant\n%s", got, want)
+	}
+	var back Meta
+	if err := json.Unmarshal(want, &back); err != nil || back.AgentReturn == nil || *back.AgentReturn != *m.AgentReturn {
+		t.Fatalf("round trip: %+v %v", back.AgentReturn, err)
+	}
+}
+
+// agent_return's bounds hold at Marshal: 40-hex commits, bundle_bytes 0
+// exactly when head == base and at most 64 MiB, a 64-hex digest, a report
+// of at most 64 KiB.
+func TestAgentReturnBounds(t *testing.T) {
+	ok := AgentReturn{Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40), BundleBytes: 1, BundleSHA256: strings.Repeat("c", 64)}
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	same := AgentReturn{Base: strings.Repeat("a", 40), Head: strings.Repeat("a", 40), BundleSHA256: strings.Repeat("c", 64)}
+	if err := same.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func(*AgentReturn){
+		"short base":          func(a *AgentReturn) { a.Base = "abc" },
+		"upper head":          func(a *AgentReturn) { a.Head = strings.Repeat("B", 40) },
+		"no bundle, moved":    func(a *AgentReturn) { a.BundleBytes = 0 },
+		"bundle over 64 MiB":  func(a *AgentReturn) { a.BundleBytes = 64<<20 + 1 },
+		"negative bundle":     func(a *AgentReturn) { a.BundleBytes = -1 },
+		"digest":              func(a *AgentReturn) { a.BundleSHA256 = "x" },
+		"report over 64 KiB":  func(a *AgentReturn) { a.Report = strings.Repeat("r", 64<<10+1) },
+		"bundle with no move": func(a *AgentReturn) { a.Head = a.Base },
+	} {
+		a := ok
+		mut(&a)
+		if err := a.Validate(); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+		if _, err := (Meta{AgentReturn: &a}).Marshal(); err == nil {
+			t.Errorf("%s marshaled", name)
+		}
+	}
+}
+
+// An agent result uploads the meta line, the log, then the bundle; the
+// gateway checks the bundle against agent_return.
+func TestSubmitAgentBundle(t *testing.T) {
+	_, nodeKey, _ := ed25519.GenerateKey(nil)
+	_, primaryKey, _ := ed25519.GenerateKey(nil)
+	gw := fakegw.New(primaryKey)
+	gw.AddNode(nodeKey.Public().(ed25519.PublicKey))
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	g, err := transport.ParseGateway(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	mgr, err := leases.Open(dir, filepath.Join(dir, "results"), leases.Options{Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	je := proto.JobEpoch{JobID: "agent-0123456789abcdef", LeaseEpoch: 1}
+	if err := mgr.Add(&proto.Grant{JobID: je.JobID, LeaseEpoch: 1, Kind: "agent"}, gw.SignGrant([]byte(`{}`)), "00000000000000018796a5b4c3d2e1f0", nil, time.Now(), 90*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	mgr.MarkFinished(je, 0)
+	logBytes, bundle := []byte("done\n"), []byte("# v2 git bundle\nfake pack bytes")
+	zero := 0
+	meta, err := (Meta{JobID: je.JobID, LeaseEpoch: 1, ExitCode: &zero, LogBytes: 5, StdoutBytes: 5, LogSHA256: proto.SHA256Hex(logBytes),
+		AgentReturn: &AgentReturn{Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40), BundleBytes: int64(len(bundle)), BundleSHA256: proto.SHA256Hex(bundle)}}).Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := mgr.ResultDir(je.JobID, 1)
+	_ = os.MkdirAll(res, 0o700)
+	for name, b := range map[string][]byte{MetaFile: meta, "log": logBytes, BundleFile: bundle} {
+		if err := os.WriteFile(filepath.Join(res, name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub := &Submitter{Gateway: g, Signer: &fakegw.Signer{Key: nodeKey}, Primary: primaryKey.Public().(ed25519.PublicKey), Leases: mgr, Logf: t.Logf}
+	out, err := sub.Submit(context.Background(), je)
+	if err != nil || out != Accepted {
+		t.Fatalf("submit: %v %v (violations %v)", out, err, gw.Violations())
+	}
+	rs := gw.Results()
+	if len(rs) != 1 || string(rs[0].Log) != "done\n" || string(rs[0].Bundle) != string(bundle) {
+		t.Fatalf("gateway got %+v", rs)
+	}
+	// A bundle that does not match its metadata is never sent.
+	_ = os.WriteFile(filepath.Join(res, BundleFile), []byte("short"), 0o600)
+	if out, err := sub.Submit(context.Background(), je); out != Abandon || err == nil {
+		t.Fatalf("a short bundle: %v %v", out, err)
+	}
+}

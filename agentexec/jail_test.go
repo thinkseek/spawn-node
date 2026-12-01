@@ -1,0 +1,138 @@
+package agentexec
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/thinkseek/spawn-node/tiers"
+)
+
+func TestJailVersion(t *testing.T) {
+	for in, want := range map[string]string{
+		"bubblewrap 0.9.0\n":                 "bwrap 0.9.0",
+		"bubblewrap 0.11.0-rc1":              "bwrap 0.11.0",
+		"bubblewrap built for Codex\n":       "bwrap built-for-codex",
+		"bubblewrap built for Codex (x)\n":   "bwrap built-for-codex-x",
+		"":                                   "bwrap unknown",
+		"bwrap: weird \x1b[31m build\n2.0.0": "bwrap weird-31m-build",
+	} {
+		if got := JailVersion(in); got != want {
+			t.Errorf("JailVersion(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The argv follows H5: ro root, pid namespace, no --new-session, no
+// --unshare-net; dirs masked with tmpfs, files with the empty file,
+// missing paths skipped and logged, symlinks masked at their target; the
+// writable binds last; the wrapper after "--".
+func TestJailArgv(t *testing.T) {
+	root := t.TempDir()
+	mk := func(rel string, dir bool) string {
+		p := filepath.Join(root, rel)
+		if dir {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("secret"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		real, _ := filepath.EvalSymlinks(p)
+		return real
+	}
+	state := mk("state", true)
+	key := mk("state/node.key", false)
+	link := filepath.Join(root, "link-to-state")
+	if err := os.Symlink(state, link); err != nil {
+		t.Fatal(err)
+	}
+	cred := mk("home/.git-credentials", false)
+	agentRoot := mk("data01/spawn-node/agent", true)
+	homes := mk("data01/homes", true)
+	home := mk("data01/homes/claude", true)
+	dir := mk("data01/spawn-node/agent/job-12345678.3", true)
+	mirror := mk("repos/spawn.git", true)
+	self := mk("bin/spawn-node", false)
+	empty := filepath.Join(root, "empty")
+	if err := EnsureEmptyFile(empty); err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	j := Jail{Bwrap: "/usr/bin/bwrap", Empty: empty, Masks: []string{state, link, key, cred, agentRoot, homes, filepath.Join(root, "missing")},
+		Logf: func(f string, a ...any) { logs = append(logs, f) }}
+	l := Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 32768}, Dir: dir, Home: home, Self: self, Mirror: mirror,
+		Base: strings.Repeat("a", 40), Engine: []string{"claude", "-p", "hi"}}
+	argv, err := j.Argv(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := strings.Join(argv, " ")
+	if !strings.HasPrefix(s, "/usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --unshare-pid ") {
+		t.Fatalf("prefix: %s", s)
+	}
+	for _, never := range []string{"--new-session", "--unshare-net", "--unshare-all", "/dev/null"} {
+		if slices.Contains(argv, never) {
+			t.Fatalf("%s in %s", never, s)
+		}
+	}
+	for _, want := range []string{
+		"--tmpfs " + state, "--ro-bind " + empty + " " + key, "--ro-bind " + empty + " " + cred,
+		"--tmpfs " + agentRoot, "--tmpfs " + homes,
+		"--size " + itoa64(32768<<20) + " --tmpfs " + dir + "/l0",
+		"--bind " + dir + "/out " + dir + "/out", "--bind " + home + " " + home,
+		"--setenv TMPDIR " + dir + "/l0/tmp --chdir " + dir + "/l0 -- " + self + " agent-wrap --dir " + dir + "/l0 --out " + dir + "/out --mirror " + mirror + " --base " + l.Base + " -- claude -p hi",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in\n%s", want, s)
+		}
+	}
+	if strings.Count(s, "--tmpfs "+state) != 1 {
+		t.Errorf("the symlinked state dir masked twice: %s", s)
+	}
+	if strings.Index(s, "--bind "+home) < strings.Index(s, "--tmpfs "+homes) {
+		t.Error("the engine home is bound before its root is masked")
+	}
+	if len(logs) != 1 {
+		t.Errorf("skips logged: %q", logs)
+	}
+	// L1: a bind, no --size.
+	l.Ask = tiers.Ask{Tier: tiers.L1, MB: 1024}
+	argv, _ = j.Argv(l)
+	s = strings.Join(argv, " ")
+	if strings.Contains(s, "--size") || !strings.Contains(s, "--bind "+dir+"/l1 "+dir+"/l1") {
+		t.Fatalf("L1: %s", s)
+	}
+	// A mask over the mirror or the wrapper's binary is refused.
+	j.Masks = append(j.Masks, filepath.Join(root, "repos"))
+	if _, err := j.Argv(l); err == nil {
+		t.Fatal("a mask hiding the mirror was accepted")
+	}
+}
+
+func TestMaskSet(t *testing.T) {
+	m := MaskSet{StateDir: "/d/state", CAS: "/d/cas", Results: "/d/results", AgentRoot: "/data01/spawn-node/agent",
+		EngineHomeRoots: []string{"/data01/engine-homes"}, GateJobs: "/data01/work/w", ConfigFile: "/etc/spawn-node/config.json",
+		ForbidReadable: []string{"/data00/spawn-postgres"}, Home: "/home/tiger", XDGRuntimeDir: "/run/user/1000"}.Masks()
+	for _, want := range []string{"/d/state", "/d/cas", "/d/results", "/data01/spawn-node/agent", "/data01/engine-homes", "/data01/work/w",
+		"/etc/spawn-node/config.json", "/data00/spawn-postgres", "/tmp", "/dev/shm", "/run/user/1000", "/home/tiger/.config/herdr",
+		"/home/tiger/.ssh", "/home/tiger/.gnupg", "/home/tiger/.netrc", "/home/tiger/.git-credentials", "/home/tiger/.config/gh",
+		"/home/tiger/.aws", "/home/tiger/.docker", "/home/tiger/.kube", "/home/tiger/.claude", "/home/tiger/.claude.json"} {
+		if !slices.Contains(m, want) {
+			t.Errorf("mask set lacks %s", want)
+		}
+	}
+	if slices.Contains(m, "/home/tiger") || slices.Contains(m, "/") {
+		t.Errorf("mask set hides a whole home or /: %v", m)
+	}
+}
+
+func itoa64(n int64) string { return strconv.FormatInt(n, 10) }

@@ -62,8 +62,18 @@ type Config struct {
 	MemMinFreeGB     int64             `json:"mem_min_free_gb,omitempty"`
 	// GCQuotas override the store's per-namespace byte quotas
 	// (cas.DefaultQuotas: artifacts, base-cache); reloadable.
-	GCQuotas           map[string]int64 `json:"gc_quotas,omitempty"`
-	parsedDrainTimeout time.Duration    // populated by LoadConfig
+	GCQuotas map[string]int64 `json:"gc_quotas,omitempty"`
+
+	// Storage tiers (AR-5C §1). L0 is RAM: its cap is tmpfs_budget_mb.
+	// L1 is l1_roots, NVMe data mounts in preference order, holding job
+	// directories <root>/spawn-node/{gate,agent}/<job>.<epoch> up to
+	// l1_cap_mb MiB in all. Fixed at boot (restart to change).
+	L1CapMB int64    `json:"l1_cap_mb,omitempty"`
+	L1Roots []string `json:"l1_roots,omitempty"`
+	// AgentEngineHomes is one engine home per engine (agent runtime 2):
+	// the engine's HOME, a login made on this machine. Reloadable.
+	AgentEngineHomes   map[string]string `json:"agent_engine_homes,omitempty"`
+	parsedDrainTimeout time.Duration     // populated by LoadConfig
 }
 
 // maxFloorGB bounds a readiness floor (1 PiB).
@@ -293,6 +303,38 @@ func (c *Config) validate() error {
 	}
 	if c.MinFreeGB < 0 {
 		return invalidField("min_free_gb", "min_free_gb %d must be 0 (the default) or positive", c.MinFreeGB)
+	}
+	if c.L1CapMB < 0 || c.L1CapMB > proto.MaxTmpfsBudgetMB {
+		return invalidField("l1_cap_mb", "l1_cap_mb %d must be 0 to %d", c.L1CapMB, int64(proto.MaxTmpfsBudgetMB))
+	}
+	for _, r := range c.L1Roots {
+		if !filepath.IsAbs(r) || filepath.Clean(r) != r || r == "/" {
+			return invalidField("l1_roots", "l1_roots: %q is not a clean absolute path below /", r)
+		}
+	}
+	for eng, home := range c.AgentEngineHomes {
+		if !proto.ValidEngine(eng) {
+			return invalidField("agent_engine_homes", "agent_engine_homes: engine %q", eng)
+		}
+		if !filepath.IsAbs(home) || filepath.Clean(home) != home || home == "/" {
+			return invalidField("agent_engine_homes", "agent_engine_homes[%s]: %q is not a clean absolute path below /", eng, home)
+		}
+	}
+	if c.L1CapMB < 0 || c.L1CapMB > proto.MaxTmpfsBudgetMB {
+		return invalidField("l1_cap_mb", "l1_cap_mb %d must be 0 to %d", c.L1CapMB, int64(proto.MaxTmpfsBudgetMB))
+	}
+	for _, r := range c.L1Roots {
+		if !filepath.IsAbs(r) || filepath.Clean(r) != r || r == "/" {
+			return invalidField("l1_roots", "l1_roots: %q is not a clean absolute path below /", r)
+		}
+	}
+	for eng, home := range c.AgentEngineHomes {
+		if !proto.ValidEngine(eng) {
+			return invalidField("agent_engine_homes", "agent_engine_homes: engine %q", eng)
+		}
+		if !filepath.IsAbs(home) || filepath.Clean(home) != home || home == "/" {
+			return invalidField("agent_engine_homes", "agent_engine_homes[%s]: %q is not a clean absolute path below /", eng, home)
+		}
 	}
 	for ns, q := range c.GCQuotas {
 		if _, ok := cas.DefaultQuotas[ns]; !ok {

@@ -276,7 +276,6 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 	inputsJSON, _ := json.Marshal(proto.AgentGrantInputs{
 		Engine:                "claude",
 		Terminal:              "t7",
-		SnapshotDigest:        "sha256:" + strings.Repeat("b", 64),
 		ResumeNativeSessionID: "nat-prev-9",
 		InitialPrompt:         "continue task",
 		TurnTimeoutS:          7200,
@@ -359,7 +358,7 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 	}
 	if meta.AgentHandoff == nil || meta.AgentHandoff.HandoffReason != "drain" ||
 		meta.AgentHandoff.Terminal != "t7" || meta.AgentHandoff.NativeSessionID != "nat-prev-9" ||
-		meta.AgentHandoff.WorkspaceSnapshotDigest == "" || meta.AgentHandoff.LatestKey == "" {
+		meta.AgentHandoff.LatestKey == "" {
 		t.Fatalf("unexpected AgentHandoff: %+v", meta.AgentHandoff)
 	}
 	if _, err := os.Stat(filepath.Join(resDir, "log")); err != nil {

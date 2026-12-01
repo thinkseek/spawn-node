@@ -156,17 +156,20 @@ type PowerTelemetry struct {
 // Heartbeat is the request body of POST /node/v1/heartbeat, fields in the
 // order of section 3.1.
 type Heartbeat struct {
-	V                   int             `json:"v"`
-	CellID              string          `json:"cell_id"`
-	State               string          `json:"state"`
-	SpecSHA256          string          `json:"spec_sha256"`
-	Capacities          Pools           `json:"capacities"`
-	TmpfsBudgetMB       FreeTotal       `json:"tmpfs_budget_mb"`
+	V             int       `json:"v"`
+	CellID        string    `json:"cell_id"`
+	State         string    `json:"state"`
+	SpecSHA256    string    `json:"spec_sha256"`
+	Capacities    Pools     `json:"capacities"`
+	TmpfsBudgetMB FreeTotal `json:"tmpfs_budget_mb"`
+	// ScratchBudgetMB is the L1 tier (scratch_mb): free and total MiB.
+	// Beat only, never the spec, so the spec SHA does not move with it;
+	// nil omits it (a node with no L1 tier).
+	ScratchBudgetMB     *FreeTotal      `json:"scratch_budget_mb,omitempty"`
 	Leases              []BeatLease     `json:"leases"`
 	LeaseResultsPending []JobEpoch      `json:"lease_results_pending"`
 	WarmBases           []string        `json:"warm_bases"`
 	Load1Milli          *int64          `json:"load1_milli,omitempty"`
-	MemAvailableMB      *int64          `json:"mem_available_mb,omitempty"`
 	Power               *PowerTelemetry `json:"power,omitempty"`
 	Edge                string          `json:"edge"`
 	// BuildSHA is the commit the daemon was built at (7-64 lowercase hex);
@@ -279,10 +282,41 @@ var ForbiddenGrantEnv = []string{
 	"SPAWN_TEST_DATABASE_URL", "SPAWN_GATE_PG_IMAGE", "SPAWN_GATE_PG_BIN",
 }
 
-// AllowedGrantEnv is gate.rs GATE_ENV minus ForbiddenGrantEnv.
+// AllowedGrantEnv is gate.rs GATE_ENV minus ForbiddenGrantEnv, plus the
+// integrator's GATE_FLAGS (AR-5C §3.1), each checked by CheckGateFlag.
 var AllowedGrantEnv = []string{
 	"LANG", "SPAWN_GATE_MIN_FREE_GB", "SPAWN_GATE_JOBS", "SPAWN_GATE_HOST_JOBS",
 	"SPAWN_GATE_BUILD_JOBS", "SUPPLY_PA_DEPS",
+	GateBaseCheck, GateRedUnsolved, GateOwnerCandidate,
+}
+
+// The integrator's gate flags a grant may carry (remote.rs GATE_FLAGS).
+const (
+	// GateBaseCheck names the check main is red on: a check file name
+	// check-<name>.sh of the gate's scenarios (gate.sh).
+	GateBaseCheck = "SPAWN_GATE_BASE_CHECK"
+	// GateRedUnsolved and GateOwnerCandidate are "1" when set.
+	GateRedUnsolved    = "SPAWN_GATE_RED_UNSOLVED"
+	GateOwnerCandidate = "SPAWN_GATE_OWNER_CANDIDATE"
+)
+
+var baseCheckRE = regexp.MustCompile(`^check-[A-Za-z0-9][A-Za-z0-9._-]{0,62}\.sh$`)
+
+// CheckGateFlag checks the value of one of the gate flags (nil for any
+// other variable): SPAWN_GATE_BASE_CHECK a check file name, never a path;
+// the other two exactly "1".
+func CheckGateFlag(name, value string) error {
+	switch name {
+	case GateBaseCheck:
+		if !baseCheckRE.MatchString(value) || strings.Contains(value, "..") {
+			return fmt.Errorf("grant: env %s %q is not a check-<name>.sh file name", name, value)
+		}
+	case GateRedUnsolved, GateOwnerCandidate:
+		if value != "1" {
+			return fmt.Errorf("grant: env %s must be \"1\"", name)
+		}
+	}
+	return nil
 }
 
 // AllowedAgentGrantEnv lists environment variables permitted in JobKind::Agent grants.
@@ -367,6 +401,9 @@ func CheckGrantEnv(env map[string]string) error {
 		}
 		if !allowed {
 			return fmt.Errorf("grant: env names %s, which is not in GATE_ENV", k)
+		}
+		if err := CheckGateFlag(k, env[k]); err != nil {
+			return err
 		}
 	}
 	return nil
