@@ -280,6 +280,39 @@ func (t *Tiers) Reserve(id string, a Ask) (Lease, error) {
 	return l, nil
 }
 
+// ForceHold restores, unconditionally, the reservation a previous run of
+// the node made for job id and whose job may still run (an agent whose
+// exit was never confirmed): it never fails, whatever the pressure or the
+// caps now. Its full a.MB counts against its tier (Free clamps at 0); an
+// L1 hold stays on root, the root the job's directory is under (when root
+// is "", the roomiest root, else the first configured one). Release
+// refunds it. A reservation id already holds is returned as is.
+func (t *Tiers) ForceHold(id string, a Ask, root string) Lease {
+	a.MB = min(max(a.MB, 0), proto.MaxTmpfsBudgetMB)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if l, dup := t.held[id]; dup {
+		return l
+	}
+	t.seq++
+	l := Lease{Ask: a, seq: t.seq}
+	switch a.Tier {
+	case L0:
+		t.cfg.L0.Hold(id, a.MB)
+	default:
+		l.Tier = L1
+		if root == "" {
+			root, _, _ = t.best(t.roots)
+		}
+		if root == "" && len(t.roots) > 0 {
+			root = t.roots[0]
+		}
+		l.Root = root
+	}
+	t.held[id] = l
+	return l
+}
+
 // Release refunds id's reservation (no-op when it holds none).
 func (t *Tiers) Release(id string) {
 	t.mu.Lock()

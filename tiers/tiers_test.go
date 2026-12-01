@@ -210,3 +210,50 @@ func TestNoRAMBound(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// P1-5c: a restored hold never fails under a smaller cap or pressure,
+// charges its full size (Free clamps at 0), stays on its recorded L1
+// root and is refunded by Release.
+func TestForceHold(t *testing.T) {
+	d := disks{"/data00": 500 * gib, "/data01": 3 * tib}
+	tr := New(Config{L0: watchdog.NewBudget(1024), NoRAMBound: true, L1CapMB: 2048,
+		L1Roots: []string{"/data01", "/data00"}, Statfs: d.statfs})
+	// L0: 4096 MiB over a 1024 MiB cap; Reserve would refuse it.
+	if _, err := tr.Reserve("x.1", Ask{L0, 4096}); err == nil {
+		t.Fatal("Reserve held more than the cap")
+	}
+	if l := tr.ForceHold("a.1", Ask{L0, 4096}, ""); l.Tier != L0 || l.MB != 4096 {
+		t.Fatalf("L0 hold %+v", l)
+	}
+	if l0, _ := tr.Free(); l0.Free != 0 || tr.L0().Used() != 4096 {
+		t.Fatalf("L0 after the hold: %+v used %d", l0, tr.L0().Used())
+	}
+	// L1: pinned to the recorded root, not the roomiest; over the cap.
+	if l := tr.ForceHold("b.1", Ask{L1, 3000}, "/data00"); l.Tier != L1 || l.MB != 3000 || l.Root != "/data00" {
+		t.Fatalf("L1 hold %+v", l)
+	}
+	if _, l1 := tr.Free(); l1.Free != 0 {
+		t.Fatalf("L1 after the hold: %+v", l1)
+	}
+	if id, ok := tr.NewestL1On([]string{"/data00"}); !ok || id != "b.1" {
+		t.Fatalf("the hold is not on /data00: %q %v", id, ok)
+	}
+	if again := tr.ForceHold("b.1", Ask{L1, 1}, "/data01"); again.Root != "/data00" || again.MB != 3000 {
+		t.Fatalf("a second hold replaced the first: %+v", again)
+	}
+	// Under pressure (no root measurable) a hold still holds its directory.
+	tr2 := New(Config{L1CapMB: 0, L1Roots: []string{"/gone"}, Statfs: d.statfs})
+	if l := tr2.ForceHold("c.1", Ask{L1, 0}, ""); l.Root != "/gone" {
+		t.Fatalf("unmeasurable hold %+v", l)
+	}
+	held := false
+	tr2.Exclusive(func(h func(string) bool) { held = h("c.1") })
+	if !held {
+		t.Fatal("the hold is not seen by the sweep")
+	}
+	tr.Release("a.1")
+	tr.Release("b.1")
+	if l0, l1 := tr.Free(); l0.Free != 1024 || l1.Free != 2048 || tr.L0().Used() != 0 {
+		t.Fatalf("after release: %+v %+v", l0, l1)
+	}
+}

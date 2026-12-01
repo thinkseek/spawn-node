@@ -380,6 +380,16 @@ func TestAmbiguousRunNeverReleasesOnCleanListings(t *testing.T) {
 		// persist it, an internal or I/O error) is no pre-spawn refusal.
 		"internal after the start": &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "internal", Message: "flush_saved: disk full"},
 		"io after the start":       &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "io", Message: "write registry"},
+		// Round 7: herdr-core answers unavailable when flush_saved fails or
+		// times out after the pane started, and spawn_failed when the
+		// holder exited or the pane was removed while starting.
+		"unavailable flush_saved error": &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "unavailable",
+			Message: "flush_saved: write registry: no space left on device"},
+		"unavailable flush_saved timeout": &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "unavailable",
+			Message: "flush_saved timed out"},
+		"spawn_failed holder exited":    &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "spawn_failed", Message: "the holder exited"},
+		"spawn_failed removed starting": &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "spawn_failed", Message: "removed while starting"},
+		"spawn_failed exec error":       &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "spawn_failed", Message: "exec: claude: not found"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var lists atomic.Int64
@@ -417,7 +427,7 @@ func TestAmbiguousRunNeverReleasesOnCleanListings(t *testing.T) {
 func TestOrderedRunOutcomeReleases(t *testing.T) {
 	refused := &labeledHerdr{
 		scriptedHerdrAPI: &scriptedHerdrAPI{runFn: func(agentexec.RunTerminalReq) (string, error) {
-			return "", &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "spawn_failed", Message: "exec: claude: not found"}
+			return "", &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "denied", Message: "not allowed"}
 		}},
 		listFn: func() ([]agentexec.LabeledTerminal, error) { return nil, nil },
 	}
@@ -943,5 +953,145 @@ func TestCloseCutsKillRetryPause(t *testing.T) {
 	waitDone(t, job, 3*time.Second, "Close did not end the settle")
 	if took := time.Since(closed); took > 60*time.Millisecond {
 		t.Fatalf("settle ended %v after Close", took)
+	}
+}
+
+// Round 7 (P1-2): an ordinary pane without labels ("labels": {}) is known
+// to be no pane of this launch: it never blocks claiming clean absence.
+// Only unknown labels (nil) do.
+func TestEmptyLabelsAllowCleanAbsence(t *testing.T) {
+	for name, tc := range map[string]struct {
+		labels   map[string]string
+		released bool
+	}{"labels {}": {map[string]string{}, true}, "labels unknown": {nil, false}} {
+		t.Run(name, func(t *testing.T) {
+			var killed atomic.Bool
+			api := &labeledHerdr{
+				scriptedHerdrAPI: &scriptedHerdrAPI{
+					getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+						if killed.Load() {
+							return agentobs.HerdrTerminalInfo{}, &agentexec.HerdrRefusedError{Method: "terminal.get", Kind: "not_found", Message: "gone"}
+						}
+						return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 6464}, nil
+					},
+					killFn: func(int, string) error { killed.Store(true); return nil },
+				},
+				listFn: func() ([]agentexec.LabeledTerminal, error) {
+					return []agentexec.LabeledTerminal{{Address: "a-user", Labels: tc.labels}}, nil
+				},
+			}
+			exec := newSettleExec(t, api, func(c *agentexec.Config) { c.SettleTimeout = 400 * time.Millisecond })
+			job, err := exec.Start(settleGrant("agent-emp01"), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			job.(leases.Canceler).Cancel(leases.KillFenced)
+			waitDone(t, job, 5*time.Second, "settle was not bounded")
+			if w := exec.Withheld(nil); (len(w) == 0) != tc.released {
+				t.Fatalf("withheld %v (released want %v)", w, tc.released)
+			}
+		})
+	}
+}
+
+// Round 7 (P1-5b): a listing names another machine's panes too
+// ("machine/t7"): never adopted or killed, even labelled like this launch.
+func TestAdoptIgnoresRemotePanes(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		killed []string
+		launch string
+	)
+	api := &labeledHerdr{
+		scriptedHerdrAPI: &scriptedHerdrAPI{
+			runFn: func(req agentexec.RunTerminalReq) (string, error) {
+				mu.Lock()
+				launch = req.Labels["spawn_launch"]
+				mu.Unlock()
+				return "", &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "spawn_failed", Message: "the holder exited"}
+			},
+			getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+				return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 6565}, nil
+			},
+			killFn: func(_ int, addr string) error { mu.Lock(); killed = append(killed, addr); mu.Unlock(); return nil },
+		},
+		listFn: func() ([]agentexec.LabeledTerminal, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return []agentexec.LabeledTerminal{{Address: "machine/t7", Labels: launchLabels("agent-rem01", "3", launch)}}, nil
+		},
+	}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.SettleTimeout = 300 * time.Millisecond })
+	job, err := exec.Start(settleGrant("agent-rem01"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, job, 5*time.Second, "settle was not bounded")
+	mu.Lock()
+	defer mu.Unlock()
+	if slices.Contains(killed, "machine/t7") {
+		t.Fatalf("a remote pane was killed: %v", killed)
+	}
+}
+
+// Round 7 (P2-6): herdr-core reports server_stop or host_shutdown with an
+// exit code too: the pane was lost, not finished (sandbox_failed). A
+// reason that is no loss (killed) keeps its exit code as is.
+func TestLostWithExitCode(t *testing.T) {
+	for _, tc := range []struct {
+		reason, wrap string
+	}{{"server_stop", result.WrapSandboxFailed}, {"host_shutdown", result.WrapSandboxFailed}, {"killed", ""}} {
+		zero := 0
+		api := &scriptedHerdrAPI{getFn: func(call int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			if call < 3 {
+				return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 9494}, nil
+			}
+			return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Exit: &zero, Reason: tc.reason}, nil
+		}}
+		exec := newSettleExec(t, api, nil)
+		resDir := t.TempDir()
+		job, err := exec.Start(settleGrant("agent-lst01"), resDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitDone(t, job, 10*time.Second, "job never settled")
+		m, err := result.ReadMeta(resDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.ExitCode == nil || *m.ExitCode != 0 || m.WrapperError != tc.wrap {
+			t.Fatalf("reason %q: exit_code %v wrapper_error %q", tc.reason, m.ExitCode, m.WrapperError)
+		}
+	}
+}
+
+// Round 7 (P2-6): a pane lost while the job drains is no completed drain:
+// sandbox_failed, no drain_completed hand-off.
+func TestLostWhileDraining(t *testing.T) {
+	var lost atomic.Bool
+	api := &scriptedHerdrAPI{getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+		if lost.Load() {
+			return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Reason: "holder_lost"}, nil
+		}
+		return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 9595}, nil
+	}}
+	exec := newSettleExec(t, api, nil)
+	resDir := t.TempDir()
+	job, err := exec.Start(settleGrant("agent-drn01"), resDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	job.(leases.Drainer).RequestDrain(time.Now().Add(time.Minute))
+	time.Sleep(100 * time.Millisecond) // the drain timer runs
+	lost.Store(true)
+	waitDone(t, job, 10*time.Second, "job never settled")
+	m, err := result.ReadMeta(resDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.WrapperError != result.WrapSandboxFailed || m.AgentHandoff != nil {
+		t.Fatalf("wrapper_error %q handoff %+v", m.WrapperError, m.AgentHandoff)
 	}
 }
