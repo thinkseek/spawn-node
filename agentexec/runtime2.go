@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/heartbeat"
@@ -389,29 +390,64 @@ func (j *Job) usageKey(u agentobs.UsageLine) string {
 	return agentobs.UsageKey(j.e.cfg.BootID, j.localTerm, u.ModelUsage)
 }
 
-// tailUsage emits the model_usage entries the transcript gained.
-func (j *Job) tailUsage(drain bool) {
+// tailUsage emits the model_usage entries the transcript gained and
+// reports whether it was read to its end. Usage it cannot build or queue
+// is never dropped silently: the job is marked usageFailed and the error
+// returned.
+func (j *Job) tailUsage(drain bool) (bool, error) {
 	st := j.r2
 	if st == nil || st.configDir == "" || j.e.cfg.Pusher == nil {
-		return
+		return true, nil
 	}
 	if st.tailer == nil {
 		st.tailer = agentobs.NewSessionTailer(st.configDir, st.session, j.usageKey)
 	}
-	for _, u := range st.tailer.Poll(drain) {
-		ev, err := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, st.session, u)
-		if err != nil {
-			j.logf("model_usage: %v", err)
-			continue
+	lines, complete, err := st.tailer.Poll(drain)
+	for _, u := range lines {
+		ev, berr := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, st.session, u)
+		if berr == nil {
+			berr = j.e.cfg.Pusher.Enqueue(j.localTerm, agentobs.UsageFidelity, ev.SourceEventID, ev)
 		}
-		if err := j.e.cfg.Pusher.Enqueue(j.localTerm, agentobs.UsageFidelity, ev.SourceEventID, ev); err != nil {
-			j.logf("enqueue model_usage: %v", err)
-			continue
+		if berr != nil {
+			j.usageFailed = true
+			return false, fmt.Errorf("model_usage: %w", berr)
 		}
 		j.mu.Lock()
 		j.latestKey = ev.SourceEventID
 		j.mu.Unlock()
 		st.usageSent = true
+	}
+	return complete, err
+}
+
+// drainUsage reads the transcript to its end once the engine is gone,
+// waiting for the gateway's acknowledgement between budgeted polls (so
+// the pusher's queue never overflows), and reports whether all of it was
+// read and acknowledged. A failure or the lease ending marks the job
+// usageFailed: no completed result claims its usage.
+func (j *Job) drainUsage() bool {
+	for {
+		complete, err := j.tailUsage(true)
+		if err != nil {
+			j.appendLog("usage not read: " + err.Error())
+			j.usageFailed = true
+			return false
+		}
+		if j.r2.usageSent && j.e.cfg.Pusher != nil {
+			if err := j.awaitUsageAck(); err != nil {
+				j.appendLog("usage not delivered: " + err.Error())
+				j.usageFailed = true
+				return false
+			}
+		}
+		if complete {
+			return true
+		}
+		if j.ctx.Err() != nil {
+			j.appendLog("usage not read to its end before the lease ended")
+			j.usageFailed = true
+			return false
+		}
 	}
 }
 
@@ -479,11 +515,8 @@ const RecoveredLog = "spawn-node: the node restarted after the agent handed its 
 // a log saying so) and returns the engine's exit status; an error when
 // there is no complete, acknowledged hand-back (nothing is written then).
 func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (int, error) {
-	if m, err := result.ReadMeta(resultDir); err == nil && m.JobID == g.JobID && m.LeaseEpoch == g.LeaseEpoch {
-		if m.ExitCode == nil {
-			return -1, nil
-		}
-		return *m.ExitCode, nil
+	if code, ok := PersistedResult(resultDir, g.JobID, g.LeaseEpoch); ok {
+		return code, nil
 	}
 	in, err := proto.ParseAgentGrantInputs(g.Inputs)
 	if err != nil {
@@ -652,4 +685,47 @@ func usageAcked(jobDir string) bool {
 	defer root.Close()
 	fi, err := root.Lstat(UsageAckedFile)
 	return err == nil && fi.Mode().IsRegular()
+}
+
+// PersistedResult reports a complete result already in resultDir for the
+// lease (jobID, epoch) and its exit status (-1 without one): meta.json for
+// that lease, its log matching log_bytes and log_sha256, and, when it
+// returns a bundle, the bundle matching its size and digest. Such a result
+// (completed, sandbox_failed, inputs_missing, ...) was written before a
+// restart and is kept verbatim.
+func PersistedResult(resultDir, jobID string, epoch uint64) (int, bool) {
+	m, err := result.ReadMeta(resultDir)
+	if err != nil || m.JobID != jobID || m.LeaseEpoch != epoch {
+		return 0, false
+	}
+	if !fileMatches(filepath.Join(resultDir, "log"), m.LogBytes, m.LogSHA256) {
+		return 0, false
+	}
+	if r := m.AgentReturn; r != nil && r.BundleBytes > 0 &&
+		!fileMatches(filepath.Join(resultDir, result.BundleFile), r.BundleBytes, r.BundleSHA256) {
+		return 0, false
+	}
+	if m.ExitCode == nil {
+		return -1, true
+	}
+	return *m.ExitCode, true
+}
+
+// fileMatches reports a regular file (no symlink) of size bytes whose
+// SHA-256 is sum.
+func fileMatches(path string, size int64, sum string) bool {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != size {
+		return false
+	}
+	h := sha256.New()
+	if n, err := io.Copy(h, io.LimitReader(f, size+1)); err != nil || n != size {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == sum
 }

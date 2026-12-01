@@ -242,14 +242,16 @@ func TestRecoverKeepsPersistedSandboxFailed(t *testing.T) {
 	g := &proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent, Inputs: inputs}
 	resDir := filepath.Join(root, "results", "agent-0123456789.2")
 	_ = os.MkdirAll(resDir, 0o700)
-	failed, err := result.Meta{V: 1, JobID: g.JobID, LeaseEpoch: 2, WrapperError: result.WrapSandboxFailed}.Marshal()
+	logText := []byte("usage not delivered\n")
+	_ = os.WriteFile(filepath.Join(resDir, "log"), logText, 0o600)
+	failed, err := result.Meta{V: 1, JobID: g.JobID, LeaseEpoch: 2, WrapperError: result.WrapSandboxFailed,
+		LogBytes: int64(len(logText)), StdoutBytes: int64(len(logText)), LogSHA256: proto.SHA256Hex(logText)}.Marshal()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := result.WriteMeta(resDir, failed); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(resDir, "log"), []byte("usage not delivered\n"), 0o600)
 	code, err := RecoverHandBack(jobDir, resDir, g, result.Env{})
 	if err != nil || code != -1 {
 		t.Fatalf("recover: %d %v", code, err)
@@ -284,5 +286,38 @@ func TestUsageAckedMarker(t *testing.T) {
 	}
 	if usageAcked(other) {
 		t.Fatal("a symlinked marker counted")
+	}
+}
+
+// P2-5: a persisted result counts only when its files match it: a log (or
+// a returned bundle) that does not is no result.
+func TestPersistedResultChecksFiles(t *testing.T) {
+	dir := t.TempDir()
+	logText := []byte("done\n")
+	bundle := []byte("bundle-bytes")
+	exit := 4
+	base := strings.Repeat("a", 40)
+	line, err := result.Meta{V: 1, JobID: "agent-0123456789", LeaseEpoch: 5, ExitCode: &exit,
+		LogBytes: int64(len(logText)), StdoutBytes: int64(len(logText)), LogSHA256: proto.SHA256Hex(logText),
+		AgentReturn: &result.AgentReturn{Base: base, Head: strings.Repeat("b", 40), BundleBytes: int64(len(bundle)), BundleSHA256: proto.SHA256Hex(bundle)},
+	}.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = result.WriteMeta(dir, line)
+	_ = os.WriteFile(filepath.Join(dir, "log"), logText, 0o600)
+	if _, ok := PersistedResult(dir, "agent-0123456789", 5); ok {
+		t.Fatal("a result without its bundle counted")
+	}
+	_ = os.WriteFile(filepath.Join(dir, result.BundleFile), bundle, 0o600)
+	if code, ok := PersistedResult(dir, "agent-0123456789", 5); !ok || code != 4 {
+		t.Fatalf("complete result: %d %v", code, ok)
+	}
+	if _, ok := PersistedResult(dir, "agent-0123456789", 6); ok {
+		t.Fatal("another epoch's result counted")
+	}
+	_ = os.WriteFile(filepath.Join(dir, "log"), []byte("tampered\n"), 0o600)
+	if _, ok := PersistedResult(dir, "agent-0123456789", 5); ok {
+		t.Fatal("a log not matching its meta counted")
 	}
 }

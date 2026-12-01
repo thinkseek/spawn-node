@@ -16,6 +16,8 @@ type HerdrTerminalInfo struct {
 	Address string
 	Alive   bool
 	Exit    *int
+	Signal  *int   // the signal that ended it (spawn-hc "signal"), nil when none
+	State   string // spawn-hc "state" ("running", "finished", ...), "" when absent
 	PID     int
 	Title   string
 }

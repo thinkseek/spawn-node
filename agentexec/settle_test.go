@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +17,7 @@ import (
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
 )
 
 func settleGrant(id string) *proto.Grant {
@@ -25,16 +28,62 @@ func settleGrant(id string) *proto.Grant {
 	}
 }
 
-func noProcs([]string) (int, error) { return 0, nil }
+func noProcs(agentexec.ReapQuery) (int, error) { return 0, nil }
 
 // labeledHerdr is a scripted spawn-hc that also lists panes with labels.
 type labeledHerdr struct {
 	*scriptedHerdrAPI
-	listFn func() ([]agentexec.LabeledTerminal, error)
+	listFn  func() ([]agentexec.LabeledTerminal, error)
+	rmMu    sync.Mutex
+	removed []string
 }
 
 func (l *labeledHerdr) ListTerminalLabels(context.Context) ([]agentexec.LabeledTerminal, error) {
 	return l.listFn()
+}
+
+// RemoveTerminal records terminal.rm (only after a confirmed exit).
+func (l *labeledHerdr) RemoveTerminal(_ context.Context, addr string) error {
+	l.rmMu.Lock()
+	defer l.rmMu.Unlock()
+	l.removed = append(l.removed, addr)
+	return nil
+}
+
+func (l *labeledHerdr) removedPanes() []string {
+	l.rmMu.Lock()
+	defer l.rmMu.Unlock()
+	return slices.Clone(l.removed)
+}
+
+// launchLabels are the labels terminal.run gives a launch's pane.
+func launchLabels(job, epoch, launch string) map[string]string {
+	return map[string]string{"spawn_job_id": job, "spawn_job_epoch": epoch, "spawn_launch": launch}
+}
+
+// newSettleExec is an executor with one agent_claude slot on api.
+func newSettleExec(t *testing.T, api agentexec.HerdrAPI, mod func(*agentexec.Config)) *agentexec.Executor {
+	t.Helper()
+	cfg := agentexec.Config{
+		WorkRoot:         t.TempDir(),
+		Capacities:       map[string]int64{"agent_claude": 1},
+		Engines:          map[string]string{"claude": "claude"},
+		Herdr:            api,
+		PollInterval:     10 * time.Millisecond,
+		ProcessAlive:     func(int) bool { return false },
+		ProcessStartID:   func(int) (string, bool) { return "", false },
+		KillProcessGroup: func(int, string, syscall.Signal) error { return nil },
+		ReapJobProcesses: noProcs,
+		SettleTimeout:    10 * time.Second,
+	}
+	if mod != nil {
+		mod(&cfg)
+	}
+	e, err := agentexec.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
 }
 
 func waitDone(t *testing.T, j leases.Job, within time.Duration, what string) {
@@ -118,93 +167,7 @@ func TestCancelHoldsReservationUntilExitConfirmed(t *testing.T) {
 		t.Fatalf("slot not released after a confirmed exit: %v", err)
 	}
 	j2.(leases.Canceler).Cancel(leases.KillRevoked)
-}
-
-// P1-3 (a): terminal.run's answer is lost but spawn-hc did start the pane.
-// The job finds it by its launch label, kills it, waits for spawn-hc to
-// report it exited, and only then frees the slot.
-func TestAmbiguousRunReconcilesPaneByLabel(t *testing.T) {
-	var (
-		mu        sync.Mutex
-		launch    string
-		killed    bool
-		lists     int
-		exitAsked atomic.Int64 // terminal.get answers reporting the pane exited
-	)
-	base := &scriptedHerdrAPI{
-		runFn: func(req agentexec.RunTerminalReq) (string, error) {
-			mu.Lock()
-			launch = req.Labels["spawn_launch"]
-			mu.Unlock()
-			return "", errors.New("spawn-hc: read: connection reset by peer")
-		},
-		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			if killed {
-				exitAsked.Add(1)
-				z := 137
-				return agentobs.HerdrTerminalInfo{Address: addr, Exit: &z}, nil
-			}
-			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 7070}, nil
-		},
-	}
-	api := &labeledHerdr{scriptedHerdrAPI: base, listFn: func() ([]agentexec.LabeledTerminal, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		lists++
-		panes := []agentexec.LabeledTerminal{{Address: "a-other", Labels: map[string]string{"spawn_launch": "someone-else"}}}
-		if !killed {
-			panes = append(panes, agentexec.LabeledTerminal{Address: "a-lost", Labels: map[string]string{"spawn_launch": launch}})
-		}
-		return panes, nil
-	}}
-	var killedOther atomic.Bool
-	base.killFn = func(_ int, addr string) error {
-		mu.Lock()
-		defer mu.Unlock()
-		switch addr {
-		case "a-lost":
-			killed = true
-		case "a-other":
-			killedOther.Store(true)
-		}
-		return nil
-	}
-	exec, err := agentexec.New(agentexec.Config{
-		WorkRoot:         t.TempDir(),
-		Capacities:       map[string]int64{"agent_claude": 1},
-		Engines:          map[string]string{"claude": "claude"},
-		Herdr:            api,
-		PollInterval:     10 * time.Millisecond,
-		ReapJobProcesses: noProcs,
-		SettleTimeout:    10 * time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	job, err := exec.Start(settleGrant("agent-settle04"), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitDone(t, job, 10*time.Second, "job never settled")
-	mu.Lock()
-	defer mu.Unlock()
-	if launch == "" {
-		t.Fatal("terminal.run carried no launch label")
-	}
-	if !killed {
-		t.Fatal("the pane the lost terminal.run started was never killed")
-	}
-	if killedOther.Load() {
-		t.Fatal("another launch's pane was killed")
-	}
-	if lists < 1 || exitAsked.Load() == 0 {
-		t.Fatalf("released without spawn-hc confirming the pane exited (%d listings)", lists)
-	}
-	if w := exec.Withheld(nil); len(w) != 0 || len(exec.Faults()) != 0 {
-		t.Fatalf("withheld %v faults %v", w, exec.Faults())
-	}
+	waitDone(t, j2, 5*time.Second, "the next job did not stop") // before its temp dirs go
 }
 
 // P1-3 (b) and P1-1: spawn-hc never answers after an ambiguous
@@ -215,7 +178,7 @@ func TestUnconfirmedExitWithholdsCapacity(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		api  agentexec.HerdrAPI
-		reap func([]string) (int, error)
+		reap func(agentexec.ReapQuery) (int, error)
 		kill bool
 	}{
 		{"spawn-hc unreachable after a lost terminal.run", &labeledHerdr{
@@ -236,7 +199,7 @@ func TestUnconfirmedExitWithholdsCapacity(t *testing.T) {
 			getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
 				return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 5151}, nil
 			},
-		}, func([]string) (int, error) { return 0, errors.New("/proc: input/output error") }, true},
+		}, func(agentexec.ReapQuery) (int, error) { return 0, errors.New("/proc: input/output error") }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var faults atomic.Int64
@@ -316,45 +279,190 @@ func TestCloseStopsSettling(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	job.(leases.Canceler).Cancel(leases.KillDrainTimeout)
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(time.Second) // settle is deep in its backoff by now
 	select {
 	case <-job.Done():
 		t.Fatal("finished before its agent exited or Close")
 	default:
 	}
+	closed := time.Now()
 	exec.Close()
 	waitDone(t, job, 3*time.Second, "Close did not end the settle")
+	if took := time.Since(closed); took > 250*time.Millisecond {
+		t.Fatalf("settle ended %v after Close, not at once (P2-6)", took)
+	}
 	if w := exec.Withheld(nil); w["agent_claude"] != 1 || len(exec.Faults()) != 1 {
 		t.Fatalf("after Close: withheld %v faults %v", w, exec.Faults())
 	}
 }
 
-// P1-3: spawn-hc may still be starting the pane when the first listing
-// runs: one clean listing is not enough. The pane shows up in the second,
-// is adopted and killed; and a spawn-hc that cannot list panes by label
-// never confirms an ambiguous start (the slot is withheld).
-func TestAmbiguousRunNeedsTwoCleanListings(t *testing.T) {
+// P1-1: terminal.run fails after it was sent (no ordering guarantee) and
+// spawn-hc did start the pane. Only the pane labelled with all three of the
+// launch's labels is adopted and killed (not one sharing the nonce with
+// another epoch or job, nor one with the nonce alone); its exit is
+// confirmed from its finished record, which is removed only after.
+func TestAmbiguousRunAdoptsPaneByAllThreeLabels(t *testing.T) {
 	var (
 		mu     sync.Mutex
 		launch string
-		lists  int
-		killed bool
+		killed []string
 	)
+	isKilled := func(a string) bool { return slices.Contains(killed, a) }
 	base := &scriptedHerdrAPI{
 		runFn: func(req agentexec.RunTerminalReq) (string, error) {
 			mu.Lock()
 			launch = req.Labels["spawn_launch"]
 			mu.Unlock()
-			return "", errors.New("spawn-hc: i/o timeout")
+			return "", errors.New("spawn-hc: read: connection reset by peer")
+		},
+		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if isKilled(addr) {
+				sig := 9
+				return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Signal: &sig}, nil
+			}
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 7070}, nil
+		},
+	}
+	base.killFn = func(_ int, addr string) error {
+		mu.Lock()
+		defer mu.Unlock()
+		killed = append(killed, addr)
+		return nil
+	}
+	api := &labeledHerdr{scriptedHerdrAPI: base, listFn: func() ([]agentexec.LabeledTerminal, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		panes := []agentexec.LabeledTerminal{
+			{Address: "a-wrong-epoch", Labels: launchLabels("agent-adopt01", "4", launch)},
+			{Address: "a-wrong-job", Labels: launchLabels("agent-other", "3", launch)},
+			{Address: "a-nonce-only", Labels: map[string]string{"spawn_launch": launch}},
+		}
+		if !isKilled("a-lost") {
+			panes = append(panes, agentexec.LabeledTerminal{Address: "a-lost", Labels: launchLabels("agent-adopt01", "3", launch)})
+		}
+		return panes, nil
+	}}
+	exec := newSettleExec(t, api, nil)
+	job, err := exec.Start(settleGrant("agent-adopt01"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, job, 10*time.Second, "job never settled")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(killed) == 0 || slices.ContainsFunc(killed, func(a string) bool { return a != "a-lost" }) {
+		t.Fatalf("killed %v, want a-lost only", killed)
+	}
+	if rm := api.removedPanes(); len(rm) != 1 || rm[0] != "a-lost" {
+		t.Fatalf("terminal.rm on %v, want a-lost after its exit", rm)
+	}
+	if w := exec.Withheld(nil); len(w) != 0 || len(exec.Faults()) != 0 {
+		t.Fatalf("withheld %v faults %v", w, exec.Faults())
+	}
+}
+
+// P1-1: after an ambiguous terminal.run failure (a reset after the write,
+// or spawn-hc's holder timeout, after which the holder may still spawn)
+// clean listings never release the slot: only the bound ends the wait,
+// and the slot is withheld.
+func TestAmbiguousRunNeverReleasesOnCleanListings(t *testing.T) {
+	for name, runErr := range map[string]error{
+		"reset after the write": errors.New("herdr terminal.run read: connection reset by peer"),
+		"holder timeout": &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "spawn_failed",
+			Message: "the holder did not answer within 10000 ms"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var lists atomic.Int64
+			api := &labeledHerdr{
+				scriptedHerdrAPI: &scriptedHerdrAPI{runFn: func(agentexec.RunTerminalReq) (string, error) { return "", runErr }},
+				listFn: func() ([]agentexec.LabeledTerminal, error) {
+					lists.Add(1)
+					return []agentexec.LabeledTerminal{{Address: "a-x", Labels: launchLabels("agent-other", "3", "nonce")}}, nil
+				},
+			}
+			exec := newSettleExec(t, api, func(c *agentexec.Config) { c.SettleTimeout = 400 * time.Millisecond })
+			start := time.Now()
+			job, err := exec.Start(settleGrant("agent-amb01"), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitDone(t, job, 5*time.Second, "settle was not bounded")
+			if took := time.Since(start); took < 350*time.Millisecond {
+				t.Fatalf("released after %v on clean listings", took)
+			}
+			if lists.Load() < 2 {
+				t.Fatalf("%d listings: the pane was not looked for", lists.Load())
+			}
+			if w := exec.Withheld(nil); w["agent_claude"] != 1 || len(exec.Faults()) != 1 {
+				t.Fatalf("withheld %v faults %v", w, exec.Faults())
+			}
+		})
+	}
+}
+
+// P1-1: an outcome ordered against the request releases cleanly: spawn-hc
+// refused terminal.run once it had finished it (anything but the holder
+// timeout), and a listing shows no pane of the launch; or the request never
+// left (ErrRequestNotSent), with no listing needed.
+func TestOrderedRunOutcomeReleases(t *testing.T) {
+	refused := &labeledHerdr{
+		scriptedHerdrAPI: &scriptedHerdrAPI{runFn: func(agentexec.RunTerminalReq) (string, error) {
+			return "", &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "spawn_failed", Message: "exec: claude: not found"}
+		}},
+		listFn: func() ([]agentexec.LabeledTerminal, error) { return nil, nil },
+	}
+	notSent := &scriptedHerdrAPI{runFn: func(agentexec.RunTerminalReq) (string, error) {
+		return "", fmt.Errorf("herdr terminal.run connect: %w", agentexec.ErrRequestNotSent)
+	}}
+	for name, api := range map[string]agentexec.HerdrAPI{"refused": refused, "never sent": notSent} {
+		t.Run(name, func(t *testing.T) {
+			exec := newSettleExec(t, api, nil)
+			job, err := exec.Start(settleGrant("agent-ord01"), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitDone(t, job, 3*time.Second, "an ordered outcome was not released")
+			if w := exec.Withheld(nil); len(w) != 0 || len(exec.Faults()) != 0 {
+				t.Fatalf("withheld %v faults %v", w, exec.Faults())
+			}
+		})
+	}
+}
+
+// P1-1: a lease ends while terminal.run is in flight. The request goes on
+// (its context is its own, not the lease's); clean listings meanwhile do
+// not release the slot; when it answers with the pane, the pane is killed
+// and its exit confirmed.
+func TestRunInFlightOutlivesCancel(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		launch   string
+		answered bool
+		killed   bool
+		ctxErr   error
+	)
+	release := make(chan struct{})
+	base := &scriptedHerdrAPI{
+		runCtxFn: func(ctx context.Context, req agentexec.RunTerminalReq) (string, error) {
+			mu.Lock()
+			launch = req.Labels["spawn_launch"]
+			mu.Unlock()
+			<-release
+			mu.Lock()
+			defer mu.Unlock()
+			answered, ctxErr = true, ctx.Err()
+			return "a-late", nil
 		},
 		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			if killed {
-				z := 137
+				z := 143
 				return agentobs.HerdrTerminalInfo{Address: addr, Exit: &z}, nil
 			}
-			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 8080}, nil
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 8181}, nil
 		},
 	}
 	base.killFn = func(_ int, addr string) error {
@@ -366,51 +474,206 @@ func TestAmbiguousRunNeedsTwoCleanListings(t *testing.T) {
 	api := &labeledHerdr{scriptedHerdrAPI: base, listFn: func() ([]agentexec.LabeledTerminal, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		lists++
-		if lists == 1 || killed {
-			return nil, nil // the first listing races the pane's creation
+		if answered && !killed {
+			return []agentexec.LabeledTerminal{{Address: "a-late", Labels: launchLabels("agent-fly01", "3", launch)}}, nil
 		}
-		return []agentexec.LabeledTerminal{{Address: "a-late", Labels: map[string]string{"spawn_launch": launch}}}, nil
+		return nil, nil // spawn-hc has not registered it yet
 	}}
-	exec, err := agentexec.New(agentexec.Config{
-		WorkRoot: t.TempDir(), Capacities: map[string]int64{"agent_claude": 1}, Engines: map[string]string{"claude": "claude"},
-		Herdr: api, PollInterval: 10 * time.Millisecond, ReapJobProcesses: noProcs, SettleTimeout: 10 * time.Second,
-	})
+	exec := newSettleExec(t, api, nil)
+	job, err := exec.Start(settleGrant("agent-fly01"), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := exec.Start(settleGrant("agent-late01"), t.TempDir())
+	time.Sleep(50 * time.Millisecond)
+	job.(leases.Canceler).Cancel(leases.KillRevoked)
+	time.Sleep(400 * time.Millisecond)
+	select {
+	case <-job.Done():
+		t.Fatal("released while terminal.run was still in flight")
+	default:
+	}
+	if w := exec.Withheld(nil); w["agent_claude"] != 1 {
+		t.Fatalf("withheld %v while terminal.run is in flight", w)
+	}
+	close(release)
+	waitDone(t, job, 5*time.Second, "job never settled after terminal.run answered")
+	mu.Lock()
+	defer mu.Unlock()
+	if !killed || ctxErr != nil {
+		t.Fatalf("killed=%v; terminal.run's context ended with the lease: %v", killed, ctxErr)
+	}
+	if w := exec.Withheld(nil); len(w) != 0 || len(exec.Faults()) != 0 {
+		t.Fatalf("withheld %v faults %v", w, exec.Faults())
+	}
+}
+
+// P1-3: spawn-hc reporting the pane finished confirms nothing while a
+// process of the launch still runs: the scan comes first, every time.
+func TestExitedPaneStillScannedForProcesses(t *testing.T) {
+	var reaps, left atomic.Int64
+	left.Store(3)
+	api := &scriptedHerdrAPI{getFn: func(call int, addr string) (agentobs.HerdrTerminalInfo, error) {
+		if call < 3 {
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 9191}, nil
+		}
+		z := 0
+		return agentobs.HerdrTerminalInfo{Address: addr, Exit: &z}, nil
+	}}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) {
+		c.ReapJobProcesses = func(agentexec.ReapQuery) (int, error) {
+			reaps.Add(1)
+			if left.Load() > 0 {
+				left.Add(-1)
+				return 1, nil // a child of the launch outlived the pane
+			}
+			return 0, nil
+		}
+	})
+	job, err := exec.Start(settleGrant("agent-scan01"), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitDone(t, job, 10*time.Second, "job never settled")
-	mu.Lock()
-	if !killed {
-		mu.Unlock()
-		t.Fatal("released after one clean listing: the late pane was never killed")
+	if reaps.Load() < 4 || left.Load() != 0 {
+		t.Fatalf("released after %d scans with %d still finding processes", reaps.Load(), left.Load())
 	}
-	mu.Unlock()
-	if len(exec.Faults()) != 0 {
-		t.Fatalf("faults %v", exec.Faults())
-	}
+}
 
-	// No label listing at all: never confirmed, withheld at the bound.
-	plain := &scriptedHerdrAPI{runFn: func(agentexec.RunTerminalReq) (string, error) {
-		return "", errors.New("spawn-hc: i/o timeout")
+// P1-2: a pane a signal ended reports no exit code: none is made up.
+func TestSignalEndedPaneHasNoMadeUpExit(t *testing.T) {
+	api := &scriptedHerdrAPI{getFn: func(call int, addr string) (agentobs.HerdrTerminalInfo, error) {
+		if call < 3 {
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 9292}, nil
+		}
+		sig := 9
+		return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Signal: &sig}, nil
 	}}
-	exec2, err := agentexec.New(agentexec.Config{
-		WorkRoot: t.TempDir(), Capacities: map[string]int64{"agent_claude": 1}, Engines: map[string]string{"claude": "claude"},
-		Herdr: plain, PollInterval: 10 * time.Millisecond, ReapJobProcesses: noProcs, SettleTimeout: 200 * time.Millisecond,
+	exec := newSettleExec(t, api, nil)
+	resDir := t.TempDir()
+	job, err := exec.Start(settleGrant("agent-sig01"), resDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, job, 10*time.Second, "job never settled")
+	m, err := result.ReadMeta(resDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ExitCode != nil || m.Signal == nil || *m.Signal != 9 {
+		t.Fatalf("exit_code %v signal %v, want null and 9", m.ExitCode, m.Signal)
+	}
+}
+
+// P1-2: once killed, spawn-hc no longer knows the pane (not_found); with no
+// pane of the launch in its listing the exit is confirmed.
+func TestNotFoundPaneConfirmedByListing(t *testing.T) {
+	var killed atomic.Bool
+	base := &scriptedHerdrAPI{
+		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			if killed.Load() {
+				return agentobs.HerdrTerminalInfo{}, &agentexec.HerdrRefusedError{Method: "terminal.get", Kind: "not_found", Message: "no such terminal"}
+			}
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 6262}, nil
+		},
+		killFn: func(int, string) error { killed.Store(true); return nil },
+	}
+	var lists atomic.Int64
+	api := &labeledHerdr{scriptedHerdrAPI: base, listFn: func() ([]agentexec.LabeledTerminal, error) {
+		lists.Add(1)
+		return nil, nil
+	}}
+	exec := newSettleExec(t, api, nil)
+	job, err := exec.Start(settleGrant("agent-nf01"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	job.(leases.Canceler).Cancel(leases.KillFenced)
+	waitDone(t, job, 5*time.Second, "a not_found pane was never confirmed gone")
+	if lists.Load() == 0 {
+		t.Fatal("not_found taken as gone without a listing")
+	}
+	if w := exec.Withheld(nil); len(w) != 0 || len(exec.Faults()) != 0 {
+		t.Fatalf("withheld %v faults %v", w, exec.Faults())
+	}
+}
+
+// P2-6: a spawn-hc that never answers cannot stretch a settle past its
+// bound, nor past Close.
+func TestSettleBoundedWithBlockingHerdr(t *testing.T) {
+	blocking := func() *labeledHerdr {
+		var calls atomic.Int64
+		return &labeledHerdr{
+			scriptedHerdrAPI: &scriptedHerdrAPI{getCtxFn: func(ctx context.Context, _ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+				if calls.Add(1) < 3 {
+					return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 6363}, nil
+				}
+				<-ctx.Done() // spawn-hc hangs
+				return agentobs.HerdrTerminalInfo{}, ctx.Err()
+			}},
+			listFn: func() ([]agentexec.LabeledTerminal, error) { select {} },
+		}
+	}
+	for name, tc := range map[string]struct {
+		timeout time.Duration
+		close   bool
+	}{"timeout": {300 * time.Millisecond, false}, "close": {time.Hour, true}} {
+		t.Run(name, func(t *testing.T) {
+			exec := newSettleExec(t, blocking(), func(c *agentexec.Config) { c.SettleTimeout = tc.timeout })
+			job, err := exec.Start(settleGrant("agent-blk01"), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			job.(leases.Canceler).Cancel(leases.KillFenced)
+			if tc.close {
+				time.Sleep(time.Second) // settle is deep in its backoff by now
+				closed := time.Now()
+				exec.Close()
+				waitDone(t, job, 3*time.Second, "Close did not end the settle")
+				if took := time.Since(closed); took > 250*time.Millisecond {
+					t.Fatalf("settle ended %v after Close, not at once", took)
+				}
+			}
+			waitDone(t, job, 3*time.Second, "a hanging spawn-hc held the settle past its bound")
+			if w := exec.Withheld(nil); w["agent_claude"] != 1 || len(exec.Faults()) != 1 {
+				t.Fatalf("withheld %v faults %v", w, exec.Faults())
+			}
+		})
+	}
+}
+
+// P2-6: shutdown closes the executor before the leases: a lease kill
+// waiting on a settling agent's Done returns at once.
+func TestCloseUnblocksLeaseKill(t *testing.T) {
+	api := &scriptedHerdrAPI{getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+		return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 6464}, nil
+	}}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) {
+		c.ProcessAlive = func(p int) bool { return p == 6464 } // never dies
+		c.ProcessStartID = func(p int) (string, bool) { return "s-6464", p == 6464 }
+		c.SettleTimeout = time.Hour
 	})
+	job, err := exec.Start(settleGrant("agent-kill01"), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	j2, err := exec2.Start(settleGrant("agent-plain01"), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitDone(t, j2, 5*time.Second, "settle was not bounded")
-	if w := exec2.Withheld(nil); w["agent_claude"] != 1 || len(exec2.Faults()) != 1 {
-		t.Fatalf("no label listing: withheld %v faults %v", w, exec2.Faults())
+	time.Sleep(50 * time.Millisecond)
+	job.(leases.Canceler).Cancel(leases.KillFenced) // what the lease kill does first
+	killed := make(chan time.Duration, 1)
+	go func() {
+		start := time.Now()
+		leases.KillGroup(job, 2*time.Second) // waits up to 5 s for Done
+		killed <- time.Since(start)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	exec.Close()
+	select {
+	case took := <-killed:
+		if took > time.Second {
+			t.Fatalf("the lease kill waited %v after Close", took)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not unblock the lease kill")
 	}
 }

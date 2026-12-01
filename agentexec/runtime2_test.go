@@ -120,6 +120,10 @@ func git(t *testing.T, dir string, args ...string) string {
 // home that is a CLAUDE_CONFIG_DIR, and a fake Claude that writes one usage
 // line to its transcript, edits a.txt, stages a report under .spawn and
 // exits 3.
+// r2EngineExtra is shell the fake engine runs after it wrote its
+// transcript ($tr) and before its work (a test sets it, then resets it).
+var r2EngineExtra string
+
 func r2Setup(t *testing.T) (root, mirror, base, home, engine string) {
 	t.Helper()
 	root, _ = filepath.EvalSymlinks(t.TempDir())
@@ -152,7 +156,9 @@ func r2Setup(t *testing.T) (root, mirror, base, home, engine string) {
 sid=""
 while [ $# -gt 0 ]; do [ "$1" = "--session-id" ] && sid=$2; shift; done
 mkdir -p "$CLAUDE_CONFIG_DIR/projects/p"
-printf '%s\n' '{"type":"assistant","timestamp":"2026-11-04T05:46:12.345Z","message":{"id":"msg_1","model":"m","usage":{"input_tokens":1}}}' >"$CLAUDE_CONFIG_DIR/projects/p/$sid.jsonl"
+tr="$CLAUDE_CONFIG_DIR/projects/p/$sid.jsonl"
+printf '%s\n' '{"type":"assistant","timestamp":"2026-11-04T05:46:12.345Z","message":{"id":"msg_1","model":"m","usage":{"input_tokens":1}}}' >"$tr"
+` + r2EngineExtra + `
 echo "$HOME|$GIT_CONFIG_NOSYSTEM|$GIT_AUTHOR_EMAIL" >env.txt
 echo work >>a.txt
 mkdir -p .spawn && printf 'did the work\n' >.spawn/report.md
@@ -263,7 +269,7 @@ func TestRuntime2AttendedEndToEnd(t *testing.T) {
 		}
 	}
 	tl := agentobs.NewSessionTailer(home, sessionOf(h.req.Argv), func(u agentobs.UsageLine) string { return u.MessageID })
-	if us := tl.Poll(true); len(us) != 1 || us[0].InputTokens != 1 {
+	if us, complete, err := tl.Poll(true); len(us) != 1 || us[0].InputTokens != 1 || !complete || err != nil {
 		t.Fatalf("transcript usage: %+v", us)
 	}
 }
@@ -543,5 +549,55 @@ func TestResolveEngine(t *testing.T) {
 	}
 	if _, err := ResolveEngine("codex", dir, dir); err == nil {
 		t.Fatal("a directory was accepted")
+	}
+}
+
+// P1-4: a transcript longer than a poll's budget, its last line without
+// its '\n', is drained to its end once the engine is gone: every usage
+// entry pushed and acknowledged before usage.acked and the result.
+func TestRuntime2DrainsLongTranscript(t *testing.T) {
+	r2EngineExtra = `pad=$(printf '%01000d' 0)
+yes "{\"type\":\"user\",\"pad\":\"$pad\"}" | head -n 34000 >>"$tr"
+printf '%s' '{"type":"assistant","timestamp":"2026-11-04T05:46:13.345Z","message":{"id":"msg_2","model":"m","usage":{"input_tokens":2}}}' >>"$tr"`
+	t.Cleanup(func() { r2EngineExtra = "" })
+	var (
+		gw    r2Gateway
+		usage int
+	)
+	meta, pusher, term := runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		for _, e := range push.Events {
+			if strings.Contains(e.SourceEventID, ":usage:") {
+				usage++
+			}
+		}
+		ackPush(push, sign)
+	})
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	if usage != 2 {
+		t.Fatalf("%d usage entries acknowledged, want 2 (one past the poll budget, one without its newline)", usage)
+	}
+	if gw.metaEarly || pusher.Pending(term) != 0 {
+		t.Fatal("the result was written before all usage was acknowledged")
+	}
+	if !strings.Contains(meta, `"agent_return"`) || strings.Contains(meta, "wrapper_error") || !gw.acked {
+		t.Fatalf("drained run: acked=%v meta=%s", gw.acked, meta)
+	}
+}
+
+// P1-4: a transcript that cannot be read to its end (it became a FIFO)
+// is no delivered usage: no usage.acked, a sandbox failure without
+// agent_return.
+func TestRuntime2IncompleteDrainIsNoCompletedResult(t *testing.T) {
+	r2EngineExtra = `rm -f "$tr" && mkfifo "$tr"`
+	t.Cleanup(func() { r2EngineExtra = "" })
+	var gw r2Gateway
+	meta, _, _ := runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		ackPush(push, sign)
+	})
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	if strings.Contains(meta, `"agent_return"`) || !strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) || gw.acked {
+		t.Fatalf("incomplete drain: acked=%v meta=%s", gw.acked, meta)
 	}
 }

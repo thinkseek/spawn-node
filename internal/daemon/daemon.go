@@ -454,14 +454,15 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	// After the leases closed (defers run last-first), agents still
-	// settling stop waiting: their charges are withheld, shutdown goes on.
+	defer n.Leases.Close()
+	// Before the leases close (defers run last-first): agents still
+	// settling stop waiting at once (their charges withheld), so a lease
+	// kill waiting on a settling job's Done never holds up shutdown.
 	defer func() {
 		if n.AgentExecutor != nil {
 			n.AgentExecutor.Close()
 		}
 	}()
-	defer n.Leases.Close()
 	n.Submitter.Leases = n.Leases
 	if rm := n.sweepJobDirs(); len(rm) > 0 {
 		logf("startup: removed %d job directories no lease holds", len(rm))

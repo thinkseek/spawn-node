@@ -105,12 +105,12 @@ type Config struct {
 	ProcessStartID   func(pid int) (string, bool)
 	ProcessAlive     func(pid int) bool // kill(pid, 0); nil: this host's
 	KillProcessGroup func(pid int, expectedStartID string, sig syscall.Signal) error
-	// ReapJobProcesses SIGKILLs every live process whose environment
-	// holds all of markers (the launch identity: SPAWN_JOB_ID,
-	// SPAWN_JOB_EPOCH, SPAWN_LAUNCH) and reports how many it found;
-	// ErrNoProcessScan where the host has no process table to scan. nil:
-	// this host's.
-	ReapJobProcesses func(markers []string) (int, error)
+	// ReapJobProcesses SIGKILLs every live process of this user whose
+	// environment holds all of q.Markers (the launch identity:
+	// SPAWN_JOB_ID, SPAWN_JOB_EPOCH, SPAWN_LAUNCH) and reports how many it
+	// found; an error when the scan is incomplete, ErrNoProcessScan where
+	// the host has no process table to scan. nil: this host's.
+	ReapJobProcesses func(q ReapQuery) (int, error)
 	// SettleTimeout bounds how long a finished or killed job waits for its
 	// agent's confirmed exit before its charges are withheld for good
 	// (0: DefaultSettleTimeout).
@@ -433,12 +433,20 @@ type Job struct {
 	engineBin string // agent_engines[engine] when the slot was reserved ("": PATH)
 	r2        *r2    // runtime 2 (a workspace grant); nil: runtime 1
 
-	launched    bool   // terminal.run was called: a pane may exist
-	launch      string // the launch identity's nonce (SPAWN_LAUNCH, label spawn_launch)
-	tainted     bool   // exit unconfirmed: charges withheld until restart (e.mu)
-	cleanLists  int    // consecutive spawn-hc listings without this launch's pane
-	usageLost0  uint64 // Pusher.UsageLost of the terminal at start
-	usageFailed bool   // usage evicted, refused or unacknowledged: no completed result
+	launch  string // the launch identity's nonce (SPAWN_LAUNCH, label spawn_launch)
+	tainted bool   // exit unconfirmed: charges withheld until restart (e.mu)
+
+	// terminal.run runs on its own (runCtx, not j.ctx): spawn-hc goes on
+	// with a request whose client left, so its outcome orders the
+	// reconciliation. runDone is nil until it is sent, closed once it
+	// returned (runAddr, runErr under mu).
+	runDone      chan struct{}
+	runCancel    context.CancelFunc
+	runAddr      string
+	runErr       error
+	minStartTick uint64 // /proc ticks just before terminal.run, less slack (0: none)
+	usageLost0   uint64 // Pusher.UsageLost of the terminal at start
+	usageFailed  bool   // usage evicted, refused or unacknowledged: no completed result
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -456,6 +464,7 @@ type Job struct {
 	herdrPID      int
 	herdrStartID  string
 	herdrExited   bool
+	exitSignal    *int      // the signal that ended the pane (spawn-hc), nil when none
 	blindUntil    time.Time // blind deadline while spawn-hc is unreachable and the local process verified alive (zero: not blind)
 	seq           uint64
 	lastScreenDig string
@@ -510,7 +519,11 @@ func (j *Job) Cancel(reason string) {
 	j.forceTerminate()
 }
 
-func (j *Job) forceTerminate() {
+func (j *Job) forceTerminate() { j.forceTerminateCtx(context.Background()) }
+
+// forceTerminateCtx is forceTerminate with its spawn-hc calls bounded by
+// ctx too (a settle's deadline or shutdown).
+func (j *Job) forceTerminateCtx(ctx context.Context) {
 	j.mu.Lock()
 	addr := j.herdrAddr
 	pid := j.herdrPID
@@ -523,7 +536,7 @@ func (j *Job) forceTerminate() {
 	}
 	if addr != "" {
 		for attempt := 0; attempt < 3; attempt++ {
-			kCtx, kCancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+			kCtx, kCancel := context.WithTimeout(ctx, 400*time.Millisecond)
 			err := j.client.KillTerminal(kCtx, addr)
 			kCancel()
 			if err == nil {
@@ -720,8 +733,7 @@ func (j *Job) run() {
 	} else {
 		argv = j.engineArgv()
 	}
-	j.launched = true
-	addr, err := j.client.RunTerminal(j.ctx, RunTerminalReq{
+	req := RunTerminalReq{
 		Argv: argv,
 		Cwd:  j.workDir,
 		Cols: 200,
@@ -734,7 +746,33 @@ func (j *Job) run() {
 			"spawn_engine":    j.in.Engine,
 		},
 		Env: envMap,
-	})
+	}
+	if t := procTicksNow(); t > launchSlackTicks {
+		j.minStartTick = t - launchSlackTicks
+	}
+	runCtx, runCancel := context.WithTimeout(context.Background(), RunTerminalTimeout)
+	j.runCancel = runCancel
+	j.runDone = make(chan struct{})
+	go func() {
+		addr, err := j.client.RunTerminal(runCtx, req)
+		runCancel()
+		j.mu.Lock()
+		j.runAddr, j.runErr = addr, err
+		j.mu.Unlock()
+		close(j.runDone)
+	}()
+	var addr string
+	select {
+	case <-j.runDone:
+		j.mu.Lock()
+		addr, err = j.runAddr, j.runErr
+		j.mu.Unlock()
+	case <-j.ctx.Done():
+		// The request goes on in spawn-hc: settle reconciles its outcome.
+		j.appendLog("lease ended while terminal.run was in flight")
+		j.finishResult(nil, "", nil)
+		return
+	}
 	if err != nil {
 		j.appendLog("spawn-hc terminal.run failed: " + err.Error())
 		j.finishResult(nil, result.WrapSandboxFailed, nil)
@@ -847,10 +885,19 @@ func (j *Job) run() {
 			j.mu.Lock()
 			j.herdrExited = true
 			j.mu.Unlock()
-			c := 0
-			if info.Exit != nil {
-				c = *info.Exit
+			switch {
+			case info.Exit != nil:
+				c := *info.Exit
+				return true, &c, false
+			case info.Signal != nil:
+				// Killed by a signal: no exit code is made up.
+				j.mu.Lock()
+				sig := *info.Signal
+				j.exitSignal = &sig
+				j.mu.Unlock()
+				return true, nil, false
 			}
+			c := 0
 			return true, &c, false
 		}
 		return false, nil, false
@@ -859,7 +906,9 @@ func (j *Job) run() {
 	// poll samples the terminal once; it reports whether supervision ends.
 	poll := func() bool {
 		finished, c, aborted := sampleTerminal()
-		j.tailUsage(false)
+		if _, err := j.tailUsage(false); err != nil {
+			j.logf("tail usage: %v", err) // the final drain decides
+		}
 		blindWake.arm(&outage, j.e.cfg.Now())
 		if !finished {
 			return false
@@ -957,9 +1006,14 @@ loop:
 	}
 
 	j.setPhase(proto.PhaseCollecting)
-	j.tailUsage(true) // the run is over: its last message too
+	// The run is over: its last message too, the whole transcript read and
+	// acknowledged before anything claims it delivered.
+	usageComplete := true
+	if j.r2 != nil {
+		usageComplete = j.drainUsage()
+	}
 	if j.e.cfg.Pusher != nil {
-		if j.r2 != nil && j.r2.usageSent {
+		if j.r2 != nil && j.r2.usageSent && !j.usageFailed {
 			// The result is published only once the gateway acknowledged
 			// every usage entry, so the cost fold has seen each message
 			// before the job is consumed. A fence, revocation or drain
@@ -984,9 +1038,9 @@ loop:
 			j.mu.Unlock()
 		}
 	}
-	if j.r2 != nil && !j.usageFailed {
+	if j.r2 != nil && usageComplete && !j.usageFailed {
 		// Durably, before the result: a restart recovers a hand-back only
-		// once its usage was delivered (P1-4).
+		// once its usage was read to the end and delivered.
 		if err := markUsageAcked(j.r2.dir); err != nil {
 			j.appendLog("usage acknowledgement not recorded: " + err.Error())
 			j.usageFailed = true
@@ -1093,6 +1147,7 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		JobID:       j.g.JobID,
 		LeaseEpoch:  j.g.LeaseEpoch,
 		ExitCode:    exitCode,
+		Signal:      j.signal(),
 		TimedOut:    reason == "timed_out",
 		SelfFenced:  reason == leases.KillSelfFenced,
 		Seconds:     int64(elapsed / time.Second),
@@ -1131,6 +1186,13 @@ const DefaultSettleTimeout = 2 * time.Minute
 // settleRetryMax caps the backoff between kill retries while settling.
 const settleRetryMax = 2 * time.Second
 
+// ReapQuery is one scan for a launch's processes: its identity, and the
+// process-start watermark below which an unreadable process predates it.
+type ReapQuery struct {
+	Markers      []string
+	MinStartTick uint64
+}
+
 // ErrNoProcessScan: the host has no process table to scan for a launch.
 var ErrNoProcessScan = errors.New("no process table scan on this host")
 
@@ -1144,26 +1206,65 @@ func (j *Job) markers() []string {
 	}
 }
 
+// RunTerminalTimeout bounds one terminal.run (spawn-hc's own spawn
+// timeout is 10 s).
+const RunTerminalTimeout = 30 * time.Second
+
+// launchSlackTicks is how far before terminal.run the process-start
+// watermark sits (5 s in /proc ticks).
+const launchSlackTicks = 5 * 100
+
+// signal is the signal that ended the pane, nil when none.
+func (j *Job) signal() *int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.exitSignal
+}
+
 // settle reports once nothing of the job's pane runs any more, retrying the
 // kill until then, so the tier reservation, scratch and Shmem watchdog
 // registration are released only after a confirmed exit: never on the
-// Cancel wake while kills are still in flight, and never on a terminal.run
-// error that may still have started a pane. It gives up (false) after
-// SettleTimeout or on Close: the caller then withholds the charges.
+// Cancel wake while kills are still in flight, and never while a
+// terminal.run that may still start a pane is unresolved. It gives up
+// (false) at SettleTimeout or on Close, at once, and cancels a terminal.run
+// still in flight; the caller then withholds the charges.
 func (j *Job) settle() bool {
-	if !j.launched {
-		return true
+	if j.runDone == nil {
+		return true // terminal.run never sent: no pane
 	}
-	deadline := time.Now().Add(j.e.cfg.SettleTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), j.e.cfg.SettleTimeout)
+	defer cancel()
+	go func() {
+		select {
+		case <-j.e.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	if !j.settleIn(ctx) {
+		j.runCancel()
+		return false
+	}
+	j.removePane()
+	return true
+}
+
+func (j *Job) settleIn(ctx context.Context) bool {
 	wait := 50 * time.Millisecond
-	for n := 1; !j.gone(); n++ {
-		if !time.Now().Before(deadline) {
+	for n := 1; ; n++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		if j.gone(ctx) {
+			return true
+		}
+		if ctx.Err() != nil {
 			return false
 		}
 		if n%30 == 0 {
 			j.logf("still waiting for the agent to exit (%d checks)", n)
 		}
-		j.forceTerminate()
+		j.forceTerminateCtx(ctx)
 		if n > 1 { // spawn-hc acknowledged a kill yet the agent lives on
 			j.mu.Lock()
 			pid, sid := j.herdrPID, j.herdrStartID
@@ -1172,41 +1273,80 @@ func (j *Job) settle() bool {
 				_ = j.e.cfg.KillProcessGroup(pid, sid, syscall.SIGKILL)
 			}
 		}
+		var runDone <-chan struct{}
+		if st, _ := j.runOutcome(); st == runPending {
+			runDone = j.runDone // wake as soon as terminal.run answers
+		}
 		select {
-		case <-j.e.stop:
-			return j.gone()
-		case <-time.After(min(wait, time.Until(deadline))):
+		case <-ctx.Done():
+			return false
+		case <-runDone:
+		case <-time.After(wait):
 		}
 		wait = min(wait*2, settleRetryMax)
 	}
-	return true
+}
+
+// runState is what terminal.run's outcome says about the pane.
+type runState int
+
+const (
+	runPending   runState = iota // still in flight: a pane may yet appear
+	runStarted                   // answered with the pane's address
+	runNotSent                   // failed before reaching spawn-hc: no pane
+	runOrdered                   // refused by spawn-hc after it finished: no pane started
+	runAmbiguous                 // failed after it was sent: spawn-hc may still start one
+)
+
+// runOutcome classifies terminal.run's outcome.
+func (j *Job) runOutcome() (runState, string) {
+	select {
+	case <-j.runDone:
+	default:
+		return runPending, ""
+	}
+	j.mu.Lock()
+	addr, err := j.runAddr, j.runErr
+	j.mu.Unlock()
+	if err == nil {
+		return runStarted, addr
+	}
+	if errors.Is(err, ErrRequestNotSent) {
+		return runNotSent, ""
+	}
+	var r *HerdrRefusedError
+	if errors.As(err, &r) && !(r.Kind == "spawn_failed" && strings.Contains(r.Message, "did not answer")) {
+		return runOrdered, ""
+	}
+	// A transport failure after the write, a holder that did not answer
+	// (spawn-hc dropped the record while the holder may still spawn), or
+	// an answer without an address.
+	return runAmbiguous, ""
 }
 
 // gone reports a confirmed exit, SIGKILLing what of the launch it finds.
-// It is confirmed when no process carries the launch identity and the
-// recorded pid is not alive, where the host can scan for them, and:
-//   - the pane has an address and a recorded pid (the process evidence is
-//     whole; spawn-hc is not asked), or
-//   - spawn-hc confirms it: the pane reported exited, or (no address: an
-//     ambiguous terminal.run) two listings in a row with labels for every
-//     pane and none of this launch (a pane found is adopted and killed).
-//
-// Without a process scan only spawn-hc can confirm it.
-func (j *Job) gone() bool {
-	j.mu.Lock()
-	exited := j.herdrExited
-	j.mu.Unlock()
-	if exited {
-		return true
-	}
-	found, err := j.e.cfg.ReapJobProcesses(j.markers())
+// First, always: no live process of the user carries the launch identity
+// and the recorded pid is not alive, where the host can scan (a scan that
+// fails confirms nothing). Then:
+//   - terminal.run still in flight: never; a pane it registered is
+//     adopted and killed meanwhile;
+//   - terminal.run never reached spawn-hc: confirmed;
+//   - a known pane: spawn-hc reported it finished, or the process evidence
+//     is whole (address and recorded pid, scanned), or spawn-hc no longer
+//     knows it and lists no pane of this launch;
+//   - no address after an ordered refusal: a listing without this launch's
+//     pane (one found is adopted and killed);
+//   - no address after an ambiguous failure: never (taint at the bound),
+//     unless the pane shows up in a listing and is adopted.
+func (j *Job) gone(ctx context.Context) bool {
+	found, err := j.e.cfg.ReapJobProcesses(ReapQuery{Markers: j.markers(), MinStartTick: j.minStartTick})
 	scanned := err == nil
 	if err != nil && !errors.Is(err, ErrNoProcessScan) {
 		j.logf("scan for the agent's processes: %v", err)
 		return false
 	}
 	j.mu.Lock()
-	addr, pid, sid := j.herdrAddr, j.herdrPID, j.herdrStartID
+	exited, addr, pid, sid := j.herdrExited, j.herdrAddr, j.herdrPID, j.herdrStartID
 	j.mu.Unlock()
 	if pid > 1 && sid != "" {
 		if cur, ok := j.e.cfg.ProcessStartID(pid); ok && cur == sid && j.e.cfg.ProcessAlive(pid) {
@@ -1216,57 +1356,139 @@ func (j *Job) gone() bool {
 	if found > 0 {
 		return false
 	}
-	if scanned && addr != "" && pid > 1 && sid != "" {
-		return true
-	}
-	return j.paneGone()
-}
-
-// paneGone asks spawn-hc whether this launch's pane is gone; no answer
-// is no confirmation.
-func (j *Job) paneGone() bool {
-	j.mu.Lock()
-	addr := j.herdrAddr
-	j.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if addr != "" {
-		info, err := j.client.GetTerminal(ctx, addr)
-		if err != nil {
-			return false
-		}
-		if !info.Alive || info.Exit != nil {
-			j.mu.Lock()
-			j.herdrExited = true
-			j.mu.Unlock()
-			return true
+	st, runAddr := j.runOutcome()
+	switch st {
+	case runPending:
+		if addr == "" {
+			j.adoptByLabel(ctx)
 		}
 		return false
+	case runNotSent:
+		return true
+	case runStarted:
+		if addr == "" {
+			j.adopt(ctx, runAddr)
+			return false
+		}
 	}
+	if exited {
+		return true
+	}
+	if addr != "" {
+		if scanned && pid > 1 && sid != "" {
+			return true
+		}
+		return j.paneGone(ctx, addr)
+	}
+	clean := j.adoptByLabel(ctx)
+	return clean && st == runOrdered
+}
+
+// paneGone asks spawn-hc whether the pane at addr is gone: it reports it
+// finished, or it no longer knows it and lists no pane of this launch.
+func (j *Job) paneGone(ctx context.Context, addr string) bool {
+	gctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	info, err := j.client.GetTerminal(gctx, addr)
+	cancel()
+	switch {
+	case err == nil && !info.Alive:
+		j.mu.Lock()
+		j.herdrExited = true
+		j.mu.Unlock()
+		return true
+	case err == nil:
+		j.recordPID(info.PID)
+		return false
+	case IsNotFound(err):
+		return j.adoptByLabel(ctx)
+	}
+	return false
+}
+
+// ownsLabels reports a pane labelled with this very launch: its job, its
+// epoch and its nonce.
+func (j *Job) ownsLabels(l map[string]string) bool {
+	return l["spawn_job_id"] == j.g.JobID &&
+		l["spawn_job_epoch"] == strconv.FormatUint(j.g.LeaseEpoch, 10) &&
+		l["spawn_launch"] == j.launch
+}
+
+// adoptByLabel lists spawn-hc's panes and adopts this launch's (to be
+// killed and confirmed). It reports a clean listing: it succeeded, every
+// pane's labels are known, and none is this launch's.
+func (j *Job) adoptByLabel(ctx context.Context) bool {
 	lister, ok := j.client.(LabeledLister)
 	if !ok {
 		return false
 	}
-	panes, err := lister.ListTerminalLabels(ctx)
+	lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	panes, err := lister.ListTerminalLabels(lctx)
 	if err != nil {
 		return false
 	}
 	for _, p := range panes {
 		if p.Labels == nil {
-			j.cleanLists = 0 // a pane of unknown launch: not confirmed
-			return false
+			return false // a pane of unknown launch
 		}
-		if p.Labels["spawn_launch"] == j.launch {
-			j.logf("terminal.run failed, yet its pane %s exists: killing it", p.Address)
-			j.mu.Lock()
-			j.herdrAddr = p.Address
-			j.mu.Unlock()
-			j.cleanLists = 0
+		if j.ownsLabels(p.Labels) {
+			j.logf("terminal.run had no answer, yet its pane %s exists: killing it", p.Address)
+			j.adopt(lctx, p.Address)
 			return false
 		}
 	}
-	j.cleanLists++
-	return j.cleanLists >= 2
+	return true
+}
+
+// adopt makes addr the job's pane, recording its pid when spawn-hc
+// reports one.
+func (j *Job) adopt(ctx context.Context, addr string) {
+	j.mu.Lock()
+	j.herdrAddr = addr
+	j.mu.Unlock()
+	gctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if info, err := j.client.GetTerminal(gctx, addr); err == nil && info.Alive {
+		j.recordPID(info.PID)
+	}
+}
+
+// recordPID records the pane's pid and its start identity once known.
+func (j *Job) recordPID(pid int) {
+	if pid <= 1 {
+		return
+	}
+	j.mu.Lock()
+	known := j.herdrPID == pid && j.herdrStartID != ""
+	j.mu.Unlock()
+	if known {
+		return
+	}
+	sid, ok := j.e.cfg.ProcessStartID(pid)
+	j.mu.Lock()
+	j.herdrPID = pid
+	j.herdrStartID = ""
+	if ok {
+		j.herdrStartID = sid
+	}
+	j.mu.Unlock()
+}
+
+// removePane drops the pane's spawn-hc record once its exit is confirmed
+// (best effort).
+func (j *Job) removePane() {
+	j.mu.Lock()
+	addr := j.herdrAddr
+	j.mu.Unlock()
+	r, ok := j.client.(TerminalRemover)
+	if addr == "" || !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := r.RemoveTerminal(ctx, addr); err != nil && !IsNotFound(err) {
+		j.logf("terminal.rm %s: %v", addr, err)
+	}
 }
 
 // forget releases a settled job's charges and drops it from the registry.

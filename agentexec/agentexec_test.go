@@ -487,6 +487,7 @@ type scriptedHerdrAPI struct {
 	readFn    func(call int, addr string) (string, error)
 	killFn    func(call int, addr string) error
 	runFn     func(req agentexec.RunTerminalReq) (string, error)
+	runCtxFn  func(ctx context.Context, req agentexec.RunTerminalReq) (string, error) // over runFn
 	getCalls  int
 	readCalls int
 	killCalls int
@@ -496,7 +497,10 @@ func (s *scriptedHerdrAPI) ServerStatus(context.Context) (agentexec.ServerStatus
 	return agentexec.ServerStatus{Generation: 1, Version: "herdr-0.9.0"}, nil
 }
 func (s *scriptedHerdrAPI) ListTerminals(context.Context) ([]string, error) { return nil, nil }
-func (s *scriptedHerdrAPI) RunTerminal(_ context.Context, req agentexec.RunTerminalReq) (string, error) {
+func (s *scriptedHerdrAPI) RunTerminal(ctx context.Context, req agentexec.RunTerminalReq) (string, error) {
+	if s.runCtxFn != nil {
+		return s.runCtxFn(ctx, req)
+	}
 	if s.runFn != nil {
 		return s.runFn(req)
 	}
@@ -767,7 +771,7 @@ func TestAgentExecutorHerdrUnreachableFailClosedAndCancelFallbackPID(t *testing.
 		// The agent's process is gone too: no blind tolerance applies, and
 		// the process table (scanned) confirms its exit.
 		ProcessAlive:     func(int) bool { return false },
-		ReapJobProcesses: func([]string) (int, error) { return 0, nil },
+		ReapJobProcesses: func(agentexec.ReapQuery) (int, error) { return 0, nil },
 		ProcessStartID: func(pid int) (string, bool) {
 			if pid == 424242 {
 				return "test-start-424242", true
