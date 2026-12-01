@@ -130,8 +130,9 @@ func (s *State) openStaging() (exists bool, err error) {
 // may fail it, simulating a crash part way through.
 var renameHook func(name string) error
 
-// stageWriteHook, when set (tests), runs before StageReplacement writes
-// each file and may fail the write; syncDirHook likewise fails syncDir.
+// stageWriteHook, when set (tests), runs before each staged file is
+// written (by StageReplacement, StageAcceptedPrimary, CommitReplacement)
+// and may fail the write; syncDirHook likewise fails syncDir.
 var (
 	stageWriteHook func(name string) error
 	syncDirHook    func(dir string) error
@@ -383,6 +384,29 @@ func (s *State) DiscardReplacement() error {
 	return syncDir(s.Dir)
 }
 
+// StageAcceptedPrimary durably records, in the open staging, the primary
+// that accepted its candidate (primary.pub; see Replacement.PrimaryPub):
+// from then on the candidate is only ever committed, never sent again.
+func (s *State) StageAcceptedPrimary(primary ed25519.PublicKey) error {
+	if len(primary) != ed25519.PublicKeySize {
+		return errors.New("primary key: want 32 bytes")
+	}
+	exists, err := s.openStaging()
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return errors.New("replacement: nothing staged")
+	}
+	return s.writeStagedPrimary(primary)
+}
+
+func (s *State) writeStagedPrimary(primary ed25519.PublicKey) error {
+	return stageWrite(PrimaryPubFile, func() error {
+		return WriteFileDurable(s.replacePath(PrimaryPubFile), []byte(proto.B64U(primary)+"\n"), 0o600)
+	})
+}
+
 // CommitReplacement publishes the staged replacement with primary pinned:
 // it writes primary.pub into the staging, makes the commit durable (the
 // marker), then rolls it forward over the live files. Once it returns nil
@@ -402,11 +426,11 @@ func (s *State) CommitReplacement(primary ed25519.PublicKey) error {
 	if r.TokenHash == "" { // the receipt always names the token
 		return errors.New("replacement: no token_hash staged")
 	}
-	receipt, _ := json.Marshal(Receipt{V: 1, TokenHash: r.TokenHash, NodeID: NodeID(r.Key), BootID: r.BootID, PrimaryKeyID: proto.KeyID(primary)})
-	if err := WriteFileDurable(s.replacePath(ReceiptFile), append(receipt, '\n'), 0o600); err != nil {
+	if err := s.writeStagedPrimary(primary); err != nil {
 		return err
 	}
-	if err := WriteFileDurable(s.replacePath(PrimaryPubFile), []byte(proto.B64U(primary)+"\n"), 0o600); err != nil {
+	receipt, _ := json.Marshal(Receipt{V: 1, TokenHash: r.TokenHash, NodeID: NodeID(r.Key), BootID: r.BootID, PrimaryKeyID: proto.KeyID(primary)})
+	if err := stageWrite(ReceiptFile, func() error { return WriteFileDurable(s.replacePath(ReceiptFile), append(receipt, '\n'), 0o600) }); err != nil {
 		return err
 	}
 	if err := WriteFileDurable(s.replacePath(CommittedFile), []byte("1\n"), 0o600); err != nil {

@@ -1484,3 +1484,36 @@ func TestEnrollReplaceLegacyStagingWithoutTokenHash(t *testing.T) {
 		t.Fatalf("receipt %+v (%v), want this token's hash", rc, err)
 	}
 }
+
+// A legacy recovery interrupted after the acceptance was made durable
+// (primary.pub staged, the receipt's token not yet): even if the gateway
+// now says unknown_node (an older ledger restored), the retry, with any
+// token for that primary, finishes the commit offline and never sends the
+// enrollment again.
+func TestEnrollReplaceInterruptedLegacyRecoveryFinishesOffline(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	e.gw.RefuseUnknownNodes = true
+	_, priv, _ := ed25519.GenerateKey(nil)
+	if err := e.state.StageReplacement(&identity.Replacement{Key: priv, Spec: e.cfg.Spec, BootID: identity.BootID(99, [8]byte{1}),
+		NextSeq: 1, PinPrefix: hex.EncodeToString(e.cfg.Token.PinPrefix[:])}); err != nil {
+		t.Fatal(err)
+	}
+	// What recoverIfTaken leaves when stopped right after its first write.
+	if err := e.state.StageAcceptedPrimary(e.gw.Primary.Public().(ed25519.PublicKey)); err != nil {
+		t.Fatal(err)
+	}
+	c := e.cfg
+	c.Replace, c.Token = true, tokenFor(t, e.gw, e.gw.Primary)
+	seen := len(e.gw.Seen())
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil || !res.Recovered || res.NodeID != identity.NodeID(priv) {
+		t.Fatalf("retry: %+v, %v; want the accepted candidate finished", res, err)
+	}
+	if got := requestPaths(e, seen); got != "" {
+		t.Fatalf("requests %q, want none", got)
+	}
+	if k, err := e.state.LoadKey(); err != nil || !k.Equal(priv) {
+		t.Fatalf("node.key is not the accepted candidate (%v)", err)
+	}
+}

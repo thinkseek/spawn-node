@@ -754,3 +754,54 @@ func TestLoadReceiptRefusesBadFiles(t *testing.T) {
 		t.Error("a world-readable receipt accepted")
 	}
 }
+
+// The acceptance (primary.pub) is durable before anything else a commit
+// writes: a commit stopped at its receipt leaves primary.pub staged, so
+// the candidate is only ever finished, never sent again.
+func TestCommitStagesPrimaryBeforeReceipt(t *testing.T) {
+	s, old := liveIdentity(t)
+	_, primary := stageNew(t, s)
+	stageWriteHook = func(name string) error {
+		if name == ReceiptFile {
+			return errors.New("simulated crash")
+		}
+		return nil
+	}
+	t.Cleanup(func() { stageWriteHook = nil })
+	if err := s.CommitReplacement(primary); err == nil {
+		t.Fatal("no error from a commit stopped at its receipt")
+	}
+	if r, err := s.LoadReplacement(); err != nil || r == nil || !r.PrimaryPub.Equal(primary) {
+		t.Fatalf("primary.pub not staged before the receipt: %+v, %v", r, err)
+	}
+	now := readLive(t, s.Dir)
+	for f := range old {
+		if !bytes.Equal(now[f], old[f]) {
+			t.Fatalf("%s changed", f)
+		}
+	}
+}
+
+// StageAcceptedPrimary records the accepting primary in an open staging
+// only.
+func TestStageAcceptedPrimary(t *testing.T) {
+	s, _ := liveIdentity(t)
+	_, primary, _ := ed25519.GenerateKey(nil)
+	pub := primary.Public().(ed25519.PublicKey)
+	if err := s.StageAcceptedPrimary(pub); err == nil {
+		t.Fatal("recorded a primary with nothing staged")
+	}
+	stageNew(t, s)
+	if err := s.StageAcceptedPrimary(pub[:16]); err == nil {
+		t.Fatal("recorded a 16-byte primary key")
+	}
+	if err := s.StageAcceptedPrimary(pub); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.LoadReplacement(); err != nil || !r.PrimaryPub.Equal(pub) {
+		t.Fatalf("staged primary: %+v, %v", r, err)
+	}
+	if fi, err := os.Stat(s.replacePath(PrimaryPubFile)); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("primary.pub mode: %v %v", fi, err)
+	}
+}

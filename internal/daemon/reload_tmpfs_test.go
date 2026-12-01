@@ -193,7 +193,20 @@ exit 0
 		for _, l := range hb.Leases {
 			a.Renewed = append(a.Renewed, proto.JobEpoch{JobID: l.JobID, LeaseEpoch: l.LeaseEpoch})
 		}
-		a.AckedResults = append(a.AckedResults, hb.LeaseResultsPending...)
+		// Acknowledge only results the gateway has received: a result
+		// acknowledged before its upload is dropped from the pending set.
+		uploaded := map[proto.JobEpoch]bool{}
+		for _, r := range n.gw.Results() {
+			var je proto.JobEpoch
+			if json.Unmarshal(r.Meta, &je) == nil {
+				uploaded[je] = true
+			}
+		}
+		for _, je := range hb.LeaseResultsPending {
+			if uploaded[je] {
+				a.AckedResults = append(a.AckedResults, je)
+			}
+		}
 		return n.gw.Ack(a)
 	}
 	tn.d = n.startWith(func(o *Options) { o.ConfigPath, o.Reload = tn.path, tn.reload })
