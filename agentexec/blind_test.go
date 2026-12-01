@@ -111,7 +111,13 @@ func newBlindRigStrikes(t *testing.T, window, poll time.Duration, maxErrors int)
 			}
 			return r.startID.Load().(string), true
 		},
-		KillProcessGroup: func(int, string, syscall.Signal) error { r.sigCalls.Add(1); return nil },
+		KillProcessGroup: func(_ int, _ string, sig syscall.Signal) error {
+			r.sigCalls.Add(1)
+			if sig == syscall.SIGKILL {
+				r.alive.Store(false) // the agent dies: its exit is confirmed
+			}
+			return nil
+		},
 		Logf: func(f string, a ...any) {
 			r.logMu.Lock()
 			fmt.Fprintf(&r.logs, f+"\n", a...)

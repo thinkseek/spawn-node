@@ -137,7 +137,7 @@ func TestSessionTailerParity(t *testing.T) {
 	var push proto.AgentEventsPush
 	push.V, push.CellID, push.Terminal, push.Fidelity = 1, "c0", "a-job", UsageFidelity
 	for _, u := range got {
-		ev, err := BuildUsageEvent("b00tb00t", "a-job", "ccr", session, u)
+		ev, err := BuildUsageEvent("b00tb00t", "a-job", "claude", session, u)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -171,3 +171,26 @@ func TestSessionTailerParity(t *testing.T) {
 }
 
 func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
+
+// M1 (round 3): usage evicted at the queue cap is lost, counted per
+// terminal for good (an empty queue is not delivered usage); other events
+// evicted are not usage.
+func TestPusherCountsEvictedUsage(t *testing.T) {
+	p, err := NewPusher(PusherConfig{MaxQueuePerTerminal: 1, Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"msg_1", "msg_2", "msg_3"} {
+		u := UsageLine{proto.ModelUsage{MessageID: id, Model: "m", InputTokens: uint64(i + 1)}, 1_793_771_172_345}
+		ev, err := BuildUsageEvent("b00tb00t", "t1", "claude", "s", u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Enqueue("t1", UsageFidelity, ev.SourceEventID, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.Pending("t1") != 1 || p.UsageLost("t1") != 2 || p.UsageLost("t2") != 0 {
+		t.Fatalf("pending %d, lost %d", p.Pending("t1"), p.UsageLost("t1"))
+	}
+}

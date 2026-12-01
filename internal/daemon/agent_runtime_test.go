@@ -2,12 +2,15 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/spec"
 	"github.com/thinkseek/spawn-node/tiers"
 )
@@ -77,7 +81,7 @@ func TestEffectiveSpecAgentRuntime(t *testing.T) {
 	home := t.TempDir()
 	homed := &Config{AgentEngineHomes: map[string]string{"claude": home}}
 	eff := func(c *Config, jail string) (map[string]string, int64) {
-		s := prepareEffectiveSpec(context.Background(), base, c, true, true, jail, herdr, engine, func(string, string) {})
+		s, _ := prepareEffectiveSpec(context.Background(), base, c, true, true, jail, herdr, engine, func(string, string) {})
 		m := map[string]string{}
 		for _, kv := range s.Versions {
 			m[kv.K] = kv.V
@@ -125,12 +129,12 @@ func TestJailSetupNeedsLinuxAndHomes(t *testing.T) {
 }
 
 func TestTierConfigValidation(t *testing.T) {
-	ok := `{"l1_cap_mb":4194304,"l1_roots":["/data01","/data00"],"agent_engine_homes":{"ccr":"/home/tiger/.t3/ccr-claude"}}`
+	ok := `{"l1_cap_mb":4194304,"l1_roots":["/data01","/data00"],"agent_engine_homes":{"claude":"/home/tiger/.t3/relay-claude"}}`
 	c, _, err := decodeConfig([]byte(ok))
 	if err == nil {
 		err = c.validate()
 	}
-	if err != nil || c.L1CapMB != 4194304 || len(c.L1Roots) != 2 || c.AgentEngineHomes["ccr"] == "" {
+	if err != nil || c.L1CapMB != 4194304 || len(c.L1Roots) != 2 || c.AgentEngineHomes["claude"] == "" {
 		t.Fatalf("%+v %v", c, err)
 	}
 	for _, bad := range []string{
@@ -259,5 +263,184 @@ func TestRootWriteCheckBeforeBoot(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(n.root, "cas")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the store was made: %v", err)
+	}
+}
+
+// H2/H3 (round 3): engine homes are checked resolved against the node's
+// paths both ways, against each other, and may sit below a credential mask
+// (bound back) but never contain one.
+func TestEngineHomeConflict(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	state := filepath.Join(root, "state")
+	creds := filepath.Join(root, "user", ".t3")
+	for _, d := range []string{state, creds} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(state, link); err != nil {
+		t.Fatal(err)
+	}
+	node, cred := []string{state}, []string{creds}
+	for name, c := range map[string]struct {
+		homes map[string]string
+		ok    bool
+	}{
+		"separate homes":         {map[string]string{"claude": root + "/homes/claude", "codex": root + "/homes/codex"}, true},
+		"below a credential":     {map[string]string{"claude": creds + "/relay-claude"}, true},
+		"the state dir":          {map[string]string{"claude": state}, false},
+		"below the state dir":    {map[string]string{"claude": state + "/h"}, false},
+		"above the state dir":    {map[string]string{"claude": root}, false},
+		"a symlink to state":     {map[string]string{"claude": link}, false},
+		"containing credentials": {map[string]string{"claude": root + "/user"}, false},
+		"nested homes":           {map[string]string{"claude": root + "/h", "codex": root + "/h/codex"}, false},
+		"/":                      {map[string]string{"claude": "/"}, false},
+	} {
+		if err := engineHomeConflict(c.homes, node, cred); (err == nil) != c.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// M4 (round 3): the engine binary is resolved once in the workers' PATH
+// (gate_path), and that very path is what the probe ran and what the
+// executor launches.
+func TestEffectiveSpecResolvesEnginesInGatePath(t *testing.T) {
+	bin := t.TempDir()
+	claude := filepath.Join(bin, "claude")
+	if err := os.WriteFile(claude, []byte("#!/bin/sh\necho 'claude 9.9.9'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := &Config{GatePath: bin + ":/usr/bin:/bin", AgentEngines: map[string]string{"claude": ""}}
+	probe := func(ctx context.Context, e, b string) agentexec.EngineProbeResult {
+		return agentexec.ProbeEngineIn(ctx, e, b, agentexec.WorkerPath(c.GatePath))
+	}
+	herdr := func(context.Context, string) agentexec.HerdrProbeResult {
+		return agentexec.HerdrProbeResult{OK: true, Version: "h"}
+	}
+	base := &spec.Spec{V: 1, Name: "n", CellID: "c0"}
+	s, engines := prepareEffectiveSpec(context.Background(), base, c, true, true, "", herdr, probe, func(string, string) {})
+	want, _ := filepath.EvalSymlinks(claude)
+	if engines["claude"] != want {
+		t.Fatalf("resolved %q, want %q", engines["claude"], want)
+	}
+	if n, _ := s.CapacitiesTotal.Get("agent_claude"); n != 1 {
+		t.Fatalf("agent_claude %d", n)
+	}
+	// Not on the gate path: no pool, whatever the daemon's own PATH holds.
+	c.GatePath = "/nonexistent"
+	s, engines = prepareEffectiveSpec(context.Background(), base, c, true, true, "", herdr, probe, func(string, string) {})
+	if n, _ := s.CapacitiesTotal.Get("agent_claude"); n != 0 || engines["claude"] != "" {
+		t.Fatalf("an engine off the gate path: agent_claude %d, %q", n, engines["claude"])
+	}
+}
+
+// H5 (round 3): admission and the sweep are one critical section. A job
+// admitted while a sweep runs (here, between its lease snapshot and its
+// claim) waits for the claim to end, then makes its directory, and that
+// directory survives this sweep and the next (it is admitted); an
+// unadmitted leftover is claimed and removed.
+func TestSweepExcludesAdmission(t *testing.T) {
+	root := t.TempDir()
+	state := t.TempDir()
+	statfs := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
+	}
+	n := &Node{Tiers: tiers.New(tiers.Config{L1CapMB: 1 << 20, L1Roots: []string{root}, Statfs: statfs,
+		FloorL1: func() uint64 { return 0 }})}
+	var err error
+	if n.Leases, err = leases.Open(state, filepath.Join(state, "results"), leases.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Leases.Close() })
+	agentDir := filepath.Join(root, "spawn-node", "agent")
+	orphan := filepath.Join(agentDir, "agent-fedcba9876.3")
+	if err := os.MkdirAll(orphan, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fresh := filepath.Join(agentDir, "agent-abcdef0123.1")
+	made := make(chan error, 1)
+	n.beforeClaim = func() {
+		n.beforeClaim = nil
+		go func() { // an admission racing the sweep: register, then make the directory
+			lease, err := n.Tiers.Admit("agent-abcdef0123.1")
+			if err == nil && lease.Root != root {
+				err = errors.New("admitted on another root")
+			}
+			if err == nil {
+				err = os.MkdirAll(fresh, 0o700)
+			}
+			made <- err
+		}()
+		time.Sleep(100 * time.Millisecond) // the admission is blocked meanwhile
+		if _, err := os.Stat(fresh); err == nil {
+			t.Error("an admission interleaved with the sweep's claim")
+		}
+	}
+	if rm := n.sweepJobDirs(); !reflect.DeepEqual(rm, []string{orphan}) {
+		t.Fatalf("claimed %v, want only %s", rm, orphan)
+	}
+	if err := <-made; err != nil {
+		t.Fatal(err)
+	}
+	if rm := n.sweepJobDirs(); len(rm) != 0 {
+		t.Fatalf("an admitted job's directory was claimed: %v", rm)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("the admitted directory is gone: %v", err)
+	}
+	if ents, _ := os.ReadDir(agentDir); len(ents) != 1 {
+		t.Fatalf("leftovers: %v", ents)
+	}
+	n.Tiers.Release("agent-abcdef0123.1")
+	if rm := n.sweepJobDirs(); !reflect.DeepEqual(rm, []string{fresh}) {
+		t.Fatalf("after release: %v", rm)
+	}
+}
+
+// H5 (round 3): an agent lease left running is recovered from the first
+// candidate job directory holding a complete hand-back, its grant
+// re-verified with the primary's key (expired or not); a grant another key
+// signed, or another kind, is not recovered.
+func TestRecoverAgentResult(t *testing.T) {
+	_, primary, _ := ed25519.GenerateKey(nil)
+	_, other, _ := ed25519.GenerateKey(nil)
+	base := strings.Repeat("a", 40)
+	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: base}})
+	raw, _ := json.Marshal(proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, NodeID: "node-1", Kind: proto.JobKindAgent,
+		ExpiresMs: 1, Cost: map[string]int64{"agent_claude": 1}, Inputs: inputs})
+	sign := func(k ed25519.PrivateKey) leases.Entry {
+		return leases.Entry{JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent,
+			Grant: proto.B64U(raw), GrantSig: proto.B64U(ed25519.Sign(k, proto.GrantSigningInput(raw)))}
+	}
+	root := t.TempDir()
+	missing := filepath.Join(root, "l1a", "spawn-node", "agent", "agent-0123456789.2")
+	jobDir := filepath.Join(root, "l1b", "spawn-node", "agent", "agent-0123456789.2")
+	out := filepath.Join(jobDir, "out")
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exit := 0
+	h, _ := json.Marshal(agentexec.Handoff{Base: base, Head: base, BundleSHA256: proto.EmptySHA256Hex, EngineExit: &exit})
+	if err := os.WriteFile(filepath.Join(out, agentexec.HandoffFile), h, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pub := primary.Public().(ed25519.PublicKey)
+	logf := func(string, ...any) {}
+	res := filepath.Join(root, "results", "agent-0123456789.2")
+	if code, ok := recoverAgentResult(sign(primary), res, pub, "node-1", []string{missing, jobDir}, result.Env{}, logf); !ok || code != 0 {
+		t.Fatalf("recover: %d %v", code, ok)
+	}
+	if _, err := os.Stat(filepath.Join(res, result.MetaFile)); err != nil {
+		t.Fatal("no result rebuilt")
+	}
+	if _, ok := recoverAgentResult(sign(other), res, pub, "node-1", []string{jobDir}, result.Env{}, logf); ok {
+		t.Fatal("a grant another key signed was recovered")
+	}
+	e := sign(primary)
+	e.Kind = "gate"
+	if _, ok := recoverAgentResult(e, res, pub, "node-1", []string{jobDir}, result.Env{}, logf); ok {
+		t.Fatal("a gate lease was recovered as an agent")
 	}
 }

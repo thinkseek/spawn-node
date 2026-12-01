@@ -73,8 +73,12 @@ type Pusher struct {
 	queues        map[string]*termQueue
 	nextID        uint64
 	droppedEvents uint64
-	telemetry     transport.Counters
-	wake          chan struct{}
+	// lostUsage counts, per terminal and for good, the usage entries
+	// (UsageFidelity) that left the queue without the gateway's signed
+	// acknowledgement: evicted at the queue cap, or refused with 400/413.
+	lostUsage map[string]uint64
+	telemetry transport.Counters
+	wake      chan struct{}
 }
 
 // NewPusher constructs a Pusher with safe defaults.
@@ -100,9 +104,10 @@ func NewPusher(cfg PusherConfig) (*Pusher, error) {
 		cfg.Logf = func(string, ...any) {}
 	}
 	return &Pusher{
-		cfg:    cfg,
-		queues: map[string]*termQueue{},
-		wake:   make(chan struct{}, 1),
+		cfg:       cfg,
+		queues:    map[string]*termQueue{},
+		lostUsage: map[string]uint64{},
+		wake:      make(chan struct{}, 1),
 	}, nil
 }
 
@@ -171,6 +176,7 @@ func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.
 	}
 	if maxQ := p.cfg.MaxQueuePerTerminal; maxQ > 0 && len(q.items) > maxQ {
 		excess := len(q.items) - maxQ
+		p.loseUsageLocked(terminal, q.items[:excess])
 		n := copy(q.items, q.items[excess:])
 		for i := n; i < len(q.items); i++ {
 			q.items[i] = queuedItem{}
@@ -182,6 +188,23 @@ func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.
 	p.mu.Unlock()
 	p.Notify()
 	return nil
+}
+
+// UsageLost is how many usage entries of terminal ever left the queue
+// unacknowledged (evicted or refused). A job compares it with the count at
+// its start: Pending == 0 alone does not mean its usage was delivered.
+func (p *Pusher) UsageLost(terminal string) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lostUsage[terminal]
+}
+
+func (p *Pusher) loseUsageLocked(terminal string, items []queuedItem) {
+	for _, it := range items {
+		if it.fidelity == UsageFidelity {
+			p.lostUsage[terminal]++
+		}
+	}
 }
 
 // Pending returns how many unsent events are queued for terminal.
@@ -394,6 +417,9 @@ func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bo
 	case res.Status == http.StatusBadRequest || res.Status == http.StatusRequestEntityTooLarge:
 		// Poison pill of batch `count`: drop only that unaccepted prefix so subsequent events keep moving.
 		p.mu.Lock()
+		for i := 0; i < len(q.items) && q.items[i].id <= lastSentID; i++ {
+			p.loseUsageLocked(terminal, q.items[i:i+1])
+		}
 		remaining := trimUpToLocked(q, lastSentID)
 		p.mu.Unlock()
 		p.cfg.Logf("agentobs: dropped unaccepted %s batch (%d items) on %d %s", terminal, count, res.Status, ans.Error)

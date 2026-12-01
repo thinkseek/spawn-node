@@ -53,6 +53,9 @@ type Handoff struct {
 	Head         string `json:"head"`
 	BundleBytes  int64  `json:"bundle_bytes"`
 	BundleSHA256 string `json:"bundle_sha256"`
+	// EngineExit is the engine's exit status: a daemon that restarts
+	// before publishing the result recovers it from here.
+	EngineExit *int `json:"engine_exit,omitempty"`
 }
 
 // WrapOptions is agent-wrap's command line.
@@ -144,7 +147,7 @@ func Wrap(o WrapOptions) int {
 		return fail("%v", err)
 	}
 	status := runEngine(o, ws)
-	if err := o.handBack(ctx); err != nil {
+	if err := o.handBack(ctx, status); err != nil {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: hand back: %v\n", err)
 		return WrapFailedExit
 	}
@@ -194,7 +197,7 @@ func runEngine(o WrapOptions, ws string) int {
 // handBack commits the engine's work, bundles base..HEAD, copies the
 // report and writes handoff.json (last: its presence means the rest is
 // complete).
-func (o WrapOptions) handBack(ctx context.Context) error {
+func (o WrapOptions) handBack(ctx context.Context, status int) error {
 	ws := o.Workspace()
 	if _, err := o.git(ctx, ws, "add", "-A", "--", ".", ":(exclude).spawn"); err != nil {
 		return err
@@ -217,7 +220,7 @@ func (o WrapOptions) handBack(ctx context.Context) error {
 	if !proto.IsLowerHex(head, 40) {
 		return fmt.Errorf("HEAD %q", head)
 	}
-	h := Handoff{Base: o.Base, Head: head, BundleSHA256: hex.EncodeToString(sha256.New().Sum(nil))}
+	h := Handoff{Base: o.Base, Head: head, BundleSHA256: hex.EncodeToString(sha256.New().Sum(nil)), EngineExit: &status}
 	bundle := filepath.Join(o.Out, BundleFile)
 	_ = os.Remove(bundle)
 	if head != o.Base {

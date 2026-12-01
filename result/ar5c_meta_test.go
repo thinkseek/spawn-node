@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/internal/transport"
@@ -137,5 +138,44 @@ func TestSubmitAgentBundle(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(res, BundleFile), []byte("short"), 0o600)
 	if out, err := sub.Submit(context.Background(), je); out != Abandon || err == nil {
 		t.Fatalf("a short bundle: %v %v", out, err)
+	}
+}
+
+// A 64 KiB report of control bytes escapes to 384 KiB: the metadata line
+// still fits 256 KiB, the report cut on a UTF-8 boundary with the
+// truncation note; a report that fits is never touched.
+func TestMetaReportEscapingFitsCap(t *testing.T) {
+	ret := &AgentReturn{Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40), BundleBytes: 1, BundleSHA256: strings.Repeat("c", 64)}
+	for name, report := range map[string]string{
+		"control bytes": strings.Repeat("\x01", proto.MaxAgentReport),
+		"mixed UTF-8":   strings.Repeat("\x01\x02\x03\x04é", proto.MaxAgentReport/6),
+	} {
+		r := *ret
+		r.Report = report
+		line, err := (Meta{JobID: "agent-0123456789", LeaseEpoch: 1, LogSHA256: proto.EmptySHA256Hex, AgentReturn: &r}).Marshal()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if len(line) > proto.MaxResultMeta {
+			t.Fatalf("%s: %d bytes", name, len(line))
+		}
+		var back Meta
+		if err := json.Unmarshal(line, &back); err != nil {
+			t.Fatal(err)
+		}
+		got := back.AgentReturn.Report
+		if !strings.HasSuffix(got, ReportTruncated) || !utf8.ValidString(got) || !strings.HasPrefix(report, strings.TrimSuffix(got, ReportTruncated)) {
+			t.Fatalf("%s: report not cut cleanly (%d bytes)", name, len(got))
+		}
+		if r.Report != report {
+			t.Fatalf("%s: the caller's AgentReturn was changed", name)
+		}
+	}
+	r := *ret
+	r.Report = strings.Repeat(`"\`, proto.MaxAgentReport/2) // escapes to 128 KiB: fits
+	line, err := (Meta{JobID: "agent-0123456789", LeaseEpoch: 1, LogSHA256: proto.EmptySHA256Hex, AgentReturn: &r}).Marshal()
+	var back Meta
+	if err != nil || json.Unmarshal(line, &back) != nil || back.AgentReturn.Report != r.Report {
+		t.Fatalf("a report that fits was changed: %v", err)
 	}
 }

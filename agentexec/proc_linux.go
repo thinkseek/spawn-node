@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // procStat returns the /proc/<pid>/stat fields after the command name:
@@ -57,4 +58,55 @@ func processExited(pid int) bool {
 		return true
 	}
 	return false
+}
+
+// reapJobProcesses SIGKILLs every live process whose environment carries
+// the job's markers (set on the pane by terminal.run, inherited by bwrap and
+// its children) and reports how many it found. A process whose start time
+// changed between the read and the kill is a reused pid and is left alone;
+// one whose environment is unreadable (gone, or another user's) is skipped.
+func reapJobProcesses(terminal, epoch string) (int, error) {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0, err
+	}
+	want := [][]byte{[]byte("SPAWN_AGENT_TERMINAL=" + terminal), []byte("SPAWN_JOB_EPOCH=" + epoch)}
+	self, n := os.Getpid(), 0
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 1 || pid == self {
+			continue
+		}
+		sid, ok := processStartID(pid)
+		if !ok {
+			continue
+		}
+		env, err := os.ReadFile("/proc/" + e.Name() + "/environ")
+		if err != nil || !hasEnv(env, want) || processExited(pid) {
+			continue
+		}
+		if cur, ok := processStartID(pid); !ok || cur != sid {
+			continue
+		}
+		n++
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+	return n, nil
+}
+
+// hasEnv reports whether the NUL-separated environment holds every entry.
+func hasEnv(env []byte, want [][]byte) bool {
+	for _, w := range want {
+		found := false
+		for kv := range bytes.SplitSeq(env, []byte{0}) {
+			if bytes.Equal(kv, w) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }

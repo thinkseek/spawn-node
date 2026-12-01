@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -113,26 +112,6 @@ func TestCursorStoreAtomicPersistenceAndTailTranscript(t *testing.T) {
 	got, ok := cs2.Get("t7")
 	if !ok || got.LatestKey != "k-10" || got.Seq != 10 || got.TranscriptOffset != 256 {
 		t.Fatalf("reopened cursor mismatch: ok=%v got=%+v", ok, got)
-	}
-
-	// Incremental JSONL tail only returns complete newline-terminated lines.
-	logPath := filepath.Join(dir, "session.jsonl")
-	if err := os.WriteFile(logPath, []byte("{\"type\":\"turn\"}\n{\"partial\":"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	lines, off, err := agentobs.TailTranscriptFile(logPath, 0, 0)
-	if err != nil || len(lines) != 1 || off != int64(len("{\"type\":\"turn\"}\n")) {
-		t.Fatalf("first tail = (%v, %d, %v)", lines, off, err)
-	}
-	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = f.WriteString("true}\n")
-	f.Close()
-	lines2, off2, err := agentobs.TailTranscriptFile(logPath, off, 0)
-	if err != nil || len(lines2) != 1 || lines2[0] != "{\"partial\":true}" || off2 <= off {
-		t.Fatalf("second tail = (%v, %d, %v)", lines2, off2, err)
 	}
 }
 

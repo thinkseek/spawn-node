@@ -44,30 +44,62 @@ type TierWatchdog interface {
 	Unwatch(id string)
 }
 
-// EngineBinary is the one resolution of the binary an engine runs, for the
-// probe and every launch alike: the configured agent_engines path, else
-// the engine's own name on PATH (ccr is Claude Code, `claude`, with its
-// own config directory).
+// EngineBinary is what an engine runs: the configured (resolved)
+// agent_engines path, else the engine's own name. An engine id is the CLI
+// ("claude", "codex"); which model or backend it reaches is configuration
+// of its home (a model-relay route), never another engine id.
 func EngineBinary(engine, configured string) string {
 	if configured = strings.TrimSpace(configured); configured != "" {
 		return configured
 	}
-	if engine == "ccr" {
-		return "claude"
-	}
 	return engine
 }
 
-// claudeFamily reports an engine that is Claude Code.
-func claudeFamily(engine string) bool { return engine == "claude" || engine == "ccr" }
+// WorkerPath is the PATH every engine runs with (buildWorkerEnv): gate_path
+// when set, else the daemon's own.
+func WorkerPath(gatePath string) string {
+	if gatePath != "" {
+		return gatePath
+	}
+	return os.Getenv("PATH")
+}
+
+// ResolveEngine resolves the binary engine runs once, in the workers' PATH
+// (WorkerPath): the configured agent_engines path (absolute, a regular
+// file) or the engine's name looked up in path; symlinks followed. The
+// probe and every launch use what it returns.
+func ResolveEngine(engine, configured, path string) (string, error) {
+	bin := EngineBinary(engine, configured)
+	if strings.Contains(bin, "/") {
+		if !filepath.IsAbs(bin) {
+			return "", fmt.Errorf("engine binary %q is not absolute", bin)
+		}
+		real, err := filepath.EvalSymlinks(bin)
+		if err != nil {
+			return "", err
+		}
+		fi, err := os.Stat(real)
+		if err != nil {
+			return "", err
+		}
+		if !fi.Mode().IsRegular() {
+			return "", errors.New("engine binary path is not a regular file")
+		}
+		return real, nil
+	}
+	return lookEngine(bin, path)
+}
+
+// claudeEngine reports the Claude Code engine.
+func claudeEngine(engine string) bool { return engine == "claude" }
 
 // unattendedEngines are the engines that can run without an operator.
-func unattendedEngine(engine string) bool { return claudeFamily(engine) || engine == "codex" }
+func unattendedEngine(engine string) bool { return engine == "claude" || engine == "codex" }
 
 // ClaudeConfigDir is a Claude engine home's config directory: the home
 // itself when settings.json sits directly in it (a CLAUDE_CONFIG_DIR, as
-// N252's ccr home /home/tiger/.t3/ccr-claude is), else <home>/.claude.
-// The first is set as CLAUDE_CONFIG_DIR.
+// a model-relay home such as N252's is), else <home>/.claude. The first is
+// set as CLAUDE_CONFIG_DIR.
 func ClaudeConfigDir(home string) (dir string, isConfigDir bool) {
 	if fi, err := os.Stat(filepath.Join(home, "settings.json")); err == nil && fi.Mode().IsRegular() {
 		return home, true
@@ -188,9 +220,20 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 			e.cfg.Tiers.Release(id)
 		}
 	}
+	// The job directory is registered with the tiers (reserved, or for an
+	// attended job without an ask admitted) before it is made: the GC
+	// sweep never takes a directory being made (Tiers.Exclusive).
 	var root string
-	if hasAsk {
+	switch {
+	case hasAsk:
 		lease, err := e.cfg.Tiers.Reserve(id, ask)
+		if err != nil {
+			undo()
+			return nil, refuse("%v", err)
+		}
+		st.reserved, root = true, lease.Root
+	case e.cfg.Tiers != nil && len(e.cfg.Tiers.Roots()) > 0:
+		lease, err := e.cfg.Tiers.Admit(id)
 		if err != nil {
 			undo()
 			return nil, refuse("%v", err)
@@ -218,7 +261,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 			return nil, err
 		}
 	}
-	if claudeFamily(in.Engine) {
+	if claudeEngine(in.Engine) {
 		st.configDir, st.setConfig = ClaudeConfigDir(home)
 		st.session = in.ResumeNativeSessionID
 		if st.session == "" {
@@ -270,20 +313,20 @@ func (j *Job) r2Env(env map[string]string) {
 }
 
 // r2EngineArgv is the engine's argv: unattended Claude runs
-// `-p --dangerously-skip-permissions [--setting-sources user] --session-id
+// `-p --dangerously-skip-permissions --setting-sources user --session-id
 // <uuid> [--model M] <prompt>`; attended Claude has no -p, no skip and gets
-// its prompt through the pane. Codex runs `exec` unattended.
+// its prompt through the pane. Claude reads user settings only: the engine
+// home configures it (its model route included), never the workspace's
+// project settings. Codex runs `exec` unattended.
 func (j *Job) r2EngineArgv() []string {
 	st, in := j.r2, j.in
 	a := []string{EngineBinary(in.Engine, j.engineBin)}
 	switch {
-	case claudeFamily(in.Engine):
+	case claudeEngine(in.Engine):
 		if st.unattended {
 			a = append(a, "-p", "--dangerously-skip-permissions")
 		}
-		if in.Engine == "ccr" {
-			a = append(a, "--setting-sources", "user")
-		}
+		a = append(a, "--setting-sources", "user")
 		if in.ResumeNativeSessionID != "" {
 			a = append(a, "--resume", in.ResumeNativeSessionID)
 		} else {
@@ -380,45 +423,104 @@ const MaxHandoffBytes = 4 << 10
 // handed nothing back. Every file is agent-controlled: read through
 // readOut/openOut only (no symlink, no FIFO, bounded before reading).
 func (j *Job) agentReturn() (*result.AgentReturn, error) {
-	out := OutDir(j.r2.dir)
-	b, err := readOut(out, HandoffFile, MaxHandoffBytes)
+	ret, _, err := handBack(j.r2.dir, j.dir, j.in.Workspace.Base)
+	return ret, err
+}
+
+// handBack reads jobDir's hand-back (see agentReturn) against base, copies
+// its bundle into resultDir and returns it with the engine's exit status
+// (nil when handoff.json does not say).
+func handBack(jobDir, resultDir, base string) (*result.AgentReturn, *int, error) {
+	b, err := readOut(jobDir, HandoffFile, MaxHandoffBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var h Handoff
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&h); err != nil {
-		return nil, fmt.Errorf("handoff.json: %v", err)
+		return nil, nil, fmt.Errorf("handoff.json: %v", err)
 	}
-	if h.Base != j.in.Workspace.Base {
-		return nil, errors.New("handoff.json names another base")
+	if h.Base != base {
+		return nil, nil, errors.New("handoff.json names another base")
 	}
-	report, err := readOut(out, ReportFile, proto.MaxAgentReport)
+	report, err := readOut(jobDir, ReportFile, proto.MaxAgentReport)
 	if errors.Is(err, os.ErrNotExist) {
 		report, err = nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ret := &result.AgentReturn{Base: h.Base, Head: h.Head, BundleBytes: h.BundleBytes, BundleSHA256: h.BundleSHA256, Report: string(report)}
 	if err := ret.Validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	dst := filepath.Join(j.dir, result.BundleFile)
+	dst := filepath.Join(resultDir, result.BundleFile)
 	_ = os.Remove(dst)
 	if h.BundleBytes > 0 {
-		if err := copyChecked(out, BundleFile, dst, h.BundleBytes, h.BundleSHA256); err != nil {
-			return nil, err
+		if err := copyChecked(jobDir, BundleFile, dst, h.BundleBytes, h.BundleSHA256); err != nil {
+			return nil, nil, err
 		}
 	}
-	return ret, nil
+	return ret, h.EngineExit, nil
 }
 
-// copyChecked copies out/name to dst (tmp + rename), refusing a size or
-// digest other than declared; the original is never touched.
-func copyChecked(out, name, dst string, size int64, sum string) error {
-	in, n, err := openOut(out, name, proto.MaxResultBundle)
+// RecoveredLog is the log of a result recovered after a restart.
+const RecoveredLog = "spawn-node: the node restarted after the agent handed its work back; result recovered from the hand-back\n"
+
+// RecoverHandBack makes the result of a runtime-2 job the node was running
+// when it stopped (H5): a job whose wrapper completed its hand-back
+// (handoff.json with the engine's exit status) before the daemon could
+// publish it. It rebuilds the result in resultDir as the live path would
+// (meta.json with agent_return, the bundle, a log saying so) and returns
+// the engine's exit status; an error when there is no complete hand-back
+// (nothing is written then).
+func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (int, error) {
+	in, err := proto.ParseAgentGrantInputs(g.Inputs)
+	if err != nil {
+		return 0, err
+	}
+	if in.Workspace == nil {
+		return 0, errors.New("not a workspace grant")
+	}
+	if err := os.RemoveAll(resultDir); err != nil {
+		return 0, err
+	}
+	if err := os.MkdirAll(resultDir, 0o700); err != nil {
+		return 0, err
+	}
+	ret, exit, err := handBack(jobDir, resultDir, in.Workspace.Base)
+	if err == nil && exit == nil {
+		err = errors.New("handoff.json has no engine exit status")
+	}
+	if err != nil {
+		_ = os.RemoveAll(resultDir)
+		return 0, err
+	}
+	logText := []byte(RecoveredLog)
+	if err := os.WriteFile(filepath.Join(resultDir, "log"), logText, 0o600); err != nil {
+		return 0, err
+	}
+	meta := result.Meta{
+		V: 1, JobID: g.JobID, LeaseEpoch: g.LeaseEpoch, ExitCode: exit,
+		StdoutBytes: int64(len(logText)), LogBytes: int64(len(logText)), LogSHA256: proto.SHA256Hex(logText),
+		Env: &env, AgentReturn: ret,
+	}
+	line, err := meta.Marshal()
+	if err == nil {
+		err = result.WriteMeta(resultDir, line)
+	}
+	if err != nil {
+		_ = os.RemoveAll(resultDir)
+		return 0, err
+	}
+	return *exit, nil
+}
+
+// copyChecked copies <jobDir>/out/name to dst (tmp + rename), refusing a
+// size or digest other than declared; the original is never touched.
+func copyChecked(jobDir, name, dst string, size int64, sum string) error {
+	in, n, err := openOut(jobDir, name, proto.MaxResultBundle)
 	if err != nil {
 		return err
 	}

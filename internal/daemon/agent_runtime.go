@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +17,9 @@ import (
 	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
+	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/sandbox"
 	"github.com/thinkseek/spawn-node/spec"
 )
@@ -95,8 +100,77 @@ func checkRootWrites(disks hostdisk.Host, paths []string) error {
 	return nil
 }
 
-// JailEmptyFile is the jail's private empty 0444 file in the state dir.
-const JailEmptyFile = "jail-empty"
+// engineHomeConflict refuses engine homes that overlap what the node
+// protects (H2/H3). Paths are compared resolved (symlinks followed where
+// they exist). A home may be neither equal to, an ancestor of, nor below a
+// node path (state, store, results, work roots, config, the spawn-hc
+// socket directories, the L1 job directories) or another engine home; it
+// may sit below a credential mask (the jail binds it back) but never
+// contain one (its writable bind would re-expose it).
+func engineHomeConflict(homes map[string]string, node, credentials []string) error {
+	resolve := resolvePath
+	type named struct{ name, path string }
+	var hs []named
+	for _, eng := range slices.Sorted(maps.Keys(homes)) {
+		if homes[eng] == "" {
+			continue
+		}
+		hs = append(hs, named{eng, resolve(homes[eng])})
+	}
+	overlap := func(a, b string) bool { return withinPath(a, b) || withinPath(b, a) }
+	for i, h := range hs {
+		if h.path == "/" {
+			return fmt.Errorf("agent_engine_homes[%s] is /", h.name)
+		}
+		for _, p := range node {
+			if p != "" && overlap(h.path, resolve(p)) {
+				return fmt.Errorf("agent_engine_homes[%s] overlaps node data", h.name)
+			}
+		}
+		for _, p := range credentials {
+			if p != "" && withinPath(h.path, resolve(p)) {
+				return fmt.Errorf("agent_engine_homes[%s] contains a masked path", h.name)
+			}
+		}
+		for _, o := range hs[i+1:] {
+			if overlap(h.path, o.path) {
+				return fmt.Errorf("agent_engine_homes[%s] and [%s] overlap", h.name, o.name)
+			}
+		}
+	}
+	return nil
+}
+
+// resolvePath is p with symlinks followed: for a path not made yet, its
+// nearest existing ancestor resolved and the rest appended.
+func resolvePath(p string) string {
+	p = filepath.Clean(p)
+	rest := ""
+	for {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(r, rest)
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return filepath.Join(p, rest)
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+		p = parent
+	}
+}
+
+// withinPath: p is dir or below it.
+func withinPath(dir, p string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+}
+
+// JailEmptyFile is the jail's private empty 0444 file in the state dir;
+// JailEmptyDir its private empty 0555 directory.
+const (
+	JailEmptyFile = "jail-empty"
+	JailEmptyDir  = "jail-empty.d"
+)
 
 // jailSetup probes the agent jail on a Linux node that runs runtime-2
 // agents (agent_engine_homes set) with the namespace sandbox: bwrap with
@@ -124,18 +198,24 @@ func jailSetup(ctx context.Context, c *Config, nsSupported, defaultLauncher bool
 		logf("agent jail: %v: unattended agents are not offered", err)
 		return nil, ""
 	}
+	emptyDir := filepath.Join(stateDir, JailEmptyDir)
+	if err := agentexec.EnsureEmptyDir(emptyDir); err != nil {
+		logf("agent jail: %v: unattended agents are not offered", err)
+		return nil, ""
+	}
 	if probe == nil {
 		probe = func(ctx context.Context, p agentexec.JailProbe) (string, error) { return p.Run(ctx) }
 	}
 	ms := masks.Masks()
-	version, err := probe(ctx, agentexec.JailProbe{Bwrap: bwrap, Empty: empty, Masks: ms, NodeKey: filepath.Join(stateDir, identity.KeyFile),
-		Unreachable: herdrSockets(c.HerdrSocket, masks.Environ), Scratch: scratch})
+	version, err := probe(ctx, agentexec.JailProbe{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: ms,
+		NodeKey: filepath.Join(stateDir, identity.KeyFile), Unreachable: herdrSockets(c.HerdrSocket, masks.Environ),
+		Homes: slices.Sorted(maps.Values(c.AgentEngineHomes)), Scratch: scratch})
 	if err != nil {
 		logf("agent jail: %v: unattended agents are not offered", err)
 		return nil, ""
 	}
 	logf("agent jail: %s, %s", bwrap, version)
-	return &agentexec.Jail{Bwrap: bwrap, Empty: empty, Masks: ms, Logf: logf}, version
+	return &agentexec.Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: ms, Logf: logf}, version
 }
 
 // herdrSockets are the spawn-hc endpoints the probe proves unreachable
@@ -155,11 +235,56 @@ func herdrSockets(configured string, environ []string) []string {
 
 var jobDirRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{7,63}\.[0-9]{1,20}$`)
 
-// SweepJobDirs removes every <root>/spawn-node/{gate,agent}/<job>.<epoch>
-// whose lease the node no longer holds (startup, §1.5: GC hooks). It
-// returns what it removed.
-func SweepJobDirs(roots []string, held map[string]bool) []string {
-	var removed []string
+// jobDirCandidates are where e's runtime-2 job directory can be: on an L1
+// root, or under agent_work_root on a node without one.
+func jobDirCandidates(c *Config, agentWorkRoot string, e leases.Entry) []string {
+	id := fmt.Sprintf("%s.%d", e.JobID, e.LeaseEpoch)
+	var out []string
+	for _, r := range c.L1Roots {
+		out = append(out, filepath.Join(r, "spawn-node", "agent", id))
+	}
+	return append(out, filepath.Join(agentWorkRoot, id))
+}
+
+// recoverAgentResult rebuilds the result of an agent lease the previous
+// process left running, from the first candidate job directory holding a
+// complete hand-back (agentexec.RecoverHandBack). The grant is
+// re-verified with the primary's key (its expiry aside: it may have passed
+// while the node was down).
+func recoverAgentResult(e leases.Entry, resultDir string, primary ed25519.PublicKey, nodeID string, dirs []string, env result.Env,
+	logf func(string, ...any)) (int, bool) {
+	if e.Kind != proto.JobKindAgent {
+		return 0, false
+	}
+	g, _, err := proto.VerifyGrant(primary, proto.SignedGrant{Grant: e.Grant, Sig: e.GrantSig}, nodeID, 0)
+	if err != nil {
+		logf("leases: %s@%d: recovery: %v", e.JobID, e.LeaseEpoch, err)
+		return 0, false
+	}
+	for _, d := range dirs {
+		if _, err := os.Lstat(filepath.Join(d, "out", agentexec.HandoffFile)); err != nil {
+			continue
+		}
+		code, err := agentexec.RecoverHandBack(d, resultDir, g, env)
+		if err != nil {
+			logf("leases: %s@%d: recovery from %s: %v", e.JobID, e.LeaseEpoch, d, err)
+			return 0, false
+		}
+		return code, true
+	}
+	return 0, false
+}
+
+// sweepPrefix names a job directory claimed by the sweep, awaiting removal
+// (jobDirRE never matches it: no admission reuses it).
+const sweepPrefix = ".swept-"
+
+// ClaimJobDirs renames every <root>/spawn-node/{gate,agent}/<job>.<epoch>
+// whose job held does not report to <dir>/.swept-<name>: quick, so it runs
+// under the admission lock (Tiers.Exclusive). RemoveClaimed deletes them
+// after, outside it. It returns the directories claimed (by their names).
+func ClaimJobDirs(roots []string, held func(name string) bool) []string {
+	var claimed []string
 	for _, r := range roots {
 		for _, kind := range []string{"gate", "agent"} {
 			dir := filepath.Join(r, "spawn-node", kind)
@@ -168,15 +293,39 @@ func SweepJobDirs(roots []string, held map[string]bool) []string {
 				continue
 			}
 			for _, e := range ents {
-				if !e.IsDir() || !jobDirRE.MatchString(e.Name()) || held[e.Name()] {
+				if !e.IsDir() || !jobDirRE.MatchString(e.Name()) || held(e.Name()) {
 					continue
 				}
 				p := filepath.Join(dir, e.Name())
-				if os.RemoveAll(p) == nil {
-					removed = append(removed, p)
+				if os.Rename(p, filepath.Join(dir, sweepPrefix+e.Name())) == nil {
+					claimed = append(claimed, p)
 				}
 			}
 		}
 	}
-	return removed
+	return claimed
+}
+
+// RemoveClaimed removes every claimed job directory (this pass's, or one a
+// crash left mid-removal).
+func RemoveClaimed(roots []string) {
+	for _, r := range roots {
+		for _, kind := range []string{"gate", "agent"} {
+			dir := filepath.Join(r, "spawn-node", kind)
+			ents, _ := os.ReadDir(dir)
+			for _, e := range ents {
+				if strings.HasPrefix(e.Name(), sweepPrefix) {
+					_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+				}
+			}
+		}
+	}
+}
+
+// SweepJobDirs claims then removes the job directories held does not
+// report (one caller at a time holding no admission lock: tests, tools).
+func SweepJobDirs(roots []string, held map[string]bool) []string {
+	claimed := ClaimJobDirs(roots, func(name string) bool { return held[name] })
+	RemoveClaimed(roots)
+	return claimed
 }
