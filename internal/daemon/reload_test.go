@@ -561,3 +561,71 @@ func TestReloadKeepsRetiredSymlinkedEngineHomeMasked(t *testing.T) {
 		t.Fatalf("home back in force through its real path: forbid %v", forbid)
 	}
 }
+
+// Review round 11 (P1-4): a reload whose engine home is an ancestor or a
+// descendant of a home retired since boot is refused (its writable bind
+// would expose the retired home); the retired home itself may come back.
+func TestReloadRefusesHomeOverlappingRetiredHome(t *testing.T) {
+	parentA, parentB := t.TempDir(), t.TempDir()
+	h1, h2 := filepath.Join(parentA, "claude"), filepath.Join(parentB, "claude")
+	for _, h := range []string{h1, h2} {
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := func(h string) string {
+		return `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{"claude":"` + h + `"}}`
+	}
+	_, d, path := reloadNode(t, cfg(h1))
+	d.reloadMu.Lock()
+	d.buildJail = func(context.Context, *Config) (*agentexec.Jail, string) {
+		return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
+	}
+	d.unattended = func(*spec.Spec, *Config) bool { return false }
+	d.rootPaths = func(*Config) []string { return nil }
+	d.reloadMu.Unlock()
+
+	writeConfig(t, path, cfg(h2))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload to %s: %+v", h2, res)
+	}
+	for name, h := range map[string]string{
+		"ancestor":   parentA,
+		"descendant": filepath.Join(h1, "sub"),
+	} {
+		writeConfig(t, path, cfg(h))
+		if res := d.Reload(context.Background(), path); res.Event == EventReloaded || res.Reason != reasonHomesOverlap {
+			t.Fatalf("%s %s of the retired home: %+v", name, h, res)
+		}
+	}
+	writeConfig(t, path, cfg(h1))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("the retired home back: %+v", res)
+	}
+}
+
+// Review round 11 (P1-4): an engine home named through a symlink (its last
+// component) masks both the link's parent and its target's parent.
+func TestJailMasksSymlinkedHomeTargetParent(t *testing.T) {
+	parentA, links := t.TempDir(), t.TempDir()
+	real := filepath.Join(parentA, "claude")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(links, "claude-home")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+	realResolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{"claude":"` + alias + `"}}`
+	_, d, _ := reloadNode(t, cfg)
+	d.reloadMu.Lock()
+	roots := d.jailMasks(d.cfg).EngineHomeRoots
+	d.reloadMu.Unlock()
+	if !slices.Contains(roots, links) || !slices.Contains(roots, filepath.Dir(realResolved)) {
+		t.Fatalf("engine home roots %v lack %s or %s", roots, links, filepath.Dir(realResolved))
+	}
+}

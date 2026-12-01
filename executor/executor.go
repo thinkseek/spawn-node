@@ -904,9 +904,19 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if rustup == "" && e.cfg.Home != "" {
 		rustup = filepath.Join(e.cfg.Home, ".rustup")
 	}
+	if cargoHome == "" && e.cfg.Home != "" {
+		cargoHome = filepath.Join(e.cfg.Home, ".cargo")
+	}
+	// The gate writes only its slot: HOME and the XDG directories (the
+	// controller's caches) live in it; cargo and rustup still read the
+	// host's toolchains and registries.
+	home := filepath.Join(slotDir, "h")
 	envm := map[string]string{
 		"PATH":                   e.cfg.Path,
-		"HOME":                   e.cfg.Home,
+		"HOME":                   home,
+		"XDG_CACHE_HOME":         filepath.Join(home, ".cache"),
+		"XDG_CONFIG_HOME":        filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":         filepath.Join(home, ".state"),
 		"LANG":                   "C.UTF-8",
 		"TMPDIR":                 filepath.Join(slotDir, "t"),
 		"CARGO_HOME":             cargoHome,
@@ -943,7 +953,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	plan := &sandbox.Plan{
 		Slot: slotDir, TmpfsMB: tmpfsMB,
 		Mask:        append(append([]string(nil), e.cfg.ForbidReadable...), e.cfg.StateDir),
-		Mkdirs:      []string{"c", "t", "o"},
+		Mkdirs:      []string{"c", "t", "o", "h"},
 		Untar:       untar,
 		Materialize: materialize,
 		Clone:       &sandbox.Clone{Git: e.cfg.Git, Mirror: m.Dir, Dst: "r.git", Heads: map[string]string{"base": in.Base, "candidate": in.Candidate}},

@@ -30,10 +30,12 @@ func parseMountinfo(r io.Reader) ([]mountEntry, error) {
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() {
 		line := sc.Text()
-		if strings.TrimSpace(line) == "" {
+		if strings.Trim(line, " ") == "" {
 			continue
 		}
-		f := strings.Fields(line)
+		// Fields are separated by ASCII spaces only: other (Unicode)
+		// whitespace is part of a path the kernel left unescaped.
+		f := strings.FieldsFunc(line, func(r rune) bool { return r == ' ' })
 		sep := -1
 		for i := 6; i < len(f); i++ {
 			if f[i] == "-" {
@@ -84,36 +86,66 @@ func isOctal(s string, i int) bool {
 	return s[i] <= '3' // a byte
 }
 
-// topmostMounts keeps the mounts a path lookup can reach: for each mount
-// point the mount listed last (an earlier one at the same point is
-// shadowed), and none below a shadowed mount (a child mounted on it at
-// another point is hidden under the mount over it). A mount stacked on
-// its parent's very mount point is what shadows the parent, not hidden by
-// it.
+// topmostMounts keeps the mounts a path lookup can reach (in mountinfo
+// order), walking the mount tree down from the root: a mount with a child
+// at its very mount point is covered by it (and its children elsewhere are
+// hidden with it), so only its last such child is walked; an uncovered
+// mount is reachable, and of its children at one mount point only the last
+// is walked. Mounts of a hidden subtree never count, whatever their path.
 func topmostMounts(ms []mountEntry) []mountEntry {
-	last := map[string]int{}
 	byID := map[string]int{}
 	for i, m := range ms {
-		last[m.MountPoint] = i
 		byID[m.ID] = i
 	}
-	shadowed := func(i int) bool { return last[ms[i].MountPoint] != i }
-	// hiddenChild: an ancestor mount, other than the ones it is stacked
-	// on, is unreachable.
-	var hiddenChild func(i, depth int) bool
-	hiddenChild = func(i, depth int) bool {
-		p, ok := byID[ms[i].ParentID]
-		if !ok || p == i || depth > len(ms) {
-			return false
+	children := map[string][]int{}
+	var roots []int
+	for i, m := range ms {
+		if p, ok := byID[m.ParentID]; ok && p != i {
+			children[m.ParentID] = append(children[m.ParentID], i)
+		} else {
+			roots = append(roots, i)
 		}
-		if ms[p].MountPoint == ms[i].MountPoint {
-			return hiddenChild(p, depth+1) // stacked on its parent
+	}
+	// lastPerPoint keeps, of idx, the last entry at each mount point.
+	lastPerPoint := func(idx []int) []int {
+		last := map[string]int{}
+		for _, i := range idx {
+			last[ms[i].MountPoint] = i
 		}
-		return shadowed(p) || hiddenChild(p, depth+1)
+		var out []int
+		for _, i := range idx {
+			if last[ms[i].MountPoint] == i {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+	// Each mount has one parent: a walk down from the roots never meets
+	// a mount twice (a malformed cycle has no root and is never reached).
+	visible := make([]bool, len(ms))
+	var walk func(i int)
+	walk = func(i int) {
+		top := -1
+		for _, c := range children[ms[i].ID] {
+			if ms[c].MountPoint == ms[i].MountPoint {
+				top = c
+			}
+		}
+		if top >= 0 {
+			walk(top)
+			return
+		}
+		visible[i] = true
+		for _, c := range lastPerPoint(children[ms[i].ID]) {
+			walk(c)
+		}
+	}
+	for _, r := range lastPerPoint(roots) {
+		walk(r)
 	}
 	var out []mountEntry
 	for i, m := range ms {
-		if !shadowed(i) && !hiddenChild(i, 0) {
+		if visible[i] {
 			out = append(out, m)
 		}
 	}
@@ -125,14 +157,15 @@ func topmostMounts(ms []mountEntry) []mountEntry {
 var pseudoFS = map[string]bool{
 	"proc": true, "sysfs": true, "devtmpfs": true, "devpts": true, "cgroup": true, "cgroup2": true,
 	"pstore": true, "securityfs": true, "debugfs": true, "tracefs": true, "configfs": true, "fusectl": true,
-	"bpf": true, "mqueue": true, "hugetlbfs": true, "autofs": true, "rpc_pipefs": true, "efivarfs": true,
+	"bpf": true, "autofs": true, "rpc_pipefs": true, "efivarfs": true,
 	"nsfs": true, "binfmt_misc": true, "selinuxfs": true,
 }
 
 // readOnlyTargets are the mount points to remount read-only so the gate
-// writes only its slot: "/" first, then every other writable mount that is
-// not a pseudo filesystem, not slotReal or below it, and not a masked path
-// or below one. ms is /proc/self/mountinfo, shadowed mounts dropped.
+// writes only its slot: "/" first, then every other reachable writable
+// mount that is not a pseudo filesystem, not slotReal itself, and not a
+// masked path or below one. A mount below slotReal (a bind replicated with
+// its submounts) is a target too. ms is /proc/self/mountinfo.
 func readOnlyTargets(ms []mountEntry, slotReal string, masks []string) []string {
 	under := func(p, dir string) bool {
 		return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/")
@@ -140,7 +173,7 @@ func readOnlyTargets(ms []mountEntry, slotReal string, masks []string) []string 
 	out := []string{"/"}
 	for _, m := range topmostMounts(ms) {
 		mp := filepath.Clean(m.MountPoint)
-		if mp == "/" || !m.Writable || pseudoFS[m.FSType] || under(mp, slotReal) {
+		if mp == "/" || !m.Writable || pseudoFS[m.FSType] || mp == slotReal {
 			continue
 		}
 		masked := false

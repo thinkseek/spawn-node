@@ -359,3 +359,167 @@ func newRangeExec(t *testing.T, api HerdrAPI) *Executor {
 	}
 	return e
 }
+
+// endAsHerdr reports the engine's pane, once it ended, as end (spawn-hc's
+// view of how it ended).
+type endAsHerdr struct {
+	*procHerdr
+	end agentobs.HerdrTerminalInfo
+}
+
+func (h *endAsHerdr) GetTerminal(ctx context.Context, addr string) (agentobs.HerdrTerminalInfo, error) {
+	info, err := h.procHerdr.GetTerminal(ctx, addr)
+	if err == nil && !info.Alive {
+		end := h.end
+		end.Address = addr
+		return end, nil
+	}
+	return info, err
+}
+
+// r2End runs one runtime-2 job whose pane spawn-hc reports ended as end,
+// the usage acknowledged; it returns the metadata and whether usage.acked
+// was written.
+func r2End(t *testing.T, end agentobs.HerdrTerminalInfo) (string, bool) {
+	t.Helper()
+	r2Wrap = func(p *procHerdr) HerdrAPI { return &endAsHerdr{procHerdr: p, end: end} }
+	t.Cleanup(func() { r2Wrap = nil })
+	var gw r2Gateway
+	meta, _, _ := runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		ackPush(push, sign)
+	})
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	return meta, gw.acked
+}
+
+// Review round 11 (P1-5): spawn-hc's terminal.get answering {"alive":false}
+// or {"running":false} with no state, reason, exit or signal (both decode
+// to a bare "not alive") is no outcome: no exit code 0 is made up; the run
+// is sandbox_failed, with no usage.acked and no agent_return.
+func TestRuntime2BareNotAliveIsNoOutcome(t *testing.T) {
+	meta, acked := r2End(t, agentobs.HerdrTerminalInfo{Alive: false})
+	if !strings.Contains(meta, `"exit_code":null`) || !strings.Contains(meta, `"signal":null`) ||
+		!strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) || strings.Contains(meta, `"agent_return"`) || acked {
+		t.Fatalf("acked=%v meta=%s", acked, meta)
+	}
+}
+
+// Review round 11 (P2-6): a pane outcome out of the result's range (an exit
+// status outside 0..255, a signal outside 1..128, as the hand-back's) is
+// caught before the commit point: sandbox_failed, neither exit_code nor
+// signal, no usage.acked, no agent_return.
+func TestRuntime2PaneOutcomeOutOfRangeNeverCommits(t *testing.T) {
+	n := func(v int) *int { return &v }
+	for name, end := range map[string]agentobs.HerdrTerminalInfo{
+		"exit 256":   {State: "finished", Exit: n(256)},
+		"exit -1":    {State: "finished", Exit: n(-1)},
+		"signal 129": {State: "finished", Signal: n(129)},
+		"signal 0":   {State: "finished", Signal: n(0)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			meta, acked := r2End(t, end)
+			if !strings.Contains(meta, `"exit_code":null`) || !strings.Contains(meta, `"signal":null`) ||
+				!strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) || strings.Contains(meta, `"agent_return"`) || acked {
+				t.Fatalf("acked=%v meta=%s", acked, meta)
+			}
+		})
+	}
+}
+
+// Review round 11 (P2-6): an outcome out of range on a run a kill reason
+// ended is dropped, and the reason stands: timed_out stays timed_out (no
+// wrapper error), the watchdog's kill stays tmpfs_budget_exceeded.
+func TestRuntime2OutOfRangeOutcomeKeepsKillReason(t *testing.T) {
+	n := func(v int) *int { return &v }
+	for _, name := range []string{"timed_out", "watchdog"} {
+		t.Run(name, func(t *testing.T) {
+			r2EngineExtra = `sleep 3`
+			if name == "timed_out" {
+				r2Grant = func(g *proto.Grant) { g.TimeoutS = 1 }
+			} else {
+				r2Config = onlyPaneKills
+				r2Start = func(j *Job) {
+					go func() {
+						time.Sleep(400 * time.Millisecond)
+						j.Cancel(watchdog.Reason)
+					}()
+				}
+			}
+			t.Cleanup(func() { r2EngineExtra, r2Grant, r2Config, r2Start = "", nil, nil, nil })
+			meta, acked := r2End(t, agentobs.HerdrTerminalInfo{State: "finished", Signal: n(129)})
+			if !strings.Contains(meta, `"exit_code":null`) || !strings.Contains(meta, `"signal":null`) ||
+				strings.Contains(meta, `"agent_return"`) || acked {
+				t.Fatalf("acked=%v meta=%s", acked, meta)
+			}
+			if name == "timed_out" {
+				if !strings.Contains(meta, `"timed_out":true`) || strings.Contains(meta, `"wrapper_error"`) {
+					t.Fatalf("meta=%s", meta)
+				}
+				return
+			}
+			if !strings.Contains(meta, `"wrapper_error":"`+result.WrapTmpfsBudgetExceeded+`"`) || strings.Contains(meta, `"timed_out":true`) {
+				t.Fatalf("meta=%s", meta)
+			}
+		})
+	}
+}
+
+// Review round 11 (P2-7): a persisted meta.json whose outcome upstream
+// would refuse is no result: PersistedResult rejects it, and recovery
+// rebuilds the result from the acknowledged hand-back instead.
+func TestPersistedResultRejectsInvalidOutcome(t *testing.T) {
+	n := func(v int) *int { return &v }
+	logText := []byte("done\n")
+	write := func(dir string, m result.Meta) {
+		m.V, m.JobID, m.LeaseEpoch = 1, "agent-0123456789", 2
+		m.LogBytes, m.StdoutBytes, m.LogSHA256 = int64(len(logText)), int64(len(logText)), proto.SHA256Hex(logText)
+		line, err := m.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := result.WriteMeta(dir, line); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "log"), logText, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, m := range map[string]result.Meta{
+		"exit 300":         {ExitCode: n(300)},
+		"signal 129":       {Signal: n(129)},
+		"exit and signal":  {ExitCode: n(0), Signal: n(9)},
+		"no outcome":       {},
+		"timed and fenced": {TimedOut: true, SelfFenced: true},
+	} {
+		dir := t.TempDir()
+		write(dir, m)
+		if _, ok := PersistedResult(dir, "agent-0123456789", 2); ok {
+			t.Errorf("%s: an invalid persisted result counted", name)
+		}
+	}
+	dir := t.TempDir()
+	write(dir, result.Meta{WrapperError: result.WrapSandboxFailed})
+	if code, ok := PersistedResult(dir, "agent-0123456789", 2); !ok || code != -1 {
+		t.Fatalf("a sandbox_failed result: %d %v", code, ok)
+	}
+
+	base := strings.Repeat("a", 40)
+	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: base}})
+	g := &proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent, Inputs: inputs}
+	jobDir, resDir := t.TempDir(), t.TempDir()
+	write(resDir, result.Meta{ExitCode: n(300)})
+	_ = os.MkdirAll(OutDir(jobDir), 0o700)
+	b, _ := json.Marshal(Handoff{EngineExit: n(7), Base: base, Head: base, BundleSHA256: proto.EmptySHA256Hex})
+	_ = os.WriteFile(filepath.Join(OutDir(jobDir), HandoffFile), b, 0o600)
+	if err := markUsageAcked(jobDir); err != nil {
+		t.Fatal(err)
+	}
+	code, err := RecoverHandBack(jobDir, resDir, g, result.Env{})
+	if err != nil || code != 7 {
+		t.Fatalf("recover over an invalid persisted result: %d %v", code, err)
+	}
+	if m, err := result.ReadMeta(resDir); err != nil || m.ExitCode == nil || *m.ExitCode != 7 || !m.ValidOutcome() {
+		t.Fatalf("rebuilt meta %+v %v", m, err)
+	}
+}

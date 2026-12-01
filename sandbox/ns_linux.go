@@ -309,8 +309,9 @@ func RunInit() int {
 const stRDOnly = 0x1
 
 // confineWrites remounts read-only "/" and every other writable mount of
-// the namespace (/proc/self/mountinfo, shadowed mounts aside) except the
-// slot's own mount, what lies below it, the masks and pseudo filesystems.
+// the namespace (/proc/self/mountinfo, unreachable mounts aside) except the
+// slot's own mount, the masks and pseudo filesystems: a mount below the
+// slot (a bind's replicated submounts) is made read-only too.
 // "/" and the mount holding the slot's parent must be made read-only (and
 // the parent is then checked so): the job's L1 data mount is no longer
 // writable outside its slot. Another mount this user cannot reach (ENOENT,
