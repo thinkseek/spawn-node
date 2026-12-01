@@ -329,14 +329,25 @@ func confineWrites(plan *Plan) error {
 	if err != nil {
 		return err
 	}
+	masks := make([]string, 0, len(plan.Mask))
+	for _, m := range plan.Mask {
+		if r, err := filepath.EvalSymlinks(m); err == nil {
+			masks = append(masks, r)
+		} else {
+			masks = append(masks, filepath.Clean(m))
+		}
+	}
 	parent := filepath.Dir(slotReal)
 	parentMount := mountPointOf(ms, parent)
-	for _, mp := range readOnlyTargets(ms, slotReal, plan.Mask) {
+	for _, mp := range readOnlyTargets(ms, slotReal, masks) {
 		err := remountReadOnly(mp, mp)
+		var st syscall.Statfs_t
 		switch {
 		case err == nil:
 		case mp == "/" || mp == parentMount:
 			return fmt.Errorf("%s: %w", mp, err)
+		case syscall.Statfs(mp, &st) == nil && st.Flags&stRDOnly != 0:
+			// read-only already: nothing to write there
 		case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.EACCES):
 			// not reachable by this user: nothing it can write there
 		default:

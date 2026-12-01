@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -238,4 +239,123 @@ func TestRecoverHandBackPreservesEngineSignal(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Round 11 (edge case A): handoff.json is agent-writable; an engine exit
+// status outside 0..255 or a signal outside 1..128 is no hand-back.
+func TestHandBackRejectsOutOfRangeOutcome(t *testing.T) {
+	base := strings.Repeat("a", 40)
+	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: base}})
+	g := &proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent, Inputs: inputs}
+	n := func(v int) *int { return &v }
+	for name, h := range map[string]Handoff{
+		"exit -1":    {EngineExit: n(-1)},
+		"exit 256":   {EngineExit: n(256)},
+		"signal 0":   {EngineSignal: n(0)},
+		"signal -5":  {EngineSignal: n(-5)},
+		"signal 129": {EngineSignal: n(129)},
+		"exit 255":   {EngineExit: n(255)},   // in range
+		"signal 128": {EngineSignal: n(128)}, // in range
+	} {
+		t.Run(name, func(t *testing.T) {
+			h.Base, h.Head, h.BundleSHA256 = base, base, proto.EmptySHA256Hex
+			jobDir, resDir := t.TempDir(), filepath.Join(t.TempDir(), "res")
+			_ = os.MkdirAll(OutDir(jobDir), 0o700)
+			b, _ := json.Marshal(h)
+			_ = os.WriteFile(filepath.Join(OutDir(jobDir), HandoffFile), b, 0o600)
+			if err := markUsageAcked(jobDir); err != nil {
+				t.Fatal(err)
+			}
+			_, err := RecoverHandBack(jobDir, resDir, g, result.Env{})
+			if inRange := strings.HasSuffix(name, "255") || strings.HasSuffix(name, "128"); (err == nil) != inRange {
+				t.Fatalf("recover: %v (in range %v)", err, inRange)
+			}
+		})
+	}
+}
+
+// Round 11 (edge case A): a pane outcome the result's wire cannot carry
+// (an exit status outside 0..255, a signal <= 0) is no outcome:
+// sandbox_failed, neither exit_code nor signal. A pane seen ending on a
+// signal and then reporting an exit status keeps one of the two.
+func TestOutOfRangeExitIsSandboxFailed(t *testing.T) {
+	n := func(v int) *int { return &v }
+	for name, api := range map[string]*rangeHerdr{
+		"exit 300":  {exit: n(300)},
+		"exit -1":   {exit: n(-1)},
+		"signal 0":  {sig: n(0)},
+		"signal -5": {sig: n(-5)},
+		"both":      {sig: n(9), thenExit: n(0)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			exec := newRangeExec(t, api)
+			resDir := t.TempDir()
+			job, err := exec.Start(&proto.Grant{V: 1, JobID: "agent-rng0000001", LeaseEpoch: 3, NodeID: "node1", Kind: proto.JobKindAgent,
+				Cost: map[string]int64{"agent_claude": 1}, Inputs: json.RawMessage(`{"engine":"claude","terminal":"ts"}`)}, resDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-job.Done():
+			case <-time.After(10 * time.Second):
+				t.Fatal("job never settled")
+			}
+			m, err := result.ReadMeta(resDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name == "both" {
+				if (m.ExitCode == nil) == (m.Signal == nil) {
+					t.Fatalf("exit %v signal %v: want exactly one", m.ExitCode, m.Signal)
+				}
+				return
+			}
+			if m.ExitCode != nil || m.Signal != nil || m.WrapperError != result.WrapSandboxFailed {
+				t.Fatalf("exit %v signal %v wrapper_error %q", m.ExitCode, m.Signal, m.WrapperError)
+			}
+		})
+	}
+}
+
+// rangeHerdr runs no engine: its pane lives two samples, then ends with
+// exit or sig (and, when thenExit is set, reports that exit status to
+// every later look).
+type rangeHerdr struct {
+	exit, sig, thenExit *int
+	calls               atomic.Int64
+}
+
+func (h *rangeHerdr) ServerStatus(context.Context) (ServerStatus, error) { return ServerStatus{}, nil }
+func (h *rangeHerdr) ListTerminals(context.Context) ([]string, error)    { return nil, nil }
+func (h *rangeHerdr) ReadTerminal(context.Context, string, int) (string, error) {
+	return "", nil
+}
+func (h *rangeHerdr) SendText(context.Context, string, string) error { return nil }
+func (h *rangeHerdr) RunTerminal(context.Context, RunTerminalReq) (string, error) {
+	return "a-rng", nil
+}
+func (h *rangeHerdr) KillTerminal(context.Context, string) error { return nil }
+func (h *rangeHerdr) GetTerminal(_ context.Context, addr string) (agentobs.HerdrTerminalInfo, error) {
+	switch c := h.calls.Add(1); {
+	case c < 3:
+		return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 7171}, nil
+	case c > 3 && h.thenExit != nil:
+		return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Exit: h.thenExit}, nil
+	}
+	return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Exit: h.exit, Signal: h.sig}, nil
+}
+
+func newRangeExec(t *testing.T, api HerdrAPI) *Executor {
+	t.Helper()
+	e, err := New(Config{
+		WorkRoot: t.TempDir(), Capacities: map[string]int64{"agent_claude": 1}, Engines: map[string]string{"claude": "claude"},
+		Herdr: api, PollInterval: 10 * time.Millisecond,
+		ProcessAlive: func(int) bool { return false }, ProcessStartID: func(int) (string, bool) { return "", false },
+		KillProcessGroup: func(int, string, syscall.Signal) error { return nil },
+		ReapJobProcesses: func(ReapQuery) (int, error) { return 0, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
 }

@@ -1215,7 +1215,19 @@ func ExitCode(err error) (int, bool) {
 	return 0, false
 }
 
-// noteEngineHomes adds homes to the engine homes seen since boot.
+// homeForms are the forms of an engine home a mask must cover: its clean
+// path and, when it resolves, its real one (a symlink alias of a retired
+// home, or a home configured through one, is the same directory).
+func homeForms(h string) []string {
+	forms := []string{filepath.Clean(h)}
+	if r, err := filepath.EvalSymlinks(h); err == nil && r != forms[0] {
+		forms = append(forms, r)
+	}
+	return forms
+}
+
+// noteEngineHomes adds homes (every form) to the engine homes seen since
+// boot.
 func (n *Node) noteEngineHomes(homes map[string]string) {
 	n.homesMu.Lock()
 	defer n.homesMu.Unlock()
@@ -1223,24 +1235,27 @@ func (n *Node) noteEngineHomes(homes map[string]string) {
 		n.homesSeen = map[string]bool{}
 	}
 	for _, h := range homes {
-		n.homesSeen[filepath.Clean(h)] = true
+		for _, f := range homeForms(h) {
+			n.homesSeen[f] = true
+		}
 	}
 }
 
-// retiredEngineHomes are the engine homes seen since boot that active
-// does not name, sorted.
+// retiredEngineHomes are the engine homes seen since boot of which no
+// form (the path, the directory it resolves to) is a form of an active
+// home, sorted: an alias of a home in force is never masked over it.
 func (n *Node) retiredEngineHomes(active map[string]string) []string {
+	inUse := map[string]bool{}
+	for _, a := range active {
+		for _, f := range homeForms(a) {
+			inUse[f] = true
+		}
+	}
 	n.homesMu.Lock()
 	defer n.homesMu.Unlock()
 	var out []string
 	for h := range n.homesSeen {
-		inUse := false
-		for _, a := range active {
-			if filepath.Clean(a) == h {
-				inUse = true
-			}
-		}
-		if !inUse {
+		if !slices.ContainsFunc(homeForms(h), func(f string) bool { return inUse[f] }) {
 			out = append(out, h)
 		}
 	}

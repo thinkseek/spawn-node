@@ -512,3 +512,52 @@ func TestReloadKeepsRetiredEngineHomeMasked(t *testing.T) {
 		t.Fatalf("masks after moving it back: %v (forbid %v)", masks, forbid)
 	}
 }
+
+// Round 11 (edge case C): an engine home configured through a symlink is
+// the directory it names: retired, both its alias and its real path stay
+// forbidden; configured again through its real path, neither is.
+func TestReloadKeepsRetiredSymlinkedEngineHomeMasked(t *testing.T) {
+	parentA, parentB, links := t.TempDir(), t.TempDir(), t.TempDir()
+	real, h2 := filepath.Join(parentA, "claude"), filepath.Join(parentB, "claude")
+	for _, h := range []string{real, h2} {
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alias := filepath.Join(links, "claude-home")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+	realResolved, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := func(h string) string {
+		return `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{"claude":"` + h + `"}}`
+	}
+	_, d, path := reloadNode(t, cfg(alias))
+	var forbid []string
+	d.reloadMu.Lock()
+	d.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
+		forbid = d.jailMasks(c).ForbidReadable
+		return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
+	}
+	d.unattended = func(*spec.Spec, *Config) bool { return false }
+	d.rootPaths = func(*Config) []string { return nil }
+	d.reloadMu.Unlock()
+
+	writeConfig(t, path, cfg(h2))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload to %s: %+v", h2, res)
+	}
+	if !slices.Contains(forbid, alias) || !slices.Contains(forbid, realResolved) {
+		t.Fatalf("retired alias %s / real %s not forbidden: %v", alias, realResolved, forbid)
+	}
+	writeConfig(t, path, cfg(real))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload to %s: %+v", real, res)
+	}
+	if slices.Contains(forbid, alias) || slices.Contains(forbid, realResolved) || slices.Contains(forbid, real) || !slices.Contains(forbid, h2) {
+		t.Fatalf("home back in force through its real path: forbid %v", forbid)
+	}
+}
