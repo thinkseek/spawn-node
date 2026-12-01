@@ -31,7 +31,8 @@ func r2Job(t *testing.T) (*Job, string) {
 
 func writeHandoff(t *testing.T, out string, bundle []byte) {
 	t.Helper()
-	h := Handoff{Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40), BundleBytes: int64(len(bundle)), BundleSHA256: proto.SHA256Hex(bundle)}
+	zero := 0
+	h := Handoff{Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40), BundleBytes: int64(len(bundle)), BundleSHA256: proto.SHA256Hex(bundle), EngineExit: &zero}
 	b, _ := json.Marshal(h)
 	if err := os.WriteFile(filepath.Join(out, HandoffFile), b, 0o600); err != nil {
 		t.Fatal(err)
@@ -54,7 +55,7 @@ func TestOutRefusesSymlinks(t *testing.T) {
 		if err := os.Symlink(host, filepath.Join(out, name)); err != nil {
 			t.Fatal(err)
 		}
-		ret, err := j.agentReturn()
+		ret, _, err := j.agentReturn()
 		if err == nil || ret != nil {
 			t.Fatalf("%s as a symlink to a host file: %+v %v", name, ret, err)
 		}
@@ -68,7 +69,7 @@ func TestOutRefusesSymlinks(t *testing.T) {
 	if err := os.Symlink(filepath.Dir(host), out); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := j.agentReturn(); err == nil {
+	if _, _, err := j.agentReturn(); err == nil {
 		t.Fatal("out/ as a symlink was read")
 	}
 }
@@ -81,7 +82,7 @@ func TestOutRefusesFIFOAndOversize(t *testing.T) {
 		t.Skipf("mkfifo: %v", err)
 	}
 	done := make(chan error, 1)
-	go func() { _, err := j.agentReturn(); done <- err }()
+	go func() { _, _, err := j.agentReturn(); done <- err }()
 	select {
 	case err := <-done:
 		if err == nil {
@@ -94,13 +95,13 @@ func TestOutRefusesFIFOAndOversize(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(out, HandoffFile), make([]byte, MaxHandoffBytes+1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := j.agentReturn(); !errors.Is(err, ErrOutFile) {
+	if _, _, err := j.agentReturn(); !errors.Is(err, ErrOutFile) {
 		t.Fatalf("oversized handoff: %v", err)
 	}
 	j, out = r2Job(t)
 	writeHandoff(t, out, []byte("bundle"))
 	_ = os.WriteFile(filepath.Join(out, ReportFile), make([]byte, proto.MaxAgentReport+1), 0o600)
-	if _, err := j.agentReturn(); !errors.Is(err, ErrOutFile) {
+	if _, _, err := j.agentReturn(); !errors.Is(err, ErrOutFile) {
 		t.Fatalf("oversized report: %v", err)
 	}
 	// A bundle whose size disagrees with handoff.json is refused, and the
@@ -108,7 +109,7 @@ func TestOutRefusesFIFOAndOversize(t *testing.T) {
 	j, out = r2Job(t)
 	writeHandoff(t, out, []byte("bundle"))
 	_ = os.WriteFile(filepath.Join(out, BundleFile), []byte("bundle and more"), 0o600)
-	if _, err := j.agentReturn(); err == nil {
+	if _, _, err := j.agentReturn(); err == nil {
 		t.Fatal("a mismatched bundle was accepted")
 	}
 	if _, err := os.Stat(filepath.Join(out, BundleFile)); err != nil {
@@ -118,7 +119,7 @@ func TestOutRefusesFIFOAndOversize(t *testing.T) {
 	j, out = r2Job(t)
 	writeHandoff(t, out, []byte("bundle"))
 	_ = os.WriteFile(filepath.Join(out, BundleFile), []byte("bundle"), 0o600)
-	ret, err := j.agentReturn()
+	ret, _, err := j.agentReturn()
 	if err != nil || ret.BundleBytes != 6 || ret.Report != "" {
 		t.Fatalf("good: %+v %v", ret, err)
 	}
@@ -141,7 +142,7 @@ func TestOutRefusesSymlinkedOutInsideJobDir(t *testing.T) {
 	if err := os.Symlink("l1", out); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := j.agentReturn(); !errors.Is(err, ErrOutFile) {
+	if _, _, err := j.agentReturn(); !errors.Is(err, ErrOutFile) {
 		t.Fatalf("a symlinked out inside the job directory: %v", err)
 	}
 }
@@ -357,13 +358,14 @@ func TestReportNULDroppedNotFatal(t *testing.T) {
 	}
 	bundle := []byte("bundle")
 	base, head := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	b, _ := json.Marshal(Handoff{Base: base, Head: head, BundleBytes: int64(len(bundle)), BundleSHA256: proto.SHA256Hex(bundle)})
+	zero := 0
+	b, _ := json.Marshal(Handoff{Base: base, Head: head, BundleBytes: int64(len(bundle)), BundleSHA256: proto.SHA256Hex(bundle), EngineExit: &zero})
 	_ = os.WriteFile(filepath.Join(out, HandoffFile), b, 0o600)
 	_ = os.WriteFile(filepath.Join(out, BundleFile), bundle, 0o600)
 	_ = os.WriteFile(filepath.Join(out, ReportFile), []byte("\x00written by the agent\x00\n"), 0o600)
 	resDir := filepath.Join(root, "result")
 	_ = os.MkdirAll(resDir, 0o700)
-	ret, _, err := handBack(jobDir, resDir, base)
+	ret, _, _, err := handBack(jobDir, resDir, base)
 	if err != nil {
 		t.Fatalf("a NUL in the report discarded the hand-back: %v", err)
 	}

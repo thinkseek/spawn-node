@@ -268,6 +268,7 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	if st.eff != nil {
 		n.AgentExecutor.UpdateEngines(st.engines)
 	}
+	n.noteEngineHomes(next.AgentEngineHomes) // committed: retired ones stay hidden
 	if st.swapJail {
 		n.AgentExecutor.UpdateRuntime(next.AgentEngineHomes, st.jail)
 		n.jailVersion = st.jailVersion

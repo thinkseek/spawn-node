@@ -32,6 +32,8 @@ const (
 	DefaultDrainCutoffReserve = 15 * time.Second
 	// DefaultExitProbeTimeout bounds asking spawn-hc how a gone pane ended.
 	DefaultExitProbeTimeout = time.Second
+	// DefaultUsageAckTimeout bounds the wait for a job's usage acknowledgement.
+	DefaultUsageAckTimeout = 2 * time.Minute
 	// DefaultPollInterval sets how often running terminals are sampled.
 	DefaultPollInterval = 250 * time.Millisecond
 	// MaxConsecutiveHerdrErrors aborts a supervised agent job fail-closed if spawn-hc is unreachable.
@@ -125,6 +127,12 @@ type Config struct {
 	// ExitProbeTimeout bounds asking spawn-hc how a pane ended once its
 	// process is known gone (0: DefaultExitProbeTimeout).
 	ExitProbeTimeout time.Duration
+	// UsageAckTimeout bounds the wait for the gateway to acknowledge a
+	// job's usage (0: DefaultUsageAckTimeout): a usage endpoint that keeps
+	// failing never holds the slot; the usage is then not delivered.
+	UsageAckTimeout time.Duration
+
+	finalizeHook func(j *Job, committed bool) // tests: around the completion commit point
 	// LaunchesPath, when set, is where the executor records the launches
 	// whose exit is not confirmed (<state>/LaunchesFile), for a restart to
 	// reconcile them (ReconcileDetached).
@@ -200,6 +208,9 @@ func New(cfg Config) (*Executor, error) {
 	}
 	if cfg.ExitProbeTimeout <= 0 {
 		cfg.ExitProbeTimeout = DefaultExitProbeTimeout
+	}
+	if cfg.UsageAckTimeout <= 0 {
+		cfg.UsageAckTimeout = DefaultUsageAckTimeout
 	}
 	if cfg.OnFault == nil {
 		cfg.OnFault = func() {}
@@ -479,6 +490,9 @@ type Job struct {
 	// acknowledged and usage.acked written. Only then may the result
 	// carry the hand-back (agent_return), whatever is on disk.
 	agentReturnReady bool
+	// finalized (mu): the run committed to its completed result (usage.acked
+	// written next); a Cancel after it changes nothing.
+	finalized bool
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -556,6 +570,10 @@ func (j *Job) getReason() string {
 // Cancel terminates the job for reason (fenced, self_fenced, revoked, drain_timeout).
 func (j *Job) Cancel(reason string) {
 	j.mu.Lock()
+	if j.finalized {
+		j.mu.Unlock()
+		return // the run already committed to its completed result
+	}
 	if j.reason == "" {
 		j.reason = reason
 	}
@@ -1123,6 +1141,12 @@ loop:
 			wrapErr = result.WrapSandboxFailed
 		}
 	}
+	if wrapErr == "" && j.getReason() == "" && exitCode == nil && j.signal() == nil {
+		// spawn-hc reported the pane finished with neither an exit code
+		// nor a signal: no outcome to publish, none is made up.
+		j.appendLog("the pane ended without an exit code or a signal: no outcome")
+		wrapErr, handoff = result.WrapSandboxFailed, nil
+	}
 	if handoff != nil && handoff.HandoffReason == "drain" {
 		j.emitObservation("control_only", "drain_handoff", "graceful epoch drain handoff", []string{"spawn_control"}, map[string]any{
 			"handoff_reason": "drain",
@@ -1154,11 +1178,12 @@ loop:
 			j.mu.Unlock()
 		}
 	}
-	if j.r2 != nil && usageComplete && !j.usageFailed && wrapErr == "" && j.getReason() == "" && !abnormalEnd(j.lost()) {
+	if j.r2 != nil && usageComplete && !j.usageFailed && wrapErr == "" && !abnormalEnd(j.lost()) && j.finalize() {
 		// Durably, before the result: a restart recovers a hand-back only
 		// once its usage was read to the end and delivered, and only of a
-		// run no wrapper error (a loss, a drain, a sandbox failure) ended:
-		// a crash before meta.json never turns one into a completed result.
+		// run nothing (a kill reason, a loss, a drain, a sandbox failure)
+		// ended: a crash before meta.json never turns one into a completed
+		// result.
 		if err := markUsageAcked(j.r2.dir); err != nil {
 			j.appendLog("usage acknowledgement not recorded: " + err.Error())
 			j.usageFailed = true
@@ -1167,6 +1192,25 @@ loop:
 		}
 	}
 	j.finishResult(exitCode, wrapErr, handoff)
+}
+
+// finalize is the one commit point between a completed run and Cancel:
+// with no kill reason yet, the run is finalized (a later Cancel changes
+// nothing); with one, it is not (no usage.acked, no agent_return).
+func (j *Job) finalize() bool {
+	if h := j.e.cfg.finalizeHook; h != nil {
+		h(j, false)
+	}
+	j.mu.Lock()
+	if j.reason == "" {
+		j.finalized = true
+	}
+	ok := j.finalized
+	j.mu.Unlock()
+	if h := j.e.cfg.finalizeHook; ok && h != nil {
+		h(j, true)
+	}
+	return ok
 }
 
 // finishEarly ends a job that never reached supervision (the lease ended,
@@ -1195,8 +1239,10 @@ var errUsageUnacked = errors.New("usage never acknowledged before the lease ende
 // evicted at its cap or the gateway refused (400/413) left it
 // unacknowledged (Pusher.UsageLost), and then the usage was not delivered.
 func (j *Job) awaitUsageAck() error {
+	ackCtx, cancel := context.WithTimeout(j.ctx, j.e.cfg.UsageAckTimeout)
+	defer cancel()
 	for attempt := 0; ; attempt++ {
-		err := j.e.cfg.Pusher.FlushTerminal(j.ctx, j.localTerm)
+		err := j.e.cfg.Pusher.FlushTerminal(ackCtx, j.localTerm)
 		if j.e.cfg.Pusher.Pending(j.localTerm) == 0 {
 			if lost := j.e.cfg.Pusher.UsageLost(j.localTerm) - j.usageLost0; lost > 0 {
 				return fmt.Errorf("%d usage entries were evicted or refused, never acknowledged", lost)
@@ -1210,8 +1256,8 @@ func (j *Job) awaitUsageAck() error {
 			j.logf("usage not acknowledged yet (%v): the result waits", err)
 		}
 		select {
-		case <-j.ctx.Done():
-			j.logf("usage never acknowledged before the lease ended: no result")
+		case <-ackCtx.Done():
+			j.logf("usage never acknowledged (the lease ended, or UsageAckTimeout passed): not delivered")
 			return errUsageUnacked
 		case <-time.After(UsageRetry):
 		}
@@ -1251,34 +1297,43 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 	}
 
 	reason := j.getReason()
-	if w := killedFor(reason); w != "" && wrapErr == "" {
-		wrapErr = w
-	}
+	sig := j.signal()
 	var ret *result.AgentReturn
-	switch {
+	switch w := killedFor(reason); {
+	case w != "":
+		// A watchdog kill says why the run ended, whatever came before
+		// (a drain, usage not delivered): nothing returned.
+		wrapErr, handoff = w, nil
+	case j.usageFailed && (reason == "timed_out" || reason == leases.KillSelfFenced):
+		// Usage never claimed delivered, no work returned; timed_out and
+		// self_fenced say why the run ended (no wrapper error over them).
+		wrapErr, handoff = "", nil
 	case j.usageFailed:
-		// Usage never claimed delivered, no work returned; a watchdog
-		// kill keeps its own wrapper error (it says why the run ended).
-		if w := killedFor(reason); w == "" || wrapErr != w {
-			wrapErr = result.WrapSandboxFailed
-		}
-	case j.r2 != nil && !j.agentReturnReady:
-		// Not settled, drained and acknowledged: a hand-back on disk is
-		// not returned.
+		wrapErr, handoff = result.WrapSandboxFailed, nil
+	case j.r2 != nil && !(j.agentReturnReady && reason == "" && wrapErr == ""):
+		// Not settled, drained, acknowledged and committed: a hand-back on
+		// disk is not returned.
 		if wrapErr == "" && reason == "" {
 			wrapErr = result.WrapSandboxFailed
 		}
 	case j.r2 != nil:
-		r, err := j.agentReturn()
+		r, engineSig, err := j.agentReturn()
 		switch {
 		case err == nil:
 			ret = r
+			if engineSig != nil { // the engine ended on a signal: no exit code is made of it
+				exitCode, sig = nil, engineSig
+			}
 		case wrapErr == "" && reason == "" && !errors.Is(err, os.ErrNotExist):
 			j.logf("agent return: %v", err)
 			wrapErr = result.WrapSandboxFailed
 		case wrapErr == "" && reason == "":
 			wrapErr = result.WrapSandboxFailed // the wrapper handed nothing back
 		}
+	}
+	if exitCode == nil && sig == nil && reason != "timed_out" && reason != leases.KillSelfFenced && wrapErr == "" {
+		// No outcome at all (the gateway refuses such a result).
+		wrapErr, ret = result.WrapSandboxFailed, nil
 	}
 	elapsed := j.e.cfg.Now().Sub(j.started)
 	if elapsed < 0 {
@@ -1290,7 +1345,7 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		JobID:       j.g.JobID,
 		LeaseEpoch:  j.g.LeaseEpoch,
 		ExitCode:    exitCode,
-		Signal:      j.signal(),
+		Signal:      sig,
 		TimedOut:    reason == "timed_out",
 		SelfFenced:  reason == leases.KillSelfFenced,
 		Seconds:     int64(elapsed / time.Second),

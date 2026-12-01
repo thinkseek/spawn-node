@@ -256,8 +256,16 @@ func jobDirCandidates(c *Config, agentWorkRoot string, e leases.Entry, launchDir
 			out = append(out, d)
 		}
 	}
-	add(e.JobDir)
-	add(launchDir)
+	// A recorded directory counts only as this lease's own: absolute,
+	// clean, named <job>.<epoch> (a state file never points recovery
+	// elsewhere).
+	recorded := func(d string) {
+		if jobDirRE.MatchString(id) && filepath.IsAbs(d) && filepath.Clean(d) == d && filepath.Base(d) == id {
+			add(d)
+		}
+	}
+	recorded(e.JobDir)
+	recorded(launchDir)
 	for _, r := range c.L1Roots {
 		add(filepath.Join(r, "spawn-node", "agent", id))
 	}
@@ -291,8 +299,9 @@ func recoverAgentResult(e leases.Entry, resultDir string, primary ed25519.Public
 		}
 		code, err := agentexec.RecoverHandBack(d, resultDir, g, env)
 		if err != nil {
+			// A stale or incomplete candidate: the next may hold it.
 			logf("leases: %s@%d: recovery from %s: %v", e.JobID, e.LeaseEpoch, d, err)
-			return 0, false
+			continue
 		}
 		return code, true
 	}

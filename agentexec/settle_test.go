@@ -814,10 +814,12 @@ func TestAdoptAfterUnlabelledPane(t *testing.T) {
 
 // P2-6: a finished record without an exit code reports none (never a
 // made-up 0); a pane spawn-hc lost (holder_lost) is a sandbox failure.
+// Round 11 (P1-3): one with neither an exit code nor a signal (nor a
+// reason) is no outcome at all: a sandbox failure too.
 func TestFinishedWithoutExitCode(t *testing.T) {
 	for _, tc := range []struct {
 		reason, wrap string
-	}{{"holder_lost", result.WrapSandboxFailed}, {"", ""}} {
+	}{{"holder_lost", result.WrapSandboxFailed}, {"", result.WrapSandboxFailed}} {
 		api := &scriptedHerdrAPI{getFn: func(call int, addr string) (agentobs.HerdrTerminalInfo, error) {
 			if call < 3 {
 				return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 9393}, nil

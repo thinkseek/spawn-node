@@ -686,13 +686,75 @@ func TestRecoverFindsJobDirOnRemovedRoot(t *testing.T) {
 // Round 10 (P2-4): the recorded directories come first, deduplicated.
 func TestJobDirCandidatesRecordedFirst(t *testing.T) {
 	cfg := &Config{L1Roots: []string{"/l1a"}}
-	e := leases.Entry{JobID: "agent-x", LeaseEpoch: 3, JobDir: "/gone/spawn-node/agent/agent-x.3"}
-	got := jobDirCandidates(cfg, "/work", e, "/gone/spawn-node/agent/agent-x.3")
-	want := []string{"/gone/spawn-node/agent/agent-x.3", "/l1a/spawn-node/agent/agent-x.3", "/work/agent-x.3"}
+	e := leases.Entry{JobID: "agent-0123456789", LeaseEpoch: 3, JobDir: "/gone/spawn-node/agent/agent-0123456789.3"}
+	got := jobDirCandidates(cfg, "/work", e, "/gone/spawn-node/agent/agent-0123456789.3")
+	want := []string{"/gone/spawn-node/agent/agent-0123456789.3", "/l1a/spawn-node/agent/agent-0123456789.3", "/work/agent-0123456789.3"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("candidates %v, want %v", got, want)
 	}
-	if got := jobDirCandidates(cfg, "/work", leases.Entry{JobID: "agent-x", LeaseEpoch: 3}, ""); !slices.Equal(got, want[1:]) {
+	if got := jobDirCandidates(cfg, "/work", leases.Entry{JobID: "agent-0123456789", LeaseEpoch: 3}, ""); !slices.Equal(got, want[1:]) {
 		t.Fatalf("nothing recorded: %v", got)
+	}
+}
+
+// Round 11 (P2-7): a recorded job directory counts only as this lease's
+// own (absolute, clean, named <job>.<epoch>): a state file never sends
+// recovery to another directory.
+func TestJobDirCandidatesRejectsMismatchedRecordedPath(t *testing.T) {
+	cfg := &Config{L1Roots: []string{"/l1a"}}
+	want := []string{"/l1a/spawn-node/agent/agent-0123456789.3", "/work/agent-0123456789.3"}
+	for _, bad := range []string{
+		"/gone/spawn-node/agent/agent-other0001.3",  // another lease's
+		"/gone/spawn-node/agent/agent-0123456789.4", // another epoch's
+		"gone/spawn-node/agent/agent-0123456789.3",  // relative
+		"/gone/x/../spawn-node/agent/agent-0123456789.3",
+		"/etc",
+	} {
+		e := leases.Entry{JobID: "agent-0123456789", LeaseEpoch: 3, JobDir: bad}
+		if got := jobDirCandidates(cfg, "/work", e, bad); !slices.Equal(got, want) {
+			t.Errorf("recorded %q: candidates %v", bad, got)
+		}
+	}
+	ok := "/gone/spawn-node/agent/agent-0123456789.3"
+	e := leases.Entry{JobID: "agent-0123456789", LeaseEpoch: 3, JobDir: ok}
+	if got := jobDirCandidates(cfg, "/work", e, ""); len(got) != 3 || got[0] != ok {
+		t.Fatalf("a valid recorded directory: %v", got)
+	}
+}
+
+// Round 11 (P2-7): a candidate whose hand-back cannot be recovered (here
+// stale: never acknowledged) does not end recovery: a later candidate
+// holding a complete, acknowledged hand-back is recovered.
+func TestRecoverSkipsStaleCandidateAndRecoversLaterValid(t *testing.T) {
+	_, primary, _ := ed25519.GenerateKey(nil)
+	base := strings.Repeat("a", 40)
+	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: base}})
+	raw, _ := json.Marshal(proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, NodeID: "node-1", Kind: proto.JobKindAgent,
+		ExpiresMs: 1, Cost: map[string]int64{"agent_claude": 1}, Inputs: inputs})
+	e := leases.Entry{JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent,
+		Grant: proto.B64U(raw), GrantSig: proto.B64U(ed25519.Sign(primary, proto.GrantSigningInput(raw)))}
+	root := t.TempDir()
+	stale := filepath.Join(root, "old", "spawn-node", "agent", "agent-0123456789.2")
+	valid := filepath.Join(root, "l1", "spawn-node", "agent", "agent-0123456789.2")
+	exit := 4
+	for _, d := range []string{stale, valid} {
+		if err := os.MkdirAll(filepath.Join(d, "out"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		h, _ := json.Marshal(agentexec.Handoff{Base: base, Head: base, BundleSHA256: proto.EmptySHA256Hex, EngineExit: &exit})
+		if err := os.WriteFile(filepath.Join(d, "out", agentexec.HandoffFile), h, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(valid, agentexec.UsageAckedFile), []byte("acked\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := filepath.Join(root, "results", "agent-0123456789.2")
+	code, ok := recoverAgentResult(e, res, primary.Public().(ed25519.PublicKey), "node-1", []string{stale, valid}, result.Env{}, t.Logf)
+	if !ok || code != 4 {
+		t.Fatalf("recover: %d %v", code, ok)
+	}
+	if m, err := result.ReadMeta(res); err != nil || m.AgentReturn == nil || m.ExitCode == nil || *m.ExitCode != 4 {
+		t.Fatalf("recovered meta %+v %v", m, err)
 	}
 }

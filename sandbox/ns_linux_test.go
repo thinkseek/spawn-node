@@ -295,3 +295,59 @@ func TestNamespaceRootReadOnly(t *testing.T) {
 		t.Fatalf("%s exists on the host", probe)
 	}
 }
+
+// Round 11 (P1-1): an L1 slot (tmpfs_mb 0, the job's directory on a data
+// mount) is a mount of its own: the gate writes there, and nowhere else on
+// that mount (a sibling directory is EROFS), nor on another writable
+// mount (/dev/shm, the temp directory's), nor "/".
+func TestNamespaceL1SlotConfinesWritesToSlot(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	slot := filepath.Join(root, "l1", "spawn-node", "gate", "g04")
+	sibling := filepath.Join(root, "l1", "spawn-node", "gate", "g05")
+	for _, d := range []string{slot, sibling} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := strings.Join([]string{
+		`echo kept > "$SLOT/kept" && echo SLOT-OK`,
+		`echo x > "$SIBLING/leak" 2>/dev/null && echo LEAK-sibling`,
+		`echo x > "$ROOTDIR/leak" 2>/dev/null && echo LEAK-parent`,
+		`[ -w /dev/shm ] && echo x > /dev/shm/spawn-leak-$$ 2>/dev/null && echo LEAK-shm && rm -f /dev/shm/spawn-leak-$$`,
+		`printf '{"v":1,"verdict":"accepted"}\n' > o/verdict`,
+	}, "\n")
+	plan := &Plan{
+		Slot: slot, TmpfsMB: 0, Mkdirs: []string{"o"}, Argv: []string{"sh", "-c", script},
+		Env:     []string{"PATH=/usr/bin:/bin", "SLOT=" + slot, "SIBLING=" + sibling, "ROOTDIR=" + root},
+		Verdict: "o/verdict",
+	}
+	exe, _ := os.Executable()
+	var out, errb bytes.Buffer
+	p, err := Namespace{Exe: exe}.Start(context.Background(), plan, &out, &errb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(30 * time.Second):
+		t.Fatal("helper hung")
+	}
+	o := p.Outcome()
+	t.Logf("stdout:\n%s\nstderr:\n%s", out.String(), errb.String())
+	if o.WrapperError != "" || o.ExitCode == nil || *o.ExitCode != 0 {
+		t.Fatalf("outcome %+v", o)
+	}
+	s := out.String()
+	if !strings.Contains(s, "SLOT-OK") || strings.Contains(s, "LEAK") {
+		t.Fatalf("writes: %q", s)
+	}
+	if b, err := os.ReadFile(filepath.Join(slot, "kept")); err != nil || string(b) != "kept\n" {
+		t.Fatalf("the slot's write is not on the host: %q %v", b, err)
+	}
+	for _, p := range []string{filepath.Join(sibling, "leak"), filepath.Join(root, "leak")} {
+		if _, err := os.Stat(p); err == nil {
+			t.Fatalf("%s was written", p)
+		}
+	}
+}
