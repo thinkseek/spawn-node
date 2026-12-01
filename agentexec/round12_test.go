@@ -1,11 +1,14 @@
 package agentexec
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/agentobs"
@@ -60,6 +63,8 @@ func TestPersistedResultFullValidateParity(t *testing.T) {
 		"stdout over log":     strings.Replace(line(""), `"stdout_bytes":5`, `"stdout_bytes":6`, 1),
 		"digest upper":        strings.Replace(line(""), sum, strings.ToUpper(sum), 1),
 		"v 2":                 strings.Replace(line(""), `"v":1`, `"v":2`, 1),
+		// Review round 13 (P2-1): a verdict over 64 KiB.
+		"verdict over 64 KiB": strings.Replace(line(""), `"verdict_raw":null`, `"verdict_raw":"`+strings.Repeat("v", result.MaxVerdict+1)+`"`, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			resDir, jobDir := t.TempDir(), t.TempDir()
@@ -120,5 +125,66 @@ func TestRuntime2SymlinkedHomeUsageDelivered(t *testing.T) {
 	defer gw.mu.Unlock()
 	if !usage || !gw.acked || !strings.Contains(meta, `"agent_return"`) {
 		t.Fatalf("usage=%v acked=%v meta=%s", usage, gw.acked, meta)
+	}
+}
+
+// unjailHerdr records the jailed argv spawn-hc is asked to run, then runs
+// only its command (what follows "--"): bwrap itself is not run here.
+type unjailHerdr struct {
+	*procHerdr
+	mu   sync.Mutex
+	argv []string
+}
+
+func (h *unjailHerdr) RunTerminal(ctx context.Context, req RunTerminalReq) (string, error) {
+	h.mu.Lock()
+	h.argv = slices.Clone(req.Argv)
+	h.mu.Unlock()
+	if i := slices.Index(req.Argv, "--"); i >= 0 {
+		req.Argv = req.Argv[i+1:]
+	}
+	return h.procHerdr.RunTerminal(ctx, req)
+}
+
+// Review round 13 (P1-6): a jailed runtime-2 launch clears spawn-hc's
+// environment and sets the job's own (its markers, HOME, git identity,
+// PATH) with --setenv, before the command.
+func TestRuntime2JailedLaunchSetsJobEnvironment(t *testing.T) {
+	var h *unjailHerdr
+	r2Wrap = func(p *procHerdr) HerdrAPI { h = &unjailHerdr{procHerdr: p}; return h }
+	r2Config = func(c *Config) {
+		state := t.TempDir()
+		empty, emptyDir := filepath.Join(state, "empty"), filepath.Join(state, "empty.d")
+		if err := EnsureEmptyFile(empty); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsureEmptyDir(emptyDir); err != nil {
+			t.Fatal(err)
+		}
+		c.Jail = &Jail{Bwrap: "/usr/bin/bwrap", Empty: empty, EmptyDir: emptyDir}
+	}
+	t.Cleanup(func() { r2Wrap, r2Config = nil, nil })
+	var gw r2Gateway
+	runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		ackPush(push, sign)
+	})
+	h.mu.Lock()
+	argv := h.argv
+	h.mu.Unlock()
+	end := slices.Index(argv, "--")
+	clear := slices.Index(argv, "--clearenv")
+	if end < 0 || clear < 0 || clear > end {
+		t.Fatalf("no --clearenv before the command: %q", argv)
+	}
+	set := map[string]string{}
+	for i := clear; i+2 < end; i++ {
+		if argv[i] == "--setenv" {
+			set[argv[i+1]] = argv[i+2]
+		}
+	}
+	for _, k := range []string{"SPAWN_JOB_ID", "SPAWN_AGENT_TERMINAL", "HOME", "PATH", "GIT_AUTHOR_NAME", "TMPDIR"} {
+		if set[k] == "" {
+			t.Errorf("--setenv %s missing: %q", k, argv[clear:end])
+		}
 	}
 }

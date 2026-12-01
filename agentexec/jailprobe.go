@@ -148,7 +148,8 @@ func (p JailProbe) Run(ctx context.Context) (string, error) {
 	}
 	j := Jail{Bwrap: p.Bwrap, Empty: p.Empty, EmptyDir: p.EmptyDir, Masks: masks}
 	for _, home := range homes {
-		l := Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 1}, Dir: dir, Home: home, Self: "/bin/sh", Mirror: dir}
+		l := Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 1}, Dir: dir, Home: home, Self: "/bin/sh", Mirror: dir,
+			Env: map[string]string{"PATH": "/usr/bin:/bin", "HOME": home}}
 		argv, err := j.mounts(l)
 		if err != nil {
 			return "", fmt.Errorf("agent jail: %v", err)

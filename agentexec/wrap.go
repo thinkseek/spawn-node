@@ -148,7 +148,12 @@ func Wrap(o WrapOptions) int {
 	if _, err := o.git(ctx, ws, "checkout", "--quiet", "--detach", o.Base); err != nil {
 		return fail("%v", err)
 	}
-	exit, sig := runEngine(o, ws)
+	exit, sig, err := runEngine(o, ws)
+	if err != nil {
+		// The engine never ran (or was never waited for): no exit status
+		// to hand back, so no hand-back at all.
+		return fail("%v", err)
+	}
 	if err := o.handBack(ctx, exit, sig); err != nil {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: hand back: %v\n", err)
 		return WrapFailedExit
@@ -161,9 +166,10 @@ func Wrap(o WrapOptions) int {
 
 // runEngine runs the engine in this process group with the PTY as its
 // standard streams, forwarding HUP, INT and TERM; it returns exactly one
-// of its exit status and the signal that ended it.
-func runEngine(o WrapOptions, ws string) (exit, sig *int) {
-	code := func(c int) (*int, *int) { return &c, nil }
+// of its exit status and the signal that ended it, or an error when it
+// could not be started (or waited for): never an exit status made up.
+func runEngine(o WrapOptions, ws string) (exit, sig *int, err error) {
+	code := func(c int) (*int, *int, error) { return &c, nil, nil }
 	cmd := exec.Command(o.Engine[0], o.Engine[1:]...)
 	cmd.Dir = ws
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = o.Stdin, o.Stdout, o.Stderr
@@ -171,8 +177,7 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int) {
 	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigs)
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: start %s: %v\n", o.Engine[0], err)
-		return code(127)
+		return nil, nil, fmt.Errorf("start %s: %w", o.Engine[0], err)
 	}
 	done := make(chan struct{})
 	go func() {
@@ -185,7 +190,7 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int) {
 			}
 		}
 	}()
-	err := cmd.Wait()
+	err = cmd.Wait()
 	close(done)
 	if err == nil {
 		return code(0)
@@ -194,11 +199,11 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int) {
 	if errors.As(err, &ee) {
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 			s := int(ws.Signal())
-			return nil, &s
+			return nil, &s, nil
 		}
 		return code(ee.ExitCode())
 	}
-	return code(127)
+	return nil, nil, fmt.Errorf("wait %s: %w", o.Engine[0], err)
 }
 
 // handBack commits the engine's work, bundles base..HEAD, copies the

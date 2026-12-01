@@ -380,8 +380,13 @@ func Run(ctx context.Context, o Options) error {
 	// a symlink lives under its target's parent; each job's own home is
 	// bound back), and every engine home a reload retired since boot (never
 	// readable again, even under a parent no longer masked).
+	// The engine homes in force are the directories they resolve to now,
+	// once (canonicalHomes): the jail, the masks and the agent executor
+	// use those, never an alias resolved again later.
+	canon := canonicalHomes(c.AgentEngineHomes)
 	n.noteEngineHomes(c.AgentEngineHomes)
-	n.activeHomes = engineHomeForms(c.AgentEngineHomes)
+	n.noteEngineHomes(canon)
+	n.activeHomes = engineHomeForms(canon)
 	n.jailMasks = func(c *Config) agentexec.MaskSet {
 		masks := baseMasks
 		masks.EngineHomeRoots = slices.Clone(baseMasks.EngineHomeRoots)
@@ -416,7 +421,7 @@ func Run(ctx context.Context, o Options) error {
 		}
 		return nil
 	}
-	jail, jailVersion := n.buildJail(ctx, c)
+	jail, jailVersion := n.buildJail(ctx, withHomes(c, canon))
 	n.jailVersion = jailVersion
 
 	var agentPoll bool
@@ -524,7 +529,7 @@ func Run(ctx context.Context, o Options) error {
 	n.Executor, err = executor.New(executor.Config{
 		Root: o.Root, WorkRoot: workRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
 		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, Watchdog: n.Watchdog, Git: c.Git,
-		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen,
+		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen, HerdrSocket: c.HerdrSocket,
 		Path: c.GatePath, Home: home, RustupHome: c.RustupHome, GatePGBin: c.GatePGBin,
 		GateCapMB: c.GateCapMB, MinFreeGB: c.MinFreeGB,
 		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
@@ -686,7 +691,7 @@ func Run(ctx context.Context, o Options) error {
 		Pusher:         n.AgentPusher,
 		Cursors:        n.AgentCursors,
 		Jail:           jail,
-		EngineHomes:    c.AgentEngineHomes,
+		EngineHomes:    canon,
 		Tiers:          n.Tiers,
 		Mirrors:        n.Executor,
 		Watchdog:       n.Watchdog,
@@ -1245,6 +1250,33 @@ func homeForms(h string) []string {
 	return forms
 }
 
+// canonicalHomes is each engine home as the directory it resolves to
+// now; one that does not resolve to a directory is left out (its engine
+// has no home: runtime 2 refuses its grants).
+func canonicalHomes(homes map[string]string) map[string]string {
+	out := map[string]string{}
+	for eng, h := range homes {
+		if h == "" {
+			continue
+		}
+		r, err := filepath.EvalSymlinks(h)
+		if err != nil {
+			continue
+		}
+		if fi, err := os.Stat(r); err == nil && fi.IsDir() {
+			out[eng] = r
+		}
+	}
+	return out
+}
+
+// withHomes is a copy of c with homes as its engine homes.
+func withHomes(c *Config, homes map[string]string) *Config {
+	cc := *c
+	cc.AgentEngineHomes = homes
+	return &cc
+}
+
 // engineHomeForms is homes as "engine=form" for every form of each (the
 // path and the directory it resolves to now), sorted: two sets differ when
 // a home moved or a symlinked one now resolves elsewhere.
@@ -1262,13 +1294,17 @@ func engineHomeForms(homes map[string]string) []string {
 	return out
 }
 
-// agentLeaseRunning reports a running agent lease.
-func (n *Node) agentLeaseRunning() bool {
-	if n.Leases == nil {
-		return false
+// jobsActive reports any job that may still run with the engine homes'
+// old masks: a running lease of any kind, a gate holding its slot (its
+// plan masks the homes seen when it started), an agent holding charges
+// (running, settling after its lease, or tainted: its jail).
+func (n *Node) jobsActive() bool {
+	if n.Leases != nil {
+		if running, _ := n.Leases.Snapshot(); len(running) > 0 {
+			return true
+		}
 	}
-	running, _ := n.Leases.Snapshot()
-	return slices.ContainsFunc(running, func(h leases.Held) bool { return h.Kind == proto.JobKindAgent })
+	return (n.Executor != nil && n.Executor.InFlight() > 0) || (n.AgentExecutor != nil && n.AgentExecutor.InFlight() > 0)
 }
 
 // engineHomesSeen is every engine home seen since boot, active or retired,

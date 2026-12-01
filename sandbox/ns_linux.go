@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -187,6 +188,15 @@ func RunInit() int {
 	if err := syscall.Mount("none", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return fail(ErrMount, "make / private: %v", err)
 	}
+	// 1b. The optional masks as they resolve now (before the shield hides
+	// a raw path below it), then the shield over the node's home: of it
+	// only the slot and the Keep paths are bound back.
+	optional := resolveOptional(plan.OptionalMasks)
+	if plan.Shield != "" {
+		if err := shield(&plan); err != nil {
+			return fail(ErrMount, "shield %s: %v", plan.Shield, err)
+		}
+	}
 	// 2. The sized tmpfs on the slot (L0); a slot of tmpfs_mb 0 is the
 	// job's own directory on an L1 data mount, bound onto itself: a mount
 	// of its own, which stays writable when the data mount is made
@@ -219,15 +229,19 @@ func RunInit() int {
 			return fail(ErrMount, "ro000 over %s: %v", m, err)
 		}
 	}
-	// 3b. Files: an empty 0444 file (made in the slot, bound over each,
-	// read-only, then unlinked from the slot) over every existing one.
-	if err := maskFiles(&plan); err != nil {
+	// 3b. The optional masks (credentials, spawn-hc's socket directories,
+	// engine homes), then a private empty /dev/shm: the host's POSIX
+	// shared memory is a filesystem a new IPC namespace does not hide.
+	if err := maskOptional(&plan, optional); err != nil {
 		return fail(ErrMount, "%v", err)
+	}
+	if err := privateShm(plan.Slot); err != nil {
+		return fail(ErrMount, "/dev/shm: %v", err)
 	}
 	if p, err := assertMasked(plan.Mask); err != nil {
 		return fail(ErrForbidden, "%s: %v", p, err)
 	}
-	if p, err := assertFilesMasked(plan.MaskFiles); err != nil {
+	if p, err := assertOptional(&plan, optional); err != nil {
 		return fail(ErrForbidden, "%s: %v", p, err)
 	}
 	// 4. Children get no capability; populate; bind node_modules.
@@ -262,7 +276,7 @@ func RunInit() int {
 	if p, err := assertMasked(plan.Mask); err != nil {
 		return fail(ErrForbidden, "%s (without capabilities): %v", p, err)
 	}
-	if p, err := assertFilesMasked(plan.MaskFiles); err != nil {
+	if p, err := assertOptional(&plan, optional); err != nil {
 		return fail(ErrForbidden, "%s (without capabilities): %v", p, err)
 	}
 	// Become subreaper so setsid()/daemonized descendants (e.g., ephemeral PG16
@@ -395,56 +409,191 @@ func assertRootReadOnly() error {
 	return nil
 }
 
-// maskFiles binds an empty read-only file over each existing file of
-// plan.MaskFiles (symlinks followed: the file read is hidden). A missing
-// or unreachable one passes; one that is no regular file fails closed.
-// The empty file is made in the slot and unlinked once bound: the gate
-// never reaches its inode.
-func maskFiles(plan *Plan) error {
-	if len(plan.MaskFiles) == 0 {
-		return nil
+// needed is the slot and the Keep paths, as given and as resolved: what
+// no optional mask may hide.
+func needed(plan *Plan) []string {
+	var out []string
+	for _, p := range append([]string{plan.Slot}, plan.Keep...) {
+		out = append(out, p)
+		if r, err := filepath.EvalSymlinks(p); err == nil && r != p {
+			out = append(out, r)
+		}
 	}
-	empty := plan.at(".spawn-node-mask-empty")
-	if err := os.WriteFile(empty, nil, 0o444); err != nil {
-		return fmt.Errorf("mask file: %w", err)
-	}
-	defer os.Remove(empty)
-	for _, m := range plan.MaskFiles {
-		fi, err := os.Stat(m)
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+	return out
+}
+
+// resolveOptional is each optional mask as it resolves now (missing or
+// unreachable ones left out), deduped, deepest first.
+func resolveOptional(paths []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range paths {
+		r, err := filepath.EvalSymlinks(p)
+		if err != nil || r == "/" || seen[r] {
 			continue
 		}
-		if err != nil {
-			return fmt.Errorf("mask file %s: %w", m, err)
+		seen[r] = true
+		out = append(out, r)
+	}
+	sort.SliceStable(out, func(a, b int) bool { return strings.Count(out[a], "/") > strings.Count(out[b], "/") })
+	return out
+}
+
+// holdsNeeded reports p holds (is or is above) a needed path.
+func holdsNeeded(p string, need []string) bool {
+	for _, n := range need {
+		if WithinDir(p, n) {
+			return true
 		}
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("mask file %s: not a regular file", m)
+	}
+	return false
+}
+
+// maskOptional hides each resolved optional mask still reachable: a
+// directory behind an ro000 tmpfs, anything else (a file, a socket, a
+// FIFO) behind an empty read-only file (made in the slot, bound, then
+// unlinked: the gate never reaches its inode). One holding a needed path
+// is left: its known sensitive parts are listed on their own.
+func maskOptional(plan *Plan, paths []string) error {
+	need := needed(plan)
+	empty := ""
+	defer func() {
+		if empty != "" {
+			os.Remove(empty)
+		}
+	}()
+	for _, m := range paths {
+		if holdsNeeded(m, need) {
+			continue
+		}
+		fi, err := os.Stat(m)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			continue // hidden already (the shield, a masked parent)
+		}
+		if err != nil {
+			return fmt.Errorf("optional mask %s: %w", m, err)
+		}
+		if fi.IsDir() {
+			if err := syscall.Mount("tmpfs", m, "tmpfs", ro000Flags, ro000Data); err != nil {
+				return fmt.Errorf("ro000 over %s: %w", m, err)
+			}
+			continue
+		}
+		if empty == "" {
+			empty = plan.at(".spawn-node-mask-empty")
+			if err := os.WriteFile(empty, nil, 0o444); err != nil {
+				return fmt.Errorf("mask file: %w", err)
+			}
 		}
 		if err := syscall.Mount(empty, m, "", syscall.MS_BIND, ""); err != nil {
-			return fmt.Errorf("mask file %s: %w", m, err)
+			return fmt.Errorf("mask %s: %w", m, err)
 		}
 		if err := remountReadOnly(m, m); err != nil {
-			return fmt.Errorf("mask file %s read-only: %w", m, err)
+			return fmt.Errorf("mask %s read-only: %w", m, err)
 		}
 	}
 	return nil
 }
 
-// assertFilesMasked: each file must fail to open or read empty.
-func assertFilesMasked(paths []string) (string, error) {
+// assertOptional: each optional mask (but one holding a needed path) is
+// unreachable, an empty directory or an empty regular file: never a
+// socket, a FIFO or a file with content.
+func assertOptional(plan *Plan, paths []string) (string, error) {
+	need := needed(plan)
 	for _, p := range paths {
-		f, err := os.Open(p)
+		if holdsNeeded(p, need) {
+			continue
+		}
+		fi, err := os.Stat(p)
 		if err != nil {
 			continue
 		}
-		var b [1]byte
-		n, _ := f.Read(b[:])
-		f.Close()
-		if n > 0 {
-			return p, errors.New("readable inside the sandbox")
+		switch {
+		case fi.IsDir():
+			if _, err := assertMasked([]string{p}); err != nil {
+				return p, err
+			}
+		case !fi.Mode().IsRegular() || fi.Size() != 0:
+			return p, errors.New("reachable inside the sandbox")
 		}
 	}
 	return "", nil
+}
+
+// oPath is O_PATH (amd64, arm64): a handle that binds, never reads.
+const oPath = 0x200000
+
+// shield hides plan.Shield behind an empty tmpfs, read-only once the
+// needed paths below it (the slot, the Keep paths: each opened before the
+// tmpfs, a nested one with its parent) are bound back at their places.
+func shield(plan *Plan) error {
+	dir := plan.Shield
+	var keep []string
+	for _, p := range append([]string{plan.Slot}, plan.Keep...) {
+		if p != dir && WithinDir(dir, p) {
+			keep = append(keep, p)
+		}
+	}
+	sort.Strings(keep) // a parent before what is below it
+	type held struct {
+		path string
+		fd   int
+		dir  bool
+	}
+	var hs []held
+	defer func() {
+		for _, h := range hs {
+			syscall.Close(h.fd)
+		}
+	}()
+	for _, p := range keep {
+		if len(hs) > 0 && WithinDir(hs[len(hs)-1].path, p) {
+			continue // visible through its parent's bind
+		}
+		fd, err := syscall.Open(p, oPath|syscall.O_CLOEXEC, 0)
+		if errors.Is(err, syscall.ENOENT) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("keep %s: %w", p, err)
+		}
+		var st syscall.Stat_t
+		if err := syscall.Fstat(fd, &st); err != nil {
+			syscall.Close(fd)
+			return fmt.Errorf("keep %s: %w", p, err)
+		}
+		hs = append(hs, held{p, fd, st.Mode&syscall.S_IFMT == syscall.S_IFDIR})
+	}
+	if err := syscall.Mount("tmpfs", dir, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "size=1m,mode=0755"); err != nil {
+		return err
+	}
+	for _, h := range hs {
+		if h.dir {
+			if err := os.MkdirAll(h.path, 0o755); err != nil {
+				return err
+			}
+		} else {
+			if err := os.MkdirAll(filepath.Dir(h.path), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(h.path, nil, 0o444); err != nil {
+				return err
+			}
+		}
+		if err := syscall.Mount("/proc/self/fd/"+strconv.Itoa(h.fd), h.path, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind back %s: %w", h.path, err)
+		}
+	}
+	return remountReadOnly(dir, dir)
+}
+
+// privateShm mounts an empty ro000 tmpfs over /dev/shm (none there, or
+// the slot on it: left as it is).
+func privateShm(slot string) error {
+	if fi, err := os.Stat("/dev/shm"); err != nil || !fi.IsDir() || WithinDir("/dev/shm", slot) {
+		return nil
+	}
+	return syscall.Mount("tmpfs", "/dev/shm", "tmpfs", ro000Flags, ro000Data)
 }
 
 // assertMasked: each path must fail to open or list nothing.

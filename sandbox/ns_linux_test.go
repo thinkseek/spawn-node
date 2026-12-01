@@ -5,6 +5,8 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,16 @@ import (
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "sandbox-init" {
 		os.Exit(RunInit())
+	}
+	if len(os.Args) > 2 && os.Args[1] == "connect-probe" {
+		// Review round 13: inside a gate, try a Unix socket.
+		if c, err := net.Dial("unix", os.Args[2]); err == nil {
+			c.Close()
+			fmt.Println("CONNECTED")
+		} else {
+			fmt.Println("REFUSED", err)
+		}
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }
@@ -49,6 +61,13 @@ func TestNamespaceSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Review round 13 (P1-2): the host's /dev/shm (POSIX shared memory,
+	// a filesystem) is not the gate's: a host entry is not seen inside.
+	marker := filepath.Join("/dev/shm", "spawn-node-test-"+strconv.Itoa(os.Getpid()))
+	if err := os.WriteFile(marker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("host /dev/shm: %v", err)
+	}
+	t.Cleanup(func() { os.Remove(marker) })
 	root := t.TempDir()
 	slot := filepath.Join(root, "w", "g00")
 	secret := filepath.Join(root, "secret")
@@ -67,6 +86,8 @@ func TestNamespaceSandbox(t *testing.T) {
 		`chmod 755 "$SECRET" 2>/dev/null && echo LEAK-chmod`,
 		`grep -E '^(CapEff|CapPrm|CapBnd|CapAmb|NoNewPrivs)' /proc/self/status`,
 		`[ "$(readlink /proc/self/ns/ipc)" = "$HOSTIPC" ] && echo LEAK-ipc-namespace`,
+		`ls -A /dev/shm 2>/dev/null | grep -q . && echo LEAK-dev-shm`,
+		`( : > /dev/shm/x ) 2>/dev/null && echo LEAK-dev-shm-writable`,
 		`printf '{"v":1,"verdict":"accepted"}\n' > o/verdict`,
 		`exit 0`,
 	}, "\n")
@@ -358,39 +379,133 @@ func TestNamespaceL1SlotConfinesWritesToSlot(t *testing.T) {
 	}
 }
 
-// Review round 12 (P1-3): a credential file in MaskFiles reads empty and
-// cannot be written inside the sandbox (a missing one passes), the empty
-// file's source is gone from the slot, and the host file is untouched; a
-// MaskFiles entry that is a directory fails the job closed.
-func TestNamespaceMaskFiles(t *testing.T) {
+// runPlan runs plan in the namespace helper and returns its outcome and
+// output.
+func runPlan(t *testing.T, plan *Plan) (Outcome, string) {
+	t.Helper()
+	exe, _ := os.Executable()
+	var out bytes.Buffer
+	p, err := Namespace{Exe: exe}.Start(context.Background(), plan, &out, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(60 * time.Second):
+		t.Fatal("helper hung")
+	}
+	return p.Outcome(), out.String()
+}
+
+// Review rounds 12-13 (P1-3): optional masks are resolved when the
+// sandbox is made: a credential file reads empty and cannot be written, a
+// directory lists nothing, a missing one passes, one holding the slot is
+// left (the job runs); the host's files are untouched and the empty
+// file's source is gone from the slot.
+func TestNamespaceOptionalMasks(t *testing.T) {
 	userNamespacesWork(t)
 	root := t.TempDir()
 	slot := filepath.Join(root, "g02")
 	os.MkdirAll(slot, 0o700)
 	netrc := filepath.Join(root, "home", ".netrc")
-	os.MkdirAll(filepath.Dir(netrc), 0o700)
+	creds := filepath.Join(root, "home", ".aws")
+	os.MkdirAll(creds, 0o700)
 	os.WriteFile(netrc, []byte("machine x password LEAK"), 0o600)
-	script := `cat "$NETRC"; echo "size=$(wc -c <"$NETRC")"; ( echo x >"$NETRC" ) 2>/dev/null && echo LEAK-writable; ls -A "$SLOT"; echo RAN`
-	run := func(files []string) (Outcome, string) {
-		plan := &Plan{Slot: slot, TmpfsMB: 16, MaskFiles: files, Argv: []string{"sh", "-c", script},
-			Env: []string{"PATH=/usr/bin:/bin", "NETRC=" + netrc, "SLOT=" + slot}, Verdict: "v"}
-		exe, _ := os.Executable()
-		var out bytes.Buffer
-		p, err := Namespace{Exe: exe}.Start(context.Background(), plan, &out, &out)
-		if err != nil {
-			t.Fatal(err)
-		}
-		<-p.Done()
-		return p.Outcome(), out.String()
-	}
-	o, s := run([]string{netrc, filepath.Join(root, "home", ".git-credentials")})
-	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "size=0") || strings.Contains(s, ".spawn-node-mask-empty") || !strings.Contains(s, "RAN") {
+	os.WriteFile(filepath.Join(creds, "credentials"), []byte("LEAK"), 0o600)
+	script := `cat "$NETRC"; echo "size=$(wc -c <"$NETRC")"; ( echo x >"$NETRC" ) 2>/dev/null && echo LEAK-writable; ls -A "$CREDS" 2>/dev/null; ls -A "$SLOT"; echo RAN`
+	plan := &Plan{Slot: slot, TmpfsMB: 16, OptionalMasks: []string{netrc, creds, filepath.Join(root, "home", ".git-credentials"), root},
+		Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin", "NETRC=" + netrc, "CREDS=" + creds, "SLOT=" + slot}, Verdict: "v"}
+	o, s := runPlan(t, plan)
+	if !o.Started || strings.Contains(s, "LEAK") || strings.Contains(s, "credentials") || !strings.Contains(s, "size=0") ||
+		strings.Contains(s, ".spawn-node-mask-empty") || !strings.Contains(s, "RAN") {
 		t.Fatalf("%+v %q", o, s)
 	}
 	if b, _ := os.ReadFile(netrc); string(b) != "machine x password LEAK" {
 		t.Fatalf("host file changed: %q", b)
 	}
-	if o, s := run([]string{filepath.Dir(netrc)}); o.WrapperError != ErrMount || o.Started || strings.Contains(s, "RAN") {
-		t.Fatalf("a directory as a mask file: %+v %q", o, s)
+}
+
+// Review round 13 (P1-1): a spawn-hc socket (its directory, or the socket
+// itself) given as an optional mask cannot be connected to from inside the
+// gate; unmasked, it can (the probe works).
+func TestNamespaceGateMasksHerdrSocketDir(t *testing.T) {
+	userNamespacesWork(t)
+	sockDir, err := os.MkdirTemp("/tmp", "hc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "herdr.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	exe, _ := os.Executable()
+	for name, masks := range map[string][]string{"unmasked": nil, "directory": {sockDir}, "socket": {sock}} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			slot := filepath.Join(root, "g04")
+			os.MkdirAll(slot, 0o700)
+			o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, OptionalMasks: masks, Argv: []string{exe, "connect-probe", sock},
+				Env: []string{"PATH=/usr/bin:/bin"}, Verdict: "v"})
+			want := "REFUSED"
+			if masks == nil {
+				want = "CONNECTED"
+			}
+			if !o.Started || !strings.Contains(s, want) {
+				t.Fatalf("%+v %q, want %s", o, s, want)
+			}
+		})
+	}
+}
+
+// Review round 13 (P1-3): the node's home is shielded whole: a credential
+// in it, one made there after the plan was, and an optional-mask alias
+// retargeted after the plan was (masked as it resolves when the sandbox
+// is made) are all unreadable; the Keep paths below the home (a
+// toolchain) and the slot (an L1 directory or a tmpfs) are there.
+func TestNamespaceShieldsHome(t *testing.T) {
+	userNamespacesWork(t)
+	for _, tmpfsMB := range []int64{0, 16} {
+		t.Run(strconv.FormatInt(tmpfsMB, 10), func(t *testing.T) {
+			root := t.TempDir()
+			home := filepath.Join(root, "home")
+			slot := filepath.Join(home, "w", "g03")
+			tool := filepath.Join(home, ".cargo", "bin", "tool")
+			for _, d := range []string{slot, filepath.Dir(tool), filepath.Join(home, ".ssh"), filepath.Join(root, "a"), filepath.Join(root, "b")} {
+				os.MkdirAll(d, 0o700)
+			}
+			os.WriteFile(tool, []byte("TOOL\n"), 0o700)
+			os.WriteFile(filepath.Join(home, ".ssh", "id"), []byte("LEAK-ssh"), 0o600)
+			os.WriteFile(filepath.Join(root, "b", "secret"), []byte("LEAK-b"), 0o600)
+			alias := filepath.Join(root, "alias")
+			os.Symlink(filepath.Join(root, "a"), alias)
+			script := `cat "$H/.ssh/id" 2>/dev/null; cat "$H/.claude/new" 2>/dev/null; cat "$ALIAS/secret" 2>/dev/null; cat "$TOOL"; ` +
+				`echo ok > "$SLOT/o" && echo SLOT-WRITABLE; ls -A "$H"; echo RAN`
+			plan := &Plan{Slot: slot, TmpfsMB: tmpfsMB, Shield: home, Keep: []string{filepath.Dir(filepath.Dir(tool)), "/usr/bin"},
+				OptionalMasks: []string{alias, filepath.Join(root, "a")}, Argv: []string{"sh", "-c", script},
+				Env: []string{"PATH=/usr/bin:/bin", "H=" + home, "ALIAS=" + alias, "TOOL=" + tool, "SLOT=" + slot}, Verdict: "v"}
+			// After the plan: a new credential in the home, the alias
+			// retargeted at a directory with a secret.
+			os.MkdirAll(filepath.Join(home, ".claude"), 0o700)
+			os.WriteFile(filepath.Join(home, ".claude", "new"), []byte("LEAK-new"), 0o600)
+			os.Remove(alias)
+			os.Symlink(filepath.Join(root, "b"), alias)
+			o, s := runPlan(t, plan)
+			if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "TOOL") || !strings.Contains(s, "SLOT-WRITABLE") || !strings.Contains(s, "RAN") ||
+				strings.Contains(s, ".ssh") || strings.Contains(s, ".claude") {
+				t.Fatalf("%+v %q", o, s)
+			}
+		})
 	}
 }

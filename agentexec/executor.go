@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -247,6 +248,13 @@ func (e *Executor) UpdateRuntime(homes map[string]string, jail *Jail) {
 	e.mu.Lock()
 	e.homes, e.jail = m, jail
 	e.mu.Unlock()
+}
+
+// EngineHomes is a copy of the engine homes in force.
+func (e *Executor) EngineHomes() map[string]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return maps.Clone(e.homes)
 }
 
 // Jail is the agent jail in force (nil: none).
@@ -784,7 +792,7 @@ func (j *Job) run() {
 
 	var argv []string
 	if j.r2 != nil {
-		if argv, err = j.r2Argv(); err != nil {
+		if argv, err = j.r2Argv(envMap); err != nil {
 			j.appendLog("workspace: " + err.Error())
 			wrap := result.WrapInputsMissing
 			if errors.Is(err, ErrMaskHides) {
@@ -1905,6 +1913,14 @@ func (e *Executor) taint(j *Job) {
 	}
 	e.cfg.Logf("%s", f)
 	e.cfg.OnFault()
+}
+
+// InFlight is how many agent jobs hold charges: running, settling after
+// their lease ended, or tainted (each keeps the jail it started in).
+func (e *Executor) InFlight() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.live)
 }
 
 // Withheld is what jobs hold that no lease in running lists: a killed

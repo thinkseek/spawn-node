@@ -16,22 +16,31 @@ import (
 )
 
 type inflightSigner struct {
-	priv ed25519.PrivateKey
-	seq  uint64
+	priv   ed25519.PrivateKey
+	seq    uint64
+	onSign func() // runs while the batch is signed (the queue unlocked)
 }
 
 func (s *inflightSigner) NewRequest(method, target string, body []byte) (*proto.SignedRequest, error) {
+	if s.onSign != nil {
+		s.onSign()
+	}
 	s.seq++
 	pub := s.priv.Public().(ed25519.PublicKey)
 	return proto.NewSignedRequest(s.priv, method, target, proto.KeyID(pub), strings.Repeat("a", 32), s.seq, uint64(time.Now().UnixMilli()), body)
 }
 
-// Review round 12 (P2-5): usage evicted at the queue cap while the batch
-// holding it is out is the batch's: a signed 200 for that batch delivered
+// Review rounds 12 (P2-5) and 13 (P2-2): usage evicted at the queue cap
+// while the batch holding it is out (or still being signed) is the
+// batch's: a signed 200 for that batch delivered
 // it (nothing lost); any other answer (a signed 503, no answer) loses it.
 func TestPusherInFlightEvictedUsage(t *testing.T) {
-	for _, answer := range []string{"200", "503", "no answer"} {
-		t.Run(answer, func(t *testing.T) {
+	for _, tc := range []struct{ answer, when string }{
+		{"200", "out"}, {"503", "out"}, {"no answer", "out"},
+		{"200", "signing"}, {"503", "signing"},
+	} {
+		answer := tc.answer
+		t.Run(tc.answer+" evicted while "+tc.when, func(t *testing.T) {
 			_, primPriv, _ := ed25519.GenerateKey(rand.Reader)
 			_, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
 			signer := &inflightSigner{priv: nodePriv}
@@ -77,12 +86,22 @@ func TestPusherInFlightEvictedUsage(t *testing.T) {
 			done := make(chan error, 1)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
+			evict := func() {
+				usage("msg_3")
+				usage("msg_4") // evicts msg_1 and msg_2, both in the batch
+				if lost := p.UsageLost("t1"); lost != 0 {
+					t.Errorf("in-flight usage counted lost before the answer: %d", lost)
+				}
+			}
+			if tc.when == "signing" {
+				// Review round 13 (P2-2): between the snapshot and the
+				// request, with the queue unlocked.
+				signer.onSign = func() { signer.onSign = nil; evict() }
+			}
 			go func() { _, err := p.flushOneTerminal(ctx, "t1", true); done <- err }()
 			<-arrived
-			usage("msg_3")
-			usage("msg_4") // evicts msg_1 and msg_2, both in the batch now out
-			if lost := p.UsageLost("t1"); lost != 0 {
-				t.Fatalf("in-flight usage counted lost before the answer: %d", lost)
+			if tc.when == "out" {
+				evict()
 			}
 			close(release)
 			err = <-done

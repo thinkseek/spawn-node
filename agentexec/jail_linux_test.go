@@ -127,6 +127,8 @@ func TestRealJailIsolation(t *testing.T) {
 	// host (the test root, not a jail bind): only the read-only "/" stops
 	// it, and the error must be EROFS, not a permission error.
 	check := `r=$1; key=$2; other=$3; hostpid=$4; hostrw=$5; sock=$6; hostipc=$7
+[ -n "${SPAWN_HC_LEAK:-}" ] && echo hc-env-leaked >>"$r"
+[ "${SPAWN_LAUNCH_ENV:-}" = "kept" ] || echo launch-env-missing >>"$r"
 [ "$(readlink /proc/self/ns/ipc)" = "$hostipc" ] && echo host-ipc-shared >>"$r"
 [ -s "$key" ] && echo key-readable >>"$r"
 if err=$( { : >"$hostrw/root-write"; } 2>&1 ); then echo root-writable >>"$r"
@@ -155,6 +157,8 @@ echo done >>"$r"
 	if err := os.WriteFile(script, []byte(check), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	launchEnv := map[string]string{"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@a",
+		"GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@a", "GIT_CONFIG_NOSYSTEM": "1", "SPAWN_LAUNCH_ENV": "kept"}
 	var lastOut string // the jail's output, for a failure
 	run := func(masks []string) string {
 		res := filepath.Join(out, "res")
@@ -163,15 +167,16 @@ echo done >>"$r"
 		j := Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: append(masks, "/tmp", "/dev/shm", homes)}
 		argv, err := j.Argv(Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 4}, Dir: dir, Home: home, Self: self, Mirror: mirror, Base: baseCommit,
 			Engine: []string{"/bin/sh", script, res, key, other, strconv.Itoa(hostPID), root, sock, hostIPC}, Visible: []string{script},
-			Masks: HerdrMaskDirs(sock, nil)})
+			Masks: HerdrMaskDirs(sock, nil), Env: launchEnv})
 		if err != nil {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-		cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home, "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@a",
-			"GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@a", "GIT_CONFIG_NOSYSTEM=1"}
+		// Review round 13 (P1-6): bwrap runs with spawn-hc's environment
+		// (here SPAWN_HC_LEAK); only the launch's reaches the engine.
+		cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "SPAWN_HC_LEAK=1"}
 		o, err := cmd.CombinedOutput()
 		lastOut = string(o)
 		r, _ := os.ReadFile(res)

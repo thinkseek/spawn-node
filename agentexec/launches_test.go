@@ -91,10 +91,17 @@ func TestLaunchRecordLifecycle(t *testing.T) {
 		t.Fatalf("not recorded before terminal.run: %+v", atLaunch)
 	}
 	mu.Unlock()
+	// Review round 13 (P1-5): a job holding charges is in flight.
+	if n := exec.InFlight(); n != 1 {
+		t.Fatalf("in flight while running: %d", n)
+	}
 	job.(leases.Canceler).Cancel(leases.KillFenced)
 	waitDone(t, job, 5*time.Second, "job never settled")
 	if recs := readLaunches(t, path); len(recs) != 0 {
 		t.Fatalf("a confirmed exit kept its record: %+v", recs)
+	}
+	if n := exec.InFlight(); n != 0 {
+		t.Fatalf("in flight after a confirmed exit: %d", n)
 	}
 
 	// Tainted: the record stays, marked.
@@ -117,6 +124,11 @@ func TestLaunchRecordLifecycle(t *testing.T) {
 	waitDone(t, j2, 5*time.Second, "settle was not bounded")
 	if recs := readLaunches(t, path2); len(recs) != 1 || !recs[0].Tainted || recs[0].HerdrPID != 4242 {
 		t.Fatalf("a tainted launch's record: %+v", recs)
+	}
+	// Review round 13 (P1-5): a tainted job, its lease long gone, is still
+	// in flight (it keeps the jail it started in).
+	if n := exec2.InFlight(); n != 1 {
+		t.Fatalf("a tainted job not in flight: %d", n)
 	}
 }
 

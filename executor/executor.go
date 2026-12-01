@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/artifacts"
 	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/heartbeat"
@@ -80,6 +81,9 @@ type Config struct {
 	// ExtraMasks, when set, names more directories each gate masks (the
 	// node's engine homes, active and retired), asked at each start.
 	ExtraMasks func() []string
+	// HerdrSocket is spawn-hc's configured socket: its directory (and
+	// every one spawn-hc may listen in) is masked in each gate.
+	HerdrSocket string
 
 	// The gate's environment (the node sets these itself; a grant may not).
 	Path       string
@@ -277,6 +281,14 @@ func (e *Executor) takeSlot() (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// InFlight is how many gates hold a slot: started and not yet released
+// (each runs with the masks its plan was made with).
+func (e *Executor) InFlight() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.slots)
 }
 
 func (e *Executor) freeSlot(s string) {
@@ -965,21 +977,25 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if e.cfg.StateDir == "" {
 		plan.Mask = plan.Mask[:len(plan.Mask)-1]
 	}
-	// The gate's HOME is its slot: the node's own credentials (and its
-	// engine homes) are masked, its toolchain (RUSTUP_HOME, CARGO_HOME)
-	// stays readable.
-	var extra []string
-	if e.cfg.ExtraMasks != nil {
-		extra = e.cfg.ExtraMasks()
-	}
-	dirs, files := gateMasks(e.cfg.Home, os.Getenv("XDG_CONFIG_HOME"), extra)
-	plan.Mask = append(plan.Mask, dirs...)
-	plan.MaskFiles = files
 	if w != "" {
 		if nm := filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules"); isDir(nm) {
 			plan.Binds = append(plan.Binds, sandbox.Bind{Src: nm, Dst: "c/web/node_modules"})
 		}
 	}
+	// The gate's HOME is its slot. The node's home is shielded whole (what
+	// the gate reads below it bound back: its toolchain, PATH, mirror);
+	// credentials, spawn-hc's sockets and the engine homes are masked
+	// wherever they resolve when the gate starts.
+	plan.Keep = gateKeep(plan, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git)
+	plan.Shield = gateShield(e.cfg.Home, plan.Slot, plan.Keep)
+	if plan.Shield == "" && e.cfg.Home != "" {
+		e.cfg.Logf("gate %s: the node's home %s is (below) a path the gate reads: not shielded (its credentials are masked)", g.JobID, e.cfg.Home)
+	}
+	var extra []string
+	if e.cfg.ExtraMasks != nil {
+		extra = e.cfg.ExtraMasks()
+	}
+	plan.OptionalMasks = gateOptionalMasks(e.cfg.Home, os.Environ(), e.cfg.HerdrSocket, extra)
 	if err := ctx.Err(); err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
@@ -1193,26 +1209,29 @@ func (j *Job) finishWith(meta result.Meta, code string, o *sandbox.Outcome, info
 	j.mu.Unlock()
 }
 
-// homeCredentialDirs and homeCredentialFiles are what of the node's home a
-// gate never reads (its own HOME is in its slot).
-var (
-	homeCredentialDirs  = []string{".ssh", ".gnupg", ".aws", ".docker", ".kube", ".config/gh", ".claude", ".codex", ".spawn-node"}
-	homeCredentialFiles = []string{".netrc", ".git-credentials"}
-)
+// homeCredentials are what of the node's home a gate never reads (its own
+// HOME is in its slot; the home is shielded too where it can be).
+var homeCredentials = []string{".ssh", ".gnupg", ".aws", ".docker", ".kube", ".config/gh", ".claude", ".claude.json", ".codex",
+	".spawn-node", ".netrc", ".git-credentials", ".pgpass", ".t3"}
 
-// gateMasks are the directories and files a gate masks beyond the node's
-// forbidden paths: the node home's credentials, $XDG_CONFIG_HOME's herdr
-// and gh (default ~/.config), and extra (engine homes). Each is masked as
-// it resolves (a symlink's target), by kind: a directory in dirs, a
-// regular file in files; a missing one is left out.
-func gateMasks(home, xdgConfig string, extra []string) (dirs, files []string) {
-	var cands []string
-	if home != "" {
-		for _, d := range homeCredentialDirs {
-			cands = append(cands, filepath.Join(home, d))
+// gateOptionalMasks are the paths a gate masks if they exist when it
+// starts (resolved then, by the sandbox): the node home's credentials,
+// $XDG_CONFIG_HOME's herdr and gh, spawn-hc's socket directories
+// (agentexec.HerdrMaskDirs), $XDG_RUNTIME_DIR, /run/user/<uid>, the
+// temporary directories, and extra (the engine homes); each as given and
+// as it resolves now (an old target stays masked too).
+func gateOptionalMasks(home string, environ []string, herdrSock string, extra []string) []string {
+	env := map[string]string{}
+	for _, kv := range environ {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
 		}
-		for _, f := range homeCredentialFiles {
-			cands = append(cands, filepath.Join(home, f))
+	}
+	var cands []string
+	xdgConfig := env["XDG_CONFIG_HOME"]
+	if home != "" {
+		for _, c := range homeCredentials {
+			cands = append(cands, filepath.Join(home, c))
 		}
 		if xdgConfig == "" {
 			xdgConfig = filepath.Join(home, ".config")
@@ -1221,25 +1240,93 @@ func gateMasks(home, xdgConfig string, extra []string) (dirs, files []string) {
 	if xdgConfig != "" {
 		cands = append(cands, filepath.Join(xdgConfig, "herdr"), filepath.Join(xdgConfig, "gh"))
 	}
+	cands = append(cands, agentexec.HerdrMaskDirs(herdrSock, environ)...)
+	if x := env["XDG_RUNTIME_DIR"]; x != "" {
+		cands = append(cands, x)
+	}
+	cands = append(cands, filepath.Join("/run/user", strconv.Itoa(os.Getuid())), os.TempDir(), "/tmp")
+	if t := env["TMPDIR"]; t != "" {
+		cands = append(cands, t)
+	}
 	cands = append(cands, extra...)
 	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		if filepath.IsAbs(p) && p != "/" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, c := range cands {
+		c = filepath.Clean(c)
+		add(c)
+		if r, err := filepath.EvalSymlinks(c); err == nil {
+			add(r)
+		}
+	}
+	return out
+}
+
+// gateKeep is what a gate reads outside its slot: the mirror, the CAS
+// roots, the tarballs, the bound directories, the toolchain (RUSTUP_HOME,
+// CARGO_HOME, SPAWN_GATE_PG_BIN), PATH's directories and git; each clean
+// and absolute, as given and as resolved.
+func gateKeep(plan *sandbox.Plan, rustup, cargoHome, pgBin, path, git string) []string {
+	var cands []string
+	if plan.Clone != nil {
+		cands = append(cands, plan.Clone.Mirror)
+	}
+	for _, m := range plan.Materialize {
+		cands = append(cands, m.CASRoot)
+	}
+	for _, u := range plan.Untar {
+		cands = append(cands, u.Src)
+	}
+	for _, b := range plan.Binds {
+		cands = append(cands, b.Src)
+	}
+	cands = append(cands, rustup, cargoHome, pgBin, git)
+	cands = append(cands, filepath.SplitList(path)...)
+	seen := map[string]bool{}
+	var out []string
 	for _, c := range cands {
 		if !filepath.IsAbs(c) {
 			continue
 		}
-		r, err := filepath.EvalSymlinks(c)
-		if err != nil || r == "/" || seen[r] {
-			continue
-		}
-		seen[r] = true
-		fi, err := os.Stat(r)
-		switch {
-		case err != nil:
-		case fi.IsDir():
-			dirs = append(dirs, r)
-		case fi.Mode().IsRegular():
-			files = append(files, r)
+		for _, p := range []string{filepath.Clean(c), resolved(c)} {
+			if p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
 		}
 	}
-	return dirs, files
+	return out
+}
+
+// resolved is p with its symlinks followed, "" when it does not resolve.
+func resolved(p string) string {
+	r, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return ""
+	}
+	return r
+}
+
+// gateShield is the node's home to shield; "" when there is none, or
+// when it is the slot or a kept path or below one (it cannot be hidden
+// whole then). A slot or kept path below it is bound back.
+func gateShield(home, slot string, keep []string) string {
+	if home == "" || !filepath.IsAbs(home) {
+		return ""
+	}
+	home = filepath.Clean(home)
+	if home == "/" {
+		return ""
+	}
+	for _, k := range append([]string{slot}, keep...) {
+		if sandbox.WithinDir(k, home) {
+			return ""
+		}
+	}
+	return home
 }
