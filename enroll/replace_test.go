@@ -150,12 +150,10 @@ func TestEnrollReplaceFailureLeavesStateUntouched(t *testing.T) {
 				t.Fatalf("re-enrollment accepted: %+v", res)
 			}
 			assertEnrolledUntouched(t, e.state.Dir, before)
-			// A refusal the token's primary signed, its candidate then
-			// verified unknown, drops the staged candidate; an answer that
-			// proves nothing keeps it for the next attempt to probe.
-			_, statErr := os.Stat(filepath.Join(e.state.Dir, identity.ReplaceDir))
-			if wantKept := name != "spent token" && name != "signed refusal"; (statErr == nil) != wantKept {
-				t.Fatalf("staged candidate kept %v, want %v", statErr == nil, wantKept)
+			// Every failure keeps the staged candidate (a sent key may yet
+			// commit), even a signed refusal whose probe finds it unknown.
+			if _, err := os.Stat(filepath.Join(e.state.Dir, identity.ReplaceDir)); err != nil {
+				t.Fatalf("staged candidate not kept: %v", err)
 			}
 		})
 	}
@@ -528,95 +526,79 @@ func receiptHash(t *testing.T, e *env) string {
 	return rc.TokenHash
 }
 
-// The late commit across two tokens: attempt A's answer is lost; the
-// retry carries a fresh token B, its probe says unknown_node, then A
-// commits late and B's enrollment is refused (signed 4xx). The probe that
-// follows finds A's commit: the receipt names A, whose rerun is recovered
-// without a request, while B (never spent) is a new re-enrollment. A
-// retry whose own enrollment B is accepted names B instead.
-func TestEnrollReplaceLateCommitAcrossTokens(t *testing.T) {
-	e, token, _ := enrolledEnv(t)
-	e.gw.AddToken(token, "n252")
-	e.gw.OnEnroll = lostAnswer
-	a := e.cfg
-	a.Replace = true
-	if _, err := enroll.Enroll(context.Background(), a); err == nil {
-		t.Fatal("a lost answer enrolled")
+// requestPaths is the paths of the requests the gateway accepted since
+// request number from.
+func requestPaths(e *env, from int) string {
+	var p []string
+	for _, s := range e.gw.Seen()[from:] {
+		p = append(p, s.Env.Path)
 	}
-	e.gw.OnEnroll = nil
-	var committed atomic.Bool
-	e.gw.OnSpec = func(proto.Envelope, []byte) fakegw.Reply {
-		if !committed.Load() {
-			return e.gw.Refusal(401, "unknown_node")
-		}
-		return e.gw.Ack(proto.Ack{})
-	}
-	e.gw.PreEnroll = func() (fakegw.Reply, bool) { // A commits first; B is refused
-		committed.Store(true)
-		return e.gw.Refusal(409, "key_in_use"), true
-	}
-	b := a
-	b.Token = tokenFor(t, e.gw, e.gw.Primary)
-	res, err := enroll.Enroll(context.Background(), b)
-	if err != nil || !res.Recovered {
-		t.Fatalf("retry with B: %+v, %v; want A's late commit recovered", res, err)
-	}
-	if got := receiptHash(t, e); got != tokenHashOf(a.Token) {
-		t.Fatalf("receipt names %s, want A's token %s", got, tokenHashOf(a.Token))
-	}
-	e.gw.PreEnroll, e.gw.OnSpec = nil, nil
-	offline := a
-	offline.Gateway = closedGateway(t, e)
-	seen := len(e.gw.Seen())
-	if r, err := enroll.Enroll(context.Background(), offline); err != nil || !r.Recovered || r.NodeID != res.NodeID {
-		t.Fatalf("rerun A: %+v, %v; want %s recovered", r, err, res.NodeID)
-	}
-	if len(e.gw.Seen()) != seen {
-		t.Fatal("rerunning A contacted the gateway")
-	}
-	r, err := enroll.Enroll(context.Background(), b)
-	if err != nil || r.Recovered || r.NodeID == res.NodeID || len(e.gw.Seen()) == seen {
-		t.Fatalf("rerun B: %+v, %v; want a new enrollment sent", r, err)
-	}
+	return strings.Join(p, " ")
 }
 
-// A retry with a fresh token whose own enrollment is accepted: the
-// receipt names that token, not the earlier attempt's.
-func TestEnrollReplaceRetryAcceptedRecordsItsToken(t *testing.T) {
-	e, token, _ := enrolledEnv(t)
-	e.gw.AddToken(token, "n252")
-	e.gw.OnEnroll = lostAnswer
-	a := e.cfg
-	a.Replace = true
-	if _, err := enroll.Enroll(context.Background(), a); err == nil {
-		t.Fatal("a lost answer enrolled")
-	}
-	e.gw.OnEnroll = nil
-	e.gw.OnSpec = func(proto.Envelope, []byte) fakegw.Reply { return e.gw.Refusal(401, "unknown_node") }
-	b := a
-	b.Token = tokenFor(t, e.gw, e.gw.Primary)
-	res, err := enroll.Enroll(context.Background(), b)
-	if err != nil || res.Recovered {
-		t.Fatalf("retry with B: %+v, %v; want B's enrollment accepted", res, err)
-	}
-	if got := receiptHash(t, e); got != tokenHashOf(b.Token) {
-		t.Fatalf("receipt names %s, want B's token %s", got, tokenHashOf(b.Token))
+// A candidate is bound to the token it was sent with. Attempt A's answer
+// is lost; a retry with another token B only probes: if A committed, it
+// is recovered with A's token in the receipt and B never sent; if the
+// candidate is unknown, B is refused (ErrReplacementPending) without an
+// enrollment, the candidate kept, and the retry with A (once A commits)
+// recovers it under A's token.
+func TestEnrollReplaceCandidateBoundToItsToken(t *testing.T) {
+	for _, committedFirst := range []bool{true, false} {
+		e, token, _ := enrolledEnv(t)
+		e.gw.AddToken(token, "n252")
+		e.gw.OnEnroll = lostAnswer
+		a := e.cfg
+		a.Replace = true
+		if _, err := enroll.Enroll(context.Background(), a); err == nil {
+			t.Fatal("a lost answer enrolled")
+		}
+		e.gw.OnEnroll = nil
+		accepted, key := lastNodeID(e), stagedKey(t, e)
+		var committed atomic.Bool
+		committed.Store(committedFirst)
+		e.gw.OnSpec = func(proto.Envelope, []byte) fakegw.Reply {
+			if !committed.Load() {
+				return e.gw.Refusal(401, "unknown_node")
+			}
+			return e.gw.Ack(proto.Ack{})
+		}
+		b := a
+		b.Token = tokenFor(t, e.gw, e.gw.Primary)
+		before := snapshotEnrolled(t, e.state.Dir)
+		seen := len(e.gw.Seen())
+		res, err := enroll.Enroll(context.Background(), b)
+		if got := requestPaths(e, seen); got != "/node/v1/spec" {
+			t.Fatalf("committed %v: requests %q, want the probe only (B never sent)", committedFirst, got)
+		}
+		if !committedFirst {
+			if !errors.Is(err, enroll.ErrReplacementPending) || !strings.Contains(err.Error(), "different token") ||
+				!strings.Contains(err.Error(), accepted) {
+				t.Fatalf("retry with B: %v, want ErrReplacementPending naming %s", err, accepted)
+			}
+			if !bytes.Equal(stagedKey(t, e), key) {
+				t.Fatal("the candidate changed")
+			}
+			assertEnrolledUntouched(t, e.state.Dir, before)
+			committed.Store(true) // A commits late
+			res, err = enroll.Enroll(context.Background(), a)
+		}
+		if err != nil || !res.Recovered || res.NodeID != accepted {
+			t.Fatalf("committed %v: %+v, %v; want %s recovered", committedFirst, res, err, accepted)
+		}
+		if got := receiptHash(t, e); got != tokenHashOf(a.Token) {
+			t.Fatalf("committed %v: receipt names %s, want A's token", committedFirst, got)
+		}
 	}
 }
 
 // A fresh candidate whose first POST a proxy duplicated: the first copy
 // committed it, the second (whose answer arrives) is refused with a
-// signed 4xx. The probe that follows finds the key taken and installs it,
-// instead of discarding the only copy of an accepted key. A refusal whose
-// candidate the probe verifies unknown still discards the staging.
+// signed 4xx. The probe that follows finds the key taken and installs it.
+// A refusal whose candidate the probe finds unknown keeps it too (a
+// delayed duplicate may commit after the probe): the error is both the
+// signed refusal and ErrReplacementPending, and once that duplicate
+// commits, a retry with the same token recovers it.
 func TestEnrollReplaceFirstPostDuplicateRecovers(t *testing.T) {
-	paths := func(e *env, from int) string {
-		var p []string
-		for _, s := range e.gw.Seen()[from:] {
-			p = append(p, s.Env.Path)
-		}
-		return strings.Join(p, " ")
-	}
 	e, token, _ := enrolledEnv(t)
 	e.gw.AddToken(token, "n252")
 	e.gw.RefuseUnknownNodes = true
@@ -628,14 +610,14 @@ func TestEnrollReplaceFirstPostDuplicateRecovers(t *testing.T) {
 	if err != nil || !res.Recovered {
 		t.Fatalf("duplicated first POST: %+v, %v; want the committed candidate recovered", res, err)
 	}
-	if got := paths(e, seen); got != "/node/v1/enroll /node/v1/spec" {
+	if got := requestPaths(e, seen); got != "/node/v1/enroll /node/v1/spec" {
 		t.Fatalf("requests %q, want enroll then probe", got)
 	}
 	if k, err := e.state.LoadKey(); err != nil || identity.NodeID(k) != res.NodeID {
 		t.Fatalf("node.key is not the recovered candidate %s (%v)", res.NodeID, err)
 	}
 
-	// A genuine refusal: nothing committed, the probe verifies unknown.
+	// Refused, unknown at the probe.
 	e2, token2, _ := enrolledEnv(t)
 	e2.gw.AddToken(token2, "n252")
 	e2.gw.RefuseUnknownNodes = true
@@ -645,16 +627,32 @@ func TestEnrollReplaceFirstPostDuplicateRecovers(t *testing.T) {
 	c2.Replace = true
 	seen = len(e2.gw.Seen())
 	_, err = enroll.Enroll(context.Background(), c2)
-	if re, ok := errors.AsType[*enroll.RefusedError](err); !ok || re.Status != 409 || errors.Is(err, enroll.ErrReplacementPending) {
-		t.Fatalf("genuine refusal: %v, want the signed 409, nothing pending", err)
+	if re, ok := errors.AsType[*enroll.RefusedError](err); !ok || re.Status != 409 || !errors.Is(err, enroll.ErrReplacementPending) {
+		t.Fatalf("refused, unknown: %v, want the signed 409 and ErrReplacementPending", err)
 	}
-	if got := paths(e2, seen); got != "/node/v1/enroll /node/v1/spec" {
+	if got := requestPaths(e2, seen); got != "/node/v1/enroll /node/v1/spec" {
 		t.Fatalf("requests %q, want enroll then probe", got)
 	}
-	if _, err := os.Lstat(filepath.Join(e2.state.Dir, identity.ReplaceDir)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("staging kept after a verified refusal: %v", err)
-	}
+	key := stagedKey(t, e2)
 	assertEnrolledUntouched(t, e2.state.Dir, before)
+	// A delayed duplicate commits after that probe.
+	r, err := e2.state.LoadReplacement()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2.gw.AddNode(r.Key.Public().(ed25519.PublicKey))
+	e2.gw.PreEnroll = nil
+	seen = len(e2.gw.Seen())
+	res, err = enroll.Enroll(context.Background(), c2)
+	if err != nil || !res.Recovered || res.NodeID != identity.NodeID(r.Key) {
+		t.Fatalf("retry after the delayed commit: %+v, %v; want it recovered", res, err)
+	}
+	if got := requestPaths(e2, seen); got != "/node/v1/spec" {
+		t.Fatalf("requests %q, want the probe only", got)
+	}
+	if live, _ := os.ReadFile(filepath.Join(e2.state.Dir, identity.KeyFile)); !bytes.Equal(live, key) {
+		t.Fatal("node.key is not the kept candidate")
+	}
 }
 
 // A staged record of a sent attempt that does not say which primary it
@@ -1447,19 +1445,36 @@ func TestEnrollReplaceAfterRolledForwardCommit(t *testing.T) {
 	}
 }
 
-// A staging from before token_hash whose candidate the gateway took: the
-// probe recovers it, and the receipt names this run's token.
+// A sent staging from before token_hash: if the gateway took its
+// candidate, the probe recovers it and the receipt names this run's
+// token; if not, it is not sent again (its token is unknown): refused,
+// ErrReplacementPending, the staging kept.
 func TestEnrollReplaceLegacyStagingWithoutTokenHash(t *testing.T) {
 	e, token, _ := enrolledEnv(t)
 	e.gw.AddToken(token, "n252")
+	e.gw.RefuseUnknownNodes = true
 	pub, priv, _ := ed25519.GenerateKey(nil)
 	if err := e.state.StageReplacement(&identity.Replacement{Key: priv, Spec: e.cfg.Spec, BootID: identity.BootID(99, [8]byte{1}),
 		NextSeq: 1, PinPrefix: hex.EncodeToString(e.cfg.Token.PinPrefix[:])}); err != nil {
 		t.Fatal(err)
 	}
-	e.gw.AddNode(pub)
 	c := e.cfg
 	c.Replace = true
+	before := snapshotEnrolled(t, e.state.Dir)
+	seen := len(e.gw.Seen())
+	_, err := enroll.Enroll(context.Background(), c)
+	if !errors.Is(err, enroll.ErrReplacementPending) || !strings.Contains(err.Error(), "did not record which token") {
+		t.Fatalf("legacy staging, unknown: %v, want ErrReplacementPending", err)
+	}
+	if got := requestPaths(e, seen); got != "/node/v1/spec" {
+		t.Fatalf("requests %q, want the probe only", got)
+	}
+	if r, err := e.state.LoadReplacement(); err != nil || r == nil || !r.Key.Equal(priv) || r.TokenHash != "" {
+		t.Fatalf("legacy staging changed: %+v, %v", r, err)
+	}
+	assertEnrolledUntouched(t, e.state.Dir, before)
+
+	e.gw.AddNode(pub)
 	res, err := enroll.Enroll(context.Background(), c)
 	if err != nil || !res.Recovered || res.NodeID != identity.NodeID(priv) {
 		t.Fatalf("legacy staging: %+v, %v; want it recovered", res, err)

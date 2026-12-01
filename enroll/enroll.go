@@ -345,11 +345,6 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 	if res, err := spentByReceipt(c, tokenHash); res != nil || err != nil {
 		return res, err
 	}
-	if r != nil && r.TokenHash == "" {
-		// A staging from before token_hash: a commit's receipt names a
-		// token, this run's (staged with the probes).
-		r.TokenHash = tokenHash
-	}
 	// The primary pinned now verifies the gateway's refusals and the probe
 	// below, when the token pins that same primary.
 	var pinned ed25519.PublicKey
@@ -378,7 +373,7 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 				"(state/%s/%s), or remove state/%s to abandon it; nothing changed",
 				ErrReplacementPending, identity.ReplaceDir, identity.SpecFile, identity.ReplaceDir)
 		}
-		if res, done, err := recoverIfTaken(ctx, c, r, pinned); done || err != nil {
+		if res, done, err := recoverIfTaken(ctx, c, r, pinned, tokenHash); done || err != nil {
 			if errors.Is(err, ErrCommitIncomplete) {
 				return nil, err
 			}
@@ -387,7 +382,21 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 			}
 			return res, nil
 		}
-		// Not taken: try again with the same candidate.
+		// Not taken: it is sent again only with the token it was sent
+		// with. A request under another token would share its node, boot
+		// and seq 0, so neither answer would tell which token was spent.
+		nodeID := identity.NodeID(r.Key)
+		switch r.TokenHash {
+		case tokenHash:
+		case "":
+			return nil, fmt.Errorf("%w: an earlier attempt for candidate %s did not record which token it used; "+
+				"confirm on the target primary whether that candidate was already accepted before removing state/%s to abandon it; nothing changed",
+				ErrReplacementPending, nodeID, identity.ReplaceDir)
+		default:
+			return nil, fmt.Errorf("%w: an earlier attempt for candidate %s used a different token; retry with that token, "+
+				"or confirm on the target primary that the candidate was not accepted and remove state/%s to abandon it; nothing changed",
+				ErrReplacementPending, nodeID, identity.ReplaceDir)
+		}
 	} else {
 		_, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
@@ -396,9 +405,8 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		r = &identity.Replacement{Key: priv, Spec: c.Spec}
 	}
 	if !sentBefore {
-		// A fresh candidate's receipt names this run's token. A candidate
-		// sent before keeps the earlier attempt's token while this send is
-		// in flight: a late commit of that attempt is what a probe finds.
+		// A candidate is bound to one token: every send of it uses this
+		// one, so a commit's receipt names the token it spent.
 		r.TokenHash = tokenHash
 		// A fresh candidate gets a boot of its own; a candidate sent before
 		// keeps its boot (the gateway may hold it from a late commit) and
@@ -430,7 +438,7 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		if pinned == nil {
 			return nil, keptIfStaged(c.State, r.Key, pinned, err)
 		}
-		if res, done, perr := recoverIfTaken(ctx, c, r, pinned); done || perr != nil {
+		if res, done, perr := recoverIfTaken(ctx, c, r, pinned, tokenHash); done || perr != nil {
 			if errors.Is(perr, ErrCommitIncomplete) {
 				return nil, perr
 			}
@@ -439,27 +447,12 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 			}
 			return res, nil
 		}
-		if sentBefore {
-			// Unknown yet, but an earlier request still in flight may
-			// commit it: the key is never dropped here, only the operator
-			// abandons it.
-			return nil, fmt.Errorf("%w: this retry was refused (%w), but an earlier request for this candidate may still commit; "+
-				"retry later to probe it again, or remove state/%s to abandon it; nothing changed",
-				ErrReplacementPending, err, identity.ReplaceDir)
-		}
-		// A key generated in this run, refused and verified unknown:
-		// nothing to recover.
-		if derr := c.State.DiscardReplacement(); derr != nil {
-			return nil, keptIfStaged(c.State, r.Key, pinned, errors.Join(err, derr))
-		}
-		return nil, err
-	}
-	if r.TokenHash != tokenHash {
-		// This run's token was accepted: the receipt names it.
-		r.TokenHash = tokenHash
-		if err := c.State.StageReplacement(r); err != nil {
-			return nil, commitIncomplete(err)
-		}
+		// Unknown at the probe, but a request still in flight (an earlier
+		// attempt's, a proxy's duplicate) may commit it after: the key is
+		// never dropped here, only the operator abandons it.
+		return nil, fmt.Errorf("%w: %w; a duplicate or delayed request for candidate %s may yet commit; "+
+			"retry with the same token to probe again, or confirm on the primary that it was not accepted and remove state/%s to abandon it; nothing changed",
+			ErrReplacementPending, err, identity.NodeID(r.Key), identity.ReplaceDir)
 	}
 	if err := c.State.CommitReplacement(ans.primary); err != nil {
 		return nil, commitIncomplete(err)
@@ -591,13 +584,21 @@ func spentByReceipt(c Config, tokenHash string) (*Result, error) {
 // recoverIfTaken probes the staged candidate and, if the gateway knows
 // it, commits it (done). An unknown candidate is neither done nor an
 // error; an unknown outcome is an error with nothing changed.
-func recoverIfTaken(ctx context.Context, c Config, r *identity.Replacement, pinned ed25519.PublicKey) (*Result, bool, error) {
+func recoverIfTaken(ctx context.Context, c Config, r *identity.Replacement, pinned ed25519.PublicKey, tokenHash string) (*Result, bool, error) {
 	taken, err := probeCandidate(ctx, c, r, pinned)
 	if err != nil {
 		return nil, false, fmt.Errorf("enroll --replace: whether an earlier attempt was taken is unknown (%w); nothing changed, retry", err)
 	}
 	if !taken {
 		return nil, false, nil
+	}
+	if r.TokenHash == "" {
+		// A staging from before token_hash, taken: the receipt names the
+		// token of the run that finishes it.
+		r.TokenHash = tokenHash
+		if err := c.State.StageReplacement(r); err != nil {
+			return nil, false, commitIncomplete(err)
+		}
 	}
 	if err := c.State.CommitReplacement(pinned); err != nil {
 		return nil, false, commitIncomplete(err)
