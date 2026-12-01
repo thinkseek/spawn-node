@@ -250,17 +250,29 @@ sleep 60
 		treeDigest := buildTestControllerTree(t, h.exec.cfg.Store.Root, files)
 
 		// The gate writes only its slot: the PID comes out on its stdout.
+		// beforeRelease reads it itself when the poll below has not yet
+		// (the log may have been built from stdout.head by then).
 		var bwrapPID atomic.Int64
 		var sawBeforeRelease bool
 		var childAliveBeforeRelease bool
+		var pidAtRelease int
+		var jobDir string
 		h.exec.beforeRelease = func(_ *Job) {
 			sawBeforeRelease = true
-			if p := int(bwrapPID.Load()); p > 1 {
-				childAliveBeforeRelease = syscall.Kill(p, 0) == nil
+			if bwrapPID.Load() <= 1 {
+				if p, ok := gateLine(jobDir, "BWRAP_PID="); ok {
+					n, _ := strconv.Atoi(p)
+					bwrapPID.Store(int64(n))
+				}
+			}
+			pidAtRelease = int(bwrapPID.Load())
+			if pidAtRelease > 1 {
+				childAliveBeforeRelease = syscall.Kill(pidAtRelease, 0) == nil
 			}
 		}
 
 		g := makeTreeGrant(h, 2, treeDigest.String(), 2)
+		jobDir = h.dir(g)
 		jj, err := h.exec.Start(g, h.dir(g))
 		if err != nil {
 			t.Fatal(err)
@@ -272,8 +284,8 @@ sleep 60
 		}
 		h.wait(j)
 		meta, log := h.read(g)
-		if bwrapPID.Load() <= 1 {
-			t.Fatalf("the gate never reported its bwrap PID before it ended: log=%s", log)
+		if pidAtRelease <= 1 {
+			t.Fatalf("the bwrap PID was not known when the slot was released (%d): log=%s", pidAtRelease, log)
 		}
 		var decoded struct {
 			VerdictRaw   *string `json:"verdict_raw"`
@@ -416,10 +428,28 @@ exit 0
 	}
 }
 
-// awaitGateLine waits (until the job ends or wait passes) for a line of
-// the gate's live stdout (<jobDir>/stdout.head) starting with prefix, and
-// returns the rest of it. The gate writes only its slot, so what a test
-// needs of a running gate comes out on its stdout.
+// gateLine finds a whole line starting with prefix in the gate's live
+// stdout (<jobDir>/stdout.head) or, once the result's log is built from
+// it, in <jobDir>/log, and returns the rest of it.
+func gateLine(jobDir, prefix string) (string, bool) {
+	for _, name := range []string{"stdout.head", "log"} {
+		raw, err := os.ReadFile(filepath.Join(jobDir, name))
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(string(raw), "\n")
+		for _, line := range lines[:len(lines)-1] { // whole lines only
+			if rest, ok := strings.CutPrefix(line, prefix); ok {
+				return strings.TrimSpace(rest), true
+			}
+		}
+	}
+	return "", false
+}
+
+// awaitGateLine waits (until the job ends or wait passes) for gateLine.
+// The gate writes only its slot, so what a test needs of a running gate
+// comes out on its stdout.
 func awaitGateLine(jobDir, prefix string, j *Job, wait time.Duration) (string, bool) {
 	deadline := time.Now().Add(wait)
 	for {
@@ -429,13 +459,8 @@ func awaitGateLine(jobDir, prefix string, j *Job, wait time.Duration) (string, b
 			done = true
 		default:
 		}
-		if raw, err := os.ReadFile(filepath.Join(jobDir, "stdout.head")); err == nil {
-			lines := strings.Split(string(raw), "\n")
-			for _, line := range lines[:len(lines)-1] { // whole lines only
-				if rest, ok := strings.CutPrefix(line, prefix); ok {
-					return strings.TrimSpace(rest), true
-				}
-			}
+		if rest, ok := gateLine(jobDir, prefix); ok {
+			return rest, true
 		}
 		if done || time.Now().After(deadline) {
 			return "", false

@@ -81,7 +81,7 @@ func TestJailArgv(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := strings.Join(argv, " ")
-	if !strings.HasPrefix(s, "/usr/bin/bwrap --ro-bind / / --dev /dev --ro-bind "+emptyDir+" /dev/shm --remount-ro /dev --proc /proc --die-with-parent --unshare-pid ") {
+	if !strings.HasPrefix(s, "/usr/bin/bwrap --ro-bind / / --dev /dev --ro-bind "+emptyDir+" /dev/shm --remount-ro /dev --proc /proc --die-with-parent --unshare-pid --unshare-ipc ") {
 		t.Fatalf("prefix: %s", s)
 	}
 	// M2: no writable tmpfs but the job's own sized L0 scratch. A leaf

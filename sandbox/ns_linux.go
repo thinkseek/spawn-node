@@ -92,7 +92,9 @@ func (n Namespace) Start(ctx context.Context, plan *Plan, stdout, stderr io.Writ
 		ExtraFiles: []*os.File{planR, statusW}, // fd 3, fd 4
 		WaitDelay:  waitDelay,
 		SysProcAttr: &syscall.SysProcAttr{
-			Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+			// A new IPC namespace: the gate (its ephemeral PG16's System V
+			// and POSIX shared memory) never meets the host's.
+			Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWIPC,
 			UidMappings:                []syscall.SysProcIDMap{{ContainerID: uid, HostID: uid, Size: 1}},
 			GidMappings:                []syscall.SysProcIDMap{{ContainerID: gid, HostID: gid, Size: 1}},
 			GidMappingsEnableSetgroups: false, // writes "deny" to /proc/<pid>/setgroups
@@ -217,7 +219,15 @@ func RunInit() int {
 			return fail(ErrMount, "ro000 over %s: %v", m, err)
 		}
 	}
+	// 3b. Files: an empty 0444 file (made in the slot, bound over each,
+	// read-only, then unlinked from the slot) over every existing one.
+	if err := maskFiles(&plan); err != nil {
+		return fail(ErrMount, "%v", err)
+	}
 	if p, err := assertMasked(plan.Mask); err != nil {
+		return fail(ErrForbidden, "%s: %v", p, err)
+	}
+	if p, err := assertFilesMasked(plan.MaskFiles); err != nil {
 		return fail(ErrForbidden, "%s: %v", p, err)
 	}
 	// 4. Children get no capability; populate; bind node_modules.
@@ -250,6 +260,9 @@ func RunInit() int {
 		return fail(ErrCapDrop, "%v", err)
 	}
 	if p, err := assertMasked(plan.Mask); err != nil {
+		return fail(ErrForbidden, "%s (without capabilities): %v", p, err)
+	}
+	if p, err := assertFilesMasked(plan.MaskFiles); err != nil {
 		return fail(ErrForbidden, "%s (without capabilities): %v", p, err)
 	}
 	// Become subreaper so setsid()/daemonized descendants (e.g., ephemeral PG16
@@ -380,6 +393,58 @@ func assertRootReadOnly() error {
 		return fmt.Errorf("/ after the read-only remount: %v, want EROFS", err)
 	}
 	return nil
+}
+
+// maskFiles binds an empty read-only file over each existing file of
+// plan.MaskFiles (symlinks followed: the file read is hidden). A missing
+// or unreachable one passes; one that is no regular file fails closed.
+// The empty file is made in the slot and unlinked once bound: the gate
+// never reaches its inode.
+func maskFiles(plan *Plan) error {
+	if len(plan.MaskFiles) == 0 {
+		return nil
+	}
+	empty := plan.at(".spawn-node-mask-empty")
+	if err := os.WriteFile(empty, nil, 0o444); err != nil {
+		return fmt.Errorf("mask file: %w", err)
+	}
+	defer os.Remove(empty)
+	for _, m := range plan.MaskFiles {
+		fi, err := os.Stat(m)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("mask file %s: %w", m, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("mask file %s: not a regular file", m)
+		}
+		if err := syscall.Mount(empty, m, "", syscall.MS_BIND, ""); err != nil {
+			return fmt.Errorf("mask file %s: %w", m, err)
+		}
+		if err := remountReadOnly(m, m); err != nil {
+			return fmt.Errorf("mask file %s read-only: %w", m, err)
+		}
+	}
+	return nil
+}
+
+// assertFilesMasked: each file must fail to open or read empty.
+func assertFilesMasked(paths []string) (string, error) {
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		var b [1]byte
+		n, _ := f.Read(b[:])
+		f.Close()
+		if n > 0 {
+			return p, errors.New("readable inside the sandbox")
+		}
+	}
+	return "", nil
 }
 
 // assertMasked: each path must fail to open or list nothing.

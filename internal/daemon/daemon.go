@@ -155,8 +155,11 @@ type Node struct {
 	jailMasks   func(c *Config) agentexec.MaskSet // what buildJail's jail hides for c
 	// homesSeen is every engine home in force since boot (homesMu): one a
 	// reload retired stays hidden (its logins, its transcripts).
-	homesMu      sync.Mutex
-	homesSeen    map[string]bool
+	homesMu   sync.Mutex
+	homesSeen map[string]bool
+	// activeHomes is the engine homes in force, each engine with every
+	// form (as configured, as resolved when committed): reloadMu.
+	activeHomes  []string
 	unattended   func(base *spec.Spec, c *Config) bool
 	rootPaths    func(c *Config) []string
 	homeConflict func(c *Config) error // engine homes overlapping protected paths
@@ -378,6 +381,7 @@ func Run(ctx context.Context, o Options) error {
 	// bound back), and every engine home a reload retired since boot (never
 	// readable again, even under a parent no longer masked).
 	n.noteEngineHomes(c.AgentEngineHomes)
+	n.activeHomes = engineHomeForms(c.AgentEngineHomes)
 	n.jailMasks = func(c *Config) agentexec.MaskSet {
 		masks := baseMasks
 		masks.EngineHomeRoots = slices.Clone(baseMasks.EngineHomeRoots)
@@ -520,7 +524,7 @@ func Run(ctx context.Context, o Options) error {
 	n.Executor, err = executor.New(executor.Config{
 		Root: o.Root, WorkRoot: workRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
 		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, Watchdog: n.Watchdog, Git: c.Git,
-		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir,
+		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen,
 		Path: c.GatePath, Home: home, RustupHome: c.RustupHome, GatePGBin: c.GatePGBin,
 		GateCapMB: c.GateCapMB, MinFreeGB: c.MinFreeGB,
 		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
@@ -1239,6 +1243,40 @@ func homeForms(h string) []string {
 		forms = append(forms, r)
 	}
 	return forms
+}
+
+// engineHomeForms is homes as "engine=form" for every form of each (the
+// path and the directory it resolves to now), sorted: two sets differ when
+// a home moved or a symlinked one now resolves elsewhere.
+func engineHomeForms(homes map[string]string) []string {
+	var out []string
+	for eng, h := range homes {
+		if h == "" {
+			continue
+		}
+		for _, f := range homeForms(h) {
+			out = append(out, eng+"="+f)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// agentLeaseRunning reports a running agent lease.
+func (n *Node) agentLeaseRunning() bool {
+	if n.Leases == nil {
+		return false
+	}
+	running, _ := n.Leases.Snapshot()
+	return slices.ContainsFunc(running, func(h leases.Held) bool { return h.Kind == proto.JobKindAgent })
+}
+
+// engineHomesSeen is every engine home seen since boot, active or retired,
+// in every form (a gate masks them all), sorted.
+func (n *Node) engineHomesSeen() []string {
+	n.homesMu.Lock()
+	defer n.homesMu.Unlock()
+	return slices.Sorted(maps.Keys(n.homesSeen))
 }
 
 // noteEngineHomes adds homes (every form) to the engine homes seen since

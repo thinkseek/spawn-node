@@ -90,8 +90,9 @@ func isOctal(s string, i int) bool {
 // order), walking the mount tree down from the root: a mount with a child
 // at its very mount point is covered by it (and its children elsewhere are
 // hidden with it), so only its last such child is walked; an uncovered
-// mount is reachable, and of its children at one mount point only the last
-// is walked. Mounts of a hidden subtree never count, whatever their path.
+// mount is reachable, and of its children only those no later sibling
+// covers (mounted at the same point or a directory above it) are walked.
+// Mounts of a hidden subtree never count, whatever their path.
 func topmostMounts(ms []mountEntry) []mountEntry {
 	byID := map[string]int{}
 	for i, m := range ms {
@@ -106,15 +107,20 @@ func topmostMounts(ms []mountEntry) []mountEntry {
 			roots = append(roots, i)
 		}
 	}
-	// lastPerPoint keeps, of idx, the last entry at each mount point.
-	lastPerPoint := func(idx []int) []int {
-		last := map[string]int{}
-		for _, i := range idx {
-			last[ms[i].MountPoint] = i
-		}
+	// uncovered keeps, of idx (siblings, or the roots), each entry no later
+	// one covers: mounted at the same point or at a directory above it (a
+	// later /a hides an earlier /a/b under the same parent).
+	uncovered := func(idx []int) []int {
 		var out []int
-		for _, i := range idx {
-			if last[ms[i].MountPoint] == i {
+		for k1, i := range idx {
+			covered := false
+			for _, j := range idx[k1+1:] {
+				if p, q := ms[i].MountPoint, ms[j].MountPoint; p == q || strings.HasPrefix(p, strings.TrimSuffix(q, "/")+"/") {
+					covered = true
+					break
+				}
+			}
+			if !covered {
 				out = append(out, i)
 			}
 		}
@@ -136,11 +142,11 @@ func topmostMounts(ms []mountEntry) []mountEntry {
 			return
 		}
 		visible[i] = true
-		for _, c := range lastPerPoint(children[ms[i].ID]) {
+		for _, c := range uncovered(children[ms[i].ID]) {
 			walk(c)
 		}
 	}
-	for _, r := range lastPerPoint(roots) {
+	for _, r := range uncovered(roots) {
 		walk(r)
 	}
 	var out []mountEntry

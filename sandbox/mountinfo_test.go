@@ -231,3 +231,24 @@ func TestTopmostMountsCycleUnreachable(t *testing.T) {
 		t.Fatalf("reachable %+v", got)
 	}
 }
+
+// Review round 12 (P1-1): a sibling at /a mounted after /a/b (same parent)
+// hides /a/b; /a/b stacked on /a is reachable.
+func TestTopmostMountsLaterSiblingAboveHides(t *testing.T) {
+	const fixture = `1 0 8:1 / / rw - ext4 a rw
+10 1 0:10 / /a/b rw - tmpfs hidden rw
+11 1 0:11 / /a rw - tmpfs a rw
+12 11 0:12 / /a/b rw - tmpfs stacked rw
+`
+	ms, err := parseMountinfo(strings.NewReader(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, m := range topmostMounts(ms) {
+		ids = append(ids, m.ID)
+	}
+	if want := []string{"1", "11", "12"}; !slices.Equal(ids, want) {
+		t.Fatalf("reachable mounts %v, want %v", ids, want)
+	}
+}

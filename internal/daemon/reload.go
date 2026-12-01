@@ -147,7 +147,10 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 			return n.reloadFailed(reasonDataOnRoot)
 		}
 	}
-	if slices.Contains(keys, "agent_engine_homes") {
+	// The jail is staged again whenever there are engine homes (or a jail
+	// in force): a symlinked home may resolve elsewhere with the map
+	// unchanged; the new jail masks its new target's parent.
+	if len(next.AgentEngineHomes) > 0 || (n.AgentExecutor != nil && n.AgentExecutor.Jail() != nil) {
 		if reason := n.stageJail(ctx, st); reason != "" {
 			return n.reloadFailed(reason)
 		}
@@ -213,6 +216,7 @@ const (
 	reasonTmpfsBad     = "the tmpfs budget would be out of bounds; nothing applied"
 	reasonDataOnRoot   = "the reloaded configuration offers unattended capacity with node data on the root device; nothing applied"
 	reasonJailProbe    = "the agent jail does not probe with the new agent_engine_homes; nothing applied"
+	reasonHomesInUse   = "agent_engine_homes changed while an agent job runs; nothing applied (reload once none runs)"
 	reasonHomesOverlap = "agent_engine_homes overlap node data, a spawn-hc socket, a masked path or each other; nothing applied"
 )
 
@@ -261,8 +265,15 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	if !n.Loop.BeatFitsTmpfs(body, pools, tmpfsTotal, n.Readiness.Preview(next.Floors(), previewDirs, missing)) {
 		return reasonBeatTooBig
 	}
+	// A running agent job holds the jail it started with: engine homes in
+	// any other form (moved, added, retargeted) wait until none runs.
+	nextHomes := engineHomeForms(next.AgentEngineHomes)
+	if !slices.Equal(nextHomes, n.activeHomes) && n.agentLeaseRunning() {
+		return reasonHomesInUse
+	}
 	// Nothing below can fail.
 	n.base = base
+	n.activeHomes = nextHomes
 	n.gateOffered.Store(gateCap > 0)
 	n.AgentExecutor.UpdateCapacities(agentCaps)
 	if st.eff != nil {

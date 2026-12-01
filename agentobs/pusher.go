@@ -62,6 +62,12 @@ type termQueue struct {
 	waitBeat     bool
 	inFlight     bool
 	inFlightDone chan struct{}
+	// inFlightLastID is the last item of the batch the gateway is being
+	// sent now (0: none); a usage item up to it evicted meanwhile is
+	// counted in inFlightEvictedUsage: delivered if the gateway signs a
+	// 200 for the batch, lost otherwise.
+	inFlightLastID       uint64
+	inFlightEvictedUsage uint64
 }
 
 // Pusher buffers, redacts, splits, signs, and pushes `agent.observed` batches
@@ -176,7 +182,15 @@ func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.
 	}
 	if maxQ := p.cfg.MaxQueuePerTerminal; maxQ > 0 && len(q.items) > maxQ {
 		excess := len(q.items) - maxQ
-		p.loseUsageLocked(terminal, q.items[:excess])
+		for _, it := range q.items[:excess] {
+			switch {
+			case it.fidelity != UsageFidelity:
+			case it.id <= q.inFlightLastID:
+				q.inFlightEvictedUsage++ // its fate is the batch's answer
+			default:
+				p.lostUsage[terminal]++
+			}
+		}
 		n := copy(q.items, q.items[excess:])
 		for i := n; i < len(q.items); i++ {
 			q.items[i] = queuedItem{}
@@ -336,6 +350,12 @@ func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bo
 
 		defer func() {
 			p.mu.Lock()
+			if q.inFlightLastID != 0 {
+				// No signed 200 for the batch: usage evicted from it
+				// while it was out was never acknowledged.
+				p.lostUsage[terminal] += q.inFlightEvictedUsage
+				q.inFlightLastID, q.inFlightEvictedUsage = 0, 0
+			}
 			q.inFlight = false
 			q.inFlightDone = nil
 			close(doneCh)
@@ -358,6 +378,9 @@ func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bo
 		p.recordBackoff(terminal, true)
 		return true, err
 	}
+	p.mu.Lock()
+	q.inFlightLastID = lastSentID
+	p.mu.Unlock()
 	res, err := p.cfg.Gateway.Do(ctx, req, p.cfg.RequestTimeout, proto.MaxResponseBody)
 	if err != nil {
 		p.mu.Lock()
@@ -392,6 +415,9 @@ func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bo
 			})
 		}
 		p.mu.Lock()
+		// Acknowledged, the items evicted from the batch while it was
+		// out included.
+		q.inFlightLastID, q.inFlightEvictedUsage = 0, 0
 		remaining := trimUpToLocked(q, lastSentID)
 		q.failures = 0
 		q.next = time.Time{}

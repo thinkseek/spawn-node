@@ -136,21 +136,53 @@ type Meta struct {
 	AgentReturn  *AgentReturn  `json:"agent_return,omitempty"`
 }
 
-// ValidOutcome reports a result outcome upstream's ResultMeta::validate
-// accepts: not both an exit code and a signal, an exit code 0..255, a
-// signal 1..128, not both timed_out and self_fenced, at least one outcome
-// (self_fenced, a wrapper error, timed_out, a signal or an exit code), and
-// a valid agent_return when there is one.
-func (m Meta) ValidOutcome() bool {
+// Validate is upstream's ResultMeta::validate on a metadata line already
+// decoded: v 1; seconds, stdout_bytes and log_bytes not negative,
+// log_bytes at most proto.MaxResultLog and stdout_bytes at most
+// log_bytes; log_sha256 64 lowercase hex; not both an exit code and a
+// signal, an exit code 0..255, a signal 1..128; not both timed_out and
+// self_fenced; at least one outcome (self_fenced, a wrapper error,
+// timed_out, a signal or an exit code); a valid agent_return when there
+// is one. (An explicit "wrapper_error": "" is caught on the raw line:
+// ValidateRawMeta.)
+func (m Meta) Validate() error {
 	switch {
-	case m.ExitCode != nil && m.Signal != nil,
-		m.ExitCode != nil && (*m.ExitCode < 0 || *m.ExitCode > 255),
-		m.Signal != nil && (*m.Signal < 1 || *m.Signal > 128),
-		m.TimedOut && m.SelfFenced,
-		!m.SelfFenced && m.WrapperError == "" && !m.TimedOut && m.Signal == nil && m.ExitCode == nil:
-		return false
+	case m.V != 1:
+		return errors.New("meta: v is not 1")
+	case m.Seconds < 0 || m.StdoutBytes < 0 || m.LogBytes < 0:
+		return errors.New("meta: a negative size or duration")
+	case m.LogBytes > proto.MaxResultLog || m.StdoutBytes > m.LogBytes:
+		return errors.New("meta: log_bytes over the limit, or stdout_bytes over log_bytes")
+	case !proto.IsLowerHex(m.LogSHA256, 64):
+		return errors.New("meta: log_sha256 is not 64 lowercase hex")
+	case m.ExitCode != nil && m.Signal != nil:
+		return errors.New("meta: both exit_code and signal")
+	case m.ExitCode != nil && (*m.ExitCode < 0 || *m.ExitCode > 255):
+		return errors.New("meta: exit_code out of 0..255")
+	case m.Signal != nil && (*m.Signal < 1 || *m.Signal > 128):
+		return errors.New("meta: signal out of 1..128")
+	case m.TimedOut && m.SelfFenced:
+		return errors.New("meta: both timed_out and self_fenced")
+	case !m.SelfFenced && m.WrapperError == "" && !m.TimedOut && m.Signal == nil && m.ExitCode == nil:
+		return errors.New("meta: no outcome")
 	}
-	return m.AgentReturn == nil || m.AgentReturn.Validate() == nil
+	if m.AgentReturn != nil {
+		return m.AgentReturn.Validate()
+	}
+	return nil
+}
+
+// ValidateRawMeta checks what decoding loses: a "wrapper_error" present
+// but empty (upstream refuses it; Meta reads it as absent).
+func ValidateRawMeta(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	if w, ok := raw["wrapper_error"]; ok && string(bytes.TrimSpace(w)) == `""` {
+		return errors.New(`meta: an empty "wrapper_error"`)
+	}
+	return nil
 }
 
 // Marshal is the single metadata line (no newline): compact, no HTML
@@ -276,6 +308,9 @@ func ReadMeta(dir string) (Meta, error) {
 		return m, err
 	}
 	if err := json.Unmarshal(b, &m); err != nil {
+		return m, err
+	}
+	if err := ValidateRawMeta(b); err != nil {
 		return m, err
 	}
 	if m.V != 1 {

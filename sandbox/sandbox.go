@@ -96,10 +96,14 @@ type Bind struct {
 
 // Plan is everything the helper does, decided by the daemon.
 type Plan struct {
-	Slot        string        `json:"slot"`     // absolute mount point
-	TmpfsMB     int64         `json:"tmpfs_mb"` // the outer tmpfs cap; 0: the slot is an L1 directory, no tmpfs
-	Mask        []string      `json:"mask"`     // ro000 + assertion
-	Mkdirs      []string      `json:"mkdirs"`   // relative to the slot
+	Slot    string   `json:"slot"`     // absolute mount point
+	TmpfsMB int64    `json:"tmpfs_mb"` // the outer tmpfs cap; 0: the slot is an L1 directory, no tmpfs
+	Mask    []string `json:"mask"`     // directories: ro000 + assertion
+	// MaskFiles are regular files hidden behind an empty read-only file
+	// (a credential file: ~/.netrc, ~/.git-credentials); a missing one
+	// passes.
+	MaskFiles   []string      `json:"mask_files,omitempty"`
+	Mkdirs      []string      `json:"mkdirs"` // relative to the slot
 	Untar       []Untar       `json:"untar"`
 	Materialize []Materialize `json:"materialize,omitempty"`
 	Clone       *Clone        `json:"clone,omitempty"`
@@ -152,6 +156,11 @@ func (p *Plan) Validate() error {
 	for _, m := range p.Mask {
 		if !filepath.IsAbs(m) || filepath.Clean(m) != m || m == "/" {
 			return fmt.Errorf("plan: mask %q", m)
+		}
+	}
+	for _, m := range p.MaskFiles {
+		if !filepath.IsAbs(m) || filepath.Clean(m) != m || m == "/" {
+			return fmt.Errorf("plan: mask file %q", m)
 		}
 	}
 	if len(p.Argv) == 0 {

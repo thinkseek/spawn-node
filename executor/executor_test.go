@@ -2,18 +2,23 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/heartbeat"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/testrepo"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/sandbox"
 )
 
 // The gate gets the argv of section 9.2 and a cleared environment: the
@@ -481,5 +486,84 @@ func TestChargeOverByteRangeRefused(t *testing.T) {
 	}
 	if h.exec.cfg.Budget.Used() != 0 {
 		t.Fatalf("reserved %d MB for a refused grant", h.exec.cfg.Budget.Used())
+	}
+}
+
+// planSpy is the Direct launcher, keeping the last plan it was given.
+type planSpy struct {
+	sandbox.Direct
+	mu   sync.Mutex
+	plan *sandbox.Plan
+}
+
+func (s *planSpy) Start(ctx context.Context, p *sandbox.Plan, stdout, stderr io.Writer) (*sandbox.Process, error) {
+	s.mu.Lock()
+	cp := *p
+	s.plan = &cp
+	s.mu.Unlock()
+	return s.Direct.Start(ctx, p, stdout, stderr)
+}
+
+// Review round 12 (P1-3): a gate's plan masks the node home's credential
+// directories (a symlinked one at its target) and files, $XDG_CONFIG_HOME's
+// herdr and gh, and every engine home the node reports (active and
+// retired); the toolchain (RUSTUP_HOME, CARGO_HOME) stays unmasked.
+func TestGatePlanMasksNodeCredentialsAndEngineHomes(t *testing.T) {
+	h := newHarness(t)
+	home, _ := filepath.EvalSymlinks(t.TempDir())
+	elsewhere, _ := filepath.EvalSymlinks(t.TempDir())
+	xdg := filepath.Join(home, "xdg")
+	for _, d := range []string{".ssh", ".aws", ".rustup", ".cargo", ".config/gh", "xdg/herdr", "xdg/gh"} {
+		if err := os.MkdirAll(filepath.Join(home, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claudeReal := filepath.Join(elsewhere, "claude-real")
+	_ = os.MkdirAll(claudeReal, 0o700)
+	if err := os.Symlink(claudeReal, filepath.Join(home, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(home, ".netrc"), []byte("x"), 0o600)
+	_ = os.WriteFile(filepath.Join(home, ".git-credentials"), []byte("x"), 0o600)
+	active, retired := filepath.Join(elsewhere, "active"), filepath.Join(elsewhere, "retired")
+	_ = os.MkdirAll(active, 0o700)
+	_ = os.MkdirAll(retired, 0o700)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	spy := &planSpy{}
+	h.exec.cfg.Launcher, h.exec.cfg.Home = spy, home
+	h.exec.cfg.ExtraMasks = func() []string { return []string{active, retired, filepath.Join(elsewhere, "gone")} }
+	ctl := h.controller(fakeGate{}, nil)
+	g := h.grant(1, ctl, 60, nil)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	spy.mu.Lock()
+	plan := spy.plan
+	spy.mu.Unlock()
+	if plan == nil {
+		t.Fatal("no plan launched")
+	}
+	for _, want := range []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".aws"), filepath.Join(home, ".config/gh"),
+		claudeReal, filepath.Join(xdg, "herdr"), filepath.Join(xdg, "gh"), active, retired} {
+		if !slices.Contains(plan.Mask, want) {
+			t.Errorf("mask lacks %s: %v", want, plan.Mask)
+		}
+	}
+	if want := []string{filepath.Join(home, ".netrc"), filepath.Join(home, ".git-credentials")}; !slices.Equal(plan.MaskFiles, want) {
+		t.Errorf("mask files %v, want %v", plan.MaskFiles, want)
+	}
+	for _, keep := range []string{filepath.Join(home, ".rustup"), filepath.Join(home, ".cargo")} {
+		if slices.Contains(plan.Mask, keep) {
+			t.Errorf("the toolchain %s is masked", keep)
+		}
+	}
+	env := strings.Join(plan.Env, "\n")
+	if !strings.Contains(env, "RUSTUP_HOME="+filepath.Join(home, ".rustup")) || !strings.Contains(env, "CARGO_HOME="+filepath.Join(home, ".cargo")) {
+		t.Errorf("toolchain env: %s", env)
+	}
+	if err := plan.Validate(); err != nil {
+		t.Fatal(err)
 	}
 }

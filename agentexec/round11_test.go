@@ -519,7 +519,7 @@ func TestPersistedResultRejectsInvalidOutcome(t *testing.T) {
 	if err != nil || code != 7 {
 		t.Fatalf("recover over an invalid persisted result: %d %v", code, err)
 	}
-	if m, err := result.ReadMeta(resDir); err != nil || m.ExitCode == nil || *m.ExitCode != 7 || !m.ValidOutcome() {
+	if m, err := result.ReadMeta(resDir); err != nil || m.ExitCode == nil || *m.ExitCode != 7 || m.Validate() != nil {
 		t.Fatalf("rebuilt meta %+v %v", m, err)
 	}
 }

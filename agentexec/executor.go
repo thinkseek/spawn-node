@@ -969,6 +969,10 @@ func (j *Job) run() {
 			if info.Reason != "" {
 				j.appendLog("spawn-hc: the pane ended: " + info.Reason)
 			}
+			if info.Exit != nil && info.Signal != nil {
+				j.noteConflict(info)
+				return true, nil, false
+			}
 			if info.Exit != nil {
 				c := *info.Exit
 				return true, &c, false
@@ -1499,6 +1503,9 @@ func (j *Job) noteEnd(info agentobs.HerdrTerminalInfo) {
 		j.lostReason = info.Reason
 	}
 	switch {
+	case info.Exit != nil && info.Signal != nil:
+		// Both: neither is believed; the run has no outcome.
+		j.settledExit, j.exitSignal = nil, nil
 	case info.Exit != nil:
 		c := *info.Exit
 		j.settledExit = &c
@@ -1513,6 +1520,16 @@ func (j *Job) endExit() *int {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.settledExit
+}
+
+// noteConflict drops what was kept of a pane spawn-hc reported ended with
+// both an exit code and a signal: neither is believed, so the run has no
+// outcome (sandbox_failed before the commit point, a kill reason aside).
+func (j *Job) noteConflict(info agentobs.HerdrTerminalInfo) {
+	j.appendLog(fmt.Sprintf("spawn-hc reported the pane ended with exit %d and signal %d: no outcome", *info.Exit, *info.Signal))
+	j.mu.Lock()
+	j.settledExit, j.exitSignal = nil, nil
+	j.mu.Unlock()
 }
 
 // clearSignal drops the signal kept for the pane (one out of range).
