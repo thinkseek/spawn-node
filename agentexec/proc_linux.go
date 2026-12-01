@@ -130,7 +130,7 @@ func reapJobProcessesAt(procDir string, uid int, minStartTick uint64, markers []
 			continue
 		}
 		dir := filepath.Join(procDir, e.Name())
-		state, start, err := statAt(dir)
+		state, start, err := readStat(dir)
 		if vanished(err) {
 			continue
 		}
@@ -162,8 +162,14 @@ func reapJobProcessesAt(procDir string, uid int, minStartTick uint64, markers []
 		if !hasEnv(env, want) {
 			continue
 		}
-		if _, again, err := statAt(dir); err != nil || again != start {
-			continue // gone or reused meanwhile
+		_, again, err := readStat(dir)
+		switch {
+		case vanished(err):
+			continue // exited meanwhile
+		case err != nil:
+			return n, fmt.Errorf("reap: pid %d recheck stat: %w", pid, err)
+		case again != start:
+			continue // the pid was reused meanwhile
 		}
 		n++
 		if kill != nil {
@@ -172,6 +178,9 @@ func reapJobProcessesAt(procDir string, uid int, minStartTick uint64, markers []
 	}
 	return n, nil
 }
+
+// readStat is statAt (a test replaces it to fail one read).
+var readStat = statAt
 
 // statAt reads <dir>/stat: the state (field 3) and starttime (field 22).
 func statAt(dir string) (string, uint64, error) {

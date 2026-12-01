@@ -3,12 +3,15 @@
 package agentexec
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -175,5 +178,42 @@ func TestReapJobProcessesAtCompleteness(t *testing.T) {
 	fakeProc(t, root, 300, "S", 1, uid, ids, true)
 	if _, err := reapJobProcessesAt(root, uid, 0, ids, nil); err == nil {
 		t.Fatal("without a watermark an unreadable process was skipped")
+	}
+}
+
+// P1-3: a process carrying all three launch markers whose stat then
+// cannot be read again for a reason other than its exit fails the scan:
+// its exit is not confirmed.
+func TestReapJobProcessesAtRecheckError(t *testing.T) {
+	uid := os.Getuid()
+	ids := []string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}
+	root := t.TempDir()
+	fakeProc(t, root, 400, "S", 100, uid, ids, false)
+	reads := 0
+	readStat = func(dir string) (string, uint64, error) {
+		if filepath.Base(dir) == "400" {
+			if reads++; reads == 2 {
+				return "", 0, syscall.EIO
+			}
+		}
+		return statAt(dir)
+	}
+	t.Cleanup(func() { readStat = statAt })
+	n, err := reapJobProcessesAt(root, uid, 0, ids, nil)
+	if err == nil || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("recheck failure: %d %v, want an EIO error", n, err)
+	}
+	// Gone at the recheck (ENOENT) is no error: it exited.
+	reads = 0
+	readStat = func(dir string) (string, uint64, error) {
+		if filepath.Base(dir) == "400" {
+			if reads++; reads == 2 {
+				return "", 0, fs.ErrNotExist
+			}
+		}
+		return statAt(dir)
+	}
+	if n, err := reapJobProcessesAt(root, uid, 0, ids, nil); err != nil || n != 0 {
+		t.Fatalf("exited at the recheck: %d %v", n, err)
 	}
 }

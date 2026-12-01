@@ -464,9 +464,6 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}()
 	n.Submitter.Leases = n.Leases
-	if rm := n.sweepJobDirs(); len(rm) > 0 {
-		logf("startup: removed %d job directories no lease holds", len(rm))
-	}
 
 	fetcher := &artifacts.Fetcher{
 		Store:       store,
@@ -658,6 +655,7 @@ func Run(ctx context.Context, o Options) error {
 		Watchdog:       n.Watchdog,
 		Logf:           logf,
 		OnFault:        n.MarkTelemetryDirty,
+		LaunchesPath:   filepath.Join(st.Dir, agentexec.LaunchesFile),
 		OnFinished: func(proto.JobEpoch) {
 			n.MarkTelemetryDirty()
 			n.Submitter.Notify()
@@ -665,6 +663,18 @@ func Run(ctx context.Context, o Options) error {
 	})
 	if err != nil {
 		return err
+	}
+	// Agents a previous run left behind are settled (or held, tainted)
+	// before the first sweep and the first beat: their directories and
+	// capacity are never handed out while they may run.
+	if err := n.AgentExecutor.ReconcileDetached(ctx, func(je proto.JobEpoch) bool {
+		running, _ := n.Leases.Snapshot()
+		return slices.ContainsFunc(running, func(h leases.Held) bool { return h.JobEpoch == je })
+	}); err != nil {
+		logf("startup: reconcile agents left by the last run: %v", err)
+	}
+	if rm := n.sweepJobDirs(); len(rm) > 0 {
+		logf("startup: removed %d job directories no lease holds", len(rm))
 	}
 	if agentPoll {
 		n.Router.Agent = n.AgentExecutor
@@ -1037,7 +1047,11 @@ func (n *Node) sweepJobDirs() []string {
 		if n.beforeClaim != nil {
 			n.beforeClaim()
 		}
-		claimed = ClaimJobDirs(roots, func(name string) bool { return leased[name] || reserved(name) })
+		var agents map[string]bool // launches the agent executor still holds (tainted ones too)
+		if n.AgentExecutor != nil {
+			agents = n.AgentExecutor.HeldJobDirs()
+		}
+		claimed = ClaimJobDirs(roots, func(name string) bool { return leased[name] || reserved(name) || agents[name] })
 	})
 	RemoveClaimed(roots)
 	return claimed

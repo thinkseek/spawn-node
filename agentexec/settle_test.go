@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -372,6 +376,10 @@ func TestAmbiguousRunNeverReleasesOnCleanListings(t *testing.T) {
 		"reset after the write": errors.New("herdr terminal.run read: connection reset by peer"),
 		"holder timeout": &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "spawn_failed",
 			Message: "the holder did not answer within 10000 ms"},
+		// P1-1: a failure after the pane started (spawn-hc could not
+		// persist it, an internal or I/O error) is no pre-spawn refusal.
+		"internal after the start": &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "internal", Message: "flush_saved: disk full"},
+		"io after the start":       &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "io", Message: "write registry"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var lists atomic.Int64
@@ -416,7 +424,13 @@ func TestOrderedRunOutcomeReleases(t *testing.T) {
 	notSent := &scriptedHerdrAPI{runFn: func(agentexec.RunTerminalReq) (string, error) {
 		return "", fmt.Errorf("herdr terminal.run connect: %w", agentexec.ErrRequestNotSent)
 	}}
-	for name, api := range map[string]agentexec.HerdrAPI{"refused": refused, "never sent": notSent} {
+	invalid := &labeledHerdr{
+		scriptedHerdrAPI: &scriptedHerdrAPI{runFn: func(agentexec.RunTerminalReq) (string, error) {
+			return "", &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "invalid_params", Message: "argv is empty"}
+		}},
+		listFn: func() ([]agentexec.LabeledTerminal, error) { return nil, nil },
+	}
+	for name, api := range map[string]agentexec.HerdrAPI{"refused": refused, "invalid params": invalid, "never sent": notSent} {
 		t.Run(name, func(t *testing.T) {
 			exec := newSettleExec(t, api, nil)
 			job, err := exec.Start(settleGrant("agent-ord01"), t.TempDir())
@@ -675,5 +689,259 @@ func TestCloseUnblocksLeaseKill(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Close did not unblock the lease kill")
+	}
+}
+
+// P1-1 (a): a pane adopted while terminal.run was in flight (no pid yet),
+// then terminal.run fails with the holder timeout and spawn-hc drops the
+// record (not_found) and lists nothing: that proves no exit (the holder
+// may still spawn). The slot stays withheld and is tainted at the bound.
+func TestAmbiguousDroppedRecordIsNoExit(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		launch   string
+		answered bool
+	)
+	release := make(chan struct{})
+	base := &scriptedHerdrAPI{
+		runCtxFn: func(_ context.Context, req agentexec.RunTerminalReq) (string, error) {
+			mu.Lock()
+			launch = req.Labels["spawn_launch"]
+			mu.Unlock()
+			<-release
+			mu.Lock()
+			answered = true
+			mu.Unlock()
+			return "", &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "spawn_failed", Message: "the holder did not answer within 10000 ms"}
+		},
+		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if answered {
+				return agentobs.HerdrTerminalInfo{}, &agentexec.HerdrRefusedError{Method: "terminal.get", Kind: "not_found", Message: "gone"}
+			}
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true}, nil // no pid yet
+		},
+	}
+	api := &labeledHerdr{scriptedHerdrAPI: base, listFn: func() ([]agentexec.LabeledTerminal, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if answered {
+			return nil, nil
+		}
+		return []agentexec.LabeledTerminal{{Address: "a-pending", Labels: launchLabels("agent-drop01", "3", launch)}}, nil
+	}}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.SettleTimeout = 700 * time.Millisecond })
+	job, err := exec.Start(settleGrant("agent-drop01"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	job.(leases.Canceler).Cancel(leases.KillFenced)
+	time.Sleep(150 * time.Millisecond) // the pane is adopted meanwhile
+	close(release)
+	waitDone(t, job, 5*time.Second, "settle was not bounded")
+	if w := exec.Withheld(nil); w["agent_claude"] != 1 || len(exec.Faults()) != 1 {
+		t.Fatalf("a dropped record released the slot: withheld %v faults %v", w, exec.Faults())
+	}
+}
+
+// P1-2: a pane of unknown labels earlier in the listing never hides this
+// launch's pane after it: that one is adopted, killed and confirmed.
+func TestAdoptAfterUnlabelledPane(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		launch string
+		killed bool
+	)
+	base := &scriptedHerdrAPI{
+		runFn: func(req agentexec.RunTerminalReq) (string, error) {
+			mu.Lock()
+			launch = req.Labels["spawn_launch"]
+			mu.Unlock()
+			return "", errors.New("herdr terminal.run read: connection reset by peer")
+		},
+		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if killed && addr == "a-mine" {
+				z := 137
+				return agentobs.HerdrTerminalInfo{Address: addr, Exit: &z}, nil
+			}
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 7171}, nil
+		},
+		killFn: func(_ int, addr string) error {
+			mu.Lock()
+			defer mu.Unlock()
+			killed = killed || addr == "a-mine"
+			return nil
+		},
+	}
+	api := &labeledHerdr{scriptedHerdrAPI: base, listFn: func() ([]agentexec.LabeledTerminal, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		panes := []agentexec.LabeledTerminal{{Address: "a-unknown"}}
+		if !killed {
+			panes = append(panes, agentexec.LabeledTerminal{Address: "a-mine", Labels: launchLabels("agent-unk01", "3", launch)})
+		}
+		return panes, nil
+	}}
+	exec := newSettleExec(t, api, nil)
+	job, err := exec.Start(settleGrant("agent-unk01"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, job, 10*time.Second, "job never settled")
+	mu.Lock()
+	defer mu.Unlock()
+	if !killed {
+		t.Fatal("the launch's pane behind an unlabelled one was never adopted")
+	}
+	if w := exec.Withheld(nil); len(w) != 0 || len(exec.Faults()) != 0 {
+		t.Fatalf("withheld %v faults %v", w, exec.Faults())
+	}
+}
+
+// P2-6: a finished record without an exit code reports none (never a
+// made-up 0); a pane spawn-hc lost (holder_lost) is a sandbox failure.
+func TestFinishedWithoutExitCode(t *testing.T) {
+	for _, tc := range []struct {
+		reason, wrap string
+	}{{"holder_lost", result.WrapSandboxFailed}, {"", ""}} {
+		api := &scriptedHerdrAPI{getFn: func(call int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			if call < 3 {
+				return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 9393}, nil
+			}
+			return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Reason: tc.reason}, nil
+		}}
+		exec := newSettleExec(t, api, nil)
+		resDir := t.TempDir()
+		job, err := exec.Start(settleGrant("agent-fin01"), resDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitDone(t, job, 10*time.Second, "job never settled")
+		m, err := result.ReadMeta(resDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.ExitCode != nil || m.WrapperError != tc.wrap {
+			t.Fatalf("reason %q: exit_code %v wrapper_error %q", tc.reason, m.ExitCode, m.WrapperError)
+		}
+	}
+}
+
+// hangServer accepts connections and reads them, never answering.
+func hangServer(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "sp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "hc.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(sock, 0o600)
+	var conns []net.Conn
+	var mu sync.Mutex
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+			go func() { _, _ = io.Copy(io.Discard, c) }()
+		}
+	}()
+	return sock
+}
+
+// P2-7: a cancelled context cuts an in-flight spawn-hc call at once, not
+// at the client's timeout; and Close ends a settle stuck on a spawn-hc
+// that never answers.
+func TestHangingSpawnHCCutPromptly(t *testing.T) {
+	sock := hangServer(t)
+	c := agentexec.NewHerdrClient(sock) // its own timeout: 5 s
+	for name, call := range map[string]func(context.Context) error{
+		"terminal.get": func(ctx context.Context) error { _, err := c.GetTerminal(ctx, "a-1"); return err },
+		"terminal.run": func(ctx context.Context) error {
+			_, err := c.RunTerminal(ctx, agentexec.RunTerminalReq{Argv: []string{"x"}})
+			return err
+		},
+		"terminal.rm": func(ctx context.Context) error { return c.RemoveTerminal(ctx, "a-1") },
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(100*time.Millisecond, cancel)
+		start := time.Now()
+		err := call(ctx)
+		if took := time.Since(start); err == nil || took > 250*time.Millisecond {
+			t.Errorf("%s: returned after %v (%v)", name, took, err)
+		}
+		cancel()
+	}
+
+	exec := newSettleExec(t, c, func(cfg *agentexec.Config) { cfg.SettleTimeout = time.Hour })
+	job, err := exec.Start(settleGrant("agent-hang01"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	job.(leases.Canceler).Cancel(leases.KillFenced) // terminal.run still hangs
+	time.Sleep(300 * time.Millisecond)
+	closed := time.Now()
+	exec.Close()
+	waitDone(t, job, 3*time.Second, "Close did not end the settle")
+	if took := time.Since(closed); took > 250*time.Millisecond {
+		t.Fatalf("settle ended %v after Close", took)
+	}
+}
+
+// P2-7: the pauses between refused kills end with the settle: Close
+// during one ends the settle at once.
+func TestCloseCutsKillRetryPause(t *testing.T) {
+	refused := make(chan struct{}, 16)
+	api := &scriptedHerdrAPI{
+		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true}, nil
+		},
+		killFn: func(int, string) error {
+			refused <- struct{}{}
+			return &agentexec.HerdrRefusedError{Method: "terminal.kill", Kind: "internal", Message: "busy"}
+		},
+	}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.SettleTimeout = time.Hour })
+	job, err := exec.Start(settleGrant("agent-kill01"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	job.(leases.Canceler).Cancel(leases.KillFenced) // its own kills: done on return
+	for len(refused) > 0 {
+		<-refused
+	}
+	select {
+	case <-refused: // the settle's kill: it now pauses before the next
+	case <-time.After(3 * time.Second):
+		t.Fatal("no kill")
+	}
+	closed := time.Now()
+	exec.Close()
+	waitDone(t, job, 3*time.Second, "Close did not end the settle")
+	if took := time.Since(closed); took > 60*time.Millisecond {
+		t.Fatalf("settle ended %v after Close", took)
 	}
 }

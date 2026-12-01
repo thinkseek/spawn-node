@@ -121,6 +121,13 @@ func (c *HerdrClient) callCtx(ctx context.Context, method string, params any, ct
 		return nil, notSent(transportError(err, "herdr %s connect %s", method, c.SocketPath))
 	}
 	defer conn.Close()
+	// The context ending (a settle's bound, Close) cuts an in-flight write
+	// or read at once, not at the connection's deadline.
+	stop := context.AfterFunc(callCtx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
+	defer stop()
 	if dl, ok := callCtx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
 	}
@@ -338,6 +345,7 @@ func (c *HerdrClient) GetTerminal(ctx context.Context, addr string) (agentobs.He
 		Title:   raw.Title,
 		Signal:  raw.Signal,
 		State:   raw.State,
+		Reason:  raw.Reason,
 	}
 	if info.Address == "" {
 		info.Address = addr

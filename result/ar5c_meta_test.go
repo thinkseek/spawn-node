@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -199,5 +200,83 @@ func TestAgentReturnRejectsNUL(t *testing.T) {
 		if err == nil || strings.Contains(string(line), `\u0000`) {
 			t.Fatalf("report %q marshalled: %s", r, line)
 		}
+	}
+}
+
+// P2-8: no metadata string may hold a NUL (jsonb refuses \u0000): Marshal
+// refuses one in any field, and HasJSONNUL finds it in keys and nested
+// values alike.
+func TestMetaRejectsNULAnywhere(t *testing.T) {
+	nul := "x\x00y"
+	zero := 0
+	base := Meta{JobID: "agent-0123456789", LeaseEpoch: 1, ExitCode: &zero, LogSHA256: proto.EmptySHA256Hex}
+	if _, err := base.Marshal(); err != nil {
+		t.Fatal(err)
+	}
+	for name, m := range map[string]Meta{
+		"verdict_raw":   func() Meta { m := base; m.VerdictRaw = &nul; return m }(),
+		"env.host":      func() Meta { m := base; m.Env = &Env{Host: nul, Node: "n", Tier: "t"}; return m }(),
+		"wrapper_error": func() Meta { m := base; m.WrapperError = nul; return m }(),
+		"agent_handoff": func() Meta {
+			m := base
+			m.AgentHandoff = &AgentHandoff{HandoffReason: "drain", Terminal: "t", Engine: "claude", LatestKey: nul}
+			return m
+		}(),
+	} {
+		if line, err := m.Marshal(); !errors.Is(err, ErrMetaNUL) {
+			t.Errorf("%s: marshalled %s (%v)", name, line, err)
+		}
+	}
+	for doc, want := range map[string]bool{
+		`{"a":"b"}`:                   false,
+		`{"a":"\u0000"}`:              true,
+		`{"\u0000":1}`:                true,
+		`{"a":[1,{"b":["c\u0000"]}]}`: true,
+		`{"a":"\\u0000"}`:             false, // an escaped backslash, then text
+		`{"a":"\u0001"}`:              false,
+	} {
+		if got := HasJSONNUL([]byte(doc)); got != want {
+			t.Errorf("HasJSONNUL(%s) = %v", doc, got)
+		}
+	}
+}
+
+// P2-8: a meta.json already on disk with \u0000 (written before this
+// check) is abandoned, never sent to wedge the ledger.
+func TestSubmitAbandonsMetaWithNUL(t *testing.T) {
+	_, nodeKey, _ := ed25519.GenerateKey(nil)
+	_, primaryKey, _ := ed25519.GenerateKey(nil)
+	gw := fakegw.New(primaryKey)
+	gw.AddNode(nodeKey.Public().(ed25519.PublicKey))
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+	g, err := transport.ParseGateway(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	mgr, err := leases.Open(dir, filepath.Join(dir, "results"), leases.Options{Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	je := proto.JobEpoch{JobID: "agent-0123456789abcdef", LeaseEpoch: 1}
+	if err := mgr.Add(&proto.Grant{JobID: je.JobID, LeaseEpoch: 1, Kind: "agent"}, gw.SignGrant([]byte(`{}`)), "00000000000000018796a5b4c3d2e1f0", nil, time.Now(), 90*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	mgr.MarkFinished(je, 0)
+	res := mgr.ResultDir(je.JobID, 1)
+	_ = os.MkdirAll(res, 0o700)
+	logBytes := []byte("done\n")
+	meta := `{"v":1,"job_id":"agent-0123456789abcdef","lease_epoch":1,"exit_code":0,"signal":null,"timed_out":false,"self_fenced":false,"seconds":0,"verdict_raw":"a\u0000b","stdout_bytes":5,"log_bytes":5,"log_sha256":"` + proto.SHA256Hex(logBytes) + `"}`
+	_ = os.WriteFile(filepath.Join(res, MetaFile), []byte(meta), 0o600)
+	_ = os.WriteFile(filepath.Join(res, "log"), logBytes, 0o600)
+	sub := &Submitter{Gateway: g, Signer: &fakegw.Signer{Key: nodeKey}, Primary: primaryKey.Public().(ed25519.PublicKey), Leases: mgr, Logf: t.Logf}
+	out, err := sub.Submit(context.Background(), je)
+	if out != Abandon || err == nil || !strings.Contains(err.Error(), "NUL") {
+		t.Fatalf("submit: %v %v", out, err)
+	}
+	if len(gw.Results()) != 0 {
+		t.Fatal("a meta with NUL reached the gateway")
 	}
 }
