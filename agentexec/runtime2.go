@@ -461,34 +461,37 @@ const MaxHandoffBytes = 4 << 10
 // and copies the bundle into the result directory; nil when the wrapper
 // handed nothing back. Every file is agent-controlled: read through
 // readOut/openOut only (no symlink, no FIFO, bounded before reading).
-func (j *Job) agentReturn() (*result.AgentReturn, error) {
-	ret, _, err := handBack(j.r2.dir, j.dir, j.in.Workspace.Base)
-	return ret, err
+func (j *Job) agentReturn() (*result.AgentReturn, *int, error) {
+	ret, _, sig, err := handBack(j.r2.dir, j.dir, j.in.Workspace.Base)
+	return ret, sig, err
 }
 
 // handBack reads jobDir's hand-back (see agentReturn) against base, copies
-// its bundle into resultDir and returns it with the engine's exit status
-// (nil when handoff.json does not say).
-func handBack(jobDir, resultDir, base string) (*result.AgentReturn, *int, error) {
+// its bundle into resultDir and returns it with how the engine ended:
+// exactly one of its exit status and the signal that ended it.
+func handBack(jobDir, resultDir, base string) (*result.AgentReturn, *int, *int, error) {
 	b, err := readOut(jobDir, HandoffFile, MaxHandoffBytes)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var h Handoff
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&h); err != nil {
-		return nil, nil, fmt.Errorf("handoff.json: %v", err)
+		return nil, nil, nil, fmt.Errorf("handoff.json: %v", err)
 	}
 	if h.Base != base {
-		return nil, nil, errors.New("handoff.json names another base")
+		return nil, nil, nil, errors.New("handoff.json names another base")
+	}
+	if (h.EngineExit == nil) == (h.EngineSignal == nil) {
+		return nil, nil, nil, errors.New("handoff.json names neither, or both, an engine exit status and signal")
 	}
 	report, err := readOut(jobDir, ReportFile, proto.MaxAgentReport)
 	if errors.Is(err, os.ErrNotExist) {
 		report, err = nil, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// A stray NUL in the agent's markdown never costs it its committed
 	// bundle: dropped here (out/ is agent-writable), so the strict wire
@@ -496,16 +499,16 @@ func handBack(jobDir, resultDir, base string) (*result.AgentReturn, *int, error)
 	report = bytes.ReplaceAll(report, []byte{0}, nil)
 	ret := &result.AgentReturn{Base: h.Base, Head: h.Head, BundleBytes: h.BundleBytes, BundleSHA256: h.BundleSHA256, Report: string(report)}
 	if err := ret.Validate(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	dst := filepath.Join(resultDir, result.BundleFile)
 	_ = os.Remove(dst)
 	if h.BundleBytes > 0 {
 		if err := copyChecked(jobDir, BundleFile, dst, h.BundleBytes, h.BundleSHA256); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
-	return ret, h.EngineExit, nil
+	return ret, h.EngineExit, h.EngineSignal, nil
 }
 
 // RecoveredLog is the log of a result recovered after a restart.
@@ -541,10 +544,7 @@ func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (
 	if err := os.MkdirAll(resultDir, 0o700); err != nil {
 		return 0, err
 	}
-	ret, exit, err := handBack(jobDir, resultDir, in.Workspace.Base)
-	if err == nil && exit == nil {
-		err = errors.New("handoff.json has no engine exit status")
-	}
+	ret, exit, sig, err := handBack(jobDir, resultDir, in.Workspace.Base)
 	if err != nil {
 		_ = os.RemoveAll(resultDir)
 		return 0, err
@@ -554,7 +554,7 @@ func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (
 		return 0, err
 	}
 	meta := result.Meta{
-		V: 1, JobID: g.JobID, LeaseEpoch: g.LeaseEpoch, ExitCode: exit,
+		V: 1, JobID: g.JobID, LeaseEpoch: g.LeaseEpoch, ExitCode: exit, Signal: sig,
 		StdoutBytes: int64(len(logText)), LogBytes: int64(len(logText)), LogSHA256: proto.SHA256Hex(logText),
 		Env: &env, AgentReturn: ret,
 	}
@@ -565,6 +565,9 @@ func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (
 	if err != nil {
 		_ = os.RemoveAll(resultDir)
 		return 0, err
+	}
+	if exit == nil {
+		return -1, nil // a signal ended the engine (leases: -1 for a signal)
 	}
 	return *exit, nil
 }

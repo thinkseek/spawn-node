@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -185,12 +186,16 @@ func RunInit() int {
 		return fail(ErrMount, "make / private: %v", err)
 	}
 	// 2. The sized tmpfs on the slot (L0); a slot of tmpfs_mb 0 is the
-	// job's own directory on an L1 data mount, used as it is.
+	// job's own directory on an L1 data mount, bound onto itself: a mount
+	// of its own, which stays writable when the data mount is made
+	// read-only (4b).
 	if plan.TmpfsMB > 0 {
 		if err := syscall.Mount("tmpfs", plan.Slot, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV,
 			"size="+strconv.FormatInt(plan.TmpfsMB, 10)+"m,mode=0700"); err != nil {
 			return fail(ErrMount, "tmpfs on %s: %v", plan.Slot, err)
 		}
+	} else if err := syscall.Mount(plan.Slot, plan.Slot, "", syscall.MS_BIND, ""); err != nil {
+		return fail(ErrMount, "bind %s onto itself: %v", plan.Slot, err)
 	}
 	// 3. ro000 masks, then the assertion.
 	for _, m := range plan.Mask {
@@ -228,10 +233,11 @@ func RunInit() int {
 			return fail(ErrMount, "bind %s: %v", b.Dst, err)
 		}
 	}
-	// 4b. "/" read-only (§1.5): the gate writes only its slot and the
-	// mounts below "/" (a tmpfs, an L1 data mount), never the root device.
-	if err := remountReadOnly("/", "/"); err != nil {
-		return fail(ErrMount, "/: %v", err)
+	// 4b. Read-only (§1.5): "/" and every other writable mount but the
+	// slot's own (and the masks): the gate writes only its slot, never the
+	// root device, another tmpfs or the rest of an L1 data mount.
+	if err := confineWrites(&plan); err != nil {
+		return fail(ErrMount, "%v", err)
 	}
 	if err := assertRootReadOnly(); err != nil {
 		return fail(ErrMount, "%v", err)
@@ -297,6 +303,56 @@ func RunInit() int {
 	o.Verdict, o.HasVerdict = readVerdict(plan.at(plan.Verdict))
 	report(o)
 	return 0
+}
+
+// stRDOnly is statfs's ST_RDONLY.
+const stRDOnly = 0x1
+
+// confineWrites remounts read-only "/" and every other writable mount of
+// the namespace (/proc/self/mountinfo, shadowed mounts aside) except the
+// slot's own mount, what lies below it, the masks and pseudo filesystems.
+// "/" and the mount holding the slot's parent must be made read-only (and
+// the parent is then checked so): the job's L1 data mount is no longer
+// writable outside its slot. Another mount this user cannot reach (ENOENT,
+// EACCES) is skipped; any other failure fails closed.
+func confineWrites(plan *Plan) error {
+	slotReal, err := filepath.EvalSymlinks(plan.Slot)
+	if err != nil {
+		return fmt.Errorf("slot: %w", err)
+	}
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return err
+	}
+	ms, err := parseMountinfo(f)
+	f.Close()
+	if err != nil {
+		return err
+	}
+	parent := filepath.Dir(slotReal)
+	parentMount := mountPointOf(ms, parent)
+	for _, mp := range readOnlyTargets(ms, slotReal, plan.Mask) {
+		err := remountReadOnly(mp, mp)
+		switch {
+		case err == nil:
+		case mp == "/" || mp == parentMount:
+			return fmt.Errorf("%s: %w", mp, err)
+		case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.EACCES):
+			// not reachable by this user: nothing it can write there
+		default:
+			return fmt.Errorf("%s: %w", mp, err)
+		}
+	}
+	if slotReal != parent {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(parent, &st); err != nil {
+			return fmt.Errorf("statfs %s: %w", parent, err)
+		}
+		if st.Flags&stRDOnly == 0 {
+			return fmt.Errorf("%s (the slot's parent) is writable after the read-only remounts", parent)
+		}
+	}
+	return nil
 }
 
 // assertRootReadOnly: making a name directly under "/" fails with EROFS

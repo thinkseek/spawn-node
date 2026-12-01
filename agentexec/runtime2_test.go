@@ -712,7 +712,7 @@ func TestRuntime2LateUsageBeforeExitIsDelivered(t *testing.T) {
 
 // P1-4: when the agent's exit cannot be confirmed (the kill never takes),
 // its usage is not claimed delivered (no usage.acked) and its work is not
-// returned (sandbox_failed, no agent_return).
+// returned (no agent_return; the turn timeout ended it: timed_out).
 func TestRuntime2UnconfirmedExitDeliversNothing(t *testing.T) {
 	r2EngineExtra = `sleep 3`
 	var stuck *lateHerdr
@@ -734,7 +734,9 @@ func TestRuntime2UnconfirmedExitDeliversNothing(t *testing.T) {
 	})
 	gw.mu.Lock()
 	defer gw.mu.Unlock()
-	if gw.acked || strings.Contains(meta, `"agent_return"`) || !strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) {
+	// Round 11 (P2-5): the turn timeout ended it: timed_out says so, no
+	// wrapper error over it.
+	if gw.acked || strings.Contains(meta, `"agent_return"`) || !strings.Contains(meta, `"timed_out":true`) || strings.Contains(meta, `"wrapper_error"`) {
 		t.Fatalf("unconfirmed exit: acked=%v meta=%s", gw.acked, meta)
 	}
 }

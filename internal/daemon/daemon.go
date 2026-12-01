@@ -142,16 +142,21 @@ type Node struct {
 	syncErrs        int
 
 	// Config reload (reload.go); reloadMu guards cfg and agentRouted.
-	reloadMu     sync.Mutex
-	cfg          *Config
-	enrolled     []byte
-	tier         string
-	agentRouted  bool
-	dataDirs     []string // readiness's work dirs at boot
-	gateOffered  atomic.Bool
-	probeGate    func() []string // the gate executor's missing programs
-	reprobe      func(ctx context.Context, base *spec.Spec, c *Config, jailVersion string) (*spec.Spec, map[string]string)
-	buildJail    func(ctx context.Context, c *Config) (*agentexec.Jail, string)
+	reloadMu    sync.Mutex
+	cfg         *Config
+	enrolled    []byte
+	tier        string
+	agentRouted bool
+	dataDirs    []string // readiness's work dirs at boot
+	gateOffered atomic.Bool
+	probeGate   func() []string // the gate executor's missing programs
+	reprobe     func(ctx context.Context, base *spec.Spec, c *Config, jailVersion string) (*spec.Spec, map[string]string)
+	buildJail   func(ctx context.Context, c *Config) (*agentexec.Jail, string)
+	jailMasks   func(c *Config) agentexec.MaskSet // what buildJail's jail hides for c
+	// homesSeen is every engine home in force since boot (homesMu): one a
+	// reload retired stays hidden (its logins, its transcripts).
+	homesMu      sync.Mutex
+	homesSeen    map[string]bool
 	unattended   func(base *spec.Spec, c *Config) bool
 	rootPaths    func(c *Config) []string
 	homeConflict func(c *Config) error // engine homes overlapping protected paths
@@ -367,15 +372,25 @@ func Run(ctx context.Context, o Options) error {
 	for _, r := range c.L1Roots {
 		baseMasks.EngineHomeRoots = append(baseMasks.EngineHomeRoots, filepath.Join(r, "spawn-node"))
 	}
-	// buildJail builds and probes the jail for a configuration's engine
-	// homes (boot, and a reload that changes them).
-	n.buildJail = func(ctx context.Context, c *Config) (*agentexec.Jail, string) {
+	// jailMasks is what the jail hides for a configuration: the parents of
+	// its engine homes (each job's own home bound back), and every engine
+	// home a reload retired since boot (never readable again, even under a
+	// parent no longer masked).
+	n.noteEngineHomes(c.AgentEngineHomes)
+	n.jailMasks = func(c *Config) agentexec.MaskSet {
 		masks := baseMasks
 		masks.EngineHomeRoots = slices.Clone(baseMasks.EngineHomeRoots)
+		masks.ForbidReadable = slices.Clone(c.ForbidReadablePaths)
 		for _, h := range c.AgentEngineHomes {
 			masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Dir(h))
 		}
-		return jailSetup(ctx, c, nsSupported, o.Launcher == nil, st.Dir, scratch, masks, o.ProbeJail, logf)
+		masks.ForbidReadable = append(masks.ForbidReadable, n.retiredEngineHomes(c.AgentEngineHomes)...)
+		return masks
+	}
+	// buildJail builds and probes the jail for a configuration's engine
+	// homes (boot, and a reload that changes them).
+	n.buildJail = func(ctx context.Context, c *Config) (*agentexec.Jail, string) {
+		return jailSetup(ctx, c, nsSupported, o.Launcher == nil, st.Dir, scratch, n.jailMasks(c), o.ProbeJail, logf)
 	}
 	n.unattended = func(base *spec.Spec, c *Config) bool {
 		return unattendedOffered(base, c, nsSupported, o.Launcher == nil)
@@ -1198,4 +1213,37 @@ func ExitCode(err error) (int, bool) {
 		return ee.Code, true
 	}
 	return 0, false
+}
+
+// noteEngineHomes adds homes to the engine homes seen since boot.
+func (n *Node) noteEngineHomes(homes map[string]string) {
+	n.homesMu.Lock()
+	defer n.homesMu.Unlock()
+	if n.homesSeen == nil {
+		n.homesSeen = map[string]bool{}
+	}
+	for _, h := range homes {
+		n.homesSeen[filepath.Clean(h)] = true
+	}
+}
+
+// retiredEngineHomes are the engine homes seen since boot that active
+// does not name, sorted.
+func (n *Node) retiredEngineHomes(active map[string]string) []string {
+	n.homesMu.Lock()
+	defer n.homesMu.Unlock()
+	var out []string
+	for h := range n.homesSeen {
+		inUse := false
+		for _, a := range active {
+			if filepath.Clean(a) == h {
+				inUse = true
+			}
+		}
+		if !inUse {
+			out = append(out, h)
+		}
+	}
+	slices.Sort(out)
+	return out
 }

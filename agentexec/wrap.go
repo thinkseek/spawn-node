@@ -53,9 +53,11 @@ type Handoff struct {
 	Head         string `json:"head"`
 	BundleBytes  int64  `json:"bundle_bytes"`
 	BundleSHA256 string `json:"bundle_sha256"`
-	// EngineExit is the engine's exit status: a daemon that restarts
-	// before publishing the result recovers it from here.
-	EngineExit *int `json:"engine_exit,omitempty"`
+	// EngineExit is the engine's exit status, or EngineSignal the signal
+	// that ended it (exactly one): a daemon that restarts before
+	// publishing the result recovers it from here.
+	EngineExit   *int `json:"engine_exit,omitempty"`
+	EngineSignal *int `json:"engine_signal,omitempty"`
 }
 
 // WrapOptions is agent-wrap's command line.
@@ -146,18 +148,22 @@ func Wrap(o WrapOptions) int {
 	if _, err := o.git(ctx, ws, "checkout", "--quiet", "--detach", o.Base); err != nil {
 		return fail("%v", err)
 	}
-	status := runEngine(o, ws)
-	if err := o.handBack(ctx, status); err != nil {
+	exit, sig := runEngine(o, ws)
+	if err := o.handBack(ctx, exit, sig); err != nil {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: hand back: %v\n", err)
 		return WrapFailedExit
 	}
-	return status
+	if sig != nil {
+		return 128 + *sig // the process status; handoff.json keeps the signal
+	}
+	return *exit
 }
 
 // runEngine runs the engine in this process group with the PTY as its
-// standard streams, forwarding HUP, INT and TERM; its status (128+signal
-// when a signal ended it).
-func runEngine(o WrapOptions, ws string) int {
+// standard streams, forwarding HUP, INT and TERM; it returns exactly one
+// of its exit status and the signal that ended it.
+func runEngine(o WrapOptions, ws string) (exit, sig *int) {
+	code := func(c int) (*int, *int) { return &c, nil }
 	cmd := exec.Command(o.Engine[0], o.Engine[1:]...)
 	cmd.Dir = ws
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = o.Stdin, o.Stdout, o.Stderr
@@ -166,7 +172,7 @@ func runEngine(o WrapOptions, ws string) int {
 	defer signal.Stop(sigs)
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: start %s: %v\n", o.Engine[0], err)
-		return 127
+		return code(127)
 	}
 	done := make(chan struct{})
 	go func() {
@@ -182,22 +188,23 @@ func runEngine(o WrapOptions, ws string) int {
 	err := cmd.Wait()
 	close(done)
 	if err == nil {
-		return 0
+		return code(0)
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			return 128 + int(ws.Signal())
+			s := int(ws.Signal())
+			return nil, &s
 		}
-		return ee.ExitCode()
+		return code(ee.ExitCode())
 	}
-	return 127
+	return code(127)
 }
 
 // handBack commits the engine's work, bundles base..HEAD, copies the
 // report and writes handoff.json (last: its presence means the rest is
 // complete).
-func (o WrapOptions) handBack(ctx context.Context, status int) error {
+func (o WrapOptions) handBack(ctx context.Context, exit, sig *int) error {
 	ws := o.Workspace()
 	if _, err := o.git(ctx, ws, "add", "-A", "--", ".", ":(exclude).spawn"); err != nil {
 		return err
@@ -220,7 +227,7 @@ func (o WrapOptions) handBack(ctx context.Context, status int) error {
 	if !proto.IsLowerHex(head, 40) {
 		return fmt.Errorf("HEAD %q", head)
 	}
-	h := Handoff{Base: o.Base, Head: head, BundleSHA256: hex.EncodeToString(sha256.New().Sum(nil)), EngineExit: &status}
+	h := Handoff{Base: o.Base, Head: head, BundleSHA256: hex.EncodeToString(sha256.New().Sum(nil)), EngineExit: exit, EngineSignal: sig}
 	bundle := filepath.Join(o.Out, BundleFile)
 	_ = os.Remove(bundle)
 	if head != o.Base {

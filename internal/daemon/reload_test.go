@@ -461,3 +461,54 @@ func TestReloadRefusesOverlappingEngineHomes(t *testing.T) {
 		}
 	}
 }
+
+// Round 11 (P1-2): a reload that moves agent_engine_homes["claude"] to
+// another parent keeps the retired home hidden in the rebuilt jail (its
+// parent is no longer masked: its logins and transcripts would be
+// readable), and in every jail after it; a home back in force is bound
+// back as usual, not forbidden.
+func TestReloadKeepsRetiredEngineHomeMasked(t *testing.T) {
+	parentA, parentB := t.TempDir(), t.TempDir()
+	h1, h2 := filepath.Join(parentA, "claude"), filepath.Join(parentB, "claude")
+	for _, h := range []string{h1, h2} {
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := func(h string) string {
+		return `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{"claude":"` + h + `"}}`
+	}
+	_, d, path := reloadNode(t, cfg(h1))
+	var masks []string
+	var forbid []string
+	d.reloadMu.Lock()
+	if d.jailMasks == nil {
+		d.reloadMu.Unlock()
+		t.Fatal("Run left jailMasks unset")
+	}
+	d.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
+		m := d.jailMasks(c)
+		masks, forbid = m.Masks(), m.ForbidReadable
+		return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
+	}
+	d.unattended = func(*spec.Spec, *Config) bool { return false }
+	d.rootPaths = func(*Config) []string { return nil }
+	d.reloadMu.Unlock()
+
+	writeConfig(t, path, cfg(h2))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload to %s: %+v", h2, res)
+	}
+	if !slices.Contains(masks, h1) || !slices.Contains(forbid, h1) || !slices.Contains(masks, parentB) || slices.Contains(masks, parentA) {
+		t.Fatalf("masks after moving the home: %v (forbid %v)", masks, forbid)
+	}
+	// Back to h1: h1 is in force again (its parent masked, the home bound
+	// back), h2 is now the retired one.
+	writeConfig(t, path, cfg(h1))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload back to %s: %+v", h1, res)
+	}
+	if slices.Contains(forbid, h1) || !slices.Contains(forbid, h2) || !slices.Contains(masks, parentA) {
+		t.Fatalf("masks after moving it back: %v (forbid %v)", masks, forbid)
+	}
+}
