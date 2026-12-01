@@ -166,7 +166,7 @@ type stagedReload struct {
 const (
 	reasonSpecTooBig = "new spec does not encode with the holds now in force; nothing applied"
 	reasonBeatTooBig = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
-	reasonTmpfsBad   = "the tmpfs budget would be negative; nothing applied"
+	reasonTmpfsBad   = "the tmpfs budget would be out of bounds; nothing applied"
 )
 
 // applyReload commits st as a whole; it runs inside Loop.Between. It first
@@ -208,7 +208,7 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 		missing = n.probeGate()
 	}
 	tmpfsTotal := base.TmpfsBudgetMB
-	if tmpfsTotal < 0 {
+	if CheckTmpfsBudget(tmpfsTotal) != nil {
 		return reasonTmpfsBad
 	}
 	if !n.Loop.BeatFitsTmpfs(body, pools, tmpfsTotal, n.Readiness.Preview(next.Floors(), previewDirs, missing)) {
@@ -233,7 +233,7 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	n.gcPol = pol
 	n.policyMu.Unlock()
 	if st.eff != nil {
-		_ = n.Budget.SetTotal(tmpfsTotal) // cannot fail: tmpfsTotal >= 0
+		_ = n.Budget.SetTotal(tmpfsTotal) // cannot fail: CheckTmpfsBudget passed
 		n.Loop.SetSpecPoolsTmpfs(body, pools, tmpfsTotal)
 	}
 	return ""

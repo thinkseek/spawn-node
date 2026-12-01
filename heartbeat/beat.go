@@ -1,7 +1,10 @@
 package heartbeat
 
 import (
+	"cmp"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/thinkseek/spawn-node/leases"
@@ -18,6 +21,8 @@ type beatInputs struct {
 	load1Milli *int64
 	power      *proto.PowerTelemetry
 	warmBases  []string
+	tmpfsUsed  int64 // the local budget's reservations (see Config.TmpfsUsed)
+	worstFree  bool  // BeatFits: every free count at its widest possible value
 }
 
 // BuildBeat makes the beat body: the full form, then without the storage
@@ -46,12 +51,45 @@ func (l *Loop) BeatFits(specBody []byte, pools proto.Pools, unready []proto.Unre
 }
 
 // BeatFitsTmpfs is BeatFits with the tmpfs budget total the beat would
-// advertise. A config reload asks it before committing.
+// advertise. A config reload asks it before committing. It answers for
+// every beat the leases now held can lead to: each free count (tmpfs and
+// every pool) is sized at its widest possible value (a lease finishing
+// frees what it held: 0 can become the whole total), and the beat is
+// built both with the leases running and with all of them finished
+// (moved to lease_results_pending).
 func (l *Loop) BeatFitsTmpfs(specBody []byte, pools proto.Pools, tmpfsTotalMB int64, unready []proto.UnreadyReason) bool {
 	in := l.quietInputs()
 	in.unready = slices.Compact(slices.Sorted(slices.Values(unready)))
-	_, ok, err := l.encodeBeat(proto.EdgeCompleted, specBody, append(proto.Pools(nil), pools...), tmpfsTotalMB, in)
-	return err == nil && ok
+	in.worstFree = true
+	finished := in
+	finished.running = nil
+	finished.pending = slices.Clone(in.pending)
+	for _, h := range in.running {
+		finished.pending = append(finished.pending, h.JobEpoch)
+	}
+	slices.SortFunc(finished.pending, func(a, b proto.JobEpoch) int {
+		if c := strings.Compare(a.JobID, b.JobID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.LeaseEpoch, b.LeaseEpoch)
+	})
+	for _, v := range []beatInputs{in, finished} {
+		_, ok, err := l.encodeBeat(proto.EdgeCompleted, specBody, append(proto.Pools(nil), pools...), tmpfsTotalMB, v)
+		if err != nil || !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// widest is whichever value a free count can take from now on serializes
+// longest: free only grows (leases finishing) up to its total, and a
+// negative free (a pool over-committed by a reload) is widest now.
+func widest(free, total int64) int64 {
+	if len(strconv.FormatInt(free, 10)) > len(strconv.FormatInt(total, 10)) {
+		return free
+	}
+	return total
 }
 
 // liveInputs measures readiness (kept for Snapshot), takes any pending
@@ -85,6 +123,7 @@ func (l *Loop) liveInputs() (beatInputs, error) {
 		in.power = curPower
 	}
 	in.warmBases = l.warmBases()
+	in.tmpfsUsed = l.tmpfsUsed()
 	return in, nil
 }
 
@@ -124,6 +163,7 @@ func (l *Loop) quietInputs() beatInputs {
 	}
 	in.load1Milli = l.sampleLoad1()
 	in.warmBases = l.warmBases()
+	in.tmpfsUsed = l.tmpfsUsed()
 	return in
 }
 
@@ -151,15 +191,17 @@ func (l *Loop) warmBases() []string {
 
 // encodeBeat builds the beat from its parts and trims it to the budget.
 // pools is the caller's own copy (its Free is reduced by running leases).
-// The tmpfs Free is held within [0, tmpfsTotal]: after a reload lowered
-// the total under what running leases hold, the beat says nothing is free
-// rather than a negative amount.
+// The tmpfs reserved is the larger of the running leases' declared
+// tmpfs_mb and what the local budget holds (in.tmpfsUsed), and its Free
+// is held within [0, tmpfsTotal]: after a reload lowered the total under
+// what running jobs hold, the beat says nothing is free rather than a
+// negative amount.
 func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfsTotal int64, in beatInputs) (body []byte, ok bool, err error) {
-	tmpfsFree := tmpfsTotal
+	var declaredTmpfs int64
 	for _, h := range in.running {
 		for name, n := range h.Cost {
 			if name == "tmpfs_mb" {
-				tmpfsFree -= n
+				declaredTmpfs += n
 				continue
 			}
 			for i := range pools {
@@ -169,7 +211,13 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 			}
 		}
 	}
-	tmpfsFree = min(max(tmpfsFree, 0), max(tmpfsTotal, 0))
+	tmpfsFree := min(max(tmpfsTotal-max(declaredTmpfs, in.tmpfsUsed), 0), max(tmpfsTotal, 0))
+	if in.worstFree {
+		tmpfsFree = max(tmpfsTotal, 0)
+		for i := range pools {
+			pools[i].Free = widest(pools[i].Free, pools[i].Total)
+		}
+	}
 	state := "idle"
 	if len(in.running)+len(in.pending) > 0 {
 		state = "active"

@@ -1,0 +1,169 @@
+package heartbeat
+
+import (
+	"encoding/json"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+func (h *harness) holdLease(job string, cost map[string]int64) proto.JobEpoch {
+	h.t.Helper()
+	g := &proto.Grant{JobID: job, LeaseEpoch: 1, Kind: "gate", Cost: cost}
+	if err := h.mgr.Add(g, proto.SignedGrant{}, h.loop.cfg.BootID, nil, time.Now(), time.Hour); err != nil {
+		h.t.Fatal(err)
+	}
+	return proto.JobEpoch{JobID: job, LeaseEpoch: 1}
+}
+
+func (h *harness) builtBeat() (proto.Heartbeat, int, bool) {
+	h.t.Helper()
+	body, ok, err := h.loop.BuildBeat(proto.EdgeCompleted)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var hb proto.Heartbeat
+	if ok {
+		if err := json.Unmarshal(body, &hb); err != nil {
+			h.t.Fatal(err)
+		}
+		if err := proto.ValidateHeartbeat(hb); err != nil {
+			h.t.Fatalf("built beat fails validation: %v", err)
+		}
+	}
+	return hb, len(body), ok
+}
+
+// A lease finishing between a reload's check and the next beat frees the
+// tmpfs it held (free 0 becomes the whole total, 4 more bytes) and moves
+// it to lease_results_pending: a configuration whose beat fits now only
+// with free 0 is refused by BeatFitsTmpfs, since the beat after the job
+// ends would pass 4 KiB.
+func TestBeatFitsTmpfsCountsLeaseFinishing(t *testing.T) {
+	const total = 20480
+	h := newHarness(t, opts{cfg: func(c *Config) { c.TmpfsTotalMB = total }})
+	je := h.holdLease("gate-tmpfs-finish-0001", map[string]int64{"gate_sandbox": 1, "tmpfs_mb": total})
+	spec := h.loop.Spec()
+	pad := func(k int) proto.Pools {
+		return proto.Pools{{Name: "gate_sandbox", Free: 4, Total: 4}, {Name: "p" + strings.Repeat("a", k), Free: 1, Total: 1}}
+	}
+	// The widest padding whose beat fits now (free 0, phase dropped).
+	k := -1
+	for i := 3000; i < 4096; i++ {
+		h.loop.SetSpecPoolsTmpfs(spec, pad(i), total)
+		if _, _, ok := h.builtBeat(); !ok {
+			break
+		}
+		k = i
+	}
+	if k < 0 {
+		t.Fatal("setup: no padding fits")
+	}
+	h.loop.SetSpecPoolsTmpfs(spec, pad(k), total)
+	hb, size, _ := h.builtBeat()
+	if hb.TmpfsBudgetMB != (proto.FreeTotal{Free: 0, Total: total}) || size > proto.MaxHeartbeatBody {
+		t.Fatalf("setup: beat %d bytes, tmpfs %+v", size, hb.TmpfsBudgetMB)
+	}
+	if h.loop.BeatFitsTmpfs(spec, pad(k), total, nil) {
+		t.Fatalf("BeatFitsTmpfs accepted a %d-byte beat that grows when its lease ends", size)
+	}
+	// What it guarded against: the lease ends, and the beat is over.
+	h.mgr.MarkFinished(je, 0)
+	if _, size, ok := h.builtBeat(); ok {
+		t.Fatalf("the beat after the lease ended fits (%d bytes): the check was not needed", size)
+	}
+	// With room for the growth, both agree it fits.
+	h.loop.SetSpecPoolsTmpfs(spec, pad(k-8), total)
+	if !h.loop.BeatFitsTmpfs(spec, pad(k-8), total, nil) {
+		t.Fatal("BeatFitsTmpfs refused a beat with room to grow")
+	}
+	if hb, _, ok := h.builtBeat(); !ok || hb.TmpfsBudgetMB != (proto.FreeTotal{Free: total, Total: total}) || len(hb.LeaseResultsPending) != 1 {
+		t.Fatalf("finished beat: fits %v, tmpfs %+v", ok, hb.TmpfsBudgetMB)
+	}
+}
+
+// The beat's free tmpfs and the grant check count what the local budget
+// actually holds, not only the running leases' declared cost.tmpfs_mb:
+// (a) a job charged the gate's cap because its grant declared none, and
+// (b) a fenced job whose reservation is not released yet.
+func TestTmpfsFreeCountsLocalReservations(t *testing.T) {
+	var used atomic.Int64
+	h := newHarness(t, opts{cfg: func(c *Config) { c.TmpfsUsed = used.Load }})
+	const total = 65536
+
+	// (a) A lease without cost.tmpfs_mb, charged 16384 locally.
+	je := h.holdLease("gate-fallback-charge-1", map[string]int64{"gate_sandbox": 1})
+	used.Store(16384)
+	if hb, _, _ := h.builtBeat(); hb.TmpfsBudgetMB != (proto.FreeTotal{Free: total - 16384, Total: total}) {
+		t.Fatalf("fallback charge: tmpfs %+v", hb.TmpfsBudgetMB)
+	}
+	if h.loop.fits(map[string]int64{"tmpfs_mb": total - 16384 + 1}) || !h.loop.fits(map[string]int64{"tmpfs_mb": total - 16384}) {
+		t.Fatal("fits ignores the fallback charge")
+	}
+	// Declared costs above what is reserved still count.
+	used.Store(0)
+	h.holdLease("gate-declared-cost-01", map[string]int64{"gate_sandbox": 1, "tmpfs_mb": 20480})
+	if hb, _, _ := h.builtBeat(); hb.TmpfsBudgetMB.Free != total-20480 {
+		t.Fatalf("declared cost: tmpfs %+v", hb.TmpfsBudgetMB)
+	}
+
+	// (b) Both leases gone (fenced), the reservations not released yet.
+	h.mgr.Fence(je, "lease_fenced")
+	h.mgr.Fence(proto.JobEpoch{JobID: "gate-declared-cost-01", LeaseEpoch: 1}, "lease_fenced")
+	eventually(t, 5*time.Second, "the leases gone", func() bool { r, _ := h.mgr.Snapshot(); return len(r) == 0 })
+	used.Store(16384 + 20480)
+	if hb, _, _ := h.builtBeat(); hb.TmpfsBudgetMB != (proto.FreeTotal{Free: total - 36864, Total: total}) {
+		t.Fatalf("fenced, unreleased: tmpfs %+v", hb.TmpfsBudgetMB)
+	}
+	if h.loop.fits(map[string]int64{"tmpfs_mb": 36864}) {
+		t.Fatal("fits ignores reservations of fenced jobs")
+	}
+	// More held than the total: nothing free, never negative.
+	used.Store(total + 1)
+	if hb, _, _ := h.builtBeat(); hb.TmpfsBudgetMB != (proto.FreeTotal{Free: 0, Total: total}) {
+		t.Fatalf("over-committed: tmpfs %+v", hb.TmpfsBudgetMB)
+	}
+	used.Store(0)
+	if hb, _, _ := h.builtBeat(); hb.TmpfsBudgetMB != (proto.FreeTotal{Free: total, Total: total}) {
+		t.Fatalf("released: tmpfs %+v", hb.TmpfsBudgetMB)
+	}
+}
+
+// The same for a reservation with no lease behind it (a fenced job whose
+// namespace is not gone yet): no running lease finishing shows the growth,
+// so BeatFitsTmpfs sizes the free count at its widest.
+func TestBeatFitsTmpfsCountsReleaseWithoutLease(t *testing.T) {
+	const total = 20480
+	var used atomic.Int64
+	used.Store(total)
+	h := newHarness(t, opts{cfg: func(c *Config) { c.TmpfsTotalMB, c.TmpfsUsed = total, used.Load }})
+	spec := h.loop.Spec()
+	pad := func(k int) proto.Pools {
+		return proto.Pools{{Name: "gate_sandbox", Free: 4, Total: 4}, {Name: "p" + strings.Repeat("a", k), Free: 1, Total: 1}}
+	}
+	k := -1
+	for i := 3000; i < 4096; i++ {
+		h.loop.SetSpecPoolsTmpfs(spec, pad(i), total)
+		if _, _, ok := h.builtBeat(); !ok {
+			break
+		}
+		k = i
+	}
+	if k < 0 {
+		t.Fatal("setup: no padding fits")
+	}
+	h.loop.SetSpecPoolsTmpfs(spec, pad(k), total)
+	if hb, _, ok := h.builtBeat(); !ok || hb.TmpfsBudgetMB.Free != 0 {
+		t.Fatalf("setup: fits %v, tmpfs %+v", ok, hb.TmpfsBudgetMB)
+	}
+	if h.loop.BeatFitsTmpfs(spec, pad(k), total, nil) {
+		t.Fatal("BeatFitsTmpfs accepted a beat that grows when the reservation is released")
+	}
+	used.Store(0)
+	if _, size, ok := h.builtBeat(); ok {
+		t.Fatalf("the beat after the release fits (%d bytes): the check was not needed", size)
+	}
+}

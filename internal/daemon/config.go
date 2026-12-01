@@ -19,6 +19,7 @@ import (
 	"github.com/thinkseek/spawn-node/executor"
 	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/internal/readiness"
+	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/spec"
 )
 
@@ -282,8 +283,10 @@ func (c *Config) validate() error {
 			return invalidField(f.name, "%s %d must be 0 (the default) to %d GiB", f.name, f.gb, maxFloorGB)
 		}
 	}
-	if c.TmpfsBudgetMB != nil && *c.TmpfsBudgetMB < 0 {
-		return invalidField("tmpfs_budget_mb", "tmpfs_budget_mb %d must be 0 or positive", *c.TmpfsBudgetMB)
+	if c.TmpfsBudgetMB != nil {
+		if err := CheckTmpfsBudget(*c.TmpfsBudgetMB); err != nil {
+			return err
+		}
 	}
 	if c.GateCapMB < 0 {
 		return invalidField("gate_cap_mb", "gate_cap_mb %d must be 0 (the default) or positive", c.GateCapMB)
@@ -298,6 +301,16 @@ func (c *Config) validate() error {
 		if q <= 0 || q > maxQuotaBytes {
 			return invalidField("gc_quotas", "gc_quotas[%q] %d must be 1 to %d bytes", ns, q, int64(maxQuotaBytes))
 		}
+	}
+	return nil
+}
+
+// CheckTmpfsBudget bounds a tmpfs_budget_mb (from the file or the enrolled
+// spec) to what a heartbeat can carry: 0 (no tmpfs reservation fits, so no
+// tmpfs-backed gate runs) to proto.MaxWireSize MB.
+func CheckTmpfsBudget(mb int64) error {
+	if mb < 0 || mb > proto.MaxWireSize {
+		return invalidField("tmpfs_budget_mb", "tmpfs_budget_mb %d must be 0 to %d", mb, int64(proto.MaxWireSize))
 	}
 	return nil
 }

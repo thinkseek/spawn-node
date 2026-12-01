@@ -61,6 +61,10 @@ type Gateway struct {
 	OnSpec func(env proto.Envelope, body []byte) Reply
 	// Now is the gateway's clock in Unix ms.
 	Now func() uint64
+	// RefuseUnknownNodes answers a request (other than enroll) from a node
+	// the gateway does not know with a signed 401 unknown_node, as the real
+	// gateway does, instead of recording a violation.
+	RefuseUnknownNodes bool
 
 	// Artifacts are served at GET /node/v1/artifacts/<digest> with Range
 	// (unsigned bodies: the content address verifies them).
@@ -221,6 +225,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
 		pub = g.nodes[r.Header.Get(proto.HeaderNodeID)]
 		g.mu.Unlock()
+		if pub == nil && g.RefuseUnknownNodes {
+			seq, _ := proto.ParseDecimal(r.Header.Get(proto.HeaderNodeSeq))
+			env := proto.Envelope{Method: r.Method, Path: r.RequestURI, NodeID: r.Header.Get(proto.HeaderNodeID),
+				BootID: r.Header.Get(proto.HeaderNodeBoot), Seq: seq}
+			g.mu.Lock()
+			g.seen = append(g.seen, Seen{env, body, time.Now()})
+			g.mu.Unlock()
+			g.write(w, env, g.Refusal(401, "unknown_node"))
+			return
+		}
 		if pub == nil {
 			pub = make(ed25519.PublicKey, ed25519.PublicKeySize) // verification fails below
 		}

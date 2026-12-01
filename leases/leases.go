@@ -211,6 +211,36 @@ func Open(stateDir, resultsDir string, opt Options) (*Manager, error) {
 	return m, nil
 }
 
+// Outstanding counts, without opening the table or changing anything, the
+// leases stateDir/leases.json still holds: running ones (a process that
+// stopped uncleanly; the next boot fences them with the node's key) and
+// finished ones whose result the primary has not acknowledged (uploaded
+// and signed with the node's key). Both belong to the node's current
+// identity, so a re-enrollment must not replace it while either is left.
+// No table is none; an unreadable one is an error (the caller cannot
+// know).
+func Outstanding(stateDir string) (running, finished int, err error) {
+	b, err := os.ReadFile(filepath.Join(stateDir, FileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	var f file
+	if err := json.Unmarshal(b, &f); err != nil {
+		return 0, 0, fmt.Errorf("%s: %w", FileName, err)
+	}
+	for _, e := range f.Leases {
+		if e.State == Finished {
+			finished++
+		} else {
+			running++
+		}
+	}
+	return running, finished, nil
+}
+
 // ResultDir is results/<job>.<epoch>/.
 func (m *Manager) ResultDir(job string, epoch uint64) string {
 	return filepath.Join(m.resultsDir, job+"."+strconv.FormatUint(epoch, 10))

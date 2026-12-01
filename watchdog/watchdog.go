@@ -100,6 +100,18 @@ func (b *Budget) Total() int64 {
 	return b.total
 }
 
+// Used is the sum of the reservations held (it may exceed Total after a
+// reload lowered the total).
+func (b *Budget) Used() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var sum int64
+	for _, v := range b.used {
+		sum += v
+	}
+	return sum
+}
+
 // Free is what is not reserved (0 when reservations held from before a
 // smaller total exceed it).
 func (b *Budget) Free() int64 {

@@ -366,6 +366,9 @@ func ValidateHeartbeat(hb Heartbeat) error {
 	if hb.MemAvailableMB != nil && (*hb.MemAvailableMB < 0 || *hb.MemAvailableMB > MaxWireSize) {
 		return fmt.Errorf("heartbeat: mem_available_mb %d out of bounds", *hb.MemAvailableMB)
 	}
+	if t := hb.TmpfsBudgetMB; t.Free < 0 || t.Free > t.Total || t.Total > MaxWireSize {
+		return fmt.Errorf("heartbeat: tmpfs_budget_mb free %d / total %d out of bounds (want 0 <= free <= total <= %d)", t.Free, t.Total, int64(MaxWireSize))
+	}
 	return ValidatePower(hb.Power)
 }
 
