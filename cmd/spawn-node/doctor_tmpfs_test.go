@@ -1,13 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/enroll"
+	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/daemon"
 	"github.com/thinkseek/spawn-node/spec"
 )
@@ -93,6 +98,63 @@ func TestDoctorScopesIncludeEnrolledGate(t *testing.T) {
 		rep := evaluateGateReadiness("", cfg, t.TempDir(), stateDir, true, false, bwrapReport{})
 		if rep.Ready || !slices.ContainsFunc(rep.Issues, func(s string) bool { return strings.Contains(s, "tmpfs_budget_mb=0") }) {
 			t.Fatalf("enrolled gate with a zero budget not flagged: %q", rep.Issues)
+		}
+	}
+}
+
+// An agent-only node (agent_engines, gate_sandbox 0) that inherits an
+// out-of-range tmpfs_budget_mb from spec.json is unhealthy: the daemon
+// checks that budget at every start, gate or no gate. In range, the same
+// node is healthy.
+func TestDoctorAgentOnlyChecksInheritedTmpfsBudget(t *testing.T) {
+	origNSSup, origBwrap, origHerdr, origEngine := probeSandboxSupported, probeBwrap, probeHerdr, probeEngine
+	t.Cleanup(func() {
+		probeSandboxSupported, probeBwrap, probeHerdr, probeEngine = origNSSup, origBwrap, origHerdr, origEngine
+	})
+	probeSandboxSupported = func() bool { return false }
+	probeBwrap = func(context.Context, bool) bwrapReport { return bwrapReport{Error: "no bwrap"} }
+	probeHerdr = func(_ context.Context, sock string) agentexec.HerdrProbeResult {
+		return agentexec.HerdrProbeResult{OK: true, Socket: sock, Generation: 1, Version: "herdr-0.9.0"}
+	}
+	probeEngine = func(_ context.Context, engine, bin string) agentexec.EngineProbeResult {
+		return agentexec.EngineProbeResult{Engine: engine, OK: true, Binary: bin, Version: "claude 1.0.0"}
+	}
+	for _, tc := range []struct {
+		budget  string
+		healthy bool
+	}{{"8796093022208", false}, {"8796093022207", true}, {"0", true}} {
+		root := t.TempDir()
+		casDir := filepath.Join(root, "cas")
+		if _, err := d6cas.Open(casDir); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(root, "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		spec := `{"v":1,"name":"n","cell_id":"c0","labels":["darwin"],"resources_total":{"cores":1,"mem_mb":1,"disk_mb":1},"capacities_total":{"gate_sandbox":0,"agent_claude":2},"tmpfs_budget_mb":` + tc.budget + `}`
+		if err := os.WriteFile(filepath.Join(stateDir, enroll.SpecFile), []byte(spec), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgBytes, _ := json.Marshal(map[string]any{
+			"herdr_socket":  filepath.Join(root, "hc.sock"),
+			"agent_engines": map[string]string{"claude": "/usr/local/bin/claude"},
+		})
+		cfgPath := filepath.Join(root, "agent-only.json")
+		if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errb bytes.Buffer
+		code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgPath, "--json", "--strict"}, nil, &out, &errb)
+		var rep diagnosticReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("budget %s: %v\n%s", tc.budget, err, out.String())
+		}
+		if rep.GateReadiness != nil {
+			t.Fatalf("budget %s: gate readiness evaluated for an agent-only node", tc.budget)
+		}
+		if rep.Healthy != tc.healthy || (code == exitOK) != tc.healthy || (rep.TmpfsBudgetIssue == "") != tc.healthy {
+			t.Fatalf("budget %s: healthy %v exit %d issue %q, want healthy %v", tc.budget, rep.Healthy, code, rep.TmpfsBudgetIssue, tc.healthy)
 		}
 	}
 }

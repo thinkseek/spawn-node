@@ -45,37 +45,80 @@ var replacedFiles = []string{KeyFile, SpecFile, PrimaryPubFile}
 // stops it before its rename: "." + name + ".tmp" + os.CreateTemp's digits.
 var stagingTempRE = regexp.MustCompile(`^\.(node\.key|spec\.json|primary\.pub|replace\.json|COMMITTED)\.tmp[0-9]+$`)
 
-// cleanStaging removes the temporary files an interrupted write left in
-// the staging directory dir and checks what remains: only the staging's
-// own names, each a regular file. Anything else (another name, a
-// symlink, a directory) fails closed, untouched.
-func cleanStaging(dir string) error {
+// stagingEntries checks every entry of the staging directory dir before
+// anything acts on it: only the staging's own names and the temporary
+// files an interrupted WriteFileDurable leaves (.<name>.tmp<digits>),
+// each a regular file (never a symlink or a directory). Anything else
+// fails closed, untouched. It returns the own names and the temporary
+// files apart.
+func stagingEntries(dir string) (own, temps []string, err error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	for _, e := range ents {
 		n := e.Name()
 		known := n == CommittedFile || n == ReplaceRecordFile || slices.Contains(replacedFiles, n)
 		temp := stagingTempRE.MatchString(n)
 		if !known && !temp {
-			return fmt.Errorf("%s: unexpected entry %q", ReplaceDir, n)
+			return nil, nil, fmt.Errorf("%s: unexpected entry %q", ReplaceDir, n)
 		}
-		p := filepath.Join(dir, n)
-		fi, err := os.Lstat(p)
+		fi, err := os.Lstat(filepath.Join(dir, n))
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("%s: %q is not a regular file", ReplaceDir, n)
+			return nil, nil, fmt.Errorf("%s: %q is not a regular file", ReplaceDir, n)
 		}
 		if temp {
-			if err := os.Remove(p); err != nil {
-				return err
-			}
+			temps = append(temps, n)
+		} else {
+			own = append(own, n)
+		}
+	}
+	return own, temps, nil
+}
+
+// cleanStaging checks the staging (stagingEntries) and removes the
+// temporary files an interrupted write left in it.
+func cleanStaging(dir string) error {
+	_, temps, err := stagingEntries(dir)
+	if err != nil {
+		return err
+	}
+	for _, n := range temps {
+		if err := os.Remove(filepath.Join(dir, n)); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// openStaging checks the staging directory of s, if any: a private
+// directory of its own (never a symlink) holding only valid entries. An
+// empty one (a crash after a roll-forward removed its last file) is
+// removed. exists reports a staging that is still there.
+func (s *State) openStaging() (exists bool, err error) {
+	dir := filepath.Join(s.Dir, ReplaceDir)
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	if err := checkPrivate(dir, true); err != nil {
+		return false, err
+	}
+	own, temps, err := stagingEntries(dir)
+	if err != nil {
+		return false, err
+	}
+	if len(own)+len(temps) > 0 {
+		return true, nil
+	}
+	if err := os.Remove(dir); err != nil {
+		return false, err
+	}
+	return false, syncDir(s.Dir)
 }
 
 // renameHook, when set (tests), runs before each roll-forward rename and
@@ -110,11 +153,7 @@ func (s *State) replacePath(name string) string { return filepath.Join(s.Dir, Re
 // that is not whole (a crash while staging) is reported as an error naming
 // the directory, never guessed at.
 func (s *State) LoadReplacement() (*Replacement, error) {
-	dir := filepath.Join(s.Dir, ReplaceDir)
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err := checkPrivate(dir, true); err != nil {
+	if exists, err := s.openStaging(); err != nil || !exists {
 		return nil, err
 	}
 	for _, f := range []string{KeyFile, SpecFile, ReplaceRecordFile} {
@@ -136,7 +175,7 @@ func (s *State) LoadReplacement() (*Replacement, error) {
 	}
 	var rec replaceRecord
 	if err := json.Unmarshal(b, &rec); err != nil || rec.V != 1 || (rec.BootID != "" && !proto.IsLowerHex(rec.BootID, 32)) ||
-		(rec.PinPrefix != "" && !proto.IsLowerHex(rec.PinPrefix, 32)) {
+		(rec.PinPrefix != "" && !proto.IsLowerHex(rec.PinPrefix, 32)) || rec.NextSeq > proto.MaxWireSize {
 		return nil, fmt.Errorf("%s/%s: unreadable", ReplaceDir, ReplaceRecordFile)
 	}
 	return &Replacement{Key: priv, Spec: spec, BootID: rec.BootID, NextSeq: rec.NextSeq, PinPrefix: rec.PinPrefix}, nil
@@ -153,6 +192,9 @@ func (s *State) StageReplacement(r *Replacement) error {
 	}
 	if r.PinPrefix != "" && !proto.IsLowerHex(r.PinPrefix, 32) {
 		return errors.New("replacement: invalid pin_prefix")
+	}
+	if r.NextSeq > proto.MaxWireSize { // a seq is below 2^53
+		return errors.New("replacement: next_seq out of range")
 	}
 	dir := filepath.Join(s.Dir, ReplaceDir)
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -180,19 +222,28 @@ func (s *State) StageReplacement(r *Replacement) error {
 	return syncDir(s.Dir)
 }
 
-// DiscardReplacement removes an uncommitted staging (nothing if none).
+// DiscardReplacement removes an uncommitted staging (nothing if none):
+// its entries are checked first (openStaging), then each regular file and
+// the directory are removed; nothing is ever followed through a symlink.
 func (s *State) DiscardReplacement() error {
-	dir := filepath.Join(s.Dir, ReplaceDir)
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err := checkPrivate(dir, true); err != nil { // never through a symlink
+	exists, err := s.openStaging()
+	if err != nil || !exists {
 		return err
 	}
-	if _, err := os.Lstat(filepath.Join(dir, CommittedFile)); err == nil {
+	dir := filepath.Join(s.Dir, ReplaceDir)
+	own, temps, err := stagingEntries(dir)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(own, CommittedFile) {
 		return errors.New("replacement: committed; it rolls forward, it is not discarded")
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	for _, n := range append(own, temps...) {
+		if err := os.Remove(filepath.Join(dir, n)); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(dir); err != nil {
 		return err
 	}
 	return syncDir(s.Dir)
@@ -227,17 +278,13 @@ func (s *State) CommitReplacement(primary ed25519.PublicKey) error {
 // every staged file still there is renamed over the live one, the state
 // directory is synced, and only then the staging is removed.
 func (s *State) rollForward() error {
-	dir := filepath.Join(s.Dir, ReplaceDir)
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
-	}
 	// A staging that is not a private directory of its own (a symlink
-	// anywhere else) fails Open closed, committed or not.
-	if err := checkPrivate(dir, true); err != nil {
+	// anywhere else) or holds anything but its own regular files fails
+	// Open closed, committed or not; an empty one is removed.
+	if exists, err := s.openStaging(); err != nil || !exists {
 		return err
 	}
+	dir := filepath.Join(s.Dir, ReplaceDir)
 	if _, err := os.Lstat(filepath.Join(dir, CommittedFile)); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
@@ -264,6 +311,12 @@ func (s *State) rollForward() error {
 		}
 	}
 	if err := syncDir(s.Dir); err != nil {
+		return err
+	}
+	// Everything but the marker goes first: once the marker is removed the
+	// directory is empty, and an empty staging left by a crash here is
+	// removed by the next openStaging.
+	if err := cleanStaging(dir); err != nil {
 		return err
 	}
 	if err := os.Remove(filepath.Join(dir, ReplaceRecordFile)); err != nil && !errors.Is(err, os.ErrNotExist) {

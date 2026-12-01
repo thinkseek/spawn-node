@@ -393,16 +393,21 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		if sentBefore {
 			// A signed 4xx for a candidate an earlier attempt also sent
 			// (its token spent?): that attempt may have committed late.
-			// Ask once more before dropping its key.
+			// Ask once more; even if the gateway does not know the key
+			// yet, an earlier request still in flight may commit it, so
+			// the key is never dropped here: only the operator abandons it.
 			if res, done, perr := recoverIfTaken(ctx, c, r, pinned); done || perr != nil {
 				if perr != nil {
 					return nil, errors.Join(err, perr)
 				}
 				return res, nil
 			}
+			return nil, fmt.Errorf("%w: this retry was refused (%w), but an earlier request for this candidate may still commit; "+
+				"retry later to probe it again, or remove state/%s to abandon it; nothing changed",
+				ErrReplacementPending, err, identity.ReplaceDir)
 		}
-		// A signed 4xx and the candidate unknown to the gateway: nothing
-		// to recover.
+		// A signed 4xx for a key generated in this run, never sent before:
+		// nothing can commit it, nothing to recover.
 		if derr := c.State.DiscardReplacement(); derr != nil {
 			return nil, errors.Join(err, derr)
 		}
@@ -443,6 +448,9 @@ func recoverIfTaken(ctx context.Context, c Config, r *identity.Replacement, pinn
 // the answer's text (it is not trusted until verified).
 func probeCandidate(ctx context.Context, c Config, r *identity.Replacement, primary ed25519.PublicKey) (bool, error) {
 	seq := max(r.NextSeq, 1)
+	if seq >= proto.MaxWireSize { // a seq is below 2^53; NextSeq never passes it
+		return false, errors.New("the staged candidate has used every sequence number of its boot")
+	}
 	r.NextSeq = seq + 1
 	if err := c.State.StageReplacement(r); err != nil {
 		return false, err

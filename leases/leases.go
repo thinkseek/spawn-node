@@ -250,10 +250,21 @@ func Outstanding(stateDir string) (running, finished int, err error) {
 	if v, ok := top["v"]; !ok || string(bytes.TrimSpace(v)) != "1" {
 		return 0, 0, fmt.Errorf("%s: not a version 1 lease table", FileName)
 	}
+	// leases is a JSON array, always written; gc is an array too, or null
+	// or absent in tables written before it was always "[]".
+	isArray := func(raw json.RawMessage) bool { return bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) }
+	raw, ok := top["leases"]
+	if !ok || !isArray(raw) {
+		return 0, 0, fmt.Errorf("%s: leases is not an array", FileName)
+	}
 	var entries []Entry
-	if raw, ok := top["leases"]; ok {
-		if err := json.Unmarshal(raw, &entries); err != nil {
-			return 0, 0, fmt.Errorf("%s: unreadable leases", FileName)
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return 0, 0, fmt.Errorf("%s: unreadable leases", FileName)
+	}
+	if gc, ok := top["gc"]; ok {
+		var gcEntries []proto.JobEpoch // null decodes as none; anything but an array of entries fails
+		if err := json.Unmarshal(gc, &gcEntries); err != nil {
+			return 0, 0, fmt.Errorf("%s: gc is not an array of entries", FileName)
 		}
 	}
 	for _, e := range entries {

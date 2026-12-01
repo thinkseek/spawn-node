@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -390,4 +392,105 @@ func stageNew2(t *testing.T) (*Replacement, ed25519.PublicKey) {
 	_, priv, _ := ed25519.GenerateKey(nil)
 	_, primary, _ := ed25519.GenerateKey(nil)
 	return &Replacement{Key: priv, Spec: []byte(`{"v":1,"name":"other"}`)}, primary.Public().(ed25519.PublicKey)
+}
+
+// A crash after a roll-forward removed the marker (the last file) leaves
+// an empty staging directory: Open removes it, and the identity is the
+// replaced one.
+func TestOpenRemovesEmptyStaging(t *testing.T) {
+	s, old := liveIdentity(t)
+	if err := os.Mkdir(filepath.Join(s.Dir, ReplaceDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := s.Dir
+	s.Close()
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if _, err := os.Lstat(filepath.Join(dir, ReplaceDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty staging kept: %v", err)
+	}
+	now := readLive(t, dir)
+	for _, f := range replacedFiles {
+		if !bytes.Equal(now[f], old[f]) {
+			t.Fatalf("%s changed", f)
+		}
+	}
+	// LoadReplacement removes one too.
+	if err := os.Mkdir(filepath.Join(dir, ReplaceDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s2.LoadReplacement(); r != nil || err != nil {
+		t.Fatalf("empty staging loaded as %+v, %v", r, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ReplaceDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty staging kept by LoadReplacement: %v", err)
+	}
+}
+
+// next_seq stays within what a request may carry (below 2^53).
+func TestReplacementNextSeqBounded(t *testing.T) {
+	s, _ := liveIdentity(t)
+	r, _ := stageNew(t, s)
+	r.NextSeq = proto.MaxWireSize
+	if err := s.StageReplacement(r); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.LoadReplacement(); err != nil || got.NextSeq != proto.MaxWireSize {
+		t.Fatalf("next_seq MaxWireSize: %+v %v", got, err)
+	}
+	for _, v := range []uint64{proto.MaxWireSize + 1, math.MaxUint64} {
+		r.NextSeq = v
+		if err := s.StageReplacement(r); err == nil {
+			t.Fatalf("staged next_seq %d", v)
+		}
+		rec := fmt.Sprintf(`{"v":1,"boot_id":%q,"next_seq":%d}`, r.BootID, v)
+		if err := os.WriteFile(filepath.Join(s.Dir, ReplaceDir, ReplaceRecordFile), []byte(rec), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.LoadReplacement(); err == nil {
+			t.Fatalf("loaded next_seq %d", v)
+		}
+	}
+}
+
+// A symlinked file inside an uncommitted staging fails Open closed and is
+// not removed by DiscardReplacement; its target is never touched.
+func TestUncommittedStagingWithSymlinkRefused(t *testing.T) {
+	s, old := liveIdentity(t)
+	stageNew(t, s)
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(s.Dir, ReplaceDir, SpecFile)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DiscardReplacement(); err == nil {
+		t.Fatal("discarded a staging holding a symlink")
+	}
+	dir := s.Dir
+	s.Close()
+	if s2, err := Open(dir); err == nil {
+		s2.Close()
+		t.Fatal("Open accepted a staging holding a symlink")
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "keep me" {
+		t.Fatalf("symlink target touched: %q %v", b, err)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("the symlink was removed: %v", err)
+	}
+	now := readLive(t, dir)
+	for _, f := range replacedFiles {
+		if !bytes.Equal(now[f], old[f]) {
+			t.Fatalf("%s changed", f)
+		}
+	}
 }
