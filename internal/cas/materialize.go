@@ -50,6 +50,13 @@ type recordedSymlink struct {
 // corruption, invalid name, or symlink escape error cleans up all partially
 // created entries before returning the error.
 func (s *Store) MaterializeTree(treeDigest Digest, dest string) (MaterializeReport, error) {
+	return s.MaterializeTreeWithFiles(treeDigest, dest, s.copyMaterializeFile)
+}
+
+// MaterializeTreeWithFiles shares the verified tree walk and symlink checks
+// with callers that install regular files differently. install must verify
+// the file's digest and size and set its final permissions.
+func (s *Store) MaterializeTreeWithFiles(treeDigest Digest, dest string, install func(string, Digest, uint64, os.FileMode) error) (MaterializeReport, error) {
 	if strings.TrimSpace(dest) == "" {
 		return MaterializeReport{}, fmt.Errorf("%w: empty destination path", ErrBadName)
 	}
@@ -80,7 +87,7 @@ func (s *Store) MaterializeTree(treeDigest Digest, dest string) (MaterializeRepo
 	symMap := make(map[string]string)
 	var symlinks []recordedSymlink
 
-	if err := s.materializeDir(treeDigest, absDest, nil, 0, inStack, symMap, &symlinks, &rep); err != nil {
+	if err := s.materializeDir(treeDigest, absDest, nil, 0, inStack, symMap, &symlinks, &rep, install); err != nil {
 		return MaterializeReport{}, err
 	}
 	if err := verifySymlinkChainsContained(symMap, symlinks); err != nil {
@@ -161,6 +168,7 @@ func (s *Store) materializeDir(
 	symMap map[string]string,
 	symlinks *[]recordedSymlink,
 	rep *MaterializeReport,
+	install func(string, Digest, uint64, os.FileMode) error,
 ) error {
 	if depth > maxMaterializeDepth {
 		return fmt.Errorf("%w: tree depth exceeds %d", ErrBadFormat, maxMaterializeDepth)
@@ -177,10 +185,10 @@ func (s *Store) materializeDir(
 	}
 
 	for _, entry := range tree.Entries {
-		if !IsValidEntryName(entry.Name) {
+		nameStr := string(entry.Name)
+		if !IsValidEntryName(entry.Name) || !filepath.IsLocal(nameStr) || filepath.Base(nameStr) != nameStr {
 			return fmt.Errorf("%w: invalid entry name %q", ErrBadFormat, entry.Name)
 		}
-		nameStr := string(entry.Name)
 		childPath := filepath.Join(curDir, nameStr)
 		childRelParts := append(slices.Clone(relParts), nameStr)
 		childRelSlash := strings.Join(childRelParts, "/")
@@ -197,28 +205,11 @@ func (s *Store) materializeDir(
 			if entry.Kind == TreeEntryExecutable {
 				perm = 0o755
 			}
-			f, err := createExclusiveNoFollow(childPath, perm)
-			if err != nil {
-				return err
-			}
-			n, serr := s.StreamBlob(FromRawSHA256(entry.ID), f)
-			if serr != nil {
-				_ = f.Close()
-				return serr
-			}
-			if n != entry.Size {
-				_ = f.Close()
-				return fmt.Errorf("%w: blob %s byte size %d != entry size %d", ErrCorruptIndex, childRelSlash, n, entry.Size)
-			}
-			if err := f.Chmod(perm); err != nil {
-				_ = f.Close()
-				return err
-			}
-			if err := f.Close(); err != nil {
+			if err := install(childPath, FromRawSHA256(entry.ID), entry.Size, perm); err != nil {
 				return err
 			}
 			rep.Files++
-			rep.Bytes += n
+			rep.Bytes += entry.Size
 
 		case TreeEntryDir:
 			if err := os.Mkdir(childPath, 0o755); err != nil {
@@ -228,7 +219,7 @@ func (s *Store) materializeDir(
 				return err
 			}
 			rep.Dirs++
-			if err := s.materializeDir(FromRawSHA256(entry.ID), childPath, childRelParts, depth+1, inStack, symMap, symlinks, rep); err != nil {
+			if err := s.materializeDir(FromRawSHA256(entry.ID), childPath, childRelParts, depth+1, inStack, symMap, symlinks, rep, install); err != nil {
 				return err
 			}
 
@@ -247,11 +238,11 @@ func (s *Store) materializeDir(
 			if err := os.Symlink(targetStr, childPath); err != nil {
 				return err
 			}
-			symMap[childRelSlash] = targetStr
+			symMap[childRelSlash] = filepath.ToSlash(targetStr)
 			*symlinks = append(*symlinks, recordedSymlink{
 				relPath: childRelSlash,
 				dir:     slices.Clone(relParts),
-				target:  targetStr,
+				target:  filepath.ToSlash(targetStr),
 			})
 			rep.Symlinks++
 
@@ -278,15 +269,35 @@ func (s *Store) materializeDir(
 	return nil
 }
 
+func (s *Store) copyMaterializeFile(path string, digest Digest, size uint64, perm os.FileMode) error {
+	f, err := createExclusiveNoFollow(path, perm)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	n, err := s.StreamBlob(digest, f)
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return fmt.Errorf("%w: blob %s byte size %d != entry size %d", ErrCorruptIndex, path, n, size)
+	}
+	if err := f.Chmod(perm); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
 func validateSymlinkTarget(dirParts []string, target []byte) error {
 	if len(target) == 0 || bytes.IndexByte(target, 0) >= 0 {
 		return ErrSymlinkEscape
 	}
-	if target[0] == '/' || filepath.IsAbs(string(target)) {
+	path := string(target)
+	if filepath.VolumeName(path) != "" || strings.HasPrefix(filepath.ToSlash(path), "/") {
 		return ErrSymlinkEscape
 	}
 	depth := len(dirParts)
-	for _, seg := range strings.Split(string(target), "/") {
+	for _, seg := range strings.Split(filepath.ToSlash(path), "/") {
 		switch seg {
 		case "", ".":
 		case "..":

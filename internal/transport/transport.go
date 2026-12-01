@@ -133,8 +133,11 @@ func (g *Gateway) send(ctx context.Context, r *proto.SignedRequest, body io.Read
 		req.Header[k] = v
 	}
 	req.Header.Set("Accept-Encoding", "identity")
-	if r.Method == "POST" {
+	switch r.Method {
+	case http.MethodPost:
 		req.Header.Set("Content-Type", "application/json")
+	case http.MethodPut:
+		req.Header.Set("Content-Type", "application/octet-stream")
 	}
 	return g.Client.Do(req)
 }
