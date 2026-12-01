@@ -641,8 +641,9 @@ func killedFor(reason string) string {
 	return ""
 }
 
-// UsageAckedFile marks, in a job directory (its root is never writable
-// from the jail: only scratch, out and the home are bound), that the
+// UsageAckedFile marks, at the root of a job directory (<jobDir>/usage.acked,
+// outside the jail-writable out/: the root is never writable from the
+// jail, only scratch, out and the home are bound), that the
 // job's usage was delivered, or that it had none to deliver. It is written
 // durably before the result, and RecoverHandBack requires it: a crash
 // before the gateway acknowledged the usage never publishes agent_return.
@@ -701,7 +702,8 @@ func usageAcked(jobDir string) bool {
 // (completed, sandbox_failed, inputs_missing, ...) was written before a
 // restart and is kept verbatim. One returning the agent's work
 // (agent_return) counts only when one of jobDirs holds its durable usage
-// acknowledgement (UsageAckedFile): never published unacknowledged.
+// acknowledgement (<jobDir>/usage.acked, at the job directory's root,
+// never out/, which the jail can write): never published unacknowledged.
 func PersistedResult(resultDir, jobID string, epoch uint64, jobDirs ...string) (int, bool) {
 	m, err := result.ReadMeta(resultDir)
 	if err != nil || m.JobID != jobID || m.LeaseEpoch != epoch {

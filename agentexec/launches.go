@@ -210,7 +210,8 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 	if err != nil {
 		return err
 	}
-	client, _ := e.herdrClient() // unreachable: nothing can be confirmed through it
+	client, _ := e.herdrClient()                 // unreachable: nothing can be confirmed through it
+	initialSeen := map[proto.JobEpoch][]string{} // each launch's panes in the first listing
 	if lister, ok := client.(LabeledLister); ok {
 		lctx, cancel := context.WithTimeout(ctx, HerdrListTimeout)
 		panes, err := lister.ListTerminalLabels(lctx)
@@ -233,9 +234,13 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 				// a lease still held: not a launch left behind
 			case !ok:
 				recs[r.key()] = r // a launch no record names (a crash before the write)
-			case known.HerdrAddr == "" && known.owns(p.Labels):
-				known.HerdrAddr = p.Address // the pane terminal.run never reported
-				recs[r.key()] = known
+				initialSeen[r.key()] = append(initialSeen[r.key()], p.Address)
+			case known.owns(p.Labels):
+				if known.HerdrAddr == "" {
+					known.HerdrAddr = p.Address // the pane terminal.run never reported
+					recs[r.key()] = known
+				}
+				initialSeen[r.key()] = append(initialSeen[r.key()], p.Address)
 			}
 		}
 	}
@@ -247,7 +252,7 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 			continue
 		}
 		rctx, cancel := context.WithTimeout(ctx, ReconcileTimeout)
-		r, panes, confirmed := e.reconcileOne(rctx, client, r)
+		r, panes, confirmed := e.reconcileOne(rctx, client, r, initialSeen[je])
 		cancel()
 		if confirmed {
 			if rm, ok := client.(TerminalRemover); ok {
@@ -285,9 +290,11 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 // confirmed only by a pane of it seen and positively reported finished;
 // none seen, or one gone from spawn-hc (not_found), is no proof. It returns the
 // record (its pane address as found) and the panes of the launch seen.
-func (e *Executor) reconcileOne(ctx context.Context, client HerdrAPI, r launchRecord) (launchRecord, []string, bool) {
+func (e *Executor) reconcileOne(ctx context.Context, client HerdrAPI, r launchRecord, initial []string) (launchRecord, []string, bool) {
 	lister, _ := client.(LabeledLister)
-	var seen []string
+	// Every pane of the launch ever seen, the first listing's included: one
+	// gone since proves nothing within the pending window.
+	seen := slices.Compact(slices.Sorted(slices.Values(initial)))
 	if !isLocalTerminalAddr(r.HerdrAddr) {
 		r.HerdrAddr = ""
 	}

@@ -1218,3 +1218,46 @@ func TestFinishedAtDrainCutoff(t *testing.T) {
 		t.Fatalf("wrapper_error %q exit %v handoff %+v", m.WrapperError, m.ExitCode, m.AgentHandoff)
 	}
 }
+
+// Round 9 (P2): spawn-hc tells only the settle's terminal.get how the pane
+// ended (lost, with an exit code or a signal): the result keeps it.
+func TestSettleKeepsExitOfLostPane(t *testing.T) {
+	five, nine := 5, 9
+	for name, end := range map[string]agentobs.HerdrTerminalInfo{
+		"exit code": {State: "finished", Exit: &five, Reason: "holder_lost"},
+		"signal":    {State: "finished", Signal: &nine, Reason: "holder_lost"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var killed atomic.Bool
+			api := &scriptedHerdrAPI{
+				getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+					if killed.Load() {
+						e := end
+						e.Address = addr
+						return e, nil
+					}
+					return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 9898}, nil
+				},
+				killFn: func(int, string) error { killed.Store(true); return nil },
+			}
+			exec := newSettleExec(t, api, func(c *agentexec.Config) { c.PollInterval = time.Hour }) // only the cutoff samples
+			resDir := t.TempDir()
+			job, err := exec.Start(settleGrant("agent-end01"), resDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			job.(leases.Drainer).RequestDrain(time.Now().Add(150 * time.Millisecond))
+			waitDone(t, job, 10*time.Second, "job never settled")
+			m, err := result.ReadMeta(resDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			okExit := (end.Exit != nil && m.ExitCode != nil && *m.ExitCode == 5 && m.Signal == nil) ||
+				(end.Signal != nil && m.ExitCode == nil && m.Signal != nil && *m.Signal == 9)
+			if !okExit || m.WrapperError != result.WrapSandboxFailed || m.AgentHandoff != nil {
+				t.Fatalf("exit %v signal %v wrapper_error %q handoff %+v", m.ExitCode, m.Signal, m.WrapperError, m.AgentHandoff)
+			}
+		})
+	}
+}

@@ -489,6 +489,8 @@ type Job struct {
 	herdrStartID  string
 	herdrExited   bool
 	exitSignal    *int      // the signal that ended the pane (spawn-hc), nil when none
+	settledExit   *int      // the exit code spawn-hc reported to the settle, nil when none
+	herdrStruck   bool      // supervision ended on spawn-hc failing (mu): no probe of the end
 	lostReason    string    // spawn-hc's reason for the pane's end ("" when none given)
 	blindUntil    time.Time // blind deadline while spawn-hc is unreachable and the local process verified alive (zero: not blind)
 	seq           uint64
@@ -963,6 +965,9 @@ func (j *Job) run() {
 			return false
 		}
 		if aborted {
+			j.mu.Lock()
+			j.herdrStruck = true
+			j.mu.Unlock()
 			exitCode = nil
 			wrapErr = result.WrapSandboxFailed
 			j.forceTerminate()
@@ -1040,9 +1045,7 @@ loop:
 			ns := j.nativeSessID
 			lk := j.latestKey
 			j.mu.Unlock()
-			j.emitObservation("control_only", "drain_handoff", "graceful epoch drain handoff", []string{"spawn_control"}, map[string]any{
-				"handoff_reason": "drain",
-			})
+			// drain_handoff is observed once the settle stands it (no loss).
 			handoff = &result.AgentHandoff{
 				HandoffReason:   "drain",
 				Terminal:        j.localTerm,
@@ -1086,13 +1089,25 @@ loop:
 		// and acknowledged before anything claims it delivered.
 		usageComplete = j.drainUsage()
 	}
-	if abnormalEnd(j.lost()) {
+	// What spawn-hc told the settle of the pane's end (it may have ended
+	// only after the last poll): its exit code stands for a run that ended
+	// on its own or was lost (a kill's or a drain's result carries none).
+	lost := abnormalEnd(j.lost())
+	if exitCode == nil && (lost || (wrapErr == "" && j.getReason() == "")) {
+		exitCode = j.endExit()
+	}
+	if lost {
 		// The pane was lost (seen at the last poll or only while settling):
 		// never a drain hand-off nor a completed run.
 		handoff = nil
 		if j.getReason() == "" {
 			wrapErr = result.WrapSandboxFailed
 		}
+	}
+	if handoff != nil && handoff.HandoffReason == "drain" {
+		j.emitObservation("control_only", "drain_handoff", "graceful epoch drain handoff", []string{"spawn_control"}, map[string]any{
+			"handoff_reason": "drain",
+		})
 	}
 	if j.e.cfg.Pusher != nil {
 		if j.r2 != nil && j.r2.usageSent && !j.usageFailed {
@@ -1120,9 +1135,11 @@ loop:
 			j.mu.Unlock()
 		}
 	}
-	if j.r2 != nil && usageComplete && !j.usageFailed {
+	if j.r2 != nil && usageComplete && !j.usageFailed && wrapErr == "" && !abnormalEnd(j.lost()) {
 		// Durably, before the result: a restart recovers a hand-back only
-		// once its usage was read to the end and delivered.
+		// once its usage was read to the end and delivered, and only of a
+		// run no wrapper error (a loss, a drain, a sandbox failure) ended:
+		// a crash before meta.json never turns one into a completed result.
 		if err := markUsageAcked(j.r2.dir); err != nil {
 			j.appendLog("usage acknowledgement not recorded: " + err.Error())
 			j.usageFailed = true
@@ -1334,6 +1351,52 @@ func (j *Job) lost() string {
 	return j.lostReason
 }
 
+// probePaneExit asks spawn-hc, best-effort and bounded, how the pane at
+// addr ended once the process is known gone: a finished record's reason,
+// exit code or signal is kept (noteEnd); a failure or a live answer is
+// nothing (the exit stands, proven by the process scan).
+func (j *Job) probePaneExit(ctx context.Context, addr string) {
+	j.mu.Lock()
+	struck := j.herdrStruck
+	j.mu.Unlock()
+	if struck {
+		return // spawn-hc stopped answering: supervision already struck it out
+	}
+	gctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	info, err := j.client.GetTerminal(gctx, addr)
+	cancel()
+	if err == nil && !info.Alive {
+		j.noteEnd(info)
+	}
+}
+
+// noteEnd keeps what spawn-hc reports of a pane that ended: its reason
+// (a loss counts though seen only while settling), its exit code, else
+// its signal (no exit code is made of a signal).
+func (j *Job) noteEnd(info agentobs.HerdrTerminalInfo) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.herdrExited = true
+	if info.Reason != "" {
+		j.lostReason = info.Reason
+	}
+	switch {
+	case info.Exit != nil:
+		c := *info.Exit
+		j.settledExit = &c
+	case info.Signal != nil && j.exitSignal == nil:
+		s := *info.Signal
+		j.exitSignal = &s
+	}
+}
+
+// endExit is the exit code spawn-hc reported to the settle, nil when none.
+func (j *Job) endExit() *int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.settledExit
+}
+
 // signal is the signal that ended the pane, nil when none.
 func (j *Job) signal() *int {
 	j.mu.Lock()
@@ -1517,6 +1580,7 @@ func (j *Job) gone(ctx context.Context) bool {
 	}
 	if addr != "" {
 		if scanned && pid > 1 && sid != "" {
+			j.probePaneExit(ctx, addr) // the process is gone: only what spawn-hc says of its end
 			return true
 		}
 		return j.paneGone(ctx, addr, st)
@@ -1536,12 +1600,7 @@ func (j *Job) paneGone(ctx context.Context, addr string, st runState) bool {
 	cancel()
 	switch {
 	case err == nil && !info.Alive:
-		j.mu.Lock()
-		j.herdrExited = true
-		if info.Reason != "" {
-			j.lostReason = info.Reason // seen only now: a loss still counts
-		}
-		j.mu.Unlock()
+		j.noteEnd(info) // seen only now: a loss, an exit code still count
 		return true
 	case err == nil:
 		j.recordPID(info.PID)
