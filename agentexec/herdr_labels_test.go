@@ -242,3 +242,17 @@ func TestRunTerminalSendingAndDeadline(t *testing.T) {
 		t.Fatal("terminal.get outlived the client's timeout")
 	}
 }
+
+// P2-6: a pane its holder lost (finished, no exit code, no signal) decodes
+// with its reason, ended and without an exit code.
+func TestHerdrClientDecodesHolderLost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sock, _ := rpcServer(t, func(string, map[string]any) (any, map[string]any) {
+		return map[string]any{"address": "a-1", "state": "finished", "exit_code": nil, "signal": nil, "reason": "holder_lost", "pid": nil}, nil
+	})
+	info, err := agentexec.NewHerdrClient(sock).GetTerminal(ctx, "a-1")
+	if err != nil || info.Alive || info.Exit != nil || info.Signal != nil || info.Reason != "holder_lost" || info.State != "finished" {
+		t.Fatalf("holder_lost record: %+v %v", info, err)
+	}
+}

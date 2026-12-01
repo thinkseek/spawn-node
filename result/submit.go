@@ -211,6 +211,9 @@ func (s *Submitter) Submit(ctx context.Context, je proto.JobEpoch) (Outcome, err
 	if err != nil {
 		return Abandon, err
 	}
+	if HasJSONNUL(meta) {
+		return Abandon, errors.New("meta.json contains NUL (incompatible with jsonb)")
+	}
 	var m struct {
 		JobID      string `json:"job_id"`
 		LeaseEpoch uint64 `json:"lease_epoch"`

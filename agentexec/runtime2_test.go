@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -120,6 +121,15 @@ func git(t *testing.T, dir string, args ...string) string {
 // home that is a CLAUDE_CONFIG_DIR, and a fake Claude that writes one usage
 // line to its transcript, edits a.txt, stages a report under .spawn and
 // exits 3.
+// r2Wrap, r2Config and r2Grant adjust runR2WithGateway's spawn-hc, its
+// executor's configuration and its grant (a test sets them, then resets
+// them).
+var (
+	r2Wrap   func(p *procHerdr) HerdrAPI
+	r2Config func(c *Config)
+	r2Grant  func(g *proto.Grant)
+)
+
 // r2EngineExtra is shell the fake engine runs after it wrote its
 // transcript ($tr) and before its work (a test sets it, then resets it).
 var r2EngineExtra string
@@ -427,18 +437,29 @@ func runR2WithGateway(t *testing.T, gw *r2Gateway, reply func(w http.ResponseWri
 	self, _ := os.Executable()
 	gitPath, _ := exec.LookPath("git")
 	h := &procHerdr{}
-	e, err := New(Config{
+	var api HerdrAPI = h
+	if r2Wrap != nil {
+		api = r2Wrap(h)
+	}
+	cfg := Config{
 		WorkRoot: filepath.Join(root, "agent-work"), Node: "n1", BootID: signer.bootID,
 		Capacities: map[string]int64{"agent_claude": 1}, Engines: map[string]string{"claude": engine},
 		EngineHomes: map[string]string{"claude": home}, Mirrors: fixedMirror{mirror}, Self: self,
-		Path: filepath.Dir(gitPath) + ":/usr/bin:/bin", Herdr: h, PollInterval: 20 * time.Millisecond,
+		Path: filepath.Dir(gitPath) + ":/usr/bin:/bin", Herdr: api, PollInterval: 20 * time.Millisecond,
 		Pusher: pusher, Cursors: cs, Logf: t.Logf,
-	})
+	}
+	if r2Config != nil {
+		r2Config(&cfg)
+	}
+	e, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: base}, PromptMode: "interactive"})
 	g := &proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent, Cost: map[string]int64{"agent_claude": 1}, Inputs: inputs}
+	if r2Grant != nil {
+		r2Grant(g)
+	}
 	job, err := e.Start(g, resDir)
 	if err != nil {
 		t.Fatal(err)
@@ -599,5 +620,110 @@ func TestRuntime2IncompleteDrainIsNoCompletedResult(t *testing.T) {
 	defer gw.mu.Unlock()
 	if strings.Contains(meta, `"agent_return"`) || !strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) || gw.acked {
 		t.Fatalf("incomplete drain: acked=%v meta=%s", gw.acked, meta)
+	}
+}
+
+// lateHerdr is a spawn-hc whose kill takes effect a while after it is
+// asked: meanwhile the engine still writes (late, before the pane ends);
+// stuck, it never takes effect.
+type lateHerdr struct {
+	*procHerdr
+	late  func(p *procHerdr)
+	stuck bool
+	once  sync.Once
+}
+
+func (l *lateHerdr) KillTerminal(_ context.Context, addr string) error {
+	if l.stuck {
+		return nil
+	}
+	l.once.Do(func() {
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			l.late(l.procHerdr)
+			time.Sleep(100 * time.Millisecond)
+			_ = l.procHerdr.KillTerminal(context.Background(), addr)
+		}()
+	})
+	return nil
+}
+
+// onlyPaneKills leaves the engine to spawn-hc's kill alone: the node's
+// own process-group kill and /proc reaper (Linux) do not reach it.
+func onlyPaneKills(c *Config) {
+	c.KillProcessGroup = func(int, string, syscall.Signal) error { return nil }
+	c.ReapJobProcesses = func(ReapQuery) (int, error) { return 0, nil }
+}
+
+// appendUsage appends a usage line for message id to the job's transcript.
+func appendUsage(p *procHerdr, id string) {
+	p.mu.Lock()
+	cfg, sid := p.req.Env["CLAUDE_CONFIG_DIR"], sessionOf(p.req.Argv)
+	p.mu.Unlock()
+	f, err := os.OpenFile(filepath.Join(cfg, "projects", "p", sid+".jsonl"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(`{"type":"assistant","timestamp":"2026-11-04T05:46:14.000Z","message":{"id":"` + id + `","model":"m","usage":{"input_tokens":3}}}` + "\n")
+}
+
+// P1-4: at a turn timeout the kill takes a moment, and the engine writes
+// one more usage line before its pane ends. The exit is confirmed first,
+// so the final drain sees that line: it is acknowledged before usage.acked.
+func TestRuntime2LateUsageBeforeExitIsDelivered(t *testing.T) {
+	r2EngineExtra = `sleep 3`
+	r2Wrap = func(p *procHerdr) HerdrAPI {
+		return &lateHerdr{procHerdr: p, late: func(p *procHerdr) { appendUsage(p, "msg_late") }}
+	}
+	r2Grant = func(g *proto.Grant) { g.TimeoutS = 1 }
+	r2Config = onlyPaneKills
+	t.Cleanup(func() { r2EngineExtra, r2Wrap, r2Grant, r2Config = "", nil, nil, nil })
+	var (
+		gw   r2Gateway
+		late bool
+	)
+	runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		for _, e := range push.Events {
+			late = late || strings.Contains(e.SourceEventID, ":usage:msg_late:")
+		}
+		ackPush(push, sign)
+	})
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	if !late {
+		t.Fatal("the usage line written while the pane ended was never delivered")
+	}
+	if !gw.acked || gw.metaEarly {
+		t.Fatalf("acked=%v metaEarly=%v", gw.acked, gw.metaEarly)
+	}
+}
+
+// P1-4: when the agent's exit cannot be confirmed (the kill never takes),
+// its usage is not claimed delivered (no usage.acked) and its work is not
+// returned (sandbox_failed, no agent_return).
+func TestRuntime2UnconfirmedExitDeliversNothing(t *testing.T) {
+	r2EngineExtra = `sleep 3`
+	var stuck *lateHerdr
+	r2Wrap = func(p *procHerdr) HerdrAPI {
+		stuck = &lateHerdr{procHerdr: p, stuck: true}
+		return stuck
+	}
+	r2Grant = func(g *proto.Grant) { g.TimeoutS = 1 }
+	r2Config = func(c *Config) { onlyPaneKills(c); c.SettleTimeout = 500 * time.Millisecond }
+	t.Cleanup(func() {
+		r2EngineExtra, r2Wrap, r2Grant, r2Config = "", nil, nil, nil
+		if stuck != nil {
+			_ = stuck.procHerdr.KillTerminal(context.Background(), "")
+		}
+	})
+	var gw r2Gateway
+	meta, _, _ := runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		ackPush(push, sign)
+	})
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	if gw.acked || strings.Contains(meta, `"agent_return"`) || !strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) {
+		t.Fatalf("unconfirmed exit: acked=%v meta=%s", gw.acked, meta)
 	}
 }

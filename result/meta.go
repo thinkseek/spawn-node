@@ -148,7 +148,36 @@ func (m Meta) Marshal() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if HasJSONNUL(line) {
+		return nil, ErrMetaNUL
+	}
 	return line, nil
+}
+
+// ErrMetaNUL is metadata carrying a NUL in a string (a value or a key):
+// the ledger's jsonb refuses \u0000 (22P05), which would wedge the
+// lease's result delivery.
+var ErrMetaNUL = errors.New("result: metadata contains NUL (incompatible with jsonb)")
+
+// HasJSONNUL reports whether any string of the JSON document raw, an
+// object key or a value at any depth, holds a NUL once decoded. A document
+// that does not decode is no answer here (false): its own parse refuses
+// it.
+func HasJSONNUL(raw []byte) bool {
+	if !bytes.Contains(raw, []byte(`\u0000`)) && bytes.IndexByte(raw, 0) < 0 {
+		return false // no way to spell one
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		if s, ok := tok.(string); ok && strings.IndexByte(s, 0) >= 0 {
+			return true
+		}
+	}
 }
 
 func (m Meta) fit() ([]byte, error) {
