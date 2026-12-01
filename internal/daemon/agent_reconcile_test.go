@@ -24,6 +24,7 @@ type restartHerdr struct {
 	mu    sync.Mutex
 	panes map[string]map[string]string
 	dies  bool
+	ended map[string]bool
 }
 
 func (h *restartHerdr) ServerStatus(context.Context) (agentexec.ServerStatus, error) {
@@ -36,6 +37,9 @@ func (h *restartHerdr) GetTerminal(_ context.Context, addr string) (agentobs.Her
 	if _, ok := h.panes[addr]; !ok {
 		return agentobs.HerdrTerminalInfo{}, &agentexec.HerdrRefusedError{Method: "terminal.get", Kind: "not_found", Message: "gone"}
 	}
+	if h.ended[addr] {
+		return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Reason: "killed"}, nil
+	}
 	return agentobs.HerdrTerminalInfo{Address: addr, Alive: true}, nil
 }
 func (h *restartHerdr) ReadTerminal(context.Context, string, int) (string, error) { return "", nil }
@@ -47,7 +51,7 @@ func (h *restartHerdr) KillTerminal(_ context.Context, addr string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.dies {
-		delete(h.panes, addr)
+		h.ended[addr] = true // spawn-hc keeps the finished record
 	}
 	return nil
 }
@@ -96,7 +100,7 @@ func TestStartupReconcileDetachedAgent(t *testing.T) {
 			if err := os.WriteFile(path, recs, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			api := &restartHerdr{dies: tc.dies, panes: map[string]map[string]string{
+			api := &restartHerdr{dies: tc.dies, ended: map[string]bool{}, panes: map[string]map[string]string{
 				"a-old": {"spawn_job_id": "agent-0ld0000001", "spawn_job_epoch": "2", "spawn_launch": "nonce-old"},
 			}}
 			n.AgentExecutor, err = agentexec.New(agentexec.Config{

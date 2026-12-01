@@ -126,14 +126,17 @@ type detachedHerdr struct {
 	*scriptedHerdrAPI
 	mu       sync.Mutex
 	panes    map[string]map[string]string // address: labels
-	dies     bool                         // a kill ends the pane
+	dies     bool                         // a kill ends the pane (spawn-hc keeps its finished record)
+	vanish   bool                         // a pane's record is dropped instead (not_found)
+	ended    map[string]bool
+	room     []time.Duration // each listing's deadline headroom
 	killed   []string
 	removed  []string
 	listings atomic.Int64
 }
 
 func newDetachedHerdr(dies bool, panes map[string]map[string]string) *detachedHerdr {
-	d := &detachedHerdr{panes: panes, dies: dies}
+	d := &detachedHerdr{panes: panes, dies: dies, ended: map[string]bool{}}
 	d.scriptedHerdrAPI = &scriptedHerdrAPI{
 		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
 			d.mu.Lock()
@@ -141,14 +144,20 @@ func newDetachedHerdr(dies bool, panes map[string]map[string]string) *detachedHe
 			if _, ok := d.panes[addr]; !ok {
 				return agentobs.HerdrTerminalInfo{}, &agentexec.HerdrRefusedError{Method: "terminal.get", Kind: "not_found", Message: "gone"}
 			}
+			if d.ended[addr] {
+				return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Reason: "killed"}, nil
+			}
 			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 5555}, nil
 		},
 		killFn: func(_ int, addr string) error {
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			d.killed = append(d.killed, addr)
-			if d.dies {
+			switch {
+			case d.vanish:
 				delete(d.panes, addr)
+			case d.dies:
+				d.ended[addr] = true
 			}
 			return nil
 		},
@@ -156,10 +165,13 @@ func newDetachedHerdr(dies bool, panes map[string]map[string]string) *detachedHe
 	return d
 }
 
-func (d *detachedHerdr) ListTerminalLabels(context.Context) ([]agentexec.LabeledTerminal, error) {
+func (d *detachedHerdr) ListTerminalLabels(ctx context.Context) ([]agentexec.LabeledTerminal, error) {
 	d.listings.Add(1)
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if dl, ok := ctx.Deadline(); ok {
+		d.room = append(d.room, time.Until(dl))
+	}
 	var out []agentexec.LabeledTerminal
 	for a, l := range d.panes {
 		out = append(out, agentexec.LabeledTerminal{Address: a, Labels: l})
@@ -171,6 +183,7 @@ func (d *detachedHerdr) RemoveTerminal(_ context.Context, addr string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.removed = append(d.removed, addr)
+	delete(d.panes, addr)
 	return nil
 }
 
@@ -440,5 +453,88 @@ func TestReconcileRestoresScratchUnconditionally(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// Round 8 (P1-1): herdr-core registers a labelled pane before its holder
+// starts the process and drops the record on a holder timeout, while the
+// holder may still spawn. Within the pending window a pane seen, then gone
+// (not_found), is no proof: the launch stays held. A pane positively
+// reported finished is; past the window, gone is too.
+func TestReconcileSeenPaneWithinPendingWindow(t *testing.T) {
+	for name, tc := range map[string]struct {
+		vanish  bool
+		created time.Time
+		held    bool
+	}{
+		"vanished within the window": {true, time.Now(), true},
+		"finished within the window": {false, time.Now(), false},
+		"vanished past the window":   {true, time.Now().Add(-time.Minute), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeRecord(t, map[string]any{"created_at_ms": tc.created.UnixMilli()})
+			api := newDetachedHerdr(true, map[string]map[string]string{"t5": launchLabels("agent-old01", "2", "nonce-old")})
+			api.vanish = tc.vanish
+			exec := newSettleExec(t, api, func(c *agentexec.Config) { c.LaunchesPath = path })
+			reconcile(t, exec, 600*time.Millisecond)
+			if !slices.Contains(api.killed, "t5") {
+				t.Fatalf("the pane was never killed: %v", api.killed)
+			}
+			held := exec.Withheld(nil)["agent_claude"] == 1 && len(exec.Faults()) == 1
+			if recs := readLaunches(t, path); held != tc.held || (len(recs) == 1) != tc.held {
+				t.Fatalf("held %v records %+v, want held %v", held, recs, tc.held)
+			}
+		})
+	}
+}
+
+// Round 8 (P2-4): spawn-hc waits up to 3 s for remote peers before it
+// lists: every startup listing allows HerdrListTimeout (5 s).
+func TestReconcileListingsAllowSlowPeers(t *testing.T) {
+	if agentexec.HerdrListTimeout < 5*time.Second || agentexec.ReconcileTimeout < 2*agentexec.HerdrListTimeout {
+		t.Fatalf("HerdrListTimeout %v ReconcileTimeout %v", agentexec.HerdrListTimeout, agentexec.ReconcileTimeout)
+	}
+	path := writeRecord(t, map[string]any{"herdr_addr": "t6"})
+	api := newDetachedHerdr(true, map[string]map[string]string{"t6": launchLabels("agent-old01", "2", "nonce-old")})
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.LaunchesPath = path })
+	reconcile(t, exec, time.Minute)
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.room) < 2 {
+		t.Fatalf("%d listings", len(api.room))
+	}
+	for i, r := range api.room {
+		if r < agentexec.HerdrListTimeout-time.Second/4 {
+			t.Fatalf("listing %d had %v (of %v)", i, r, api.room)
+		}
+	}
+}
+
+// Round 8 (P2-5): a record from before scratch_root (its job directory
+// only) is restored on the L1 root that directory is under, not the
+// roomiest one: its full charge, the pressure seen on that root.
+func TestReconcileRestoresScratchOnJobDirRoot(t *testing.T) {
+	rootA, rootB := "/l1a", "/l1b"
+	avail := map[string]uint64{rootA: 1 << 40, rootB: 1 << 20} // rootB under its floor
+	statfs := func(p string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 41, AvailBytes: avail[p], FreeBytes: avail[p]}, nil
+	}
+	tr := tiers.New(tiers.Config{L1CapMB: 1 << 20, L1Roots: []string{rootA, rootB}, Statfs: statfs,
+		FloorL1: func() uint64 { return 1 << 30 }})
+	path := writeRecord(t, map[string]any{"scratch_tier": "l1", "scratch_mb": 4096,
+		"job_dir": filepath.Join(rootB, "spawn-node", "agent", "agent-old01.2")})
+	api := newDetachedHerdr(false, map[string]map[string]string{"t8": launchLabels("agent-old01", "2", "nonce-old")})
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.LaunchesPath = path; c.Tiers = tr })
+	_, before := tr.Free()
+	reconcile(t, exec, 300*time.Millisecond)
+	if id, ok := tr.NewestL1On([]string{rootB}); !ok || id != "agent-old01.2" {
+		t.Fatalf("not held on %s: %q %v", rootB, id, ok)
+	}
+	if p := tr.L1Pressured(); !slices.Equal(p, []string{rootB}) {
+		t.Fatalf("pressure on %v", p)
+	}
+	_, l1 := tr.Free()
+	if want := before.Free - 4096; l1.Free != want {
+		t.Fatalf("L1 free %d, want %d (the full charge)", l1.Free, want)
 	}
 }

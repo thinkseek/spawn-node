@@ -23,7 +23,9 @@ package tiers
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
@@ -311,6 +313,32 @@ func (t *Tiers) ForceHold(id string, a Ask, root string) Lease {
 	}
 	t.held[id] = l
 	return l
+}
+
+// RootForPath is the L1 root a job directory path is under: the longest
+// configured root that is path or a directory above it, else, for a path
+// laid out <root>/spawn-node/{agent,gate}/<entry>, that <root> (a root no
+// longer configured); "" when neither.
+func (t *Tiers) RootForPath(path string) string {
+	path = filepath.Clean(path)
+	t.mu.Lock()
+	roots := slices.Clone(t.roots)
+	t.mu.Unlock()
+	best := ""
+	for _, r := range roots {
+		r = filepath.Clean(r)
+		if (path == r || strings.HasPrefix(path, strings.TrimSuffix(r, "/")+"/")) && len(r) > len(best) {
+			best = r
+		}
+	}
+	if best != "" {
+		return best
+	}
+	kind, node := filepath.Dir(path), filepath.Dir(filepath.Dir(path))
+	if (filepath.Base(kind) == "agent" || filepath.Base(kind) == "gate") && filepath.Base(node) == "spawn-node" {
+		return filepath.Dir(node)
+	}
+	return ""
 }
 
 // Release refunds id's reservation (no-op when it holds none).

@@ -270,7 +270,7 @@ func recoverAgentResult(e leases.Entry, resultDir string, primary ed25519.Public
 	}
 	// A result the node persisted before it stopped (sandbox_failed,
 	// inputs_missing, a completed one) stands, hand-back or not.
-	if code, ok := agentexec.PersistedResult(resultDir, g.JobID, g.LeaseEpoch); ok {
+	if code, ok := agentexec.PersistedResult(resultDir, g.JobID, g.LeaseEpoch, dirs...); ok {
 		return code, true
 	}
 	for _, d := range dirs {

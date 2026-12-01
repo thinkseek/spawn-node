@@ -1095,3 +1095,126 @@ func TestLostWhileDraining(t *testing.T) {
 		t.Fatalf("wrapper_error %q handoff %+v", m.WrapperError, m.AgentHandoff)
 	}
 }
+
+// Round 8 (P2-3): the pane is lost (server_stop, host_shutdown) as the
+// drain cutoff fires, spawn-hc saying so only to the settle's
+// terminal.get: no agent_drained, no drain hand-off, sandbox_failed.
+func TestLostAtDrainCutoff(t *testing.T) {
+	for _, reason := range []string{"server_stop", "host_shutdown"} {
+		t.Run(reason, func(t *testing.T) {
+			var killed atomic.Bool
+			api := &scriptedHerdrAPI{
+				getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+					if killed.Load() {
+						return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Reason: reason}, nil
+					}
+					return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 9696}, nil
+				},
+				killFn: func(int, string) error { killed.Store(true); return nil },
+			}
+			exec := newSettleExec(t, api, nil)
+			resDir := t.TempDir()
+			job, err := exec.Start(settleGrant("agent-cut01"), resDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			job.(leases.Drainer).RequestDrain(time.Now().Add(150 * time.Millisecond))
+			waitDone(t, job, 10*time.Second, "job never settled")
+			m, err := result.ReadMeta(resDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.WrapperError != result.WrapSandboxFailed || m.AgentHandoff != nil {
+				t.Fatalf("wrapper_error %q handoff %+v", m.WrapperError, m.AgentHandoff)
+			}
+		})
+	}
+}
+
+// deadlineLister records the headroom of each listing's deadline.
+type deadlineLister struct {
+	*scriptedHerdrAPI
+	mu     sync.Mutex
+	room   []time.Duration
+	labels map[string]string
+}
+
+func (d *deadlineLister) ListTerminalLabels(ctx context.Context) ([]agentexec.LabeledTerminal, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if dl, ok := ctx.Deadline(); ok {
+		d.room = append(d.room, time.Until(dl))
+	}
+	if d.labels == nil {
+		return nil, nil
+	}
+	return []agentexec.LabeledTerminal{{Address: "a-late", Labels: d.labels}}, nil
+}
+
+// Round 8 (P2-4): looking for the pane of an unanswered terminal.run
+// allows a listing HerdrListTimeout (spawn-hc waits 3 s for remote peers).
+func TestAdoptListingAllowsSlowPeers(t *testing.T) {
+	api := &deadlineLister{}
+	api.scriptedHerdrAPI = &scriptedHerdrAPI{
+		runFn: func(req agentexec.RunTerminalReq) (string, error) {
+			api.mu.Lock()
+			api.labels = req.Labels
+			api.mu.Unlock()
+			return "", &agentexec.HerdrRefusedError{Method: "terminal.run", Kind: "spawn_failed", Message: "the holder did not answer"}
+		},
+		getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+			return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Reason: "killed"}, nil
+		},
+	}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.SettleTimeout = time.Minute })
+	job, err := exec.Start(settleGrant("agent-slow01"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitDone(t, job, 10*time.Second, "the adopted pane was never confirmed")
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.room) == 0 {
+		t.Fatal("no listing")
+	}
+	for i, r := range api.room {
+		if r < agentexec.HerdrListTimeout-time.Second/4 {
+			t.Fatalf("listing %d had %v (of %v)", i, r, api.room)
+		}
+	}
+	if w := exec.Withheld(nil); len(w) != 0 {
+		t.Fatalf("withheld %v", w)
+	}
+}
+
+// Round 8 (P2-3): at the drain cutoff the pane is sampled first: one that
+// already finished (here exit 0) completed its drain (drain_completed),
+// it is no drain hand-off of a running agent (agent_drained).
+func TestFinishedAtDrainCutoff(t *testing.T) {
+	var drained atomic.Bool
+	zero := 0
+	api := &scriptedHerdrAPI{getFn: func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+		if drained.Load() {
+			return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Exit: &zero}, nil
+		}
+		return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 9797}, nil
+	}}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.PollInterval = time.Hour }) // only the cutoff samples
+	resDir := t.TempDir()
+	job, err := exec.Start(settleGrant("agent-cut02"), resDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	drained.Store(true)
+	job.(leases.Drainer).RequestDrain(time.Now().Add(150 * time.Millisecond))
+	waitDone(t, job, 10*time.Second, "job never settled")
+	m, err := result.ReadMeta(resDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.WrapperError != "" || m.ExitCode == nil || *m.ExitCode != 0 || m.AgentHandoff == nil || m.AgentHandoff.HandoffReason != "drain_completed" {
+		t.Fatalf("wrapper_error %q exit %v handoff %+v", m.WrapperError, m.ExitCode, m.AgentHandoff)
+	}
+}

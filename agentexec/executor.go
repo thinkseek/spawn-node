@@ -1030,6 +1030,10 @@ loop:
 			}
 
 		case <-drainTimerC:
+			// A pane already ended (lost, maybe) is no drain hand-off.
+			if poll() {
+				break loop
+			}
 			exitCode = nil
 			wrapErr = result.WrapAgentDrained
 			j.mu.Lock()
@@ -1081,6 +1085,14 @@ loop:
 		// The run is over: its last message too, the whole transcript read
 		// and acknowledged before anything claims it delivered.
 		usageComplete = j.drainUsage()
+	}
+	if abnormalEnd(j.lost()) {
+		// The pane was lost (seen at the last poll or only while settling):
+		// never a drain hand-off nor a completed run.
+		handoff = nil
+		if j.getReason() == "" {
+			wrapErr = result.WrapSandboxFailed
+		}
 	}
 	if j.e.cfg.Pusher != nil {
 		if j.r2 != nil && j.r2.usageSent && !j.usageFailed {
@@ -1526,6 +1538,9 @@ func (j *Job) paneGone(ctx context.Context, addr string, st runState) bool {
 	case err == nil && !info.Alive:
 		j.mu.Lock()
 		j.herdrExited = true
+		if info.Reason != "" {
+			j.lostReason = info.Reason // seen only now: a loss still counts
+		}
 		j.mu.Unlock()
 		return true
 	case err == nil:
@@ -1562,7 +1577,7 @@ func (j *Job) adoptByLabel(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	lctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	lctx, cancel := context.WithTimeout(ctx, HerdrListTimeout)
 	defer cancel()
 	panes, err := lister.ListTerminalLabels(lctx)
 	if err != nil {

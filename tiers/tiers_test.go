@@ -257,3 +257,24 @@ func TestForceHold(t *testing.T) {
 		t.Fatalf("after release: %+v %+v", l0, l1)
 	}
 }
+
+// Round 8 (P2-5): the L1 root of a job directory path: the longest
+// configured root above it (on a directory boundary), else the root of the
+// <root>/spawn-node/{agent,gate}/<entry> layout.
+func TestRootForPath(t *testing.T) {
+	tr := New(Config{L1Roots: []string{"/data", "/data/nvme1", "/data0"}})
+	for path, want := range map[string]string{
+		"/data/nvme1/spawn-node/agent/a.1":  "/data/nvme1",
+		"/data/spawn-node/agent/a.1":        "/data",
+		"/data0/spawn-node/gate/g.1/":       "/data0",
+		"/data01/spawn-node/agent/a.1":      "/data01", // not under /data0: the layout
+		"/old/root/spawn-node/gate/g.2":     "/old/root",
+		"/elsewhere/agent-work/a.1":         "",
+		"/data01/spawn-node/other/a.1":      "",
+		"/data/nvme1/../nvme2/spawn-node/x": "/data",
+	} {
+		if got := tr.RootForPath(path); got != want {
+			t.Errorf("RootForPath(%q) = %q, want %q", path, got, want)
+		}
+	}
+}

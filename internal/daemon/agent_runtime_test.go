@@ -546,3 +546,61 @@ func TestPersistedResultSurvivesLeasesOpen(t *testing.T) {
 		t.Fatal("an entry with no result kept its directory")
 	}
 }
+
+// Round 8 (P1-2): a persisted result returning the agent's work
+// (agent_return) stands across a restart only when a candidate job
+// directory holds its usage acknowledgement; without one it is refused
+// (the lease is then dropped, never published). A persisted result
+// without agent_return (sandbox_failed) still stands as is.
+func TestRecoverRefusesUnackedPersistedAgentReturn(t *testing.T) {
+	_, primary, _ := ed25519.GenerateKey(nil)
+	pub := primary.Public().(ed25519.PublicKey)
+	base := strings.Repeat("a", 40)
+	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: base}})
+	raw, _ := json.Marshal(proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, NodeID: "node-1", Kind: proto.JobKindAgent,
+		ExpiresMs: 1, Cost: map[string]int64{"agent_claude": 1}, Inputs: inputs})
+	e := leases.Entry{JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent,
+		Grant: proto.B64U(raw), GrantSig: proto.B64U(ed25519.Sign(primary, proto.GrantSigningInput(raw)))}
+	root := t.TempDir()
+	jobDir := filepath.Join(root, "l1", "spawn-node", "agent", "agent-0123456789.2")
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	persist := func(t *testing.T, ret *result.AgentReturn, wrap string) string {
+		res := filepath.Join(t.TempDir(), "agent-0123456789.2")
+		_ = os.MkdirAll(res, 0o700)
+		logText := []byte("done\n")
+		bundle := []byte("bundle-bytes")
+		_ = os.WriteFile(filepath.Join(res, "log"), logText, 0o600)
+		_ = os.WriteFile(filepath.Join(res, result.BundleFile), bundle, 0o600)
+		exit := 0
+		if ret != nil {
+			ret.BundleBytes, ret.BundleSHA256 = int64(len(bundle)), proto.SHA256Hex(bundle)
+		}
+		line, err := result.Meta{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, ExitCode: &exit, WrapperError: wrap,
+			LogBytes: int64(len(logText)), StdoutBytes: int64(len(logText)), LogSHA256: proto.SHA256Hex(logText), AgentReturn: ret}.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := result.WriteMeta(res, line); err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	ret := func() *result.AgentReturn { return &result.AgentReturn{Base: base, Head: strings.Repeat("b", 40)} }
+	recoverRes := func(res string) (int, bool) {
+		return recoverAgentResult(e, res, pub, "node-1", []string{jobDir, filepath.Join(root, "none")}, result.Env{}, t.Logf)
+	}
+	if _, ok := recoverRes(persist(t, ret(), "")); ok {
+		t.Fatal("an agent_return persisted without usage.acked was recovered")
+	}
+	if code, ok := recoverRes(persist(t, nil, result.WrapSandboxFailed)); !ok || code != 0 {
+		t.Fatalf("a persisted sandbox_failed: %d %v", code, ok)
+	}
+	if err := os.WriteFile(filepath.Join(jobDir, agentexec.UsageAckedFile), []byte("acked\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, ok := recoverRes(persist(t, ret(), "")); !ok || code != 0 {
+		t.Fatalf("an acknowledged agent_return: %d %v", code, ok)
+	}
+}
