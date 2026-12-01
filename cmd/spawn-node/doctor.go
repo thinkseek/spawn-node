@@ -512,17 +512,24 @@ func resolveTmpfsBudget(cfg *daemon.Config, stateDir string) (mb int64, source s
 // it with an empty configuration. An enrolled spec the daemon could not
 // read or merge is an issue too.
 func tmpfsBudgetIssue(cfg *daemon.Config, stateDir string) string {
-	if cfg == nil {
+	noConfig := cfg == nil
+	if noConfig {
 		cfg = &daemon.Config{}
 	}
-	mb, source, _, err := resolveTmpfsBudget(cfg, stateDir)
-	if err != nil {
+	mb, source, gateOffered, err := resolveTmpfsBudget(cfg, stateDir)
+	switch {
+	case err != nil:
 		return fmt.Sprintf("the enrolled spec cannot be read or merged (%v): the daemon will not start", err)
-	}
-	if source == "unset" || daemon.CheckTmpfsBudget(mb) == nil {
+	case source == "unset":
 		return ""
+	case daemon.CheckTmpfsBudget(mb) != nil:
+		return fmt.Sprintf("tmpfs_budget_mb=%d (from %s) is out of range (0 to %d): the daemon will not start", mb, source, int64(proto.MaxTmpfsBudgetMB))
+	case noConfig && mb == 0 && gateOffered:
+		// The gate readiness check reports this with --config (the
+		// enrolled gate puts the gate in scope); without one, here.
+		return fmt.Sprintf("tmpfs_budget_mb=0 (from %s) disables tmpfs reservations while gate_sandbox is offered: no gate can run", source)
 	}
-	return fmt.Sprintf("tmpfs_budget_mb=%d (from %s) is out of range (0 to %d): the daemon will not start", mb, source, int64(proto.MaxTmpfsBudgetMB))
+	return ""
 }
 
 // doctorScopes is which readiness doctor evaluates: the agent side when

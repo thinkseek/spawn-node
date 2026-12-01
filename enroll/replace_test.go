@@ -1117,23 +1117,101 @@ func TestEnrollReplaceStagedPrimaryFinishesOffline(t *testing.T) {
 		assertEnrolledUntouched(t, e.state.Dir, before)
 	}
 
-	// The matching retry may carry another token for the same primary:
-	// the receipt then names that token, so rerunning it is recovered.
-	c.Token = tokenFor(t, e.gw, e.gw.Primary)
-	for range 2 {
-		res, err := enroll.Enroll(context.Background(), c)
-		if err != nil {
-			t.Fatalf("matching retry: %v, want it committed offline", err)
-		}
-		if !res.Recovered || res.NodeID != accepted {
-			t.Fatalf("result %+v, want recovered %s", res, accepted)
-		}
+	// The matching retry may carry another token B for the same primary:
+	// the receipt still names the token the primary accepted (A).
+	tokenA := c.Token
+	tokenB := tokenFor(t, e.gw, e.gw.Primary)
+	c.Token = tokenB
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil {
+		t.Fatalf("matching retry: %v, want it committed offline", err)
+	}
+	if !res.Recovered || res.NodeID != accepted {
+		t.Fatalf("result %+v, want recovered %s", res, accepted)
 	}
 	if live, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.KeyFile)); !bytes.Equal(live, key) {
 		t.Fatal("node.key is not the accepted candidate")
 	}
+	rc, err := e.state.LoadReceipt()
+	if sum := sha256.Sum256([]byte(tokenA.Raw)); err != nil || rc == nil || rc.TokenHash != hex.EncodeToString(sum[:]) {
+		t.Fatalf("receipt %+v (%v), want token A's hash", rc, err)
+	}
+	c.Token = tokenA
+	if res, err := enroll.Enroll(context.Background(), c); err != nil || !res.Recovered || res.NodeID != accepted {
+		t.Fatalf("rerun with A: %+v, %v; want recovered %s", res, err, accepted)
+	}
 	if len(e.gw.Seen()) != seen {
 		t.Fatal("the gateway was contacted")
+	}
+	// B was never spent: rerunning it is a new re-enrollment, sent.
+	c.Token, c.Gateway = tokenB, e.cfg.Gateway
+	res, err = enroll.Enroll(context.Background(), c)
+	if err != nil || res.Recovered || res.NodeID == accepted || len(e.gw.Seen()) == seen {
+		t.Fatalf("rerun with B: %+v, %v; want a new enrollment sent", res, err)
+	}
+}
+
+// A finished (its receipt installed); a later attempt B leaves a staged
+// candidate whose outcome is unknown. Rerunning A reports A recovered
+// from the receipt, without probing (or committing) B.
+func TestEnrollReplaceReceiptBeforeProbingALaterCandidate(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	c := e.cfg
+	c.Replace = true
+	resA, err := enroll.Enroll(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := c
+	b.Token = tokenFor(t, e.gw, e.gw.Primary)
+	e.gw.OnEnroll = lostAnswer
+	if _, err := enroll.Enroll(context.Background(), b); !errors.Is(err, enroll.ErrReplacementPending) {
+		t.Fatalf("attempt B: %v, want its candidate kept", err)
+	}
+	e.gw.OnEnroll = nil
+	keyB := stagedKey(t, e)
+	before := snapshotEnrolled(t, e.state.Dir)
+	seen := len(e.gw.Seen())
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil || !res.Recovered || res.NodeID != resA.NodeID || res.BootID != resA.BootID {
+		t.Fatalf("rerun A: %+v, %v; want A (%s) recovered", res, err, resA.NodeID)
+	}
+	if len(e.gw.Seen()) != seen {
+		t.Fatal("the gateway was contacted")
+	}
+	if !bytes.Equal(stagedKey(t, e), keyB) {
+		t.Fatal("B's staged candidate changed")
+	}
+	assertEnrolledUntouched(t, e.state.Dir, before)
+}
+
+// A receipt that fails validation fails enroll --replace closed: nothing
+// sent, nothing changed.
+func TestEnrollReplaceRefusesInvalidReceipt(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	rp := filepath.Join(e.state.Dir, identity.ReceiptFile)
+	for name, body := range map[string]string{
+		"no token_hash":   `{"v":1,"node_id":"` + strings.Repeat("ab", 32) + `","boot_id":"","primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
+		"null token_hash": `{"v":1,"token_hash":null,"node_id":"` + strings.Repeat("ab", 32) + `","boot_id":"","primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
+		"invalid node_id": `{"v":1,"token_hash":"` + strings.Repeat("5a", 32) + `","node_id":"n","boot_id":"","primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
+	} {
+		if err := os.WriteFile(rp, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := snapshotEnrolled(t, e.state.Dir)
+		seen := len(e.gw.Seen())
+		c := e.cfg
+		c.Replace = true
+		_, err := enroll.Enroll(context.Background(), c)
+		if err == nil || !strings.Contains(err.Error(), identity.ReceiptFile) || !strings.Contains(err.Error(), "nothing sent") {
+			t.Fatalf("%s: %v, want a refusal naming the receipt", name, err)
+		}
+		if len(e.gw.Seen()) != seen {
+			t.Fatalf("%s: the gateway was contacted", name)
+		}
+		assertEnrolledUntouched(t, e.state.Dir, before)
 	}
 }
 
@@ -1190,7 +1268,7 @@ func TestEnrollReplaceAfterRolledForwardCommit(t *testing.T) {
 	// A receipt naming another node than the live one: refused.
 	rp := filepath.Join(st.Dir, identity.ReceiptFile)
 	orig, _ := os.ReadFile(rp)
-	if err := os.WriteFile(rp, bytes.Replace(orig, []byte(accepted), []byte("other-node"), 1), 0o600); err != nil {
+	if err := os.WriteFile(rp, bytes.Replace(orig, []byte(accepted), []byte(strings.Repeat("ab", 32)), 1), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := enroll.Enroll(context.Background(), offline); err == nil || !strings.Contains(err.Error(), "no longer that one") {
@@ -1214,5 +1292,28 @@ func TestEnrollReplaceAfterRolledForwardCommit(t *testing.T) {
 	}
 	if res.Recovered || res.NodeID == accepted || lastNodeID(e) != res.NodeID || len(e.gw.Seen()) == seen {
 		t.Fatalf("fresh token: %+v, want a new enrollment sent to the gateway", res)
+	}
+}
+
+// A staging from before token_hash whose candidate the gateway took: the
+// probe recovers it, and the receipt names this run's token.
+func TestEnrollReplaceLegacyStagingWithoutTokenHash(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	if err := e.state.StageReplacement(&identity.Replacement{Key: priv, Spec: e.cfg.Spec, BootID: identity.BootID(99, [8]byte{1}),
+		NextSeq: 1, PinPrefix: hex.EncodeToString(e.cfg.Token.PinPrefix[:])}); err != nil {
+		t.Fatal(err)
+	}
+	e.gw.AddNode(pub)
+	c := e.cfg
+	c.Replace = true
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil || !res.Recovered || res.NodeID != identity.NodeID(priv) {
+		t.Fatalf("legacy staging: %+v, %v; want it recovered", res, err)
+	}
+	rc, err := e.state.LoadReceipt()
+	if sum := sha256.Sum256([]byte(c.Token.Raw)); err != nil || rc == nil || rc.TokenHash != hex.EncodeToString(sum[:]) {
+		t.Fatalf("receipt %+v (%v), want this token's hash", rc, err)
 	}
 }
