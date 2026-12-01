@@ -449,22 +449,29 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	return rep
 }
 
-// readEnrolledSpec reads state/spec.json (nil, nil when there is none).
-// Anything but a regular file there (a FIFO, a symlink, a directory) is
-// an error before any read, so doctor never blocks opening a FIFO.
-func readEnrolledSpec(stateDir string) ([]byte, error) {
-	p := filepath.Join(stateDir, enroll.SpecFile)
-	fi, err := os.Lstat(p)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
+// enrolledSpecLimit bounds the read of state/spec.json (a spec is a wire
+// document); a variable so tests can lower it.
+var enrolledSpecLimit int64 = proto.MaxWireSize
+
+// readOpenedSpec reads an opened state/spec.json: it must be a regular
+// file (checked on the open file, so a swap after the open cannot change
+// what is read) of at most enrolledSpecLimit bytes.
+func readOpenedSpec(f *os.File) ([]byte, error) {
+	fi, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("state/%s is not a regular file (%s)", enroll.SpecFile, fi.Mode().Type())
 	}
-	return os.ReadFile(p)
+	b, err := io.ReadAll(io.LimitReader(f, enrolledSpecLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > enrolledSpecLimit {
+		return nil, fmt.Errorf("state/%s is over %d bytes", enroll.SpecFile, enrolledSpecLimit)
+	}
+	return b, nil
 }
 
 // resolveTmpfsBudget is the tmpfs budget the daemon would run with: the

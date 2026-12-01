@@ -326,6 +326,11 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		return nil, fmt.Errorf("%w (%d running, %d finished): start the daemon until they are fenced or acknowledged, drain it, then retry; nothing changed",
 			ErrOutstandingLeases, running, finished)
 	}
+	if ok, bootID := c.State.ConsumeRolledForward(); ok {
+		// Opening the state just finished a re-enrollment committed before
+		// a crash: that is this run's outcome, its token already spent.
+		return rolledForward(c, bootID)
+	}
 	// The primary pinned now verifies the gateway's refusals and the probe
 	// below, when the token pins that same primary.
 	var pinned ed25519.PublicKey
@@ -335,7 +340,13 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 	tokenPin := hex.EncodeToString(c.Token.PinPrefix[:])
 	r, err := c.State.LoadReplacement()
 	if err != nil {
-		return nil, fmt.Errorf("enroll --replace: %v (remove state/%s to abandon that attempt); nothing changed", err, identity.ReplaceDir)
+		return nil, fmt.Errorf("enroll --replace: %v; nothing changed. state/%s may hold a candidate key a primary accepted: "+
+			"repair it, or confirm on the target primary that its candidate was not accepted before removing it", err, identity.ReplaceDir)
+	}
+	if pinned == nil && r != nil && r.PrimaryPub != nil && pinMatches(r.PrimaryPub, c.Token) {
+		// A commit that did not finish recorded the accepting primary:
+		// that key verifies the probe even if another one is pinned now.
+		pinned = r.PrimaryPub
 	}
 	sentBefore := r != nil && r.BootID != ""
 	if sentBefore {
@@ -343,17 +354,14 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		// taken it (spending the token) and its answer been lost. Its key
 		// is never replaced until that is known.
 		if r.PinPrefix == "" {
-			return nil, fmt.Errorf("%w: an earlier attempt did not record which primary it targeted; "+
-				"remove state/%s and use a fresh token to abandon it; nothing changed", ErrReplacementPending, identity.ReplaceDir)
+			return nil, unconfirmedCandidate(r.Key, errors.New("an earlier attempt did not record which primary it targeted"))
 		}
 		if r.PinPrefix != tokenPin {
-			return nil, fmt.Errorf("%w: an earlier attempt targeted a different primary than this token; "+
-				"remove state/%s and use a fresh token for that primary to abandon it; nothing changed", ErrReplacementPending, identity.ReplaceDir)
+			return nil, unconfirmedCandidate(r.Key, errors.New("an earlier attempt targeted a different primary than this token"))
 		}
 		if pinned == nil {
-			return nil, fmt.Errorf("%w: an earlier attempt to the token's primary (not the one pinned now) may have been accepted, "+
-				"and its answer cannot be verified without that primary's key; remove state/%s and use a fresh token to abandon it; nothing changed",
-				ErrReplacementPending, identity.ReplaceDir)
+			return nil, unconfirmedCandidate(r.Key, errors.New("an earlier attempt to the token's primary (not the one pinned now) "+
+				"may have been accepted, and its answer cannot be verified without that primary's key"))
 		}
 		if !bytes.Equal(r.Spec, c.Spec) {
 			// The gateway may hold the earlier spec with this key; the
@@ -367,7 +375,7 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 				return nil, err
 			}
 			if err != nil {
-				return nil, keptCandidate(err)
+				return nil, keptCandidate(err) // pinned verified the probe
 			}
 			return res, nil
 		}
@@ -392,10 +400,7 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 	bootID := r.BootID
 	r.PinPrefix = tokenPin // r.Spec is c.Spec: fresh, or checked equal above
 	if err := c.State.StageReplacement(r); err != nil {
-		if _, serr := os.Lstat(filepath.Join(c.State.Dir, identity.ReplaceDir)); serr == nil {
-			return nil, keptCandidate(err) // whatever is staged stays uncommitted
-		}
-		return nil, err
+		return nil, keptIfStaged(c.State, r.Key, pinned, err) // whatever is staged stays uncommitted
 	}
 	ans, err := sendEnroll(ctx, c, r.Key, bootID, pinned)
 	if err != nil {
@@ -404,7 +409,7 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 			// No answer, an unverified one, or a signed 5xx (the primary
 			// may have committed with its reply lost): keep the candidate
 			// for the next attempt to probe.
-			return nil, keptCandidate(err)
+			return nil, keptIfStaged(c.State, r.Key, pinned, err)
 		}
 		if sentBefore {
 			// A signed 4xx for a candidate an earlier attempt also sent
@@ -428,7 +433,7 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		// A signed 4xx for a key generated in this run, never sent before:
 		// nothing can commit it, nothing to recover.
 		if derr := c.State.DiscardReplacement(); derr != nil {
-			return nil, keptCandidate(errors.Join(err, derr))
+			return nil, keptIfStaged(c.State, r.Key, pinned, errors.Join(err, derr))
 		}
 		return nil, err
 	}
@@ -466,6 +471,57 @@ func commitIncomplete(err error) error {
 func keptCandidate(err error) error {
 	return fmt.Errorf("%w (retry to ask the gateway about it, or remove state/%s to abandon it): %w",
 		ErrReplacementPending, identity.ReplaceDir, err)
+}
+
+// keptIfStaged is err for a re-enrollment step that failed: a candidate
+// key still staged is kept (ErrReplacementPending), with the advice to
+// confirm on the target primary first when no pinned primary can verify
+// its outcome; with no key staged, nothing is pending and err is returned.
+func keptIfStaged(st *identity.State, key ed25519.PrivateKey, pinned ed25519.PublicKey, err error) error {
+	switch {
+	case !st.HasStagedKey():
+		return err
+	case pinned == nil:
+		return unconfirmedCandidate(key, err)
+	}
+	return keptCandidate(err)
+}
+
+// unconfirmedCandidate is the refusal for a staged candidate whose outcome
+// this run cannot verify (no pinned key of the primary it targeted): the
+// primary may have accepted it, and only the operator can find out.
+func unconfirmedCandidate(key ed25519.PrivateKey, why error) error {
+	return fmt.Errorf("%w: %w; candidate node_id %s may have been accepted and this run cannot verify it: "+
+		"do NOT remove state/%s until you confirm on the target primary whether that candidate was already accepted "+
+		"(if it was not, remove it and use a fresh token); the live identity is unchanged",
+		ErrReplacementPending, why, identity.NodeID(key), identity.ReplaceDir)
+}
+
+// rolledForward is the outcome of a re-enrollment whose commit Open just
+// finished: the live identity must pin this token's primary (and hold
+// this spec), else the run fails without contacting the gateway.
+func rolledForward(c Config, bootID string) (*Result, error) {
+	primary, err := c.State.PrimaryPub()
+	if err != nil {
+		return nil, fmt.Errorf("enroll --replace: opening the state finished an earlier re-enrollment, but %v; nothing sent", err)
+	}
+	if !pinMatches(primary, c.Token) {
+		return nil, fmt.Errorf("enroll --replace: opening the state finished an earlier re-enrollment to primary %s, not this token's; "+
+			"nothing sent: check that identity, then run enroll --replace again to replace it", proto.KeyID(primary))
+	}
+	priv, err := c.State.LoadKey()
+	if err != nil {
+		return nil, fmt.Errorf("enroll --replace: opening the state finished an earlier re-enrollment, but %v; nothing sent", err)
+	}
+	spec, err := os.ReadFile(filepath.Join(c.State.Dir, SpecFile))
+	if err != nil {
+		return nil, fmt.Errorf("enroll --replace: opening the state finished an earlier re-enrollment, but %v; nothing sent", err)
+	}
+	if !bytes.Equal(spec, c.Spec) {
+		return nil, fmt.Errorf("enroll --replace: opening the state finished an earlier re-enrollment (node_id %s) with a different spec (state/%s); "+
+			"nothing sent: run enroll --replace again to replace it", identity.NodeID(priv), SpecFile)
+	}
+	return &Result{NodeID: identity.NodeID(priv), BootID: bootID, PrimaryKeyID: proto.KeyID(primary), Recovered: true}, nil
 }
 
 // recoverIfTaken probes the staged candidate and, if the gateway knows

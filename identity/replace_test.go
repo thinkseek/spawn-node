@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -493,4 +494,167 @@ func TestUncommittedStagingWithSymlinkRefused(t *testing.T) {
 			t.Fatalf("%s changed", f)
 		}
 	}
+}
+
+// commitMarkers writes what CommitReplacement writes before its renames:
+// primary.pub, then (if marker) COMMITTED, as a crash would leave them.
+func commitMarkers(t *testing.T, s *State, primary ed25519.PublicKey, marker bool) {
+	t.Helper()
+	if err := WriteFileDurable(s.replacePath(PrimaryPubFile), []byte(proto.B64U(primary)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if marker {
+		if err := WriteFileDurable(s.replacePath(CommittedFile), []byte("1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// LoadReplacement returns the accepting primary a commit wrote into the
+// staging (nil when none); a primary.pub that is not a private regular
+// file holding a key is an error naming the staging, never ignored.
+func TestLoadReplacementReadsStagedPrimary(t *testing.T) {
+	s, _ := liveIdentity(t)
+	_, primary := stageNew(t, s)
+	if r, err := s.LoadReplacement(); err != nil || r.PrimaryPub != nil {
+		t.Fatalf("no primary.pub staged: %v, %v", r, err)
+	}
+	commitMarkers(t, s, primary, false)
+	if r, err := s.LoadReplacement(); err != nil || !r.PrimaryPub.Equal(primary) {
+		t.Fatalf("staged primary.pub: %v, %v", r, err)
+	}
+	p := s.replacePath(PrimaryPubFile)
+	for name, plant := range map[string]func() error{
+		"corrupt":    func() error { return os.WriteFile(p, []byte("not a key\n"), 0o600) },
+		"short":      func() error { return os.WriteFile(p, []byte(proto.B64U(primary[:16])+"\n"), 0o600) },
+		"group-read": func() error { return os.Chmod(p, 0o640) },
+		"symlink": func() error {
+			os.Remove(p)
+			return os.Symlink(filepath.Join(s.Dir, PrimaryPubFile), p)
+		},
+	} {
+		commitMarkers(t, s, primary, false)
+		os.Chmod(p, 0o600)
+		if err := plant(); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := s.LoadReplacement(); err == nil || !strings.Contains(err.Error(), ReplaceDir) {
+			t.Fatalf("%s primary.pub: %v, %v; want an error naming %s", name, r, err, ReplaceDir)
+		}
+		os.Remove(p)
+	}
+}
+
+// HasStagedKey: a regular staged node.key only.
+func TestHasStagedKey(t *testing.T) {
+	s, _ := liveIdentity(t)
+	if s.HasStagedKey() {
+		t.Fatal("no staging, yet a staged key")
+	}
+	stageNew(t, s)
+	if !s.HasStagedKey() {
+		t.Fatal("a staged key not seen")
+	}
+	p := s.replacePath(KeyFile)
+	os.Remove(p)
+	if err := os.Symlink(filepath.Join(s.Dir, KeyFile), p); err != nil {
+		t.Fatal(err)
+	}
+	if s.HasStagedKey() {
+		t.Fatal("a symlinked node.key counted as staged")
+	}
+}
+
+// A staging whose key write fails leaves no directory behind when it
+// created it; an existing staging keeps its earlier key.
+func TestStageKeyWriteFailure(t *testing.T) {
+	s, _ := liveIdentity(t)
+	stageWriteHook = func(name string) error {
+		if name == KeyFile {
+			return errors.New("simulated write failure")
+		}
+		return nil
+	}
+	t.Cleanup(func() { stageWriteHook = nil })
+	_, priv, _ := ed25519.GenerateKey(nil)
+	r := &Replacement{Key: priv, Spec: []byte(`{}`), BootID: BootID(7, [8]byte{1}), NextSeq: 1}
+	if err := s.StageReplacement(r); err == nil {
+		t.Fatal("staged through a failing key write")
+	}
+	if _, err := os.Lstat(filepath.Join(s.Dir, ReplaceDir)); !errors.Is(err, os.ErrNotExist) || s.HasStagedKey() {
+		t.Fatalf("a fresh staging was left behind: %v", err)
+	}
+	stageWriteHook = nil
+	old, _ := stageNew(t, s)
+	stageWriteHook = func(name string) error {
+		if name == KeyFile {
+			return errors.New("simulated write failure")
+		}
+		return nil
+	}
+	if err := s.StageReplacement(r); err == nil {
+		t.Fatal("staged through a failing key write")
+	}
+	if k, err := loadKeyFile(s.replacePath(KeyFile)); err != nil || !k.Equal(old.Key) || !s.HasStagedKey() {
+		t.Fatalf("the earlier staged key is gone (%v)", err)
+	}
+}
+
+// DiscardReplacement failing at its last sync has removed the staging:
+// HasStagedKey says so.
+func TestDiscardSyncFailureAfterRemoval(t *testing.T) {
+	s, _ := liveIdentity(t)
+	stageNew(t, s)
+	syncDirHook = func(dir string) error {
+		if dir == s.Dir {
+			return errors.New("simulated sync failure")
+		}
+		return nil
+	}
+	t.Cleanup(func() { syncDirHook = nil })
+	if err := s.DiscardReplacement(); err == nil {
+		t.Fatal("no error from a failed sync")
+	}
+	if s.HasStagedKey() {
+		t.Fatal("staged key reported after its removal")
+	}
+}
+
+// Open reports (once) a committed replacement it finished, with the boot
+// its record named; an uncommitted staging, or a commit finished by
+// CommitReplacement itself, is not reported.
+func TestOpenReportsRollForward(t *testing.T) {
+	s, _ := liveIdentity(t)
+	r, primary := stageNew(t, s)
+	dir := s.Dir
+	reopen := func() *State {
+		s.Close()
+		ns, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ns.Close() })
+		s = ns
+		return ns
+	}
+	if ok, _ := reopen().ConsumeRolledForward(); ok {
+		t.Fatal("an uncommitted staging reported as rolled forward")
+	}
+	commitMarkers(t, s, primary, true)
+	ns := reopen()
+	if ok, boot := ns.ConsumeRolledForward(); !ok || boot != r.BootID {
+		t.Fatalf("rolled forward %v boot %q, want true %q", ok, boot, r.BootID)
+	}
+	if ok, _ := ns.ConsumeRolledForward(); ok {
+		t.Fatal("reported twice")
+	}
+	wantNew(t, dir, r, primary)
+	r2, primary2 := stageNew(t, ns)
+	if err := ns.CommitReplacement(primary2); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := ns.ConsumeRolledForward(); ok {
+		t.Fatal("CommitReplacement's own roll-forward reported")
+	}
+	wantNew(t, dir, r2, primary2)
 }
