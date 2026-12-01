@@ -101,9 +101,11 @@ func newBlindRigStrikes(t *testing.T, window, poll time.Duration, maxErrors int)
 		Engines:        map[string]string{"claude": "claude"},
 		Herdr:          r.api,
 		MaxHerdrErrors: maxErrors,
-		PollInterval:   poll,
-		BlindWindow:    window,
-		ProcessAlive:   func(pid int) bool { return pid == blindPID && r.alive.Load() },
+		// Linux's process table, scanned: nothing of the launch runs.
+		ReapJobProcesses: func([]string) (int, error) { return 0, nil },
+		PollInterval:     poll,
+		BlindWindow:      window,
+		ProcessAlive:     func(pid int) bool { return pid == blindPID && r.alive.Load() },
 		ProcessStartID: func(pid int) (string, bool) {
 			r.probes.Add(1)
 			if pid != blindPID || !r.alive.Load() {

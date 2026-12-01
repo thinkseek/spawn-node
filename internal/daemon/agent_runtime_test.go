@@ -273,7 +273,8 @@ func TestEngineHomeConflict(t *testing.T) {
 	root, _ := filepath.EvalSymlinks(t.TempDir())
 	state := filepath.Join(root, "state")
 	creds := filepath.Join(root, "user", ".t3")
-	for _, d := range []string{state, creds} {
+	forbid := filepath.Join(root, "secret", "vault")
+	for _, d := range []string{state, creds, forbid} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -282,7 +283,7 @@ func TestEngineHomeConflict(t *testing.T) {
 	if err := os.Symlink(state, link); err != nil {
 		t.Fatal(err)
 	}
-	node, cred := []string{state}, []string{creds}
+	node, cred, forbidden := []string{state}, []string{creds}, []string{forbid}
 	for name, c := range map[string]struct {
 		homes map[string]string
 		ok    bool
@@ -296,8 +297,14 @@ func TestEngineHomeConflict(t *testing.T) {
 		"containing credentials": {map[string]string{"claude": root + "/user"}, false},
 		"nested homes":           {map[string]string{"claude": root + "/h", "codex": root + "/h/codex"}, false},
 		"/":                      {map[string]string{"claude": "/"}, false},
+		// P1-5: forbid_readable_paths are refused both ways, unlike the
+		// default credential masks a home may sit below.
+		"a forbidden path":           {map[string]string{"claude": forbid}, false},
+		"below a forbidden path":     {map[string]string{"claude": forbid + "/relay-claude"}, false},
+		"containing a forbidden one": {map[string]string{"claude": root + "/secret"}, false},
+		"beside a forbidden path":    {map[string]string{"claude": root + "/secret/other"}, true},
 	} {
-		if err := engineHomeConflict(c.homes, node, cred); (err == nil) != c.ok {
+		if err := engineHomeConflict(c.homes, node, forbidden, cred); (err == nil) != c.ok {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -429,6 +436,12 @@ func TestRecoverAgentResult(t *testing.T) {
 	pub := primary.Public().(ed25519.PublicKey)
 	logf := func(string, ...any) {}
 	res := filepath.Join(root, "results", "agent-0123456789.2")
+	if _, ok := recoverAgentResult(sign(primary), res, pub, "node-1", []string{missing, jobDir}, result.Env{}, logf); ok {
+		t.Fatal("recovered a hand-back whose usage was never acknowledged")
+	}
+	if err := os.WriteFile(filepath.Join(jobDir, agentexec.UsageAckedFile), []byte("acked\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if code, ok := recoverAgentResult(sign(primary), res, pub, "node-1", []string{missing, jobDir}, result.Env{}, logf); !ok || code != 0 {
 		t.Fatalf("recover: %d %v", code, ok)
 	}
@@ -442,5 +455,32 @@ func TestRecoverAgentResult(t *testing.T) {
 	e.Kind = "gate"
 	if _, ok := recoverAgentResult(e, res, pub, "node-1", []string{jobDir}, result.Env{}, logf); ok {
 		t.Fatal("a gate lease was recovered as an agent")
+	}
+}
+
+// P1-5: an engine home nested in forbid_readable_paths stops the boot
+// before a boot is spent or anything is made.
+func TestBootRefusesEngineHomeInForbiddenPath(t *testing.T) {
+	n := newNode(t)
+	forbid := t.TempDir()
+	n.cfg.ForbidReadablePaths = []string{forbid}
+	n.cfg.AgentEngineHomes = map[string]string{"claude": filepath.Join(forbid, "relay-claude")}
+	st, err := identity.Open(filepath.Join(n.root, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	counter := func() string {
+		b, _ := os.ReadFile(filepath.Join(st.Dir, identity.BootCounterFile))
+		return string(b)
+	}
+	boot := counter()
+	err = Run(context.Background(), Options{Gateway: n.g, Root: n.root, State: st, Config: n.cfg,
+		SandboxSupported: func() bool { return true }})
+	if err == nil || !strings.Contains(err.Error(), "forbid_readable_paths") {
+		t.Fatalf("Run = %v, want a forbid_readable_paths overlap", err)
+	}
+	if counter() != boot {
+		t.Fatal("a boot was spent")
 	}
 }

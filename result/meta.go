@@ -215,6 +215,22 @@ func VerdictString(b []byte, present bool) *string {
 // MetaFile is the metadata line in a result directory.
 const MetaFile = "meta.json"
 
+// ReadMeta reads <dir>/meta.json: one line under the cap, parsed, v1.
+func ReadMeta(dir string) (Meta, error) {
+	var m Meta
+	b, err := readMeta(dir)
+	if err != nil {
+		return m, err
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return m, err
+	}
+	if m.V != 1 {
+		return m, errors.New("meta.json is not v1")
+	}
+	return m, nil
+}
+
 // WriteMeta writes <dir>/meta.json (tmp + rename, no fsync: Class B).
 func WriteMeta(dir string, line []byte) error {
 	tmp := filepath.Join(dir, MetaFile+".part")

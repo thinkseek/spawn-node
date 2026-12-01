@@ -23,9 +23,10 @@ type beatInputs struct {
 	load1Milli *int64
 	power      *proto.PowerTelemetry
 	warmBases  []string
-	tmpfsUsed  int64     // the local budget's reservations (see Config.TmpfsUsed)
-	tiers      *tierFree // Config.Tiers' sample (nil: static budget)
-	worstFree  bool      // BeatFits: every free count at its widest possible value
+	tmpfsUsed  int64            // the local budget's reservations (see Config.TmpfsUsed)
+	tiers      *tierFree        // Config.Tiers' sample (nil: static budget)
+	withheld   map[string]int64 // Config.Withheld: held for work no lease lists
+	worstFree  bool             // BeatFits: every free count at its widest possible value
 }
 
 // tierFree is one sample of the storage tiers.
@@ -123,6 +124,7 @@ func clampInt64(v *big.Int) int64 {
 func (l *Loop) liveInputs() (beatInputs, error) {
 	var in beatInputs
 	in.running, in.pending = l.cfg.Leases.Snapshot()
+	in.withheld = l.withheld(in.running)
 	in.unready = l.checkReadiness()
 	in.storage = l.storage()
 	in.load1Milli = l.sampleLoad1()
@@ -161,6 +163,7 @@ func (l *Loop) liveInputs() (beatInputs, error) {
 func (l *Loop) quietInputs() beatInputs {
 	var in beatInputs
 	in.running, in.pending = l.cfg.Leases.Snapshot()
+	in.withheld = l.withheld(in.running)
 	queued := false
 	if l.cfg.Power != nil {
 		l.mu.Lock()
@@ -234,8 +237,15 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 	type held struct{ pos, neg big.Int }
 	holds := map[string]*held{}
 	var declaredTmpfs big.Int
+	costs := make([]map[string]int64, 0, len(in.running)+1)
 	for _, h := range in.running {
-		for name, n := range h.Cost {
+		costs = append(costs, h.Cost)
+	}
+	if len(in.withheld) > 0 {
+		costs = append(costs, in.withheld) // held like a running lease's
+	}
+	for _, cost := range costs {
+		for name, n := range cost {
 			if in.tiers != nil && name == "scratch_mb" {
 				continue // the tiers' free is net of it
 			}

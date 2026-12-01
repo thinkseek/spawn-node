@@ -470,18 +470,30 @@ const RecoveredLog = "spawn-node: the node restarted after the agent handed its 
 
 // RecoverHandBack makes the result of a runtime-2 job the node was running
 // when it stopped (H5): a job whose wrapper completed its hand-back
-// (handoff.json with the engine's exit status) before the daemon could
-// publish it. It rebuilds the result in resultDir as the live path would
-// (meta.json with agent_return, the bundle, a log saying so) and returns
-// the engine's exit status; an error when there is no complete hand-back
-// (nothing is written then).
+// (handoff.json with the engine's exit status) and whose usage the gateway
+// acknowledged (the durable UsageAckedFile, written before any result)
+// before the daemon could publish it. A result already in resultDir
+// (meta.json for this lease: a completed result or a sandbox_failed one)
+// is kept verbatim and its exit status returned. Otherwise it rebuilds the
+// result as the live path would (meta.json with agent_return, the bundle,
+// a log saying so) and returns the engine's exit status; an error when
+// there is no complete, acknowledged hand-back (nothing is written then).
 func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (int, error) {
+	if m, err := result.ReadMeta(resultDir); err == nil && m.JobID == g.JobID && m.LeaseEpoch == g.LeaseEpoch {
+		if m.ExitCode == nil {
+			return -1, nil
+		}
+		return *m.ExitCode, nil
+	}
 	in, err := proto.ParseAgentGrantInputs(g.Inputs)
 	if err != nil {
 		return 0, err
 	}
 	if in.Workspace == nil {
 		return 0, errors.New("not a workspace grant")
+	}
+	if !usageAcked(jobDir) {
+		return 0, errors.New("the job's usage was never acknowledged")
 	}
 	if err := os.RemoveAll(resultDir); err != nil {
 		return 0, err
@@ -587,4 +599,57 @@ func killedFor(reason string) string {
 		return result.WrapScratchBudgetExceeded
 	}
 	return ""
+}
+
+// UsageAckedFile marks, in a job directory (its root is never writable
+// from the jail: only scratch, out and the home are bound), that the
+// job's usage was delivered, or that it had none to deliver. It is written
+// durably before the result, and RecoverHandBack requires it: a crash
+// before the gateway acknowledged the usage never publishes agent_return.
+const UsageAckedFile = "usage.acked"
+
+// markUsageAcked writes UsageAckedFile durably: a fresh file, fsynced,
+// renamed into place, the directory fsynced.
+func markUsageAcked(jobDir string) error {
+	root, err := os.OpenRoot(jobDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	tmp := UsageAckedFile + ".part"
+	_ = root.Remove(tmp)
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString("acked\n")
+	if serr := f.Sync(); err == nil {
+		err = serr
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = root.Rename(tmp, UsageAckedFile)
+	}
+	if err != nil {
+		return err
+	}
+	d, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// usageAcked reports a regular UsageAckedFile in jobDir (no symlink).
+func usageAcked(jobDir string) bool {
+	root, err := os.OpenRoot(jobDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	fi, err := root.Lstat(UsageAckedFile)
+	return err == nil && fi.Mode().IsRegular()
 }

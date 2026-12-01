@@ -169,6 +169,12 @@ func TestRecoverHandBack(t *testing.T) {
 	resDir := filepath.Join(root, "results", "agent-0123456789.1")
 	_ = os.MkdirAll(resDir, 0o700)
 	_ = os.WriteFile(filepath.Join(resDir, "log"), []byte("partial log of the dead run"), 0o600)
+	if _, err := RecoverHandBack(jobDir, resDir, g, result.Env{}); err == nil {
+		t.Fatal("recovered a hand-back whose usage was never acknowledged")
+	}
+	if err := markUsageAcked(jobDir); err != nil {
+		t.Fatal(err)
+	}
 	code, err := RecoverHandBack(jobDir, resDir, g, result.Env{Host: "n252", Node: "n252", Tier: "t"})
 	if err != nil || code != 3 {
 		t.Fatalf("recover: %d %v", code, err)
@@ -191,6 +197,14 @@ func TestRecoverHandBack(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(out, HandoffFile)); err != nil {
 		t.Fatal("the original hand-back was consumed")
 	}
+	// A result already there is kept verbatim (a second recovery).
+	if code, err := RecoverHandBack(jobDir, resDir, g, result.Env{}); err != nil || code != 3 {
+		t.Fatalf("second recovery: %d %v", code, err)
+	}
+	if again, _ := os.ReadFile(filepath.Join(resDir, result.MetaFile)); string(again) != string(line) {
+		t.Fatal("an existing meta.json was rewritten")
+	}
+	_ = os.RemoveAll(resDir)
 	// An older wrapper's handoff (no engine_exit): not recovered.
 	h.EngineExit = nil
 	b, _ = json.Marshal(h)
@@ -204,5 +218,71 @@ func TestRecoverHandBack(t *testing.T) {
 	_ = os.Remove(filepath.Join(out, HandoffFile))
 	if _, err := RecoverHandBack(jobDir, resDir, g, result.Env{}); err == nil {
 		t.Fatal("no hand-back, yet recovered")
+	}
+}
+
+// P1-4: a sandbox_failed result the live path persisted before the crash
+// is never replaced by a recovered agent_return, even with a complete,
+// acknowledged hand-back.
+func TestRecoverKeepsPersistedSandboxFailed(t *testing.T) {
+	root := t.TempDir()
+	jobDir := filepath.Join(root, "job.2")
+	out := OutDir(jobDir)
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exit := 0
+	base := strings.Repeat("a", 40)
+	b, _ := json.Marshal(Handoff{Base: base, Head: base, BundleSHA256: proto.EmptySHA256Hex, EngineExit: &exit})
+	_ = os.WriteFile(filepath.Join(out, HandoffFile), b, 0o600)
+	if err := markUsageAcked(jobDir); err != nil {
+		t.Fatal(err)
+	}
+	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: base}})
+	g := &proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent, Inputs: inputs}
+	resDir := filepath.Join(root, "results", "agent-0123456789.2")
+	_ = os.MkdirAll(resDir, 0o700)
+	failed, err := result.Meta{V: 1, JobID: g.JobID, LeaseEpoch: 2, WrapperError: result.WrapSandboxFailed}.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := result.WriteMeta(resDir, failed); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(resDir, "log"), []byte("usage not delivered\n"), 0o600)
+	code, err := RecoverHandBack(jobDir, resDir, g, result.Env{})
+	if err != nil || code != -1 {
+		t.Fatalf("recover: %d %v", code, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(resDir, result.MetaFile)); string(got) != string(failed) {
+		t.Fatalf("sandbox_failed meta replaced: %s", got)
+	}
+	if got, _ := os.ReadFile(filepath.Join(resDir, "log")); string(got) != "usage not delivered\n" {
+		t.Fatal("the persisted log was replaced")
+	}
+}
+
+// P1-4: the acknowledgement marker is durable and sits where only the node
+// writes; a symlink in its place is not an acknowledgement.
+func TestUsageAckedMarker(t *testing.T) {
+	dir := t.TempDir()
+	if usageAcked(dir) {
+		t.Fatal("acked before marking")
+	}
+	if err := markUsageAcked(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !usageAcked(dir) {
+		t.Fatal("marker not seen")
+	}
+	if _, err := os.Stat(filepath.Join(dir, UsageAckedFile+".part")); !os.IsNotExist(err) {
+		t.Fatal("temporary marker left behind")
+	}
+	other := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, UsageAckedFile), filepath.Join(other, UsageAckedFile)); err != nil {
+		t.Fatal(err)
+	}
+	if usageAcked(other) {
+		t.Fatal("a symlinked marker counted")
 	}
 }

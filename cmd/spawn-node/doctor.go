@@ -252,6 +252,9 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		}
 	}
 	healthy = healthy && storage.Ready && tmpfsIssue == ""
+	if tel != nil && len(tel.AgentFaults) > 0 {
+		healthy = false // agents whose exit was never confirmed hold capacity
+	}
 
 	rep := diagnosticReport{
 		Mode:           mode,
@@ -704,6 +707,9 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 			t.JobsCompleted, t.TotalWallMs, t.CASHits, t.CASMisses, t.BytesFetched, t.BytesDeduped,
 			t.TransientRefusals, t.Gateway502, t.Gateway503, t.TransportErrors, t.UnsignedAnswers,
 			t.BackoffEvents, t.TotalBackoffMs, t.Consecutive502503)
+		if len(t.AgentFaults) > 0 {
+			fmt.Fprintf(w, "agent_faults: %s\n", strings.Join(t.AgentFaults, "; "))
+		}
 	}
 	if rep.GateReadiness != nil {
 		gr := rep.GateReadiness

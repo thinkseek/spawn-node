@@ -104,10 +104,12 @@ func checkRootWrites(disks hostdisk.Host, paths []string) error {
 // protects (H2/H3). Paths are compared resolved (symlinks followed where
 // they exist). A home may be neither equal to, an ancestor of, nor below a
 // node path (state, store, results, work roots, config, the spawn-hc
-// socket directories, the L1 job directories) or another engine home; it
-// may sit below a credential mask (the jail binds it back) but never
-// contain one (its writable bind would re-expose it).
-func engineHomeConflict(homes map[string]string, node, credentials []string) error {
+// socket directories, the L1 job directories), an explicitly forbidden
+// path (forbid_readable_paths: its writable bind would reopen what the
+// operator closed) or another engine home. It may sit below a default
+// credential mask (the jail binds it back) but never contain one (its
+// writable bind would re-expose it).
+func engineHomeConflict(homes map[string]string, node, forbidden, credentials []string) error {
 	resolve := resolvePath
 	type named struct{ name, path string }
 	var hs []named
@@ -125,6 +127,11 @@ func engineHomeConflict(homes map[string]string, node, credentials []string) err
 		for _, p := range node {
 			if p != "" && overlap(h.path, resolve(p)) {
 				return fmt.Errorf("agent_engine_homes[%s] overlaps node data", h.name)
+			}
+		}
+		for _, p := range forbidden {
+			if p != "" && overlap(h.path, resolve(p)) {
+				return fmt.Errorf("agent_engine_homes[%s] overlaps forbid_readable_paths", h.name)
 			}
 		}
 		for _, p := range credentials {
