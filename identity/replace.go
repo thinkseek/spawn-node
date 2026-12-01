@@ -13,15 +13,17 @@ import (
 	"github.com/thinkseek/spawn-node/proto"
 )
 
-// A re-enrollment (`spawn-node enroll --replace`) replaces three files at
-// once: node.key, spec.json and primary.pub. It is staged in ReplaceDir
+// A re-enrollment (`spawn-node enroll --replace`) replaces four files at
+// once: node.key, spec.json, primary.pub and its receipt (ReceiptFile). It is staged in ReplaceDir
 // (0700) and published as one transaction:
 //
 //  1. StageReplacement writes the candidate node.key and spec.json and
 //     the attempt record (ReplaceRecordFile) into ReplaceDir, durably,
 //     before the enrollment is sent; nothing live changes.
-//  2. CommitReplacement adds primary.pub, then the durable CommittedFile
-//     marker — the commit point — and only then renames the three files
+//  2. CommitReplacement adds the receipt and primary.pub (the primary has
+//     accepted the candidate: primary.pub in ReplaceDir proves it), then
+//     the durable CommittedFile marker — the commit point — and only then
+//     renames the four files
 //     over the live ones, syncs the state directory and removes ReplaceDir.
 //  3. Open rolls a committed replacement forward: after a crash anywhere
 //     after the marker, the renames not done yet are done before anything
@@ -35,15 +37,17 @@ const (
 	CommittedFile     = "COMMITTED"
 	// SpecFile is the spec sent at enrollment (enroll.SpecFile).
 	SpecFile = "spec.json"
+	// ReceiptFile records the last finished re-enrollment (Receipt).
+	ReceiptFile = "replace-receipt.json"
 )
 
 // replacedFiles are the live files a committed replacement renames into
 // place, in order (primary.pub last, as in a first enrollment).
-var replacedFiles = []string{KeyFile, SpecFile, PrimaryPubFile}
+var replacedFiles = []string{KeyFile, SpecFile, ReceiptFile, PrimaryPubFile}
 
 // stagingTempRE matches what WriteFileDurable leaves behind when a crash
 // stops it before its rename: "." + name + ".tmp" + os.CreateTemp's digits.
-var stagingTempRE = regexp.MustCompile(`^\.(node\.key|spec\.json|primary\.pub|replace\.json|COMMITTED)\.tmp[0-9]+$`)
+var stagingTempRE = regexp.MustCompile(`^\.(node\.key|spec\.json|primary\.pub|replace-receipt\.json|replace\.json|COMMITTED)\.tmp[0-9]+$`)
 
 // stagingEntries checks every entry of the staging directory dir before
 // anything acts on it: only the staging's own names and the temporary
@@ -156,9 +160,12 @@ type Replacement struct {
 	// PinPrefix is the hex of the token's 16-byte pin (the primary the
 	// attempt targets); "" from a staging that did not record it.
 	PinPrefix string
+	// TokenHash is the lower-hex SHA-256 of the raw token of the run that
+	// staged it ("" if not recorded); never the token itself.
+	TokenHash string
 	// PrimaryPub is the primary that accepted the candidate, when a
 	// commit wrote it into the staging and did not finish (nil if none):
-	// it verifies a probe even when the live identity pins another one.
+	// its presence proves the acceptance.
 	PrimaryPub ed25519.PublicKey
 }
 
@@ -167,7 +174,43 @@ type replaceRecord struct {
 	BootID    string `json:"boot_id"`
 	NextSeq   uint64 `json:"next_seq"`
 	PinPrefix string `json:"pin_prefix,omitempty"`
+	TokenHash string `json:"token_hash,omitempty"`
 }
+
+// Receipt is state/replace-receipt.json: the last re-enrollment that
+// finished, installed with its identity. It holds no secret: the token
+// only as its SHA-256, and public identifiers.
+type Receipt struct {
+	V            int    `json:"v"`
+	TokenHash    string `json:"token_hash"`
+	NodeID       string `json:"node_id"`
+	BootID       string `json:"boot_id"`
+	PrimaryKeyID string `json:"primary_key_id"`
+}
+
+// LoadReceipt reads state/replace-receipt.json (nil when none). Anything
+// but a private regular file holding a v1 receipt is an error.
+func (s *State) LoadReceipt() (*Receipt, error) {
+	p := s.path(ReceiptFile)
+	if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err := checkPrivate(p, false); err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	var rc Receipt
+	if proto.ValidateJSON(b) != nil || json.Unmarshal(b, &rc) != nil || rc.V != 1 || !validTokenHash(rc.TokenHash) ||
+		(rc.BootID != "" && !proto.IsLowerHex(rc.BootID, 32)) || rc.NodeID == "" || rc.PrimaryKeyID == "" {
+		return nil, fmt.Errorf("%s: unreadable", ReceiptFile)
+	}
+	return &rc, nil
+}
+
+func validTokenHash(h string) bool { return h == "" || proto.IsLowerHex(h, 64) }
 
 func (s *State) replacePath(name string) string { return filepath.Join(s.Dir, ReplaceDir, name) }
 
@@ -197,10 +240,10 @@ func (s *State) LoadReplacement() (*Replacement, error) {
 	}
 	var rec replaceRecord
 	if err := json.Unmarshal(b, &rec); err != nil || rec.V != 1 || (rec.BootID != "" && !proto.IsLowerHex(rec.BootID, 32)) ||
-		(rec.PinPrefix != "" && !proto.IsLowerHex(rec.PinPrefix, 32)) || rec.NextSeq > proto.MaxWireSize {
+		(rec.PinPrefix != "" && !proto.IsLowerHex(rec.PinPrefix, 32)) || rec.NextSeq > proto.MaxWireSize || !validTokenHash(rec.TokenHash) {
 		return nil, fmt.Errorf("%s/%s: unreadable", ReplaceDir, ReplaceRecordFile)
 	}
-	r := &Replacement{Key: priv, Spec: spec, BootID: rec.BootID, NextSeq: rec.NextSeq, PinPrefix: rec.PinPrefix}
+	r := &Replacement{Key: priv, Spec: spec, BootID: rec.BootID, NextSeq: rec.NextSeq, PinPrefix: rec.PinPrefix, TokenHash: rec.TokenHash}
 	// primary.pub, when there, is the accepting primary of a commit that
 	// did not finish: a file that is not a private regular file holding a
 	// key is an error, never ignored (only its absence is).
@@ -240,6 +283,9 @@ func (s *State) StageReplacement(r *Replacement) error {
 	if r.NextSeq > proto.MaxWireSize { // a seq is below 2^53
 		return errors.New("replacement: next_seq out of range")
 	}
+	if !validTokenHash(r.TokenHash) {
+		return errors.New("replacement: invalid token_hash")
+	}
 	dir := filepath.Join(s.Dir, ReplaceDir)
 	created := true
 	if err := os.Mkdir(dir, 0o700); errors.Is(err, os.ErrExist) {
@@ -267,7 +313,7 @@ func (s *State) StageReplacement(r *Replacement) error {
 	if err := stageWrite(SpecFile, func() error { return WriteFileDurable(s.replacePath(SpecFile), r.Spec, 0o600) }); err != nil {
 		return err
 	}
-	rec, _ := json.Marshal(replaceRecord{V: 1, BootID: r.BootID, NextSeq: r.NextSeq, PinPrefix: r.PinPrefix})
+	rec, _ := json.Marshal(replaceRecord{V: 1, BootID: r.BootID, NextSeq: r.NextSeq, PinPrefix: r.PinPrefix, TokenHash: r.TokenHash})
 	if err := stageWrite(ReplaceRecordFile, func() error { return WriteFileDurable(s.replacePath(ReplaceRecordFile), rec, 0o600) }); err != nil {
 		return err
 	}
@@ -317,52 +363,39 @@ func (s *State) CommitReplacement(primary ed25519.PublicKey) error {
 	if r == nil {
 		return errors.New("replacement: nothing staged")
 	}
+	receipt, _ := json.Marshal(Receipt{V: 1, TokenHash: r.TokenHash, NodeID: NodeID(r.Key), BootID: r.BootID, PrimaryKeyID: proto.KeyID(primary)})
+	if err := WriteFileDurable(s.replacePath(ReceiptFile), append(receipt, '\n'), 0o600); err != nil {
+		return err
+	}
 	if err := WriteFileDurable(s.replacePath(PrimaryPubFile), []byte(proto.B64U(primary)+"\n"), 0o600); err != nil {
 		return err
 	}
 	if err := WriteFileDurable(s.replacePath(CommittedFile), []byte("1\n"), 0o600); err != nil {
 		return err
 	}
-	_, _, err = s.rollForward()
-	return err
+	return s.rollForward()
 }
 
 // rollForward finishes a committed replacement (nothing without one):
 // every staged file still there is renamed over the live one, the state
-// directory is synced, and only then the staging is removed. done reports
-// a replacement finished; bootID is the boot its record names ("" if the
-// record is gone or unreadable).
-func (s *State) rollForward() (done bool, bootID string, err error) {
+// directory is synced, and only then the staging is removed, its
+// COMMITTED marker last.
+func (s *State) rollForward() error {
 	// A staging that is not a private directory of its own (a symlink
 	// anywhere else) or holds anything but its own regular files fails
 	// Open closed, committed or not; an empty one is removed.
 	if exists, err := s.openStaging(); err != nil || !exists {
-		return false, "", err
+		return err
 	}
 	dir := filepath.Join(s.Dir, ReplaceDir)
 	if _, err := os.Lstat(filepath.Join(dir, CommittedFile)); errors.Is(err, os.ErrNotExist) {
-		return false, "", nil
+		return nil
 	} else if err != nil {
-		return false, "", err
+		return err
 	}
 	if err := cleanStaging(dir); err != nil {
-		return false, "", fmt.Errorf("%w; not rolled forward", err)
+		return fmt.Errorf("%w; not rolled forward", err)
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, ReplaceRecordFile)); err == nil {
-		var rec replaceRecord
-		if json.Unmarshal(b, &rec) == nil && proto.IsLowerHex(rec.BootID, 32) {
-			bootID = rec.BootID
-		}
-	}
-	if err := s.finishRollForward(dir); err != nil {
-		return false, "", err
-	}
-	return true, bootID, nil
-}
-
-// finishRollForward is rollForward past its checks: the renames, then the
-// removal of the staging.
-func (s *State) finishRollForward(dir string) error {
 	for _, name := range replacedFiles {
 		src := filepath.Join(dir, name)
 		if _, err := os.Lstat(src); errors.Is(err, os.ErrNotExist) {

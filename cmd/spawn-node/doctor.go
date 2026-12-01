@@ -449,9 +449,9 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	return rep
 }
 
-// enrolledSpecLimit bounds the read of state/spec.json (a spec is a wire
-// document); a variable so tests can lower it.
-var enrolledSpecLimit int64 = proto.MaxWireSize
+// enrolledSpecLimit bounds the read of state/spec.json: the protocol's
+// spec body cap (64 KiB); a variable so tests can lower it.
+var enrolledSpecLimit int64 = proto.MaxSpecBody
 
 // readOpenedSpec reads an opened state/spec.json: it must be a regular
 // file (checked on the open file, so a swap after the open cannot change
