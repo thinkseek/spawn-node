@@ -339,12 +339,16 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		// then): finish its commit, nothing to ask the gateway.
 		return finishAccepted(c, r, tokenHash)
 	}
-	if r == nil {
-		// Did this very token already finish a re-enrollment (a crash or a
-		// failed sync after its commit hid the outcome)?
-		if res, err := spentByReceipt(c, tokenHash); res != nil || err != nil {
-			return res, err
-		}
+	// Did this very token already finish a re-enrollment (a crash or a
+	// failed sync after its commit hid the outcome)? Checked before any
+	// staged candidate (a later attempt's) is probed.
+	if res, err := spentByReceipt(c, tokenHash); res != nil || err != nil {
+		return res, err
+	}
+	if r != nil && r.TokenHash == "" {
+		// A staging from before token_hash: a commit's receipt names a
+		// token, this run's (staged with the probes).
+		r.TokenHash = tokenHash
 	}
 	// The primary pinned now verifies the gateway's refusals and the probe
 	// below, when the token pins that same primary.
@@ -505,7 +509,8 @@ func unconfirmedCandidate(key ed25519.PrivateKey, why error) error {
 }
 
 // finishAccepted commits a candidate the primary already accepted (r
-// holds its primary key): no request is sent. A token pinning another
+// holds its primary key): no request is sent. Its receipt keeps the
+// staged token (the one the primary accepted), whatever this run's. A token pinning another
 // primary or a different spec is refused as ErrCommitIncomplete: the
 // staging holds the accepted key and is never to be removed.
 func finishAccepted(c Config, r *identity.Replacement, tokenHash string) (*Result, error) {
@@ -520,9 +525,11 @@ func finishAccepted(c Config, r *identity.Replacement, tokenHash string) (*Resul
 			"retry enroll --replace with that spec (state/%s/%s) to finish it; nothing sent",
 			ErrCommitIncomplete, nodeID, identity.ReplaceDir, identity.ReplaceDir, identity.SpecFile)
 	}
-	r.TokenHash = tokenHash
-	if err := c.State.StageReplacement(r); err != nil {
-		return nil, commitIncomplete(err)
+	if r.TokenHash == "" { // a staging from before token_hash
+		r.TokenHash = tokenHash
+		if err := c.State.StageReplacement(r); err != nil {
+			return nil, commitIncomplete(err)
+		}
 	}
 	if err := c.State.CommitReplacement(r.PrimaryPub); err != nil {
 		return nil, commitIncomplete(err)

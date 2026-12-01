@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -189,7 +190,10 @@ type Receipt struct {
 }
 
 // LoadReceipt reads state/replace-receipt.json (nil when none). Anything
-// but a private regular file holding a v1 receipt is an error.
+// but a private regular file holding exactly a v1 receipt is an error: one
+// JSON object (no duplicate or unknown keys, nothing after it), a 64-hex
+// token_hash, node_id and primary_key_id (SHA-256 hex, as NodeID and
+// proto.KeyID make them) and a boot_id that is "" or 32 hex.
 func (s *State) LoadReceipt() (*Receipt, error) {
 	p := s.path(ReceiptFile)
 	if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
@@ -203,8 +207,11 @@ func (s *State) LoadReceipt() (*Receipt, error) {
 		return nil, err
 	}
 	var rc Receipt
-	if proto.ValidateJSON(b) != nil || json.Unmarshal(b, &rc) != nil || rc.V != 1 || !validTokenHash(rc.TokenHash) ||
-		(rc.BootID != "" && !proto.IsLowerHex(rc.BootID, 32)) || rc.NodeID == "" || rc.PrimaryKeyID == "" {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if proto.ValidateJSON(b) != nil || dec.Decode(&rc) != nil || rc.V != 1 || !proto.IsLowerHex(rc.TokenHash, 64) ||
+		!proto.IsLowerHex(rc.NodeID, 64) || !proto.IsLowerHex(rc.PrimaryKeyID, 64) ||
+		(rc.BootID != "" && !proto.IsLowerHex(rc.BootID, 32)) {
 		return nil, fmt.Errorf("%s: unreadable", ReceiptFile)
 	}
 	return &rc, nil
@@ -362,6 +369,9 @@ func (s *State) CommitReplacement(primary ed25519.PublicKey) error {
 	}
 	if r == nil {
 		return errors.New("replacement: nothing staged")
+	}
+	if r.TokenHash == "" { // the receipt always names the token
+		return errors.New("replacement: no token_hash staged")
 	}
 	receipt, _ := json.Marshal(Receipt{V: 1, TokenHash: r.TokenHash, NodeID: NodeID(r.Key), BootID: r.BootID, PrimaryKeyID: proto.KeyID(primary)})
 	if err := WriteFileDurable(s.replacePath(ReceiptFile), append(receipt, '\n'), 0o600); err != nil {

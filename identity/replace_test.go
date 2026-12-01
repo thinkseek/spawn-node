@@ -56,7 +56,7 @@ func readLive(t *testing.T, dir string) map[string][]byte {
 func stageNew(t *testing.T, s *State) (*Replacement, ed25519.PublicKey) {
 	t.Helper()
 	_, priv, _ := ed25519.GenerateKey(nil)
-	r := &Replacement{Key: priv, Spec: []byte(`{"v":1,"name":"new"}`), BootID: BootID(7, [8]byte{1}), NextSeq: 1}
+	r := &Replacement{Key: priv, Spec: []byte(`{"v":1,"name":"new"}`), BootID: BootID(7, [8]byte{1}), NextSeq: 1, TokenHash: testTokenHash}
 	if err := s.StageReplacement(r); err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +395,30 @@ func stageNew2(t *testing.T) (*Replacement, ed25519.PublicKey) {
 	t.Helper()
 	_, priv, _ := ed25519.GenerateKey(nil)
 	_, primary, _ := ed25519.GenerateKey(nil)
-	return &Replacement{Key: priv, Spec: []byte(`{"v":1,"name":"other"}`)}, primary.Public().(ed25519.PublicKey)
+	return &Replacement{Key: priv, Spec: []byte(`{"v":1,"name":"other"}`), TokenHash: testTokenHash}, primary.Public().(ed25519.PublicKey)
+}
+
+// testTokenHash is a token_hash for test stagings (a commit needs one).
+var testTokenHash = strings.Repeat("5a", 32)
+
+// A staging without a token_hash is not committed: its receipt would name
+// no token.
+func TestCommitNeedsTokenHash(t *testing.T) {
+	s, old := liveIdentity(t)
+	r, primary := stageNew(t, s)
+	r.TokenHash = ""
+	if err := s.StageReplacement(r); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CommitReplacement(primary); err == nil {
+		t.Fatal("committed a staging without a token_hash")
+	}
+	now := readLive(t, s.Dir)
+	for f := range old {
+		if !bytes.Equal(now[f], old[f]) {
+			t.Fatalf("%s changed", f)
+		}
+	}
 }
 
 // A crash after a roll-forward removed the marker (the last file) leaves
@@ -628,17 +651,13 @@ func TestDiscardSyncFailureAfterRemoval(t *testing.T) {
 // failure of the final sync (the staging already gone) and a roll-forward
 // by Open after a crash past the commit point alike.
 func TestCommitInstallsReceipt(t *testing.T) {
-	const hash = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	hash := testTokenHash
 	for _, viaOpen := range []bool{false, true} {
 		s, _ := liveIdentity(t)
 		if rc, err := s.LoadReceipt(); err != nil || rc != nil {
 			t.Fatalf("receipt before any re-enrollment: %v, %v", rc, err)
 		}
 		r, primary := stageNew(t, s)
-		r.TokenHash = hash
-		if err := s.StageReplacement(r); err != nil {
-			t.Fatal(err)
-		}
 		dir := s.Dir
 		if viaOpen {
 			renameHook = func(string) error { return errors.New("simulated crash") }
@@ -686,12 +705,30 @@ func TestCommitInstallsReceipt(t *testing.T) {
 func TestLoadReceiptRefusesBadFiles(t *testing.T) {
 	s, _ := liveIdentity(t)
 	p := filepath.Join(s.Dir, ReceiptFile)
+	h, n, k := testTokenHash, strings.Repeat("ab", 32), strings.Repeat("cd", 32)
+	valid := `{"v":1,"token_hash":"` + h + `","node_id":"` + n + `","boot_id":"","primary_key_id":"` + k + `"}`
+	if err := os.WriteFile(p, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rc, err := s.LoadReceipt(); err != nil || rc.NodeID != n {
+		t.Fatalf("valid receipt: %+v, %v", rc, err)
+	}
 	for name, body := range map[string]string{
-		"not json":   "x",
-		"version":    `{"v":2,"token_hash":"","node_id":"n","boot_id":"","primary_key_id":"k"}`,
-		"token hash": `{"v":1,"token_hash":"secret","node_id":"n","boot_id":"","primary_key_id":"k"}`,
-		"duplicate":  `{"v":1,"v":1,"token_hash":"","node_id":"n","boot_id":"","primary_key_id":"k"}`,
-		"no node":    `{"v":1,"token_hash":"","node_id":"","boot_id":"","primary_key_id":"k"}`,
+		"not json":             "x",
+		"version":              strings.Replace(valid, `"v":1`, `"v":2`, 1),
+		"no token_hash":        `{"v":1,"node_id":"` + n + `","boot_id":"","primary_key_id":"` + k + `"}`,
+		"null token_hash":      strings.Replace(valid, `"`+h+`"`, `null`, 1),
+		"empty token_hash":     strings.Replace(valid, h, "", 1),
+		"short token_hash":     strings.Replace(valid, h, h[:62], 1),
+		"uppercase token_hash": strings.Replace(valid, h, strings.ToUpper(h), 1),
+		"invalid node_id":      strings.Replace(valid, n, "node-1", 1),
+		"empty node_id":        strings.Replace(valid, n, "", 1),
+		"invalid key id":       strings.Replace(valid, k, k[:63]+"g", 1),
+		"no key id":            `{"v":1,"token_hash":"` + h + `","node_id":"` + n + `","boot_id":""}`,
+		"invalid boot_id":      strings.Replace(valid, `"boot_id":""`, `"boot_id":"x"`, 1),
+		"duplicate":            strings.Replace(valid, `"v":1`, `"v":1,"v":1`, 1),
+		"unknown field":        strings.Replace(valid, `"v":1`, `"v":1,"token":"sne1.x"`, 1),
+		"trailing":             valid + "{}",
 	} {
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 			t.Fatal(err)

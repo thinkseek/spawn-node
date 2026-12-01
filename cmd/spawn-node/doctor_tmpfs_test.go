@@ -211,3 +211,42 @@ func TestDoctorRejectsConfigTmpfsBudgetOutOfRange(t *testing.T) {
 		}
 	}
 }
+
+// Without --config, an enrolled spec offering gate_sandbox with
+// tmpfs_budget_mb 0 (every gate grant refused) is a tmpfs_budget_issue:
+// unhealthy, non-zero exit with --strict. 0 without the gate is fine.
+func TestDoctorWithoutConfigFlagsZeroBudgetWithGate(t *testing.T) {
+	origNSSup, origBwrap := probeSandboxSupported, probeBwrap
+	t.Cleanup(func() { probeSandboxSupported, probeBwrap = origNSSup, origBwrap })
+	probeSandboxSupported = func() bool { return true }
+	probeBwrap = func(context.Context, bool) bwrapReport { return bwrapReport{Found: true, Runnable: true} }
+	for _, tc := range []struct {
+		gate    string
+		healthy bool
+	}{{"2", false}, {"0", true}} {
+		root := t.TempDir()
+		if _, err := d6cas.Open(filepath.Join(root, "cas")); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(root, "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		spec := `{"v":1,"name":"n","cell_id":"c0","labels":["linux"],"resources_total":{"cores":1,"mem_mb":1,"disk_mb":1},"capacities_total":{"gate_sandbox":` + tc.gate + `},"tmpfs_budget_mb":0}`
+		if err := os.WriteFile(filepath.Join(stateDir, enroll.SpecFile), []byte(spec), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errb bytes.Buffer
+		code := run([]string{"doctor", "--root", root, "--json", "--strict"}, nil, &out, &errb)
+		var rep diagnosticReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("gate_sandbox %s: %v\n%s%s", tc.gate, err, out.String(), errb.String())
+		}
+		if rep.Healthy != tc.healthy || (code == exitOK) != tc.healthy || (rep.TmpfsBudgetIssue == "") != tc.healthy {
+			t.Fatalf("gate_sandbox %s: healthy %v exit %d issue %q, want healthy %v", tc.gate, rep.Healthy, code, rep.TmpfsBudgetIssue, tc.healthy)
+		}
+		if !tc.healthy && !strings.Contains(rep.TmpfsBudgetIssue, "tmpfs_budget_mb=0") {
+			t.Fatalf("issue %q", rep.TmpfsBudgetIssue)
+		}
+	}
+}
