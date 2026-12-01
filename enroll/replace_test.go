@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	cryptorand "crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 // enrolledFiles are the files a re-enrollment may replace only on success.
@@ -377,4 +380,218 @@ func TestEnrollUnverifiedRefusalTextNotShown(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "evil") || strings.Contains(err.Error(), "\x1b") || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("unverified refusal: %v", err)
 	}
+}
+
+func stagedKey(t *testing.T, e *env) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(e.state.Dir, identity.ReplaceDir, identity.KeyFile))
+	if err != nil {
+		t.Fatalf("no staged candidate: %v", err)
+	}
+	return b
+}
+
+// tokenFor is a fresh one-time token pinning primary, valid at gw.
+func tokenFor(t *testing.T, gw *fakegw.Gateway, primary ed25519.PrivateKey) *enroll.Token {
+	t.Helper()
+	sum := sha256.Sum256(primary.Public().(ed25519.PublicKey))
+	random := make([]byte, 32)
+	if _, err := cryptorand.Read(random); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := enroll.ParseToken("sne1." + proto.B64U(random) + "." + proto.B64U(sum[:16]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.AddToken(tok.Raw, "n252")
+	return tok
+}
+
+func lostAnswer(fakegw.Reply) fakegw.Reply {
+	return fakegw.Reply{Status: 502, Body: []byte(`{"error":"proxy: upstream reset"}`), Unsigned: true}
+}
+
+// A signed 503 (the primary may have committed with its reply lost) is
+// not a refusal of the candidate: its key is kept, and the retry's probe
+// finds it taken and commits it.
+func TestEnrollReplaceSigned503KeepsCandidate(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	e.gw.RefuseUnknownNodes = true
+	e.gw.OnEnroll = func(fakegw.Reply) fakegw.Reply { return e.gw.Refusal(503, "busy") }
+	before := snapshotEnrolled(t, e.state.Dir)
+	c := e.cfg
+	c.Replace = true
+	_, err := enroll.Enroll(context.Background(), c)
+	if re, ok := errors.AsType[*enroll.RefusedError](err); !ok || re.Status != 503 {
+		t.Fatalf("first attempt: %v, want a signed 503", err)
+	}
+	assertEnrolledUntouched(t, e.state.Dir, before)
+	key := stagedKey(t, e)
+
+	e.gw.OnEnroll = nil
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, _ := e.state.LoadKey()
+	if !res.Recovered || res.NodeID != identity.NodeID(k) {
+		t.Fatalf("result %+v", res)
+	}
+	staged, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.KeyFile))
+	if !bytes.Equal(staged, key) {
+		t.Fatal("the committed node.key is not the candidate kept after the 503")
+	}
+}
+
+// A late commit: the first attempt never got an answer; the retry's
+// probe says unknown_node, but the earlier attempt then commits, so the
+// retry's enrollment gets a signed 4xx (token spent). One more probe
+// finds the candidate taken and commits it instead of dropping its key.
+func TestEnrollReplaceRecoversALateCommit(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	e.gw.RefuseUnknownNodes = true
+	offline := closedGateway(t, e)
+	c := e.cfg
+	c.Replace, c.Gateway = true, offline
+	if _, err := enroll.Enroll(context.Background(), c); err == nil {
+		t.Fatal("enrolled through a closed gateway")
+	}
+	key := stagedKey(t, e)
+	// The enrollment registers the candidate (the late commit) but its
+	// answer is the refusal of a spent token.
+	e.gw.OnEnroll = func(fakegw.Reply) fakegw.Reply { return e.gw.Refusal(401, "unknown_node") }
+	seen := len(e.gw.Seen())
+	c.Gateway = e.cfg.Gateway
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Recovered {
+		t.Fatalf("result %+v, want recovered", res)
+	}
+	var paths []string
+	for _, s := range e.gw.Seen()[seen:] {
+		paths = append(paths, s.Env.Path)
+	}
+	if strings.Join(paths, " ") != "/node/v1/spec /node/v1/enroll /node/v1/spec" {
+		t.Fatalf("requests %v, want probe, enroll, probe", paths)
+	}
+	if live, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.KeyFile)); !bytes.Equal(live, key) {
+		t.Fatal("node.key is not the staged candidate")
+	}
+}
+
+// A signed 4xx for a candidate sent before, which one more probe finds
+// unknown, is definitive: the staging is dropped, the identity kept.
+func TestEnrollReplaceDropsCandidateAfterDefinitiveRefusal(t *testing.T) {
+	e, _, _ := enrolledEnv(t) // the fixture token is spent
+	e.gw.RefuseUnknownNodes = true
+	before := snapshotEnrolled(t, e.state.Dir)
+	c := e.cfg
+	c.Replace, c.Gateway = true, closedGateway(t, e)
+	if _, err := enroll.Enroll(context.Background(), c); err == nil {
+		t.Fatal("enrolled through a closed gateway")
+	}
+	c.Gateway = e.cfg.Gateway
+	_, err := enroll.Enroll(context.Background(), c)
+	if re, ok := errors.AsType[*enroll.RefusedError](err); !ok || re.Status != 401 {
+		t.Fatalf("retry: %v, want a signed 401", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.state.Dir, identity.ReplaceDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging kept after a definitive refusal: %v", err)
+	}
+	assertEnrolledUntouched(t, e.state.Dir, before)
+}
+
+// Re-enrolling toward a new primary (the token pins a key other than the
+// one pinned now) whose 200 is lost: the retry cannot verify any probe
+// answer without that primary's key, so it refuses and keeps the staged
+// candidate byte for byte, never sending the spent token with a new key.
+func TestEnrollReplaceCrossPrimaryLostAnswerKeepsCandidate(t *testing.T) {
+	e, _, _ := enrolledEnv(t)
+	_, newPrimary, _ := ed25519.GenerateKey(nil)
+	e.gw.Primary = newPrimary
+	c := e.cfg
+	c.Replace, c.Token = true, tokenFor(t, e.gw, newPrimary)
+	e.gw.OnEnroll = lostAnswer
+	before := snapshotEnrolled(t, e.state.Dir)
+	if _, err := enroll.Enroll(context.Background(), c); err == nil {
+		t.Fatal("a lost answer enrolled")
+	}
+	key := stagedKey(t, e)
+	e.gw.OnEnroll = nil
+	seen := len(e.gw.Seen())
+	_, err := enroll.Enroll(context.Background(), c)
+	if !errors.Is(err, enroll.ErrReplacementPending) || !strings.Contains(err.Error(), identity.ReplaceDir) {
+		t.Fatalf("retry: %v, want ErrReplacementPending naming the staging", err)
+	}
+	if !bytes.Equal(stagedKey(t, e), key) {
+		t.Fatal("the staged candidate key changed")
+	}
+	if len(e.gw.Seen()) != seen {
+		t.Fatal("the retry contacted the gateway")
+	}
+	assertEnrolledUntouched(t, e.state.Dir, before)
+}
+
+// A staged attempt toward one primary is not retried with a token for
+// another: refused, the staged key kept byte for byte.
+func TestEnrollReplaceRefusesTokenForAnotherPrimary(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	e.gw.OnEnroll = lostAnswer
+	c := e.cfg
+	c.Replace = true
+	if _, err := enroll.Enroll(context.Background(), c); err == nil {
+		t.Fatal("a lost answer enrolled")
+	}
+	key := stagedKey(t, e)
+	_, other, _ := ed25519.GenerateKey(nil)
+	c.Token = tokenFor(t, e.gw, other)
+	seen := len(e.gw.Seen())
+	_, err := enroll.Enroll(context.Background(), c)
+	if !errors.Is(err, enroll.ErrReplacementPending) || !strings.Contains(err.Error(), "different primary") {
+		t.Fatalf("retry: %v, want ErrReplacementPending for a different primary", err)
+	}
+	if !bytes.Equal(stagedKey(t, e), key) || len(e.gw.Seen()) != seen {
+		t.Fatal("the staged key changed or the gateway was contacted")
+	}
+}
+
+// A probe answer that fails verification (here a signed body with a
+// duplicate key) is reported without its text.
+func TestEnrollReplaceProbeErrorHidesAnswerText(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	e.gw.OnEnroll = func(fakegw.Reply) fakegw.Reply { return e.gw.Refusal(503, "busy") }
+	c := e.cfg
+	c.Replace = true
+	if _, err := enroll.Enroll(context.Background(), c); err == nil {
+		t.Fatal("a 503 enrolled")
+	}
+	key := stagedKey(t, e)
+	e.gw.OnSpec = func(proto.Envelope, []byte) fakegw.Reply {
+		return fakegw.Reply{Status: 200, Body: []byte(`{"v":1,"server_time_ms":1,"evil_secret_key":1,"evil_secret_key":2}`)}
+	}
+	_, err := enroll.Enroll(context.Background(), c)
+	if err == nil || strings.Contains(err.Error(), "evil_secret_key") {
+		t.Fatalf("probe error: %v", err)
+	}
+	if !bytes.Equal(stagedKey(t, e), key) {
+		t.Fatal("the staged key changed after an unverified probe answer")
+	}
+}
+
+func closedGateway(t *testing.T, e *env) *transport.Gateway {
+	t.Helper()
+	srv := httptest.NewServer(e.gw)
+	url := srv.URL
+	srv.Close()
+	g, err := transport.ParseGateway(url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
 }

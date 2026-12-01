@@ -2,9 +2,12 @@ package watchdog
 
 import (
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 func TestBudget(t *testing.T) {
@@ -226,5 +229,38 @@ func TestBudgetSetTotalKeepsReservations(t *testing.T) {
 	}
 	if err := b.SetTotal(32768); err != nil || b.Free() != 16384 {
 		t.Fatalf("raised: %v, free %d", err, b.Free())
+	}
+}
+
+// Budgets and charges are bounded so that their bytes (mb << 20) fit
+// int64; the watchdog's sums of charges saturate instead of wrapping.
+func TestBudgetBoundsAndSaturatingCharges(t *testing.T) {
+	b := NewBudget(0)
+	if err := b.SetTotal(proto.MaxTmpfsBudgetMB); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetTotal(proto.MaxTmpfsBudgetMB + 1); err == nil || b.Total() != proto.MaxTmpfsBudgetMB {
+		t.Fatalf("total over the bound: %v, total %d", err, b.Total())
+	}
+	if err := b.Reserve("over", proto.MaxTmpfsBudgetMB+1); err == nil {
+		t.Fatal("a charge over the bound was reserved")
+	}
+	if err := b.Reserve("max", proto.MaxTmpfsBudgetMB); err != nil {
+		t.Fatal(err)
+	}
+	if b.Used() != proto.MaxTmpfsBudgetMB || b.Free() != 0 {
+		t.Fatalf("used %d free %d", b.Used(), b.Free())
+	}
+	if addBytes(math.MaxInt64-1, 5) != math.MaxInt64 || addBytes(3, 4) != 7 {
+		t.Fatal("addBytes does not saturate")
+	}
+	w := New(nil)
+	w.Add(Job{ID: "huge", ChargeBytes: math.MaxInt64})
+	w.Add(Job{ID: "negative", ChargeBytes: -1})
+	if got := w.jobs["huge"].ChargeBytes; got != int64(proto.MaxTmpfsBudgetMB)<<20 {
+		t.Fatalf("huge charge held at %d", got)
+	}
+	if got := w.jobs["negative"].ChargeBytes; got != 0 {
+		t.Fatalf("negative charge held at %d", got)
 	}
 }

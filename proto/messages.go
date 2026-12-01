@@ -332,6 +332,11 @@ func VerifyGrant(primary ed25519.PublicKey, sg SignedGrant, nodeID string, nowMs
 	if !ValidJobID(g.JobID) || g.LeaseEpoch == 0 {
 		return nil, nil, errors.New("grant: bad job_id or lease_epoch")
 	}
+	for k, v := range g.Cost {
+		if v < 0 || v > MaxWireSize || (k == "tmpfs_mb" && v > MaxTmpfsBudgetMB) {
+			return nil, nil, errors.New("grant: a cost is negative or out of bounds")
+		}
+	}
 	switch g.Kind {
 	case JobKindGate, JobKindGateShadow, JobKindBuild, JobKindDeBatch, JobKindAgent:
 	default:

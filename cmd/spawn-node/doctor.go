@@ -223,8 +223,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 	var readiness *gateReadinessReport
 	var agentReadiness *agentReadinessReport
 	if cfg != nil {
-		hasAgent := configHasAgent(cfg)
-		hasGate := !hasAgent || configHasGate(cfg)
+		hasGate, hasAgent := doctorScopes(cfg, stateDir)
 		if hasGate {
 			readiness = evaluateGateReadiness(cfgAbs, cfg, dir, stateDir, stateExists, nsSupported, bwrapRes)
 		}
@@ -392,7 +391,7 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	case tmpfsSource == "unset":
 	case daemon.CheckTmpfsBudget(tmpfsBudgetMB) != nil:
 		rep.F4BudgetOK = false
-		rep.Issues = append(rep.Issues, fmt.Sprintf("tmpfs_budget_mb=%d is out of bounds (0 to %d)", tmpfsBudgetMB, int64(proto.MaxWireSize)))
+		rep.Issues = append(rep.Issues, fmt.Sprintf("tmpfs_budget_mb=%d is out of bounds (0 to %d)", tmpfsBudgetMB, int64(proto.MaxTmpfsBudgetMB)))
 	case tmpfsBudgetMB == 0 && gateOffered:
 		// 0 disables tmpfs reservations: every gate grant is refused.
 		rep.F4BudgetOK = false
@@ -470,6 +469,16 @@ func resolveTmpfsBudget(cfg *daemon.Config, stateDir string) (mb int64, source s
 		return 0, "unset", gateOffered
 	}
 	return *cfg.TmpfsBudgetMB, "config", gateOffered
+}
+
+// doctorScopes is which readiness doctor evaluates: the agent side when
+// the config names agents, the gate side when it does not or when the
+// gate is offered, by the config or by the enrolled spec the daemon
+// merges it with (capacities_total omitted inherits gate_sandbox).
+func doctorScopes(cfg *daemon.Config, stateDir string) (hasGate, hasAgent bool) {
+	hasAgent = configHasAgent(cfg)
+	_, _, enrolledGate := resolveTmpfsBudget(cfg, stateDir)
+	return !hasAgent || configHasGate(cfg) || enrolledGate, hasAgent
 }
 
 func configHasAgent(cfg *daemon.Config) bool {

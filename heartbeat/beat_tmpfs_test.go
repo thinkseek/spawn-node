@@ -2,6 +2,8 @@ package heartbeat
 
 import (
 	"encoding/json"
+	"math"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -165,5 +167,63 @@ func TestBeatFitsTmpfsCountsReleaseWithoutLease(t *testing.T) {
 	used.Store(0)
 	if _, size, ok := h.builtBeat(); ok {
 		t.Fatalf("the beat after the release fits (%d bytes): the check was not needed", size)
+	}
+}
+
+// worstPools is the pools a BeatFits check sizes, as the beat carries them.
+func (h *harness) worstPools(pools proto.Pools) proto.Pools {
+	h.t.Helper()
+	in := h.loop.quietInputs()
+	in.worstFree = true
+	body, _, err := h.loop.encodeBeat(proto.EdgeCompleted, h.loop.Spec(), append(proto.Pools(nil), pools...), h.loop.TmpfsTotalMB(), in)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var hb proto.Heartbeat
+	if err := json.Unmarshal(body, &hb); err != nil {
+		h.t.Fatal(err)
+	}
+	return hb.Capacities
+}
+
+func freeOf(pools proto.Pools, name string) int64 {
+	for _, p := range pools {
+		if p.Name == name {
+			return p.Free
+		}
+	}
+	return 0
+}
+
+// Held costs of both signs (from a lease table; grants refuse negative
+// costs) cancel in the free count now, but releasing only some of them
+// moves it to either end: BeatFits sizes the widest end, and extreme
+// costs saturate instead of wrapping.
+func TestBeatFitsSizesPartialReleaseOfSignedCosts(t *testing.T) {
+	h := newHarness(t, opts{})
+	pools := proto.Pools{{Name: "gate_sandbox", Free: 5, Total: 5}, {Name: "batch_cpu", Free: 16, Total: 16}}
+	h.loop.SetSpecPools(h.loop.Spec(), pools)
+	h.holdLease("gate-signed-cost-pos-1", map[string]int64{"gate_sandbox": 100000, "batch_cpu": math.MaxInt64})
+	neg := h.holdLease("gate-signed-cost-neg-1", map[string]int64{"gate_sandbox": -100000, "batch_cpu": math.MinInt64})
+
+	hb, _, _ := h.builtBeat()
+	if g, b := freeOf(hb.Capacities, "gate_sandbox"), freeOf(hb.Capacities, "batch_cpu"); g != 5 || b != 16 {
+		t.Fatalf("now: gate_sandbox free %d, batch_cpu free %d (the costs cancel)", g, b)
+	}
+	worst := h.worstPools(pools)
+	if g := freeOf(worst, "gate_sandbox"); len(strconv.FormatInt(g, 10)) != len("-99995") {
+		t.Fatalf("worst gate_sandbox free %d, want a width of 6", g)
+	}
+	if b := freeOf(worst, "batch_cpu"); b != 16-math.MaxInt64 {
+		t.Fatalf("worst batch_cpu free %d, want %d (saturated, not wrapped)", b, int64(16-math.MaxInt64))
+	}
+	// Release only the negative lease: the beat reaches the sized end.
+	h.mgr.MarkFinished(neg, 0)
+	hb, _, _ = h.builtBeat()
+	if g := freeOf(hb.Capacities, "gate_sandbox"); g != -99995 {
+		t.Fatalf("after the partial release gate_sandbox free %d, want -99995", g)
+	}
+	if b := freeOf(hb.Capacities, "batch_cpu"); b != 16-math.MaxInt64 {
+		t.Fatalf("after the partial release batch_cpu free %d", b)
 	}
 }

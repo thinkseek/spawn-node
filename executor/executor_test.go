@@ -420,3 +420,17 @@ func TestGateShadowWithCASControllerTree(t *testing.T) {
 		t.Fatalf("expected inputs_missing, got %s", mBad)
 	}
 }
+
+// A tmpfs charge whose bytes (charge << 20) would not fit int64 is
+// refused before anything is reserved.
+func TestChargeOverByteRangeRefused(t *testing.T) {
+	h := newHarness(t)
+	ctl := h.controller(fakeGate{}, nil)
+	g := h.grant(1, ctl, 60, func(g *proto.Grant) { g.Cost["tmpfs_mb"] = proto.MaxTmpfsBudgetMB + 1 })
+	if _, err := h.exec.Start(g, h.dir(g)); !errors.Is(err, heartbeat.ErrRefused) || !strings.Contains(err.Error(), "tmpfs_mb") {
+		t.Fatalf("over-range charge: %v", err)
+	}
+	if h.exec.cfg.Budget.Used() != 0 {
+		t.Fatalf("reserved %d MB for a refused grant", h.exec.cfg.Budget.Used())
+	}
+}

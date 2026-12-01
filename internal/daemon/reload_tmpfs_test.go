@@ -62,7 +62,7 @@ func TestBaseSpecTmpfsBudgetOmittedVersusZero(t *testing.T) {
 			t.Fatalf("%s: tmpfs_budget_mb %d (%v), want %d", tc.body, s.TmpfsBudgetMB, err, tc.want)
 		}
 	}
-	for _, bad := range []string{`{"tmpfs_budget_mb":-1}`, `{"tmpfs_budget_mb":9007199254740992}`} {
+	for _, bad := range []string{`{"tmpfs_budget_mb":-1}`, `{"tmpfs_budget_mb":8796093022208}`, `{"tmpfs_budget_mb":9007199254740991}`} {
 		c, _, err := decodeConfig([]byte(bad))
 		if err != nil {
 			t.Fatal(err)
@@ -71,16 +71,16 @@ func TestBaseSpecTmpfsBudgetOmittedVersusZero(t *testing.T) {
 			t.Fatalf("%s: %v", bad, err)
 		}
 	}
-	c, _, _ := decodeConfig([]byte(`{"tmpfs_budget_mb":9007199254740991}`))
-	if err := c.validate(); err != nil {
-		t.Fatalf("MaxWireSize budget refused: %v", err)
+	c, _, _ := decodeConfig([]byte(`{"tmpfs_budget_mb":8796093022207}`))
+	if err := c.validate(); err != nil || *c.TmpfsBudgetMB != proto.MaxTmpfsBudgetMB {
+		t.Fatalf("MaxTmpfsBudgetMB budget refused: %v", err)
 	}
 }
 
 // A tmpfs budget out of bounds in the enrolled spec (no config override)
 // fails Run closed before a boot is spent.
 func TestRunRefusesEnrolledTmpfsOutOfBoundsBeforeBoot(t *testing.T) {
-	for _, v := range []string{"-1", "9007199254740992"} {
+	for _, v := range []string{"-1", "8796093022208", "9007199254740992"} {
 		n := newNode(t)
 		specPath := filepath.Join(n.root, "state", enroll.SpecFile)
 		b, err := os.ReadFile(specPath)
@@ -102,8 +102,9 @@ func TestRunRefusesEnrolledTmpfsOutOfBoundsBeforeBoot(t *testing.T) {
 		boot := counter()
 		err = Run(context.Background(), Options{Gateway: n.g, Root: n.root, State: st, Config: n.cfg})
 		st.Close()
-		// -1 is refused by the bound; 2^53 already by the spec's own parser.
-		if err == nil || (v == "-1" && !strings.Contains(err.Error(), "tmpfs_budget_mb")) {
+		// -1 and 2^43 are refused by the bound; 2^53 already by the spec's
+		// own parser.
+		if err == nil || (v != "9007199254740992" && !strings.Contains(err.Error(), "tmpfs_budget_mb")) {
 			t.Fatalf("tmpfs_budget_mb %s: Run = %v", v, err)
 		}
 		if counter() != boot {

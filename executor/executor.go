@@ -341,6 +341,9 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
 	capMB, minFree := e.Limits()
 	charge := charge(g, capMB)
+	if charge > proto.MaxTmpfsBudgetMB { // its bytes (charge << 20) would not fit int64
+		return nil, fmt.Errorf("%w: tmpfs_mb %d over %d", heartbeat.ErrRefused, charge, int64(proto.MaxTmpfsBudgetMB))
+	}
 	if charge < capMB {
 		return nil, fmt.Errorf("%w: tmpfs_mb %d is below the gate's cap %d", heartbeat.ErrRefused, charge, capMB)
 	}
