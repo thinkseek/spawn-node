@@ -395,10 +395,11 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		}
 		r = &identity.Replacement{Key: priv, Spec: c.Spec}
 	}
-	// Staged from here on (the probes' and this send's), so a commit's
-	// receipt names the token of the run that finished it.
-	r.TokenHash = tokenHash
 	if !sentBefore {
+		// A fresh candidate's receipt names this run's token. A candidate
+		// sent before keeps the earlier attempt's token while this send is
+		// in flight: a late commit of that attempt is what a probe finds.
+		r.TokenHash = tokenHash
 		// A fresh candidate gets a boot of its own; a candidate sent before
 		// keeps its boot (the gateway may hold it from a late commit) and
 		// its sequence numbers only move forward.
@@ -422,31 +423,43 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 			// for the next attempt to probe.
 			return nil, keptIfStaged(c.State, r.Key, pinned, err)
 		}
-		if sentBefore {
-			// A signed 4xx for a candidate an earlier attempt also sent
-			// (its token spent?): that attempt may have committed late.
-			// Ask once more; even if the gateway does not know the key
-			// yet, an earlier request still in flight may commit it, so
-			// the key is never dropped here: only the operator abandons it.
-			if res, done, perr := recoverIfTaken(ctx, c, r, pinned); done || perr != nil {
-				if errors.Is(perr, ErrCommitIncomplete) {
-					return nil, perr
-				}
-				if perr != nil {
-					return nil, keptCandidate(errors.Join(err, perr))
-				}
-				return res, nil
+		// A signed 4xx: this request was refused, but another one for
+		// this candidate (an earlier attempt's, or a duplicate of this
+		// POST a proxy sent first) may have committed it. Without a
+		// pinned primary to verify a probe, the candidate is kept.
+		if pinned == nil {
+			return nil, keptIfStaged(c.State, r.Key, pinned, err)
+		}
+		if res, done, perr := recoverIfTaken(ctx, c, r, pinned); done || perr != nil {
+			if errors.Is(perr, ErrCommitIncomplete) {
+				return nil, perr
 			}
+			if perr != nil {
+				return nil, keptCandidate(errors.Join(err, perr))
+			}
+			return res, nil
+		}
+		if sentBefore {
+			// Unknown yet, but an earlier request still in flight may
+			// commit it: the key is never dropped here, only the operator
+			// abandons it.
 			return nil, fmt.Errorf("%w: this retry was refused (%w), but an earlier request for this candidate may still commit; "+
 				"retry later to probe it again, or remove state/%s to abandon it; nothing changed",
 				ErrReplacementPending, err, identity.ReplaceDir)
 		}
-		// A signed 4xx for a key generated in this run, never sent before:
-		// nothing can commit it, nothing to recover.
+		// A key generated in this run, refused and verified unknown:
+		// nothing to recover.
 		if derr := c.State.DiscardReplacement(); derr != nil {
 			return nil, keptIfStaged(c.State, r.Key, pinned, errors.Join(err, derr))
 		}
 		return nil, err
+	}
+	if r.TokenHash != tokenHash {
+		// This run's token was accepted: the receipt names it.
+		r.TokenHash = tokenHash
+		if err := c.State.StageReplacement(r); err != nil {
+			return nil, commitIncomplete(err)
+		}
 	}
 	if err := c.State.CommitReplacement(ans.primary); err != nil {
 		return nil, commitIncomplete(err)

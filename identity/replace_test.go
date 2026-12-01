@@ -729,6 +729,18 @@ func TestLoadReceiptRefusesBadFiles(t *testing.T) {
 		"duplicate":            strings.Replace(valid, `"v":1`, `"v":1,"v":1`, 1),
 		"unknown field":        strings.Replace(valid, `"v":1`, `"v":1,"token":"sne1.x"`, 1),
 		"trailing":             valid + "{}",
+		"TOKEN_HASH alone":     strings.Replace(valid, `"token_hash"`, `"TOKEN_HASH"`, 1),
+		"mixed-case key":       strings.Replace(valid, `"node_id"`, `"Node_Id"`, 1),
+		"TOKEN_HASH too":       strings.Replace(valid, `"v":1`, `"v":1,"TOKEN_HASH":"`+strings.Repeat("6b", 32)+`"`, 1),
+		"null boot_id":         strings.Replace(valid, `"boot_id":""`, `"boot_id":null`, 1),
+		"omitted boot_id":      strings.Replace(valid, `,"boot_id":""`, ``, 1),
+		"numeric boot_id":      strings.Replace(valid, `"boot_id":""`, `"boot_id":0`, 1),
+		"string v":             strings.Replace(valid, `"v":1`, `"v":"1"`, 1),
+		"v true":               strings.Replace(valid, `"v":1`, `"v":true`, 1),
+		"v 1.0":                strings.Replace(valid, `"v":1`, `"v":1.0`, 1),
+		"v 01":                 strings.Replace(valid, `"v":1`, `"v":01`, 1),
+		"array":                "[" + valid + "]",
+		"null":                 "null",
 	} {
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 			t.Fatal(err)

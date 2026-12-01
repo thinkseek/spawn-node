@@ -191,7 +191,8 @@ type Receipt struct {
 
 // LoadReceipt reads state/replace-receipt.json (nil when none). Anything
 // but a private regular file holding exactly a v1 receipt is an error: one
-// JSON object (no duplicate or unknown keys, nothing after it), a 64-hex
+// JSON object of exactly its five keys (case for case; no duplicate,
+// missing, null or unknown key, nothing after it), a 64-hex
 // token_hash, node_id and primary_key_id (SHA-256 hex, as NodeID and
 // proto.KeyID make them) and a boot_id that is "" or 32 hex.
 func (s *State) LoadReceipt() (*Receipt, error) {
@@ -206,15 +207,43 @@ func (s *State) LoadReceipt() (*Receipt, error) {
 	if err != nil {
 		return nil, err
 	}
-	var rc Receipt
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.DisallowUnknownFields()
-	if proto.ValidateJSON(b) != nil || dec.Decode(&rc) != nil || rc.V != 1 || !proto.IsLowerHex(rc.TokenHash, 64) ||
-		!proto.IsLowerHex(rc.NodeID, 64) || !proto.IsLowerHex(rc.PrimaryKeyID, 64) ||
-		(rc.BootID != "" && !proto.IsLowerHex(rc.BootID, 32)) {
+	rc, ok := parseReceipt(b)
+	if !ok {
 		return nil, fmt.Errorf("%s: unreadable", ReceiptFile)
 	}
-	return &rc, nil
+	return rc, nil
+}
+
+// parseReceipt decodes exactly the five receipt keys, matched case for
+// case (encoding/json alone folds case and takes null or an omitted key
+// for ""): v the integer 1 and four explicit strings.
+func parseReceipt(b []byte) (*Receipt, bool) {
+	var raw map[string]json.RawMessage
+	if proto.ValidateJSON(b) != nil || json.Unmarshal(b, &raw) != nil || len(raw) != 5 {
+		return nil, false
+	}
+	if v, ok := raw["v"]; !ok || string(bytes.TrimSpace(v)) != "1" {
+		return nil, false
+	}
+	str := func(key string) (string, bool) {
+		v := bytes.TrimSpace(raw[key])
+		var s string
+		if len(v) == 0 || v[0] != '"' || json.Unmarshal(v, &s) != nil {
+			return "", false
+		}
+		return s, true
+	}
+	rc := &Receipt{V: 1}
+	var ok [4]bool
+	rc.TokenHash, ok[0] = str("token_hash")
+	rc.NodeID, ok[1] = str("node_id")
+	rc.BootID, ok[2] = str("boot_id")
+	rc.PrimaryKeyID, ok[3] = str("primary_key_id")
+	if ok != [4]bool{true, true, true, true} || !proto.IsLowerHex(rc.TokenHash, 64) || !proto.IsLowerHex(rc.NodeID, 64) ||
+		!proto.IsLowerHex(rc.PrimaryKeyID, 64) || (rc.BootID != "" && !proto.IsLowerHex(rc.BootID, 32)) {
+		return nil, false
+	}
+	return rc, true
 }
 
 func validTokenHash(h string) bool { return h == "" || proto.IsLowerHex(h, 64) }
