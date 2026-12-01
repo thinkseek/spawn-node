@@ -37,6 +37,29 @@ func (s *Store) VerifyChunkIndex(fileID Digest) error {
 	if err != nil {
 		return err
 	}
+	return s.verifyIndexedChunks(idx)
+}
+
+// PutChunkIndex verifies the decoded index and its complete file before
+// publishing it under fileID. Its chunks must already be present.
+func (s *Store) PutChunkIndex(fileID Digest, encoded []byte) error {
+	idx, err := DecodeChunkIndex(encoded)
+	if err != nil {
+		return err
+	}
+	if idx.FileID != fileID || idx.FileSize <= ChunkMax {
+		return fmt.Errorf("%w: index for %s has file_id %s and size %d", ErrCorruptIndex, fileID, idx.FileID, idx.FileSize)
+	}
+	if err := s.verifyIndexedChunks(idx); err != nil {
+		return err
+	}
+	if _, err := s.putChunkIndex(fileID, encoded); err != nil {
+		return err
+	}
+	return s.Touch(NSBlob, fileID)
+}
+
+func (s *Store) verifyIndexedChunks(idx *ChunkIndex) error {
 	wholeHasher := sha256.New()
 	var total uint64
 	for _, c := range idx.Chunks {
@@ -62,8 +85,8 @@ func (s *Store) VerifyChunkIndex(fileID Digest) error {
 	}
 	var gotWhole Digest
 	wholeHasher.Sum(gotWhole.raw[:0])
-	if total != idx.FileSize || gotWhole != fileID {
-		return fmt.Errorf("%w: reconstructed %s (%d bytes) != %s (%d bytes)", ErrCorruptIndex, gotWhole, total, fileID, idx.FileSize)
+	if total != idx.FileSize || gotWhole != idx.FileID {
+		return fmt.Errorf("%w: reconstructed %s (%d bytes) != %s (%d bytes)", ErrCorruptIndex, gotWhole, total, idx.FileID, idx.FileSize)
 	}
 	return nil
 }

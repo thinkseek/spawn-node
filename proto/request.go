@@ -61,7 +61,7 @@ func signedBodyOf(method, target string, body []byte) ([]byte, error) {
 	if !known {
 		return nil, fmt.Errorf("%s %s: not a v1 verb", method, target)
 	}
-	if method == "GET" {
+	if method == http.MethodGet {
 		if len(body) != 0 {
 			return nil, errors.New("GET with a body")
 		}
@@ -81,8 +81,10 @@ func signedBodyOf(method, target string, body []byte) ([]byte, error) {
 	if len(signed) > limit {
 		return nil, fmt.Errorf("body of %d bytes is over the %d-byte cap", len(signed), limit)
 	}
-	if err := ValidateJSON(signed); err != nil {
-		return nil, err
+	if method != http.MethodPut {
+		if err := ValidateJSON(signed); err != nil {
+			return nil, err
+		}
 	}
 	return signed, nil
 }
@@ -139,9 +141,6 @@ func (r *RawRequest) Render() []byte {
 // verify the signature against pub. It returns the parsed envelope.
 func CheckRequest(r *RawRequest, pub ed25519.PublicKey) (Envelope, error) {
 	var env Envelope
-	if r.Method != "GET" && r.Method != "POST" {
-		return env, fmt.Errorf("method %q", r.Method)
-	}
 	if err := ValidateTarget(r.Target); err != nil {
 		return env, err
 	}

@@ -1,0 +1,144 @@
+// Package cassync moves D6 snapshots between a node store and its gateway.
+package cassync
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/thinkseek/spawn-node/internal/cas"
+	"github.com/thinkseek/spawn-node/internal/transport"
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+// Signer supplies signed requests from the node's shared boot sequence.
+// The heartbeat loop implements this interface.
+type Signer interface {
+	NewRequest(method, target string, body []byte) (*proto.SignedRequest, error)
+}
+
+type Config struct {
+	Store   *cas.Store
+	Gateway *transport.Gateway
+	Signer  Signer
+	// Primary, if set, requires signed JSON responses for have and checkpoint.
+	// Raw objects are authenticated by their D6 content addresses.
+	Primary        ed25519.PublicKey
+	RequestTimeout time.Duration
+}
+
+type Client struct {
+	store   *cas.Store
+	gateway transport.Gateway
+	signer  Signer
+	primary ed25519.PublicKey
+	timeout time.Duration
+}
+
+func New(cfg Config) (*Client, error) {
+	if cfg.Store == nil || cfg.Gateway == nil || cfg.Gateway.Client == nil || cfg.Signer == nil {
+		return nil, errors.New("cassync: store, gateway and signer are required")
+	}
+	if len(cfg.Primary) != 0 && len(cfg.Primary) != ed25519.PublicKeySize {
+		return nil, errors.New("cassync: invalid primary key")
+	}
+	if cfg.RequestTimeout <= 0 {
+		cfg.RequestTimeout = 30 * time.Second
+	}
+	gw := *cfg.Gateway
+	httpClient := *gw.Client
+	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	gw.Client = &httpClient
+	return &Client{cfg.Store, gw, cfg.Signer, slices.Clone(cfg.Primary), cfg.RequestTimeout}, nil
+}
+
+func (c *Client) do(ctx context.Context, method, target string, body []byte, limit int, signedResponse bool) ([]byte, error) {
+	req, err := c.signer.NewRequest(method, target, body)
+	if err != nil {
+		return nil, err
+	}
+	res, err := c.gateway.Do(ctx, req, c.timeout, int64(limit))
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", method, target, err)
+	}
+	if res.Status != http.StatusOK && (method == http.MethodGet || (res.Status != http.StatusCreated && res.Status != http.StatusNoContent)) {
+		return nil, fmt.Errorf("%s %s: HTTP %d", method, target, res.Status)
+	}
+	if res.Truncated {
+		return nil, fmt.Errorf("%s %s: response exceeds %d bytes", method, target, limit)
+	}
+	if signedResponse && len(c.primary) != 0 {
+		if _, err := proto.VerifyResponse(c.primary, req.Envelope, res.Status, res.Header, res.Body); err != nil {
+			return nil, fmt.Errorf("%s %s: %w", method, target, err)
+		}
+	}
+	return res.Body, nil
+}
+
+func (c *Client) missing(ctx context.Context, lease proto.JobEpoch, digests []cas.Digest) (map[cas.Digest]bool, error) {
+	req := proto.CASHaveRequest{JobEpoch: lease, Digests: make([]string, 0, len(digests))}
+	requested := make(map[string]cas.Digest, len(digests))
+	for _, id := range digests {
+		text := id.String()
+		req.Digests = append(req.Digests, text)
+		requested[text] = id
+	}
+	if err := req.Validate(); err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := c.do(ctx, http.MethodPost, proto.CASHavePath, body, proto.MaxCASHaveBody, true)
+	if err != nil {
+		return nil, err
+	}
+	var res proto.CASHaveResponse
+	if err := proto.ValidateJSON(raw); err != nil {
+		return nil, fmt.Errorf("cas have response: %w", err)
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil, fmt.Errorf("cas have response: %w", err)
+	}
+	if res.Missing == nil {
+		return nil, errors.New("cas have response: missing digest list is required")
+	}
+
+	missing := make(map[cas.Digest]bool, len(res.Missing))
+	for _, text := range res.Missing {
+		id, ok := requested[text]
+		if !ok {
+			return nil, fmt.Errorf("cas have response: unexpected or duplicate digest %q", text)
+		}
+		delete(requested, text)
+		missing[id] = true
+	}
+	// The upstream signed response can omit have and imply presence from missing.
+	if res.Have == nil {
+		return missing, nil
+	}
+	for _, text := range res.Have {
+		if _, ok := requested[text]; !ok {
+			return nil, fmt.Errorf("cas have response: unexpected or duplicate digest %q", text)
+		}
+		delete(requested, text)
+	}
+	if len(requested) != 0 {
+		return nil, errors.New("cas have response: incomplete digest partition")
+	}
+	return missing, nil
+}
+
+func (c *Client) get(ctx context.Context, lease proto.JobEpoch, id cas.Digest, limit int) ([]byte, error) {
+	target, err := proto.CASObjectTarget(id.String(), lease, "")
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, http.MethodGet, target, nil, limit, false)
+}
