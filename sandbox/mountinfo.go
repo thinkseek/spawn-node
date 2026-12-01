@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
-// mountEntry is one line of /proc/self/mountinfo: where a mount sits, its
-// per-mount options (rw/ro) and its filesystem type.
+// mountEntry is one line of /proc/self/mountinfo: the mount, its parent,
+// where it sits, whether it is writable (per mount and per superblock) and
+// its filesystem type.
 type mountEntry struct {
 	ID         string
+	ParentID   string
 	MountPoint string
 	Writable   bool
 	FSType     string
@@ -41,13 +44,12 @@ func parseMountinfo(r io.Reader) ([]mountEntry, error) {
 		if len(f) < 6 || sep < 0 || sep+1 >= len(f) {
 			return nil, fmt.Errorf("mountinfo: malformed line %q", line)
 		}
-		writable := false
-		for _, o := range strings.Split(f[5], ",") {
-			if o == "rw" {
-				writable = true
-			}
+		// Writable: "rw" per mount, and a superblock not mounted "ro".
+		writable := slices.Contains(strings.Split(f[5], ","), "rw")
+		if sep+3 < len(f) && slices.Contains(strings.Split(f[sep+3], ","), "ro") {
+			writable = false
 		}
-		out = append(out, mountEntry{ID: f[0], MountPoint: unescapeMountPath(f[4]), Writable: writable, FSType: f[sep+1]})
+		out = append(out, mountEntry{ID: f[0], ParentID: f[1], MountPoint: unescapeMountPath(f[4]), Writable: writable, FSType: f[sep+1]})
 	}
 	return out, sc.Err()
 }
@@ -82,16 +84,36 @@ func isOctal(s string, i int) bool {
 	return s[i] <= '3' // a byte
 }
 
-// topmostMounts keeps, for each mount point, the mount listed last (the one
-// on top: an earlier mount at the same point is shadowed).
+// topmostMounts keeps the mounts a path lookup can reach: for each mount
+// point the mount listed last (an earlier one at the same point is
+// shadowed), and none below a shadowed mount (a child mounted on it at
+// another point is hidden under the mount over it). A mount stacked on
+// its parent's very mount point is what shadows the parent, not hidden by
+// it.
 func topmostMounts(ms []mountEntry) []mountEntry {
 	last := map[string]int{}
+	byID := map[string]int{}
 	for i, m := range ms {
 		last[m.MountPoint] = i
+		byID[m.ID] = i
+	}
+	shadowed := func(i int) bool { return last[ms[i].MountPoint] != i }
+	// hiddenChild: an ancestor mount, other than the ones it is stacked
+	// on, is unreachable.
+	var hiddenChild func(i, depth int) bool
+	hiddenChild = func(i, depth int) bool {
+		p, ok := byID[ms[i].ParentID]
+		if !ok || p == i || depth > len(ms) {
+			return false
+		}
+		if ms[p].MountPoint == ms[i].MountPoint {
+			return hiddenChild(p, depth+1) // stacked on its parent
+		}
+		return shadowed(p) || hiddenChild(p, depth+1)
 	}
 	var out []mountEntry
 	for i, m := range ms {
-		if last[m.MountPoint] == i {
+		if !shadowed(i) && !hiddenChild(i, 0) {
 			out = append(out, m)
 		}
 	}

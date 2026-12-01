@@ -486,6 +486,14 @@ func handBack(jobDir, resultDir, base string) (*result.AgentReturn, *int, *int, 
 	if (h.EngineExit == nil) == (h.EngineSignal == nil) {
 		return nil, nil, nil, errors.New("handoff.json names neither, or both, an engine exit status and signal")
 	}
+	// out/ is agent-writable: only what the result's wire allows (an exit
+	// status 0..255, a signal 1..128).
+	if e := h.EngineExit; e != nil && (*e < 0 || *e > 255) {
+		return nil, nil, nil, fmt.Errorf("handoff.json: engine exit status %d out of range", *e)
+	}
+	if s := h.EngineSignal; s != nil && (*s <= 0 || *s > 128) {
+		return nil, nil, nil, fmt.Errorf("handoff.json: engine signal %d out of range", *s)
+	}
 	report, err := readOut(jobDir, ReportFile, proto.MaxAgentReport)
 	if errors.Is(err, os.ErrNotExist) {
 		report, err = nil, nil

@@ -1331,6 +1331,14 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 			wrapErr = result.WrapSandboxFailed // the wrapper handed nothing back
 		}
 	}
+	// The result's wire: an exit status 0..255 or a signal, never both.
+	if exitCode != nil && sig != nil {
+		exitCode = nil
+	}
+	if (exitCode != nil && (*exitCode < 0 || *exitCode > 255)) || (sig != nil && *sig <= 0) {
+		j.logf("the run's outcome is out of range (exit %v, signal %v): no outcome", exitCode, sig)
+		exitCode, sig, wrapErr, ret = nil, nil, result.WrapSandboxFailed, nil
+	}
 	if exitCode == nil && sig == nil && reason != "timed_out" && reason != leases.KillSelfFenced && wrapErr == "" {
 		// No outcome at all (the gateway refuses such a result).
 		wrapErr, ret = result.WrapSandboxFailed, nil

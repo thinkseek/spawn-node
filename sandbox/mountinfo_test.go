@@ -40,6 +40,9 @@ func TestParseMountinfo(t *testing.T) {
 	if boot := ms[11]; boot.Writable || boot.MountPoint != "/boot" {
 		t.Fatalf("ro entry %+v", boot)
 	}
+	if nm := ms[14]; nm.Writable || nm.MountPoint != "/data00/spawn-node/gate/g04/node_modules" {
+		t.Fatalf("ro per mount, rw superblock %+v", nm)
+	}
 	if _, err := parseMountinfo(strings.NewReader("22 1 8:1 / / rw\n")); err == nil {
 		t.Fatal("a line without the separator parsed")
 	}
@@ -92,5 +95,39 @@ func TestReadOnlyTargets(t *testing.T) {
 	}
 	if mp := mountPointOf(ms, "/data001/x"); mp != "/" {
 		t.Fatalf("a sibling prefix %q", mp)
+	}
+}
+
+// Round 11 (edge case B): a mount "rw" per mount but whose superblock is
+// "ro" is not writable; children of a mount shadowed by another at the
+// same point are hidden (never remounted), as is a mount stacked on such
+// a hidden child (65); the mount stacked on the shadowed one, and that
+// mount's own children, are kept.
+func TestMountinfoSuperblockROAndHiddenChildren(t *testing.T) {
+	const fixture = `22 1 8:1 / / rw - ext4 /dev/sda1 rw
+50 22 259:3 / /srv rw - ext4 /dev/nvme2n1 ro,errors=remount-ro
+60 22 0:50 / /run rw - tmpfs tmpfs rw
+61 60 0:51 / /run/user rw - tmpfs tmpfs rw
+62 61 0:52 / /run/user/1000 rw - tmpfs tmpfs rw
+63 60 0:53 / /run rw - tmpfs tmpfs rw
+64 63 0:54 / /run/lock rw - tmpfs tmpfs rw
+65 61 0:55 / /run/user rw - tmpfs tmpfs rw
+`
+	ms, err := parseMountinfo(strings.NewReader(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ms[1].Writable || ms[1].ParentID != "22" {
+		t.Fatalf("superblock ro: %+v", ms[1])
+	}
+	var ids []string
+	for _, m := range topmostMounts(ms) {
+		ids = append(ids, m.ID)
+	}
+	if want := []string{"22", "50", "63", "64"}; !slices.Equal(ids, want) {
+		t.Fatalf("reachable mounts %v, want %v", ids, want)
+	}
+	if got, want := readOnlyTargets(ms, "/data/slot", nil), []string{"/", "/run", "/run/lock"}; !slices.Equal(got, want) {
+		t.Fatalf("targets %q, want %q", got, want)
 	}
 }
