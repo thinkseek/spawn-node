@@ -49,6 +49,8 @@ CGO_ENABLED=0 go build -trimpath \
 # Worker: on the primary, `spawn node enroll-token <name>` prints a one-time token.
 ./spawn-node enroll --gateway https://gw.example --token-file - --name worker-1 < token.txt
 ./spawn-node run --gateway https://gw.example --config node.json
+# Re-enroll a worker (daemon stopped, no lease or unacknowledged result left):
+./spawn-node enroll --replace --gateway https://gw.example --token-file - --name worker-1 < token.txt
 
 # Primary host: start `spawn serve --ipc` first, then the fronts.
 ./spawn-node front --serve edge,node,outbound \
@@ -65,6 +67,10 @@ Without `-ldflags`, `version` falls back to the VCS revision Go embeds, if any. 
  "capacities_total": {"gate_sandbox": 4},
  "tmpfs_budget_mb": 65536}
 ```
+
+`tmpfs_budget_mb` omitted keeps the enrolled spec's budget; any value, `0` included, replaces it (0 to 2^53-1 MB). `0` disables tmpfs reservations: no tmpfs-backed gate can run, and `doctor` reports it while `gate_sandbox` is offered.
+
+`enroll --replace` re-enrolls a node whose `primary.pub` is already pinned. It refuses while `leases.json` holds any lease or unacknowledged result (start the daemon until they are fenced or acknowledged, then drain it). The new node key and spec are staged in `state/replace-pending/` before the token is sent, and `node.key`, `spec.json` and `primary.pub` are replaced together only after the gateway's signed answer is verified (a crash after that point is finished by the next start). Until then the old identity stays byte for byte. If an answer is lost, running the same command again asks the gateway, with the staged key, whether that attempt was taken.
 
 `root_min_free_gb`, `work_min_free_gb` and `mem_min_free_gb` set the readiness floors in GiB for "/", each filesystem holding node data, and available memory (defaults 4, 16 and max(2, RAM/16)). Under a floor the node beats `draining` with `unready_reasons` and takes no grant; at 5/4 of it the node is ready again. Under twice a floor the GC first sweeps abandoned agent scratch (`<job_id>.<epoch>` under `agent_work_root`), TMPDIR leftovers (`spawn-*`, `pr<digit>*`) and Spawn-owned Tier-0 tmpfs directories (`spawn-*`). It fails closed: it keeps anything a lease names, a live process uses (including mapped files) or a lock holds, anything holding a mount point, another filesystem or another user's file, and anything not provably unused (no `/proc`). Removal never follows a symlink or leaves the entry's filesystem. Every ten idle minutes the GC sweeps what has stood untouched for a day.
 

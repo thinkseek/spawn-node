@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thinkseek/spawn-node/enroll"
+	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -60,12 +62,56 @@ func TestBaseSpecTmpfsBudgetOmittedVersusZero(t *testing.T) {
 			t.Fatalf("%s: tmpfs_budget_mb %d (%v), want %d", tc.body, s.TmpfsBudgetMB, err, tc.want)
 		}
 	}
-	c, _, err := decodeConfig([]byte(`{"tmpfs_budget_mb":-1}`))
-	if err != nil {
-		t.Fatal(err)
+	for _, bad := range []string{`{"tmpfs_budget_mb":-1}`, `{"tmpfs_budget_mb":9007199254740992}`} {
+		c, _, err := decodeConfig([]byte(bad))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.validate(); safeReloadError(err) != "invalid tmpfs_budget_mb" {
+			t.Fatalf("%s: %v", bad, err)
+		}
 	}
-	if err := c.validate(); safeReloadError(err) != "invalid tmpfs_budget_mb" {
-		t.Fatalf("negative budget: %v", err)
+	c, _, _ := decodeConfig([]byte(`{"tmpfs_budget_mb":9007199254740991}`))
+	if err := c.validate(); err != nil {
+		t.Fatalf("MaxWireSize budget refused: %v", err)
+	}
+}
+
+// A tmpfs budget out of bounds in the enrolled spec (no config override)
+// fails Run closed before a boot is spent.
+func TestRunRefusesEnrolledTmpfsOutOfBoundsBeforeBoot(t *testing.T) {
+	for _, v := range []string{"-1", "9007199254740992"} {
+		n := newNode(t)
+		specPath := filepath.Join(n.root, "state", enroll.SpecFile)
+		b, err := os.ReadFile(specPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b = bytes.Replace(b, []byte(`"tmpfs_budget_mb":65536`), []byte(`"tmpfs_budget_mb":`+v), 1)
+		if err := os.WriteFile(specPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st, err := identity.Open(filepath.Join(n.root, "state"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		counter := func() string {
+			b, _ := os.ReadFile(filepath.Join(st.Dir, identity.BootCounterFile))
+			return string(b)
+		}
+		boot := counter()
+		err = Run(context.Background(), Options{Gateway: n.g, Root: n.root, State: st, Config: n.cfg})
+		st.Close()
+		// -1 is refused by the bound; 2^53 already by the spec's own parser.
+		if err == nil || (v == "-1" && !strings.Contains(err.Error(), "tmpfs_budget_mb")) {
+			t.Fatalf("tmpfs_budget_mb %s: Run = %v", v, err)
+		}
+		if counter() != boot {
+			t.Fatalf("tmpfs_budget_mb %s: a boot was spent", v)
+		}
+		if len(n.gw.Seen()) != 1 { // the enrollment only
+			t.Fatalf("tmpfs_budget_mb %s: the gateway was contacted", v)
+		}
 	}
 }
 

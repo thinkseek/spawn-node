@@ -150,6 +150,10 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		return exitFailure
 	}
+	if res.Recovered {
+		fmt.Fprintf(stdout, "re-enrollment recovered: an earlier attempt was taken; node_id %s, primary key %s pinned\n", res.NodeID, res.PrimaryKeyID)
+		return exitOK
+	}
 	fmt.Fprintf(stdout, "enrolled %s: node_id %s, primary key %s pinned\n", res.Name, res.NodeID, res.PrimaryKeyID)
 	return exitOK
 }

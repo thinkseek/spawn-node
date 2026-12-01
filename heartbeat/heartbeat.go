@@ -64,6 +64,12 @@ type Config struct {
 	Pools        proto.Pools // totals; Free is computed from the lease table
 	TmpfsTotalMB int64       // the initial total; SetSpecPoolsTmpfs replaces it
 	Draining     bool        // the node's own wish to take no work
+	// TmpfsUsed, when set, is what the local tmpfs budget actually holds
+	// (watchdog.Budget.Used): a job charged without cost.tmpfs_mb, or one
+	// fenced whose reservation is not released yet, counts in a beat's
+	// free tmpfs and in what a grant must fit, not only the declared costs
+	// of the running leases.
+	TmpfsUsed func() int64
 	// DrainTimeout bounds graceful epoch drain (default DefaultDrainTimeout = 5m;
 	// negative values fail closed in New).
 	DrainTimeout time.Duration
@@ -303,6 +309,14 @@ func (l *Loop) setSpecPools(b []byte, pools proto.Pools, tmpfsTotalMB *int64) {
 func (l *Loop) SpecPools() ([]byte, proto.Pools) {
 	b, pools, _ := l.specPoolsTmpfs()
 	return b, pools
+}
+
+// tmpfsUsed is the local tmpfs budget's reservations (0 without TmpfsUsed).
+func (l *Loop) tmpfsUsed() int64 {
+	if l.cfg.TmpfsUsed == nil {
+		return 0
+	}
+	return max(l.cfg.TmpfsUsed(), 0)
 }
 
 // TmpfsTotalMB is the tmpfs budget total in force.
@@ -1101,6 +1115,7 @@ func (l *Loop) fits(cost map[string]int64) bool {
 			used[k] += v
 		}
 	}
+	used["tmpfs_mb"] = max(used["tmpfs_mb"], l.tmpfsUsed())
 	pools, tmpfsTotal := l.getPools(), l.TmpfsTotalMB()
 	for k, v := range cost {
 		var total int64 = -1

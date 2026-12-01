@@ -69,7 +69,14 @@ func Open(dir string) (*State, error) {
 		}
 		return nil, fmt.Errorf("flock: %w", err)
 	}
-	return &State{Dir: dir, lock: f}, nil
+	s := &State{Dir: dir, lock: f}
+	// A re-enrollment committed before a crash is finished before anything
+	// reads the identity (see ReplaceDir).
+	if err := s.rollForward(); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("finishing a committed re-enrollment: %w", err)
+	}
+	return s, nil
 }
 
 // Close releases the lock.
@@ -110,6 +117,10 @@ func (s *State) LoadOrCreateKey() (ed25519.PrivateKey, error) {
 // WriteKey replaces node.key with priv (PKCS#8 PEM, 0600, written
 // atomically and fsynced), whatever was there.
 func (s *State) WriteKey(priv ed25519.PrivateKey) error {
+	return writeKeyFile(s.path(KeyFile), priv)
+}
+
+func writeKeyFile(path string, priv ed25519.PrivateKey) error {
 	if len(priv) != ed25519.PrivateKeySize {
 		return errors.New("node key: want an Ed25519 private key")
 	}
@@ -118,12 +129,15 @@ func (s *State) WriteKey(priv ed25519.PrivateKey) error {
 		return err
 	}
 	data := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-	return WriteFileDurable(s.path(KeyFile), data, 0o600)
+	return WriteFileDurable(path, data, 0o600)
 }
 
 // LoadKey reads node.key.
 func (s *State) LoadKey() (ed25519.PrivateKey, error) {
-	p := s.path(KeyFile)
+	return loadKeyFile(s.path(KeyFile))
+}
+
+func loadKeyFile(p string) (ed25519.PrivateKey, error) {
 	if err := checkPrivate(p, false); err != nil {
 		return nil, err
 	}

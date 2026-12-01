@@ -22,6 +22,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/daemon"
+	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/sandbox"
 )
 
@@ -93,6 +94,7 @@ type gateReadinessReport struct {
 	ForbidReadableCount int                  `json:"forbid_readable_count"`
 	ForbidReadableOK    bool                 `json:"forbid_readable_ok"`
 	TmpfsBudgetMB       int64                `json:"tmpfs_budget_mb"`
+	TmpfsBudgetSource   string               `json:"tmpfs_budget_source"` // config, enrolled or unset
 	GateCapMB           int64                `json:"gate_cap_mb"`
 	MinFreeGB           int64                `json:"min_free_gb"`
 	F4BudgetOK          bool                 `json:"f4_budget_ok"`
@@ -309,10 +311,7 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	if minFreeGB == 0 {
 		minFreeGB = executor.DefaultMinFreeGB
 	}
-	var tmpfsBudgetMB int64 // omitted: reported as 0, as before
-	if cfg.TmpfsBudgetMB != nil {
-		tmpfsBudgetMB = *cfg.TmpfsBudgetMB
-	}
+	tmpfsBudgetMB, tmpfsSource, gateOffered := resolveTmpfsBudget(cfg, stateDir)
 
 	rep := &gateReadinessReport{
 		ConfigPath:          cfgPath,
@@ -323,6 +322,7 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 		ForbidReadableCount: len(cfg.ForbidReadablePaths),
 		ForbidReadableOK:    true,
 		TmpfsBudgetMB:       tmpfsBudgetMB,
+		TmpfsBudgetSource:   tmpfsSource,
 		GateCapMB:           gateCapMB,
 		MinFreeGB:           minFreeGB,
 		Enrolled: enrolledFilesReport{
@@ -388,7 +388,16 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	if !rep.F4BudgetOK {
 		rep.Issues = append(rep.Issues, fmt.Sprintf("invalid F4 budget: min_free_gb=%d gate_cap_mb=%d", minFreeGB, gateCapMB))
 	}
-	if tmpfsBudgetMB > 0 && gateCapMB > tmpfsBudgetMB {
+	switch {
+	case tmpfsSource == "unset":
+	case daemon.CheckTmpfsBudget(tmpfsBudgetMB) != nil:
+		rep.F4BudgetOK = false
+		rep.Issues = append(rep.Issues, fmt.Sprintf("tmpfs_budget_mb=%d is out of bounds (0 to %d)", tmpfsBudgetMB, int64(proto.MaxWireSize)))
+	case tmpfsBudgetMB == 0 && gateOffered:
+		// 0 disables tmpfs reservations: every gate grant is refused.
+		rep.F4BudgetOK = false
+		rep.Issues = append(rep.Issues, "tmpfs_budget_mb=0 disables tmpfs reservations while gate_sandbox is offered: no gate can run")
+	case tmpfsBudgetMB > 0 && gateCapMB > tmpfsBudgetMB:
 		rep.F4BudgetOK = false
 		rep.Issues = append(rep.Issues, fmt.Sprintf("gate_cap_mb=%d exceeds tmpfs_budget_mb=%d", gateCapMB, tmpfsBudgetMB))
 	}
@@ -433,6 +442,34 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	sort.Strings(rep.Issues)
 	rep.Ready = len(rep.Issues) == 0
 	return rep
+}
+
+// resolveTmpfsBudget is the tmpfs budget the daemon would run with: the
+// enrolled spec (state/spec.json) with the config laid over it, as
+// daemon.BaseSpec merges them (an omitted key inherits, an explicit 0
+// replaces), and whether gate_sandbox is offered (capacity > 0) there.
+// Without a readable enrolled spec it is the config's own value, or
+// "unset" when the config omits it.
+func resolveTmpfsBudget(cfg *daemon.Config, stateDir string) (mb int64, source string, gateOffered bool) {
+	if enrolled, err := os.ReadFile(filepath.Join(stateDir, enroll.SpecFile)); err == nil {
+		if base, err := daemon.BaseSpec(enrolled, cfg); err == nil {
+			source = "enrolled"
+			if cfg.TmpfsBudgetMB != nil {
+				source = "config"
+			}
+			gate, _ := base.CapacitiesTotal.Get("gate_sandbox")
+			return base.TmpfsBudgetMB, source, gate > 0
+		}
+	}
+	for _, kv := range cfg.Capacities {
+		if kv.K == "gate_sandbox" && kv.V > 0 {
+			gateOffered = true
+		}
+	}
+	if cfg.TmpfsBudgetMB == nil {
+		return 0, "unset", gateOffered
+	}
+	return *cfg.TmpfsBudgetMB, "config", gateOffered
 }
 
 func configHasAgent(cfg *daemon.Config) bool {
