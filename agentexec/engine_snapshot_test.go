@@ -29,6 +29,7 @@ func TestEngineBinarySnapshotAtReservation(t *testing.T) {
 		},
 	}
 	exec, err := agentexec.New(agentexec.Config{
+		Confinement:  agentexec.Unconfined{},
 		WorkRoot:     t.TempDir(),
 		Capacities:   map[string]int64{"agent_claude": 2},
 		Engines:      map[string]string{"claude": "/opt/old/claude"},

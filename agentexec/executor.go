@@ -69,6 +69,11 @@ type Config struct {
 
 	HerdrSocket string
 	Herdr       HerdrAPI // optional injected client (tests)
+
+	// Confinement is how engines start: Bwrap on a Linux node with the
+	// namespace sandbox, Unconfined only where the control plane sends
+	// attended sessions alone. Required: New refuses a nil one.
+	Confinement Confinement
 	Pusher      *agentobs.Pusher
 	Cursors     *agentobs.CursorStore
 
@@ -98,6 +103,9 @@ type Executor struct {
 
 // New constructs a new Agent Executor.
 func New(cfg Config) (*Executor, error) {
+	if cfg.Confinement == nil {
+		return nil, errors.New("agentexec: no confinement (Bwrap or Unconfined)")
+	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
@@ -281,6 +289,20 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		phase:     proto.PhaseFetching,
 		logBuf:    boundedTailBuffer{max: e.cfg.MaxLogBytes},
 	}
+	// The engine's command, confined as this node promises, or a refusal:
+	// never an unconfined start on a node that promised confinement.
+	envList, envMap, err := j.buildWorkerEnv(filepath.Join(workDir, ".tmp"))
+	if err == nil {
+		j.env = envMap
+		j.argv, err = e.cfg.Confinement.command(launchSpec{
+			Engine: in.Engine, Argv: j.engineArgv(), Env: envList, Home: envMap["HOME"], WorkDir: workDir,
+		})
+	}
+	if err != nil {
+		cancel()
+		e.release(charges)
+		return nil, fmt.Errorf("%w: %w", heartbeat.ErrRefused, err)
+	}
 	go j.run()
 	return j, nil
 }
@@ -296,7 +318,10 @@ type Job struct {
 	workDir   string
 	localTerm string
 	charges   map[string]int64
-	engineBin string // agent_engines[engine] when the slot was reserved ("": PATH)
+	engineBin string            // agent_engines[engine] when the slot was reserved ("": PATH)
+	argv      []string          // what spawn-hc starts: the engine, confined
+	env       map[string]string // the engine's environment
+	usage     *agentobs.UsageTailer
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -319,7 +344,6 @@ type Job struct {
 	lastScreenDig string
 	lastScreenTxt string
 	latestKey     string
-	transcriptOff int64
 	nativeSessID  string
 	logBuf        boundedTailBuffer
 }
@@ -531,6 +555,30 @@ func (j *Job) emitObservation(fidelity, eventKind, summary string, origins []str
 	j.mu.Unlock()
 }
 
+// emitUsage queues one model_usage entry per record. The transcript names
+// the native session, which a later grant resumes.
+func (j *Job) emitUsage(recs []agentobs.UsageRecord) {
+	for _, r := range recs {
+		if r.NativeSessionID != "" {
+			j.mu.Lock()
+			j.nativeSessID = r.NativeSessionID
+			j.mu.Unlock()
+		}
+		ev, err := agentobs.BuildModelUsageEvent(j.localTerm, j.in.Engine, r)
+		if err != nil {
+			j.logf("build model_usage: %v", err)
+			continue
+		}
+		if err := j.e.cfg.Pusher.Enqueue(j.localTerm, agentobs.UsageFidelity, ev.SourceEventID, ev); err != nil {
+			j.logf("enqueue model_usage: %v", err)
+			continue
+		}
+		j.mu.Lock()
+		j.latestKey = ev.SourceEventID
+		j.mu.Unlock()
+	}
+}
+
 func (j *Job) run() {
 	defer func() {
 		j.e.release(j.charges)
@@ -541,18 +589,15 @@ func (j *Job) run() {
 		}
 	}()
 
-	tmpDir := filepath.Join(j.workDir, ".tmp")
-	_ = os.MkdirAll(tmpDir, 0o700)
-	_, envMap, err := j.buildWorkerEnv(tmpDir)
-	if err != nil {
-		j.appendLog("env error: " + err.Error())
-		j.finishResult(nil, result.WrapSandboxFailed, nil)
-		return
+	_ = os.MkdirAll(filepath.Join(j.workDir, ".tmp"), 0o700)
+	if j.e.cfg.Pusher != nil {
+		// Before the engine starts: what its transcripts hold already was
+		// reported by the run that wrote it.
+		j.usage = agentobs.NewUsageTailer(j.in.Engine, j.env["HOME"], j.workDir, j.e.cfg.Now)
 	}
 
-	argv := j.engineArgv()
 	addr, err := j.client.RunTerminal(j.ctx, RunTerminalReq{
-		Argv: argv,
+		Argv: j.argv,
 		Cwd:  j.workDir,
 		Cols: 200,
 		Rows: 120,
@@ -561,7 +606,7 @@ func (j *Job) run() {
 			"spawn_terminal": j.localTerm,
 			"spawn_engine":   j.in.Engine,
 		},
-		Env: envMap,
+		Env: j.env,
 	})
 	if err != nil {
 		j.appendLog("spawn-hc terminal.run failed: " + err.Error())
@@ -687,6 +732,9 @@ func (j *Job) run() {
 	// poll samples the terminal once; it reports whether supervision ends.
 	poll := func() bool {
 		finished, c, aborted := sampleTerminal()
+		if j.usage != nil {
+			j.emitUsage(j.usage.Poll())
+		}
 		blindWake.arm(&outage, j.e.cfg.Now())
 		if !finished {
 			return false
@@ -786,6 +834,9 @@ loop:
 	}
 
 	j.setPhase(proto.PhaseCollecting)
+	if j.usage != nil {
+		j.emitUsage(j.usage.Drain()) // the run is over: its last message too
+	}
 	if j.e.cfg.Pusher != nil {
 		flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
