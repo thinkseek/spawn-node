@@ -487,6 +487,10 @@ func handBack(jobDir, resultDir, base string) (*result.AgentReturn, *int, error)
 	if err != nil {
 		return nil, nil, err
 	}
+	// A stray NUL in the agent's markdown never costs it its committed
+	// bundle: dropped here (out/ is agent-writable), so the strict wire
+	// contract (no NUL in the report) still holds.
+	report = bytes.ReplaceAll(report, []byte{0}, nil)
 	ret := &result.AgentReturn{Base: h.Base, Head: h.Head, BundleBytes: h.BundleBytes, BundleSHA256: h.BundleSHA256, Report: string(report)}
 	if err := ret.Validate(); err != nil {
 		return nil, nil, err

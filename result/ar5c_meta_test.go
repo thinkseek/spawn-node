@@ -179,3 +179,25 @@ func TestMetaReportEscapingFitsCap(t *testing.T) {
 		t.Fatalf("a report that fits was changed: %v", err)
 	}
 }
+
+// The ledger stores the metadata as jsonb, which refuses \u0000: a report
+// with a NUL byte is no valid agent_return, and no metadata line carries
+// one.
+func TestAgentReturnRejectsNUL(t *testing.T) {
+	base := strings.Repeat("a", 40)
+	ok := AgentReturn{Base: base, Head: base, BundleSHA256: proto.EmptySHA256Hex, Report: "done\n"}
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []string{"\x00", "done\x00", "a\x00b\n"} {
+		bad := ok
+		bad.Report = r
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("report %q accepted", r)
+		}
+		line, err := Meta{V: 1, JobID: "agent-0123456789", LeaseEpoch: 1, LogSHA256: proto.EmptySHA256Hex, AgentReturn: &bad}.Marshal()
+		if err == nil || strings.Contains(string(line), `\u0000`) {
+			t.Fatalf("report %q marshalled: %s", r, line)
+		}
+	}
+}
