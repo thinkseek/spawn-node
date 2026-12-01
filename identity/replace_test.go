@@ -187,3 +187,99 @@ func TestCommittedReplacementOnlyRollsForward(t *testing.T) {
 	s2.Close()
 	wantNew(t, dir, r, primary)
 }
+
+// A crash inside WriteFileDurable leaves its temporary file (for example
+// .COMMITTED.tmp<digits> before a retry wrote COMMITTED, or a staged
+// key's): Open removes such leftovers and still rolls forward.
+func TestOpenRollsForwardPastLeftoverTempFiles(t *testing.T) {
+	s, _ := liveIdentity(t)
+	r, primary := stageNew(t, s)
+	renameHook = func(string) error { return errors.New("simulated crash") }
+	t.Cleanup(func() { renameHook = nil })
+	if err := s.CommitReplacement(primary); err == nil {
+		t.Fatal("commit did not fail")
+	}
+	renameHook = nil
+	for _, leftover := range []string{".COMMITTED.tmp123456789", ".node.key.tmp42", ".replace.json.tmp7"} {
+		if err := os.WriteFile(filepath.Join(s.Dir, ReplaceDir, leftover), []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := s.Dir
+	s.Close()
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open with leftover temp files: %v", err)
+	}
+	s2.Close()
+	wantNew(t, dir, r, primary)
+}
+
+// Staging over an interrupted staging also clears its temporary files.
+func TestStageClearsLeftoverTempFiles(t *testing.T) {
+	s, _ := liveIdentity(t)
+	r, _ := stageNew(t, s)
+	leftover := filepath.Join(s.Dir, ReplaceDir, ".spec.json.tmp99")
+	if err := os.WriteFile(leftover, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StageReplacement(r); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("leftover kept: %v", err)
+	}
+}
+
+// Anything in a committed staging that is not one of its own regular
+// files fails Open closed and is left as it is: another name, a symlink
+// under a temporary file's name, a directory under a staged file's name.
+func TestRollForwardFailsClosedOnForeignEntries(t *testing.T) {
+	for name, plant := range map[string]func(t *testing.T, dir string){
+		"foreign file": func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "notes.txt"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"temp-named symlink": func(t *testing.T, dir string) {
+			if err := os.Symlink("/etc/hosts", filepath.Join(dir, ".COMMITTED.tmp1")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"temp-named directory": func(t *testing.T, dir string) {
+			if err := os.Mkdir(filepath.Join(dir, ".node.key.tmp1"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, old := liveIdentity(t)
+			_, primary := stageNew(t, s)
+			renameHook = func(string) error { return errors.New("simulated crash") }
+			t.Cleanup(func() { renameHook = nil })
+			if err := s.CommitReplacement(primary); err == nil {
+				t.Fatal("commit did not fail")
+			}
+			renameHook = nil
+			staging := filepath.Join(s.Dir, ReplaceDir)
+			plant(t, staging)
+			before, _ := os.ReadDir(staging)
+			dir := s.Dir
+			s.Close()
+			if s2, err := Open(dir); err == nil {
+				s2.Close()
+				t.Fatal("Open rolled forward past a foreign entry")
+			}
+			after, _ := os.ReadDir(staging)
+			if len(after) != len(before) {
+				t.Fatalf("staging changed: %d entries, was %d", len(after), len(before))
+			}
+			now := readLive(t, dir)
+			for _, f := range replacedFiles {
+				if !bytes.Equal(now[f], old[f]) {
+					t.Fatalf("%s changed", f)
+				}
+			}
+		})
+	}
+}

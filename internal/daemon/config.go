@@ -307,10 +307,10 @@ func (c *Config) validate() error {
 
 // CheckTmpfsBudget bounds a tmpfs_budget_mb (from the file or the enrolled
 // spec) to what a heartbeat can carry: 0 (no tmpfs reservation fits, so no
-// tmpfs-backed gate runs) to proto.MaxWireSize MB.
+// tmpfs-backed gate runs) to proto.MaxTmpfsBudgetMB MB (its bytes fit int64).
 func CheckTmpfsBudget(mb int64) error {
-	if mb < 0 || mb > proto.MaxWireSize {
-		return invalidField("tmpfs_budget_mb", "tmpfs_budget_mb %d must be 0 to %d", mb, int64(proto.MaxWireSize))
+	if mb < 0 || mb > proto.MaxTmpfsBudgetMB {
+		return invalidField("tmpfs_budget_mb", "tmpfs_budget_mb %d must be 0 to %d", mb, int64(proto.MaxTmpfsBudgetMB))
 	}
 	return nil
 }

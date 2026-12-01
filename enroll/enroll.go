@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -278,7 +279,7 @@ func sendEnroll(ctx context.Context, c Config, priv ed25519.PrivateKey, bootID s
 		return nil, errors.New("enroll: primary_pubkey does not match the token's pin (a proxy substituted its key?); nothing pinned")
 	}
 	if _, err := proto.VerifyResponse(primary, req.Envelope, res.Status, res.Header, res.Body); err != nil {
-		return nil, fmt.Errorf("enroll: %w", err)
+		return nil, fmt.Errorf("enroll: status %d not signed by the token's primary (unverified answer; its text is not shown)", res.Status)
 	}
 	if res.Status != 200 {
 		return nil, &RefusedError{res.Status, safeCode(ans.Error)}
@@ -307,30 +308,30 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 	if p, err := c.State.PrimaryPub(); err == nil && pinMatches(p, c.Token) {
 		pinned = p
 	}
+	tokenPin := hex.EncodeToString(c.Token.PinPrefix[:])
 	r, err := c.State.LoadReplacement()
 	if err != nil {
 		return nil, fmt.Errorf("enroll --replace: %v (remove state/%s to abandon that attempt); nothing changed", err, identity.ReplaceDir)
 	}
-	if r != nil && r.BootID != "" && pinned != nil {
+	sentBefore := r != nil && r.BootID != ""
+	if sentBefore {
 		// An earlier attempt sent this candidate key: the gateway may have
-		// taken it (spending the token) and its answer been lost.
-		taken, err := probeCandidate(ctx, c, r, pinned)
-		if err != nil {
-			return nil, fmt.Errorf("enroll --replace: whether an earlier attempt was taken is unknown (%w); nothing changed, retry", err)
+		// taken it (spending the token) and its answer been lost. Its key
+		// is never replaced until that is known.
+		if r.PinPrefix != "" && r.PinPrefix != tokenPin {
+			return nil, fmt.Errorf("%w: an earlier attempt targeted a different primary than this token; "+
+				"remove state/%s and use a fresh token for that primary to abandon it; nothing changed", ErrReplacementPending, identity.ReplaceDir)
 		}
-		if taken {
-			if err := c.State.CommitReplacement(pinned); err != nil {
-				return nil, err
-			}
-			return &Result{NodeID: identity.NodeID(r.Key), BootID: r.BootID, PrimaryKeyID: proto.KeyID(pinned), Recovered: true}, nil
+		if pinned == nil {
+			return nil, fmt.Errorf("%w: an earlier attempt to the token's primary (not the one pinned now) may have been accepted, "+
+				"and its answer cannot be verified without that primary's key; remove state/%s and use a fresh token to abandon it; nothing changed",
+				ErrReplacementPending, identity.ReplaceDir)
+		}
+		if res, done, err := recoverIfTaken(ctx, c, r, pinned); done || err != nil {
+			return res, err
 		}
 		// Not taken: try again with the same candidate.
-	} else if r != nil && r.BootID != "" {
-		// Nothing can ask the gateway (the token pins another primary):
-		// start over with a fresh candidate.
-		r = nil
-	}
-	if r == nil {
+	} else {
 		_, priv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			return nil, err
@@ -341,17 +342,34 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.Spec, r.BootID, r.NextSeq = c.Spec, bootID, 1
+	r.Spec, r.BootID, r.NextSeq, r.PinPrefix = c.Spec, bootID, 1, tokenPin
 	if err := c.State.StageReplacement(r); err != nil {
 		return nil, err
 	}
 	ans, err := sendEnroll(ctx, c, r.Key, bootID, pinned)
 	if err != nil {
-		if _, refused := errors.AsType[*RefusedError](err); refused {
-			// The token's primary refused this candidate: nothing to recover.
-			if derr := c.State.DiscardReplacement(); derr != nil {
-				return nil, errors.Join(err, derr)
+		re, refused := errors.AsType[*RefusedError](err)
+		if !refused || re.Status < 400 || re.Status > 499 {
+			// No answer, an unverified one, or a signed 5xx (the primary
+			// may have committed with its reply lost): keep the candidate
+			// for the next attempt to probe.
+			return nil, err
+		}
+		if sentBefore {
+			// A signed 4xx for a candidate an earlier attempt also sent
+			// (its token spent?): that attempt may have committed late.
+			// Ask once more before dropping its key.
+			if res, done, perr := recoverIfTaken(ctx, c, r, pinned); done || perr != nil {
+				if perr != nil {
+					return nil, errors.Join(err, perr)
+				}
+				return res, nil
 			}
+		}
+		// A signed 4xx and the candidate unknown to the gateway: nothing
+		// to recover.
+		if derr := c.State.DiscardReplacement(); derr != nil {
+			return nil, errors.Join(err, derr)
 		}
 		return nil, err
 	}
@@ -361,11 +379,33 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 	return ans.result(r.Key, bootID), nil
 }
 
+// ErrReplacementPending refuses a re-enrollment that would put at risk a
+// staged candidate the gateway may already have accepted.
+var ErrReplacementPending = errors.New("re-enrollment refused: an earlier attempt's candidate key is kept")
+
+// recoverIfTaken probes the staged candidate and, if the gateway knows
+// it, commits it (done). An unknown candidate is neither done nor an
+// error; an unknown outcome is an error with nothing changed.
+func recoverIfTaken(ctx context.Context, c Config, r *identity.Replacement, pinned ed25519.PublicKey) (*Result, bool, error) {
+	taken, err := probeCandidate(ctx, c, r, pinned)
+	if err != nil {
+		return nil, false, fmt.Errorf("enroll --replace: whether an earlier attempt was taken is unknown (%w); nothing changed, retry", err)
+	}
+	if !taken {
+		return nil, false, nil
+	}
+	if err := c.State.CommitReplacement(pinned); err != nil {
+		return nil, false, err
+	}
+	return &Result{NodeID: identity.NodeID(r.Key), BootID: r.BootID, PrimaryKeyID: proto.KeyID(pinned), Recovered: true}, true, nil
+}
+
 // probeCandidate asks the gateway whether the staged candidate key is
 // enrolled: it posts the staged spec signed by that key under the staged
 // boot (the next staged seq, recorded before use) and verifies the answer
 // with the pinned primary. A signed 200 means taken, a signed 401
-// unknown_node not taken; anything else is an error.
+// unknown_node not taken; anything else is an error. Errors never repeat
+// the answer's text (it is not trusted until verified).
 func probeCandidate(ctx context.Context, c Config, r *identity.Replacement, primary ed25519.PublicKey) (bool, error) {
 	seq := max(r.NextSeq, 1)
 	r.NextSeq = seq + 1
@@ -384,7 +424,7 @@ func probeCandidate(ctx context.Context, c Config, r *identity.Replacement, prim
 		return false, errors.New("answer over cap")
 	}
 	if _, err := proto.VerifyResponse(primary, req.Envelope, res.Status, res.Header, res.Body); err != nil {
-		return false, err
+		return false, fmt.Errorf("status %d not signed by the pinned primary (unverified answer; its text is not shown)", res.Status)
 	}
 	if res.Status == 200 {
 		return true, nil

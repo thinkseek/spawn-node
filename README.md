@@ -68,7 +68,7 @@ Without `-ldflags`, `version` falls back to the VCS revision Go embeds, if any. 
  "tmpfs_budget_mb": 65536}
 ```
 
-`tmpfs_budget_mb` omitted keeps the enrolled spec's budget; any value, `0` included, replaces it (0 to 2^53-1 MB). `0` disables tmpfs reservations: no tmpfs-backed gate can run, and `doctor` reports it while `gate_sandbox` is offered.
+`tmpfs_budget_mb` omitted keeps the enrolled spec's budget; any value, `0` included, replaces it (0 to 2^43-1 MB, so its size in bytes fits a signed 64-bit integer). `0` disables tmpfs reservations: no tmpfs-backed gate can run, and `doctor` reports it while `gate_sandbox` is offered.
 
 `enroll --replace` re-enrolls a node whose `primary.pub` is already pinned. It refuses while `leases.json` holds any lease or unacknowledged result (start the daemon until they are fenced or acknowledged, then drain it). The new node key and spec are staged in `state/replace-pending/` before the token is sent, and `node.key`, `spec.json` and `primary.pub` are replaced together only after the gateway's signed answer is verified (a crash after that point is finished by the next start). Until then the old identity stays byte for byte. If an answer is lost, running the same command again asks the gateway, with the staged key, whether that attempt was taken.
 

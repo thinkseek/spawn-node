@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -40,6 +41,43 @@ const (
 // place, in order (primary.pub last, as in a first enrollment).
 var replacedFiles = []string{KeyFile, SpecFile, PrimaryPubFile}
 
+// stagingTempRE matches what WriteFileDurable leaves behind when a crash
+// stops it before its rename: "." + name + ".tmp" + os.CreateTemp's digits.
+var stagingTempRE = regexp.MustCompile(`^\.(node\.key|spec\.json|primary\.pub|replace\.json|COMMITTED)\.tmp[0-9]+$`)
+
+// cleanStaging removes the temporary files an interrupted write left in
+// the staging directory dir and checks what remains: only the staging's
+// own names, each a regular file. Anything else (another name, a
+// symlink, a directory) fails closed, untouched.
+func cleanStaging(dir string) error {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		n := e.Name()
+		known := n == CommittedFile || n == ReplaceRecordFile || slices.Contains(replacedFiles, n)
+		temp := stagingTempRE.MatchString(n)
+		if !known && !temp {
+			return fmt.Errorf("%s: unexpected entry %q", ReplaceDir, n)
+		}
+		p := filepath.Join(dir, n)
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s: %q is not a regular file", ReplaceDir, n)
+		}
+		if temp {
+			if err := os.Remove(p); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // renameHook, when set (tests), runs before each roll-forward rename and
 // may fail it, simulating a crash part way through.
 var renameHook func(name string) error
@@ -54,12 +92,16 @@ type Replacement struct {
 	// boot may use (a probe of the attempt's outcome).
 	BootID  string
 	NextSeq uint64
+	// PinPrefix is the hex of the token's 16-byte pin (the primary the
+	// attempt targets); "" from a staging that did not record it.
+	PinPrefix string
 }
 
 type replaceRecord struct {
-	V       int    `json:"v"`
-	BootID  string `json:"boot_id"`
-	NextSeq uint64 `json:"next_seq"`
+	V         int    `json:"v"`
+	BootID    string `json:"boot_id"`
+	NextSeq   uint64 `json:"next_seq"`
+	PinPrefix string `json:"pin_prefix,omitempty"`
 }
 
 func (s *State) replacePath(name string) string { return filepath.Join(s.Dir, ReplaceDir, name) }
@@ -88,10 +130,11 @@ func (s *State) LoadReplacement() (*Replacement, error) {
 		return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
 	}
 	var rec replaceRecord
-	if err := json.Unmarshal(b, &rec); err != nil || rec.V != 1 || (rec.BootID != "" && !proto.IsLowerHex(rec.BootID, 32)) {
+	if err := json.Unmarshal(b, &rec); err != nil || rec.V != 1 || (rec.BootID != "" && !proto.IsLowerHex(rec.BootID, 32)) ||
+		(rec.PinPrefix != "" && !proto.IsLowerHex(rec.PinPrefix, 32)) {
 		return nil, fmt.Errorf("%s/%s: unreadable", ReplaceDir, ReplaceRecordFile)
 	}
-	return &Replacement{Key: priv, Spec: spec, BootID: rec.BootID, NextSeq: rec.NextSeq}, nil
+	return &Replacement{Key: priv, Spec: spec, BootID: rec.BootID, NextSeq: rec.NextSeq, PinPrefix: rec.PinPrefix}, nil
 }
 
 // StageReplacement durably writes r into ReplaceDir (creating it 0700),
@@ -103,6 +146,9 @@ func (s *State) StageReplacement(r *Replacement) error {
 	if r.BootID != "" && !proto.IsLowerHex(r.BootID, 32) {
 		return errors.New("replacement: invalid boot_id")
 	}
+	if r.PinPrefix != "" && !proto.IsLowerHex(r.PinPrefix, 32) {
+		return errors.New("replacement: invalid pin_prefix")
+	}
 	dir := filepath.Join(s.Dir, ReplaceDir)
 	if _, err := os.Stat(filepath.Join(dir, CommittedFile)); err == nil {
 		return errors.New("replacement: a committed replacement is not rolled forward yet")
@@ -113,13 +159,16 @@ func (s *State) StageReplacement(r *Replacement) error {
 	if err := checkPrivate(dir, true); err != nil {
 		return err
 	}
+	if err := cleanStaging(dir); err != nil {
+		return err
+	}
 	if err := writeKeyFile(s.replacePath(KeyFile), r.Key); err != nil {
 		return err
 	}
 	if err := WriteFileDurable(s.replacePath(SpecFile), r.Spec, 0o600); err != nil {
 		return err
 	}
-	rec, _ := json.Marshal(replaceRecord{V: 1, BootID: r.BootID, NextSeq: r.NextSeq})
+	rec, _ := json.Marshal(replaceRecord{V: 1, BootID: r.BootID, NextSeq: r.NextSeq, PinPrefix: r.PinPrefix})
 	if err := WriteFileDurable(s.replacePath(ReplaceRecordFile), rec, 0o600); err != nil {
 		return err
 	}
@@ -176,14 +225,8 @@ func (s *State) rollForward() error {
 	if err := checkPrivate(dir, true); err != nil {
 		return err
 	}
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return err
-	}
-	for _, e := range ents {
-		if n := e.Name(); n != CommittedFile && n != ReplaceRecordFile && !slices.Contains(replacedFiles, n) {
-			return fmt.Errorf("%s: unexpected entry %q; not rolled forward", ReplaceDir, n)
-		}
+	if err := cleanStaging(dir); err != nil {
+		return fmt.Errorf("%w; not rolled forward", err)
 	}
 	for _, name := range replacedFiles {
 		src := filepath.Join(dir, name)

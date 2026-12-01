@@ -63,3 +63,36 @@ func TestDoctorResolvesTmpfsBudgetThroughEnrolledSpec(t *testing.T) {
 		t.Fatalf("zero budget flagged without a gate: %q", rep.Issues)
 	}
 }
+
+// An agent-only config (agent_engines, capacities_total omitted) on a node
+// whose enrolled spec offers gate_sandbox still gets the gate checked: the
+// daemon inherits the gate from spec.json, so a zero tmpfs budget there
+// is reported.
+func TestDoctorScopesIncludeEnrolledGate(t *testing.T) {
+	cfg := &daemon.Config{AgentEngines: map[string]string{"claude": "/bin/sh"}}
+	noSpec := t.TempDir()
+	if hasGate, hasAgent := doctorScopes(cfg, noSpec); hasGate || !hasAgent {
+		t.Fatalf("without spec.json: gate %v agent %v, want agent only", hasGate, hasAgent)
+	}
+	for _, tc := range []struct {
+		gate     string
+		wantGate bool
+	}{{"2", true}, {"0", false}} {
+		stateDir := t.TempDir()
+		body := `{"v":1,"name":"n","cell_id":"c0","labels":["darwin"],"resources_total":{"cores":1,"mem_mb":1,"disk_mb":1},"capacities_total":{"gate_sandbox":` + tc.gate + `},"tmpfs_budget_mb":0}`
+		if err := os.WriteFile(filepath.Join(stateDir, enroll.SpecFile), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		hasGate, hasAgent := doctorScopes(cfg, stateDir)
+		if hasGate != tc.wantGate || !hasAgent {
+			t.Fatalf("enrolled gate_sandbox %s: gate %v agent %v", tc.gate, hasGate, hasAgent)
+		}
+		if !hasGate {
+			continue
+		}
+		rep := evaluateGateReadiness("", cfg, t.TempDir(), stateDir, true, false, bwrapReport{})
+		if rep.Ready || !slices.ContainsFunc(rep.Issues, func(s string) bool { return strings.Contains(s, "tmpfs_budget_mb=0") }) {
+			t.Fatalf("enrolled gate with a zero budget not flagged: %q", rep.Issues)
+		}
+	}
+}

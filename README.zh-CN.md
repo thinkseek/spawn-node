@@ -68,7 +68,7 @@ CGO_ENABLED=0 go build -trimpath \
  "tmpfs_budget_mb": 65536}
 ```
 
-省略 `tmpfs_budget_mb` 时沿用注册时 spec 中的预算；给出任何值（包括 `0`）都会替换它（0 到 2^53-1 MB）。`0` 表示关闭 tmpfs 预留：任何依赖 tmpfs 的 gate 都无法运行，`gate_sandbox` 开放时 `doctor` 会报告这一点。
+省略 `tmpfs_budget_mb` 时沿用注册时 spec 中的预算；给出任何值（包括 `0`）都会替换它（0 到 2^43-1 MB，使其字节数能放进有符号 64 位整数）。`0` 表示关闭 tmpfs 预留：任何依赖 tmpfs 的 gate 都无法运行，`gate_sandbox` 开放时 `doctor` 会报告这一点。
 
 `enroll --replace` 为已固定 `primary.pub` 的节点重新注册。只要 `leases.json` 中还有租约或未确认的结果，它就拒绝执行（先启动守护进程，等这些租约被隔离或确认后再排空）。新的节点密钥和 spec 会在发送 token 之前暂存到 `state/replace-pending/`；只有在验证了网关的签名应答之后，`node.key`、`spec.json` 和 `primary.pub` 才会一起被替换（此后若崩溃，下次启动时会完成替换）。在此之前，旧身份逐字节保持不变。如果应答丢失，再次运行同一命令会用暂存的密钥询问网关上一次尝试是否已被接受。
 

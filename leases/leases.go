@@ -15,6 +15,7 @@
 package leases
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -227,9 +228,20 @@ func Outstanding(stateDir string) (running, finished int, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	var f file
+	// Exactly the table this package writes: one JSON object with "v": 1
+	// (null, {}, another version or any other value is not understood).
+	var f struct {
+		V      *int    `json:"v"`
+		Leases []Entry `json:"leases"`
+	}
+	if !bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) {
+		return 0, 0, fmt.Errorf("%s: not a JSON object", FileName)
+	}
 	if err := json.Unmarshal(b, &f); err != nil {
-		return 0, 0, fmt.Errorf("%s: %w", FileName, err)
+		return 0, 0, fmt.Errorf("%s: unreadable", FileName)
+	}
+	if f.V == nil || *f.V != 1 {
+		return 0, 0, fmt.Errorf("%s: not a version 1 lease table", FileName)
 	}
 	for _, e := range f.Leases {
 		if e.State == Finished {
