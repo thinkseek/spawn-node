@@ -158,3 +158,56 @@ func TestDoctorAgentOnlyChecksInheritedTmpfsBudget(t *testing.T) {
 		}
 	}
 }
+
+// Without --config doctor still checks the tmpfs budget the daemon would
+// inherit from state/spec.json: out of range is unhealthy (non-zero exit
+// with --strict), in range is not.
+func TestDoctorWithoutConfigChecksEnrolledTmpfsBudget(t *testing.T) {
+	origNSSup, origBwrap := probeSandboxSupported, probeBwrap
+	t.Cleanup(func() { probeSandboxSupported, probeBwrap = origNSSup, origBwrap })
+	probeSandboxSupported = func() bool { return true }
+	probeBwrap = func(context.Context, bool) bwrapReport { return bwrapReport{Found: true, Runnable: true} }
+	for _, tc := range []struct {
+		budget  string
+		healthy bool
+	}{{"8796093022208", false}, {"65536", true}} {
+		root := t.TempDir()
+		if _, err := d6cas.Open(filepath.Join(root, "cas")); err != nil {
+			t.Fatal(err)
+		}
+		stateDir := filepath.Join(root, "state")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		spec := `{"v":1,"name":"n","cell_id":"c0","labels":["linux"],"resources_total":{"cores":1,"mem_mb":1,"disk_mb":1},"capacities_total":{"gate_sandbox":2},"tmpfs_budget_mb":` + tc.budget + `}`
+		if err := os.WriteFile(filepath.Join(stateDir, enroll.SpecFile), []byte(spec), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errb bytes.Buffer
+		code := run([]string{"doctor", "--root", root, "--json", "--strict"}, nil, &out, &errb)
+		var rep diagnosticReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("budget %s: %v\n%s%s", tc.budget, err, out.String(), errb.String())
+		}
+		if rep.Healthy != tc.healthy || (code == exitOK) != tc.healthy || (rep.TmpfsBudgetIssue == "") != tc.healthy {
+			t.Fatalf("budget %s: healthy %v exit %d issue %q, want healthy %v\n%s", tc.budget, rep.Healthy, code, rep.TmpfsBudgetIssue, tc.healthy, out.String())
+		}
+	}
+}
+
+// An out-of-range tmpfs_budget_mb in --config is an invalid config: doctor
+// fails, as it does for any other invalid field.
+func TestDoctorRejectsConfigTmpfsBudgetOutOfRange(t *testing.T) {
+	root := t.TempDir()
+	for _, v := range []string{"-1", "8796093022208"} {
+		cfgPath := filepath.Join(root, "bad.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"tmpfs_budget_mb":`+v+`}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errb bytes.Buffer
+		if code := run([]string{"doctor", "--root", root, "--config", cfgPath, "--json"}, nil, &out, &errb); code != exitFailure ||
+			!strings.Contains(errb.String(), "tmpfs_budget_mb") {
+			t.Fatalf("tmpfs_budget_mb %s: exit %d stderr %q", v, code, errb.String())
+		}
+	}
+}

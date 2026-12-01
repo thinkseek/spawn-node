@@ -322,6 +322,11 @@ func (s *State) rollForward() error {
 	if err := os.Remove(filepath.Join(dir, ReplaceRecordFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// Barrier: those removals are durable before the marker's, so a power
+	// loss never keeps replace.json while losing COMMITTED.
+	if err := syncDir(dir); err != nil {
+		return err
+	}
 	if err := os.Remove(filepath.Join(dir, CommittedFile)); err != nil {
 		return err
 	}
