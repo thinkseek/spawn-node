@@ -228,22 +228,35 @@ func Outstanding(stateDir string) (running, finished int, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	// Exactly the table this package writes: one JSON object with "v": 1
-	// (null, {}, another version or any other value is not understood).
-	var f struct {
-		V      *int    `json:"v"`
-		Leases []Entry `json:"leases"`
-	}
+	// Exactly the table this package writes: one strict JSON object (no
+	// duplicate keys) whose keys are exactly "v" (1), "leases" and "gc".
+	// Go's decoder matches keys case-insensitively, so the keys are checked
+	// as written: "V" or "Leases" is not understood, never ignored.
 	if !bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) {
 		return 0, 0, fmt.Errorf("%s: not a JSON object", FileName)
 	}
-	if err := json.Unmarshal(b, &f); err != nil {
+	if err := proto.ValidateJSON(b); err != nil {
+		return 0, 0, fmt.Errorf("%s: not strict JSON", FileName)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(b, &top); err != nil {
 		return 0, 0, fmt.Errorf("%s: unreadable", FileName)
 	}
-	if f.V == nil || *f.V != 1 {
+	for k := range top {
+		if k != "v" && k != "leases" && k != "gc" {
+			return 0, 0, fmt.Errorf("%s: unexpected key", FileName)
+		}
+	}
+	if v, ok := top["v"]; !ok || string(bytes.TrimSpace(v)) != "1" {
 		return 0, 0, fmt.Errorf("%s: not a version 1 lease table", FileName)
 	}
-	for _, e := range f.Leases {
+	var entries []Entry
+	if raw, ok := top["leases"]; ok {
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return 0, 0, fmt.Errorf("%s: unreadable leases", FileName)
+		}
+	}
+	for _, e := range entries {
 		if e.State == Finished {
 			finished++
 		} else {

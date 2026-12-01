@@ -270,12 +270,17 @@ func WriteFileDurable(path string, data []byte, perm os.FileMode) error {
 	return d.Sync()
 }
 
+// checkPrivate checks path itself (never what a symlink points at): a
+// directory (dir) or a regular file, private to the owner.
 func checkPrivate(path string, dir bool) error {
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	if dir != fi.IsDir() {
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s: is a symlink", path)
+	}
+	if dir != fi.IsDir() || (!dir && !fi.Mode().IsRegular()) {
 		return fmt.Errorf("%s: unexpected file type", path)
 	}
 	if fi.Mode().Perm()&0o077 != 0 {

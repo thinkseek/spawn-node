@@ -283,3 +283,111 @@ func TestRollForwardFailsClosedOnForeignEntries(t *testing.T) {
 		})
 	}
 }
+
+func snapshotDir(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	out := map[string][]byte{}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range ents {
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[e.Name()] = b
+	}
+	return out
+}
+
+func sameDir(t *testing.T, dir string, want map[string][]byte) {
+	t.Helper()
+	got := snapshotDir(t, dir)
+	if len(got) != len(want) {
+		t.Fatalf("%s: %d entries, was %d", dir, len(got), len(want))
+	}
+	for k, v := range want {
+		if !bytes.Equal(got[k], v) {
+			t.Fatalf("%s/%s changed", dir, k)
+		}
+	}
+}
+
+// state/replace-pending as a symlink to a private directory holding a
+// whole (here committed) staging is refused by every operation, and
+// neither the target nor the live identity is touched: Open fails
+// closed, StageReplacement, LoadReplacement and DiscardReplacement refuse.
+func TestSymlinkedStagingRefused(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		other, _ := liveIdentity(t)
+		_, primary := stageNew(t, other)
+		if committed {
+			renameHook = func(string) error { return errors.New("simulated crash") }
+			if err := other.CommitReplacement(primary); err == nil {
+				t.Fatal("commit did not fail")
+			}
+			renameHook = nil
+		}
+		target := filepath.Join(other.Dir, ReplaceDir)
+		targetBefore := snapshotDir(t, target)
+
+		s, old := liveIdentity(t)
+		if err := os.Symlink(target, filepath.Join(s.Dir, ReplaceDir)); err != nil {
+			t.Fatal(err)
+		}
+		r, _ := stageNew2(t)
+		if err := s.StageReplacement(r); err == nil {
+			t.Fatalf("committed=%v: staged through a symlink", committed)
+		}
+		if got, err := s.LoadReplacement(); err == nil || got != nil {
+			t.Fatalf("committed=%v: loaded through a symlink", committed)
+		}
+		if err := s.DiscardReplacement(); err == nil {
+			t.Fatalf("committed=%v: discarded through a symlink", committed)
+		}
+		dir := s.Dir
+		s.Close()
+		if s2, err := Open(dir); err == nil {
+			s2.Close()
+			t.Fatalf("committed=%v: Open accepted a symlinked staging", committed)
+		}
+		sameDir(t, target, targetBefore)
+		now := readLive(t, dir)
+		for _, f := range replacedFiles {
+			if !bytes.Equal(now[f], old[f]) {
+				t.Fatalf("committed=%v: live %s changed", committed, f)
+			}
+		}
+		if fi, err := os.Lstat(filepath.Join(dir, ReplaceDir)); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("committed=%v: the symlink itself was touched: %v", committed, err)
+		}
+	}
+}
+
+// A staged file that is a symlink is refused too.
+func TestSymlinkedStagedFileRefused(t *testing.T) {
+	s, _ := liveIdentity(t)
+	stageNew(t, s)
+	elsewhere := filepath.Join(t.TempDir(), "spec.json")
+	if err := os.WriteFile(elsewhere, []byte(`{"v":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(s.Dir, ReplaceDir, SpecFile)
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LoadReplacement(); err == nil {
+		t.Fatal("loaded a symlinked staged spec")
+	}
+}
+
+func stageNew2(t *testing.T) (*Replacement, ed25519.PublicKey) {
+	t.Helper()
+	_, priv, _ := ed25519.GenerateKey(nil)
+	_, primary, _ := ed25519.GenerateKey(nil)
+	return &Replacement{Key: priv, Spec: []byte(`{"v":1,"name":"other"}`)}, primary.Public().(ed25519.PublicKey)
+}

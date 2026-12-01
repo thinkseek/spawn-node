@@ -8,7 +8,8 @@ import (
 	"github.com/thinkseek/spawn-node/leases"
 )
 
-// Outstanding counts only a version 1 table; anything else is an error,
+// Outstanding counts only a version 1 table, keys exactly as written and
+// none twice; anything else is an error,
 // so a re-enrollment fails closed on a table it does not understand. No
 // table at all is none.
 func TestOutstandingValidatesTheTable(t *testing.T) {
@@ -31,6 +32,11 @@ func TestOutstandingValidatesTheTable(t *testing.T) {
 		{`[]`, 0, 0, false},
 		{`"v"`, 0, 0, false},
 		{`{"v":1,"leases":[`, 0, 0, false},
+		{`{"v":1,"leases":[{"job_id":"a","lease_epoch":1,"state":"running"}],"leases":[]}`, 0, 0, false},
+		{`{"V":1,"leases":[]}`, 0, 0, false},
+		{`{"v":1,"Leases":[{"job_id":"a","lease_epoch":1,"state":"running"}]}`, 0, 0, false},
+		{`{"v":1,"v":1,"leases":[]}`, 0, 0, false},
+		{`{"v":1.0,"leases":[]}`, 0, 0, false},
 	} {
 		if err := os.WriteFile(filepath.Join(dir, leases.FileName), []byte(tc.body), 0o600); err != nil {
 			t.Fatal(err)

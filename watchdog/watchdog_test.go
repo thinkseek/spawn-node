@@ -264,3 +264,27 @@ func TestBudgetBoundsAndSaturatingCharges(t *testing.T) {
 		t.Fatalf("negative charge held at %d", got)
 	}
 }
+
+// A budget made over the bound is held at it: nothing past
+// MaxTmpfsBudgetMB is ever reserved, in one charge or in several.
+func TestNewBudgetHeldWithinBound(t *testing.T) {
+	b := NewBudget(proto.MaxTmpfsBudgetMB + 1)
+	if b.Total() != proto.MaxTmpfsBudgetMB {
+		t.Fatalf("total %d", b.Total())
+	}
+	if err := b.Reserve("over", proto.MaxTmpfsBudgetMB+1); err == nil {
+		t.Fatal("reserved past the bound in one charge")
+	}
+	if err := b.Reserve("max", proto.MaxTmpfsBudgetMB); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Reserve("one", 1); err == nil {
+		t.Fatal("reserved past the bound in two charges")
+	}
+	if b.Used() != proto.MaxTmpfsBudgetMB {
+		t.Fatalf("used %d", b.Used())
+	}
+	if NewBudget(-5).Total() != 0 {
+		t.Fatal("a negative total was kept")
+	}
+}

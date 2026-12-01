@@ -1,16 +1,21 @@
 package enroll_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/enroll"
@@ -444,36 +449,58 @@ func TestEnrollReplaceSigned503KeepsCandidate(t *testing.T) {
 	}
 }
 
-// A late commit: the first attempt never got an answer; the retry's
-// probe says unknown_node, but the earlier attempt then commits, so the
-// retry's enrollment gets a signed 4xx (token spent). One more probe
-// finds the candidate taken and commits it instead of dropping its key.
+// A late commit: the first attempt reaches the gateway under its boot
+// but is not committed before its answer is lost; the retry's probe says
+// unknown_node; then the first attempt commits (recorded under its own
+// boot_id), so the retry's enrollment gets a signed 4xx (token spent).
+// One more probe finds the candidate taken and commits it, instead of
+// dropping its key. Every retry request reuses the first attempt's boot
+// (the gateway answers a spec under another boot 409 beat_first) with
+// sequence numbers that only grow.
 func TestEnrollReplaceRecoversALateCommit(t *testing.T) {
 	e, token, _ := enrolledEnv(t)
 	e.gw.AddToken(token, "n252")
-	e.gw.RefuseUnknownNodes = true
-	offline := closedGateway(t, e)
+	e.gw.OnEnroll = lostAnswer
 	c := e.cfg
-	c.Replace, c.Gateway = true, offline
+	c.Replace = true
 	if _, err := enroll.Enroll(context.Background(), c); err == nil {
-		t.Fatal("enrolled through a closed gateway")
+		t.Fatal("a lost answer enrolled")
 	}
 	key := stagedKey(t, e)
-	// The enrollment registers the candidate (the late commit) but its
-	// answer is the refusal of a spent token.
-	e.gw.OnEnroll = func(fakegw.Reply) fakegw.Reply { return e.gw.Refusal(401, "unknown_node") }
-	seen := len(e.gw.Seen())
-	c.Gateway = e.cfg.Gateway
+	seen := e.gw.Seen()
+	firstBoot := seen[len(seen)-1].Env.BootID
+	var committed atomic.Bool
+	e.gw.OnSpec = func(env proto.Envelope, _ []byte) fakegw.Reply {
+		switch {
+		case !committed.Load():
+			return e.gw.Refusal(401, "unknown_node")
+		case env.BootID != firstBoot:
+			return e.gw.Refusal(409, "beat_first")
+		}
+		return e.gw.Ack(proto.Ack{})
+	}
+	// The retry's enrollment lands after the first attempt's late commit.
+	e.gw.OnEnroll = func(r fakegw.Reply) fakegw.Reply { committed.Store(true); return r }
 	res, err := enroll.Enroll(context.Background(), c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.Recovered {
-		t.Fatalf("result %+v, want recovered", res)
+	if !res.Recovered || res.BootID != firstBoot {
+		t.Fatalf("result %+v, want recovered under boot %s", res, firstBoot)
 	}
 	var paths []string
-	for _, s := range e.gw.Seen()[seen:] {
+	var lastSeq uint64
+	for _, s := range e.gw.Seen()[len(seen):] {
 		paths = append(paths, s.Env.Path)
+		if s.Env.BootID != firstBoot {
+			t.Fatalf("%s sent under boot %s, want the first attempt's %s", s.Env.Path, s.Env.BootID, firstBoot)
+		}
+		if s.Env.Path == "/node/v1/spec" {
+			if s.Env.Seq <= lastSeq {
+				t.Fatalf("probe seq %d after %d", s.Env.Seq, lastSeq)
+			}
+			lastSeq = s.Env.Seq
+		}
 	}
 	if strings.Join(paths, " ") != "/node/v1/spec /node/v1/enroll /node/v1/spec" {
 		t.Fatalf("requests %v, want probe, enroll, probe", paths)
@@ -481,6 +508,39 @@ func TestEnrollReplaceRecoversALateCommit(t *testing.T) {
 	if live, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.KeyFile)); !bytes.Equal(live, key) {
 		t.Fatal("node.key is not the staged candidate")
 	}
+}
+
+// A staged record of a sent attempt that does not say which primary it
+// targeted (no pin_prefix) cannot be matched to the token: refused, the
+// staging left byte for byte, nothing sent.
+func TestEnrollReplaceRefusesStagingWithoutPin(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	_, priv, _ := ed25519.GenerateKey(nil)
+	if err := e.state.StageReplacement(&identity.Replacement{Key: priv, Spec: e.cfg.Spec,
+		BootID: identity.BootID(99, [8]byte{1}), NextSeq: 1}); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := os.ReadFile(filepath.Join(e.state.Dir, identity.ReplaceDir, identity.ReplaceRecordFile))
+	if err != nil || bytes.Contains(rec, []byte("pin_prefix")) {
+		t.Fatalf("setup: replace.json %s (%v)", rec, err)
+	}
+	key := stagedKey(t, e)
+	before := snapshotEnrolled(t, e.state.Dir)
+	seen := len(e.gw.Seen())
+	c := e.cfg
+	c.Replace = true
+	_, err = enroll.Enroll(context.Background(), c)
+	if !errors.Is(err, enroll.ErrReplacementPending) || !strings.Contains(err.Error(), "did not record which primary") {
+		t.Fatalf("retry: %v, want ErrReplacementPending for a staging without a pin", err)
+	}
+	if !bytes.Equal(stagedKey(t, e), key) || len(e.gw.Seen()) != seen {
+		t.Fatal("the staged key changed or the gateway was contacted")
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.ReplaceDir, identity.ReplaceRecordFile)); !bytes.Equal(b, rec) {
+		t.Fatal("replace.json changed")
+	}
+	assertEnrolledUntouched(t, e.state.Dir, before)
 }
 
 // A signed 4xx for a candidate sent before, which one more probe finds
@@ -594,4 +654,90 @@ func closedGateway(t *testing.T, e *env) *transport.Gateway {
 		t.Fatal(err)
 	}
 	return g
+}
+
+// rawGateway answers every request with the raw bytes resp (a peer that
+// does not speak the protocol), returning a gateway that points at it.
+func rawGateway(t *testing.T, resp string) *transport.Gateway {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				io.Copy(io.Discard, req.Body)
+				conn.Write([]byte(resp))
+			}()
+		}
+	}()
+	g, err := transport.ParseGateway("http://"+ln.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+const transportSentinel = "SENTINEL-peer-text-7f3a"
+
+var peerAnswers = map[string]string{
+	"malformed status line": "HTTP/1.1 " + transportSentinel + " OK\r\nContent-Length: 0\r\n\r\n",
+	"redirect location":     "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://" + transportSentinel + ".invalid/x?" + transportSentinel + "\r\nContent-Length: 0\r\n\r\n",
+	"garbage":               transportSentinel + "\r\n\r\n",
+}
+
+// What a peer puts in a broken exchange (a status line, a redirect's
+// Location) never reaches the enrollment's error.
+func TestEnrollTransportErrorsHidePeerText(t *testing.T) {
+	for name, resp := range peerAnswers {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			c := e.cfg
+			c.Gateway = rawGateway(t, resp)
+			_, err := enroll.Enroll(context.Background(), c)
+			if err == nil || strings.Contains(err.Error(), transportSentinel) {
+				t.Fatalf("error %v", err)
+			}
+			if e.state.HasPrimary() {
+				t.Fatal("pinned")
+			}
+		})
+	}
+}
+
+// The same for the probe of a staged candidate.
+func TestEnrollProbeTransportErrorsHidePeerText(t *testing.T) {
+	for name, resp := range peerAnswers {
+		t.Run(name, func(t *testing.T) {
+			e, token, _ := enrolledEnv(t)
+			e.gw.AddToken(token, "n252")
+			e.gw.OnEnroll = lostAnswer
+			c := e.cfg
+			c.Replace = true
+			if _, err := enroll.Enroll(context.Background(), c); err == nil {
+				t.Fatal("a lost answer enrolled")
+			}
+			key := stagedKey(t, e)
+			c.Gateway = rawGateway(t, resp)
+			_, err := enroll.Enroll(context.Background(), c)
+			if err == nil || strings.Contains(err.Error(), transportSentinel) || !strings.Contains(err.Error(), "earlier attempt") {
+				t.Fatalf("probe error %v", err)
+			}
+			if !bytes.Equal(stagedKey(t, e), key) {
+				t.Fatal("the staged key changed")
+			}
+		})
+	}
 }

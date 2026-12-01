@@ -197,8 +197,9 @@ func freeOf(pools proto.Pools, name string) int64 {
 
 // Held costs of both signs (from a lease table; grants refuse negative
 // costs) cancel in the free count now, but releasing only some of them
-// moves it to either end: BeatFits sizes the widest end, and extreme
-// costs saturate instead of wrapping.
+// moves it to either end: BeatFits sizes the widest end. Sums are exact
+// (16 - MaxInt64 - MinInt64 = 17, in any order) and only a result past
+// int64 saturates, never wraps.
 func TestBeatFitsSizesPartialReleaseOfSignedCosts(t *testing.T) {
 	h := newHarness(t, opts{})
 	pools := proto.Pools{{Name: "gate_sandbox", Free: 5, Total: 5}, {Name: "batch_cpu", Free: 16, Total: 16}}
@@ -207,8 +208,8 @@ func TestBeatFitsSizesPartialReleaseOfSignedCosts(t *testing.T) {
 	neg := h.holdLease("gate-signed-cost-neg-1", map[string]int64{"gate_sandbox": -100000, "batch_cpu": math.MinInt64})
 
 	hb, _, _ := h.builtBeat()
-	if g, b := freeOf(hb.Capacities, "gate_sandbox"), freeOf(hb.Capacities, "batch_cpu"); g != 5 || b != 16 {
-		t.Fatalf("now: gate_sandbox free %d, batch_cpu free %d (the costs cancel)", g, b)
+	if g, b := freeOf(hb.Capacities, "gate_sandbox"), freeOf(hb.Capacities, "batch_cpu"); g != 5 || b != 17 {
+		t.Fatalf("now: gate_sandbox free %d, batch_cpu free %d, want 5 and 17 (exact sums)", g, b)
 	}
 	worst := h.worstPools(pools)
 	if g := freeOf(worst, "gate_sandbox"); len(strconv.FormatInt(g, 10)) != len("-99995") {

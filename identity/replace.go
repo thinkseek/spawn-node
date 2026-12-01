@@ -117,6 +117,11 @@ func (s *State) LoadReplacement() (*Replacement, error) {
 	if err := checkPrivate(dir, true); err != nil {
 		return nil, err
 	}
+	for _, f := range []string{KeyFile, SpecFile, ReplaceRecordFile} {
+		if err := checkPrivate(s.replacePath(f), false); err != nil {
+			return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
+		}
+	}
 	priv, err := loadKeyFile(s.replacePath(KeyFile))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
@@ -150,14 +155,14 @@ func (s *State) StageReplacement(r *Replacement) error {
 		return errors.New("replacement: invalid pin_prefix")
 	}
 	dir := filepath.Join(s.Dir, ReplaceDir)
-	if _, err := os.Stat(filepath.Join(dir, CommittedFile)); err == nil {
-		return errors.New("replacement: a committed replacement is not rolled forward yet")
-	}
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if err := checkPrivate(dir, true); err != nil {
+	if err := checkPrivate(dir, true); err != nil { // never through a symlink
 		return err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, CommittedFile)); err == nil {
+		return errors.New("replacement: a committed replacement is not rolled forward yet")
 	}
 	if err := cleanStaging(dir); err != nil {
 		return err
@@ -178,7 +183,13 @@ func (s *State) StageReplacement(r *Replacement) error {
 // DiscardReplacement removes an uncommitted staging (nothing if none).
 func (s *State) DiscardReplacement() error {
 	dir := filepath.Join(s.Dir, ReplaceDir)
-	if _, err := os.Stat(filepath.Join(dir, CommittedFile)); err == nil {
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := checkPrivate(dir, true); err != nil { // never through a symlink
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, CommittedFile)); err == nil {
 		return errors.New("replacement: committed; it rolls forward, it is not discarded")
 	}
 	if err := os.RemoveAll(dir); err != nil {
@@ -217,12 +228,19 @@ func (s *State) CommitReplacement(primary ed25519.PublicKey) error {
 // directory is synced, and only then the staging is removed.
 func (s *State) rollForward() error {
 	dir := filepath.Join(s.Dir, ReplaceDir)
-	if _, err := os.Stat(filepath.Join(dir, CommittedFile)); errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
 	}
+	// A staging that is not a private directory of its own (a symlink
+	// anywhere else) fails Open closed, committed or not.
 	if err := checkPrivate(dir, true); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, CommittedFile)); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
 		return err
 	}
 	if err := cleanStaging(dir); err != nil {
