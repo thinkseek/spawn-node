@@ -1032,8 +1032,8 @@ func lastNodeID(e *env) string {
 
 // Toward a new primary, the gateway accepts the candidate and the commit
 // fails after writing primary.pub into the staging, before COMMITTED: the
-// retry verifies its probe with that staged primary and finishes, though
-// the live identity pins another one.
+// retry finishes the commit without a request, though the live identity
+// pins another primary.
 func TestEnrollReplaceCrossPrimaryRecoversFromStagedPrimary(t *testing.T) {
 	e, _, _ := enrolledEnv(t)
 	_, newPrimary, _ := ed25519.GenerateKey(nil)
@@ -1051,9 +1051,10 @@ func TestEnrollReplaceCrossPrimaryRecoversFromStagedPrimary(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.gw.OnEnroll = nil
+	c.Gateway = closedGateway(t, e)
 	res, err := enroll.Enroll(context.Background(), c)
 	if err != nil {
-		t.Fatalf("retry: %v, want it recovered", err)
+		t.Fatalf("retry: %v, want it recovered offline", err)
 	}
 	if !res.Recovered || res.NodeID != accepted || res.PrimaryKeyID != proto.KeyID(pub) {
 		t.Fatalf("result %+v, want recovered %s", res, accepted)
@@ -1066,70 +1067,152 @@ func TestEnrollReplaceCrossPrimaryRecoversFromStagedPrimary(t *testing.T) {
 	}
 }
 
-// stageCommitted leaves state/replace-pending as a crash right after the
-// commit point does (primary.pub and COMMITTED written, nothing renamed),
-// after an attempt whose answer was lost; it returns the accepted node id
-// and the staged boot.
-func stageCommitted(t *testing.T, e *env, c enroll.Config) (nodeID, bootID string) {
+// stageAccepted leaves state/replace-pending as a commit that failed
+// after writing primary.pub, before COMMITTED: the gateway accepted the
+// candidate (its answer lost) and primary.pub proves it. It returns the
+// accepted node id.
+func stageAccepted(t *testing.T, e *env, c enroll.Config) string {
 	t.Helper()
 	e.gw.OnEnroll = lostAnswer
 	if _, err := enroll.Enroll(context.Background(), c); err == nil {
 		t.Fatal("a lost answer enrolled")
 	}
 	e.gw.OnEnroll = nil
-	seen := e.gw.Seen()
-	nodeID, bootID = seen[len(seen)-1].Env.NodeID, seen[len(seen)-1].Env.BootID
-	pending := filepath.Join(e.state.Dir, identity.ReplaceDir)
-	if err := identity.WriteFileDurable(filepath.Join(pending, identity.PrimaryPubFile),
+	if err := identity.WriteFileDurable(filepath.Join(e.state.Dir, identity.ReplaceDir, identity.PrimaryPubFile),
 		[]byte(proto.B64U(e.gw.Primary.Public().(ed25519.PublicKey))+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := identity.WriteFileDurable(filepath.Join(pending, identity.CommittedFile), []byte("1\n"), 0o600); err != nil {
-		t.Fatal(err)
+	return lastNodeID(e)
+}
+
+// With the accepting primary staged, a retry with another spec or a token
+// for another primary is ErrCommitIncomplete (never advice to remove the
+// staging) and sends nothing; the matching retry commits without a
+// request.
+func TestEnrollReplaceStagedPrimaryFinishesOffline(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	c := e.cfg
+	c.Replace = true
+	accepted := stageAccepted(t, e, c)
+	key := stagedKey(t, e)
+	before := snapshotEnrolled(t, e.state.Dir)
+	c.Gateway = closedGateway(t, e)
+	seen := len(e.gw.Seen())
+
+	otherSpec := c
+	otherSpec.Spec = []byte(`{"v":1,"name":"other"}`)
+	_, otherPrimary, _ := ed25519.GenerateKey(nil)
+	otherToken := c
+	otherToken.Token = tokenFor(t, e.gw, otherPrimary)
+	for name, cc := range map[string]enroll.Config{"another spec": otherSpec, "another primary": otherToken} {
+		_, err := enroll.Enroll(context.Background(), cc)
+		assertCommitIncomplete(t, err)
+		if !strings.Contains(err.Error(), accepted) {
+			t.Fatalf("%s: %q does not name node_id %s", name, err, accepted)
+		}
+		if !bytes.Equal(stagedKey(t, e), key) {
+			t.Fatalf("%s: the staged key changed", name)
+		}
+		assertEnrolledUntouched(t, e.state.Dir, before)
 	}
+
+	// The matching retry may carry another token for the same primary:
+	// the receipt then names that token, so rerunning it is recovered.
+	c.Token = tokenFor(t, e.gw, e.gw.Primary)
+	for range 2 {
+		res, err := enroll.Enroll(context.Background(), c)
+		if err != nil {
+			t.Fatalf("matching retry: %v, want it committed offline", err)
+		}
+		if !res.Recovered || res.NodeID != accepted {
+			t.Fatalf("result %+v, want recovered %s", res, accepted)
+		}
+	}
+	if live, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.KeyFile)); !bytes.Equal(live, key) {
+		t.Fatal("node.key is not the accepted candidate")
+	}
+	if len(e.gw.Seen()) != seen {
+		t.Fatal("the gateway was contacted")
+	}
+}
+
+// commitCrashed enrolls a replacement whose commit stops after COMMITTED
+// (the live spec.json cannot be replaced), then reopens the state, which
+// rolls it forward. It returns the accepted node id and its boot.
+func commitCrashed(t *testing.T, e *env, c enroll.Config) (nodeID, bootID string) {
+	t.Helper()
+	unblock := blockLiveSpec(t, e)
+	_, err := enroll.Enroll(context.Background(), c)
+	assertCommitIncomplete(t, err)
+	if _, serr := os.Lstat(filepath.Join(e.state.Dir, identity.ReplaceDir, identity.CommittedFile)); serr != nil {
+		t.Fatalf("setup: no commit marker: %v", serr)
+	}
+	unblock()
+	seen := e.gw.Seen()
+	nodeID, bootID = seen[len(seen)-1].Env.NodeID, seen[len(seen)-1].Env.BootID
+	finishByOpen(t, e, nodeID)
 	return nodeID, bootID
 }
 
-// A crash after COMMITTED: the next enroll --replace with the same (now
-// spent) token reports the finished re-enrollment as recovered without
-// contacting the gateway; a token for another primary is refused, also
-// without contacting it.
+// After a commit crashed past its marker (rolled forward by the next
+// Open, COMMITTED gone), the same, spent token reports the re-enrollment
+// recovered, every time, without a request; a fresh token for the same
+// primary and spec is a new re-enrollment, sent to the gateway.
 func TestEnrollReplaceAfterRolledForwardCommit(t *testing.T) {
-	for _, sameToken := range []bool{true, false} {
-		e, token, _ := enrolledEnv(t)
-		e.gw.AddToken(token, "n252")
-		c := e.cfg
-		c.Replace = true
-		accepted, bootID := stageCommitted(t, e, c)
-		dir := e.state.Dir
-		e.state.Close()
-		st, err := identity.Open(dir) // rolls the commit forward
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	c := e.cfg
+	c.Replace = true
+	accepted, bootID := commitCrashed(t, e, c)
+	st, err := identity.Open(e.state.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	c.State = st
+	offline := c
+	offline.Gateway = closedGateway(t, e)
+	seen := len(e.gw.Seen())
+	for range 2 {
+		res, err := enroll.Enroll(context.Background(), offline)
 		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { st.Close() })
-		c.State, c.Gateway = st, closedGateway(t, e)
-		if !sameToken {
-			_, other, _ := ed25519.GenerateKey(nil)
-			c.Token = tokenFor(t, e.gw, other)
-		}
-		seen := len(e.gw.Seen())
-		res, err := enroll.Enroll(context.Background(), c)
-		if len(e.gw.Seen()) != seen {
-			t.Fatal("the gateway was contacted")
-		}
-		if !sameToken {
-			if err == nil || !strings.Contains(err.Error(), "nothing sent") {
-				t.Fatalf("token for another primary: %v, %+v; want a refusal", res, err)
-			}
-			continue
-		}
-		if err != nil {
-			t.Fatalf("after a rolled-forward commit: %v", err)
+			t.Fatalf("same token after the roll-forward: %v", err)
 		}
 		if !res.Recovered || res.NodeID != accepted || res.BootID != bootID ||
 			res.PrimaryKeyID != proto.KeyID(e.gw.Primary.Public().(ed25519.PublicKey)) {
 			t.Fatalf("result %+v, want recovered %s boot %s", res, accepted, bootID)
 		}
+	}
+	if len(e.gw.Seen()) != seen {
+		t.Fatal("the gateway was contacted")
+	}
+	// A receipt naming another node than the live one: refused.
+	rp := filepath.Join(st.Dir, identity.ReceiptFile)
+	orig, _ := os.ReadFile(rp)
+	if err := os.WriteFile(rp, bytes.Replace(orig, []byte(accepted), []byte("other-node"), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := enroll.Enroll(context.Background(), offline); err == nil || !strings.Contains(err.Error(), "no longer that one") {
+		t.Fatalf("receipt for another node: %v", err)
+	}
+	if err := os.WriteFile(rp, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Another spec with the spent token: refused, nothing sent.
+	otherSpec := offline
+	otherSpec.Spec = []byte(`{"v":1,"name":"other"}`)
+	if _, err := enroll.Enroll(context.Background(), otherSpec); err == nil || !strings.Contains(err.Error(), "nothing sent") {
+		t.Fatalf("spent token, another spec: %v", err)
+	}
+
+	fresh := c
+	fresh.Token = tokenFor(t, e.gw, e.gw.Primary)
+	res, err := enroll.Enroll(context.Background(), fresh)
+	if err != nil {
+		t.Fatalf("fresh token: %v", err)
+	}
+	if res.Recovered || res.NodeID == accepted || lastNodeID(e) != res.NodeID || len(e.gw.Seen()) == seen {
+		t.Fatalf("fresh token: %+v, want a new enrollment sent to the gateway", res)
 	}
 }

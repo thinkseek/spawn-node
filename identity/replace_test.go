@@ -42,6 +42,9 @@ func readLive(t *testing.T, dir string) map[string][]byte {
 	out := map[string][]byte{}
 	for _, f := range replacedFiles {
 		b, err := os.ReadFile(filepath.Join(dir, f))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // no receipt before a first re-enrollment
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -620,41 +623,85 @@ func TestDiscardSyncFailureAfterRemoval(t *testing.T) {
 	}
 }
 
-// Open reports (once) a committed replacement it finished, with the boot
-// its record named; an uncommitted staging, or a commit finished by
-// CommitReplacement itself, is not reported.
-func TestOpenReportsRollForward(t *testing.T) {
-	s, _ := liveIdentity(t)
-	r, primary := stageNew(t, s)
-	dir := s.Dir
-	reopen := func() *State {
-		s.Close()
-		ns, err := Open(dir)
-		if err != nil {
+// A committed replacement installs its receipt with the identity: the
+// token only as a hash, the node, boot and primary key ids. It survives a
+// failure of the final sync (the staging already gone) and a roll-forward
+// by Open after a crash past the commit point alike.
+func TestCommitInstallsReceipt(t *testing.T) {
+	const hash = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	for _, viaOpen := range []bool{false, true} {
+		s, _ := liveIdentity(t)
+		if rc, err := s.LoadReceipt(); err != nil || rc != nil {
+			t.Fatalf("receipt before any re-enrollment: %v, %v", rc, err)
+		}
+		r, primary := stageNew(t, s)
+		r.TokenHash = hash
+		if err := s.StageReplacement(r); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { ns.Close() })
-		s = ns
-		return ns
+		dir := s.Dir
+		if viaOpen {
+			renameHook = func(string) error { return errors.New("simulated crash") }
+			if err := s.CommitReplacement(primary); err == nil {
+				t.Fatal("no error from a crashed commit")
+			}
+			renameHook = nil
+			s.Close()
+			ns, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { ns.Close() })
+			s = ns
+		} else {
+			// The final sync of the state directory fails: everything is
+			// in place, the staging removed.
+			n := 0
+			syncDirHook = func(d string) error {
+				if _, err := os.Lstat(filepath.Join(dir, ReplaceDir)); d == dir && errors.Is(err, os.ErrNotExist) {
+					n++
+					return errors.New("simulated sync failure")
+				}
+				return nil
+			}
+			err := s.CommitReplacement(primary)
+			syncDirHook = nil
+			if err == nil || n != 1 {
+				t.Fatalf("commit: %v after %d failed final syncs", err, n)
+			}
+		}
+		wantNew(t, dir, r, primary)
+		rc, err := s.LoadReceipt()
+		want := Receipt{V: 1, TokenHash: hash, NodeID: NodeID(r.Key), BootID: r.BootID, PrimaryKeyID: proto.KeyID(primary)}
+		if err != nil || rc == nil || *rc != want {
+			t.Fatalf("receipt %+v (%v), want %+v", rc, err, want)
+		}
+		if fi, err := os.Stat(filepath.Join(dir, ReceiptFile)); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("receipt mode: %v %v", fi, err)
+		}
 	}
-	if ok, _ := reopen().ConsumeRolledForward(); ok {
-		t.Fatal("an uncommitted staging reported as rolled forward")
+}
+
+// A receipt that is not a private regular v1 receipt is an error.
+func TestLoadReceiptRefusesBadFiles(t *testing.T) {
+	s, _ := liveIdentity(t)
+	p := filepath.Join(s.Dir, ReceiptFile)
+	for name, body := range map[string]string{
+		"not json":   "x",
+		"version":    `{"v":2,"token_hash":"","node_id":"n","boot_id":"","primary_key_id":"k"}`,
+		"token hash": `{"v":1,"token_hash":"secret","node_id":"n","boot_id":"","primary_key_id":"k"}`,
+		"duplicate":  `{"v":1,"v":1,"token_hash":"","node_id":"n","boot_id":"","primary_key_id":"k"}`,
+		"no node":    `{"v":1,"token_hash":"","node_id":"","boot_id":"","primary_key_id":"k"}`,
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if rc, err := s.LoadReceipt(); err == nil {
+			t.Errorf("%s: %+v, want an error", name, rc)
+		}
 	}
-	commitMarkers(t, s, primary, true)
-	ns := reopen()
-	if ok, boot := ns.ConsumeRolledForward(); !ok || boot != r.BootID {
-		t.Fatalf("rolled forward %v boot %q, want true %q", ok, boot, r.BootID)
+	os.Chmod(p, 0o644)
+	if _, err := s.LoadReceipt(); err == nil {
+		t.Error("a world-readable receipt accepted")
 	}
-	if ok, _ := ns.ConsumeRolledForward(); ok {
-		t.Fatal("reported twice")
-	}
-	wantNew(t, dir, r, primary)
-	r2, primary2 := stageNew(t, ns)
-	if err := ns.CommitReplacement(primary2); err != nil {
-		t.Fatal(err)
-	}
-	if ok, _ := ns.ConsumeRolledForward(); ok {
-		t.Fatal("CommitReplacement's own roll-forward reported")
-	}
-	wantNew(t, dir, r2, primary2)
 }

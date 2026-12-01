@@ -15,6 +15,7 @@ import (
 
 	"github.com/thinkseek/spawn-node/enroll"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 // doctorRoot is a root with a healthy CAS and a state directory whose
@@ -147,5 +148,19 @@ func TestDoctorRefusesSymlinkedAndOversizedSpec(t *testing.T) {
 	enrolledSpecLimit = int64(len(valid)) - 1
 	if code, rep := runDoctor(t, root); code == exitOK || rep.Healthy || !strings.Contains(rep.TmpfsBudgetIssue, "over") {
 		t.Fatalf("oversized spec: exit %d healthy %v issue %q", code, rep.Healthy, rep.TmpfsBudgetIssue)
+	}
+	// The real bound is the protocol's spec cap: one byte over it (valid
+	// JSON padded with spaces) is refused, at it accepted.
+	enrolledSpecLimit = orig
+	for _, size := range []int{proto.MaxSpecBody, proto.MaxSpecBody + 1} {
+		root = doctorRoot(t, func(p string) {
+			if err := os.WriteFile(p, append([]byte(valid), bytes.Repeat([]byte(" "), size-len(valid))...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		})
+		code, rep := runDoctor(t, root)
+		if over := size > proto.MaxSpecBody; over != strings.Contains(rep.TmpfsBudgetIssue, "over") || over == (code == exitOK) {
+			t.Fatalf("spec of %d bytes: exit %d healthy %v issue %q", size, code, rep.Healthy, rep.TmpfsBudgetIssue)
+		}
 	}
 }

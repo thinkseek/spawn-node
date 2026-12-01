@@ -47,11 +47,6 @@ func DefaultRoot() (string, error) {
 type State struct {
 	Dir  string
 	lock *os.File
-	// rolledForward is set when Open finished a committed re-enrollment
-	// (rolledBootID: the boot it was sent under, "" if no longer known);
-	// ConsumeRolledForward reads and clears it.
-	rolledForward bool
-	rolledBootID  string
 }
 
 // Open creates dir (0700) if needed and takes an exclusive, non-blocking
@@ -77,23 +72,11 @@ func Open(dir string) (*State, error) {
 	s := &State{Dir: dir, lock: f}
 	// A re-enrollment committed before a crash is finished before anything
 	// reads the identity (see ReplaceDir).
-	done, bootID, err := s.rollForward()
-	if err != nil {
+	if err := s.rollForward(); err != nil {
 		s.Close()
 		return nil, fmt.Errorf("finishing a committed re-enrollment: %w", err)
 	}
-	s.rolledForward, s.rolledBootID = done, bootID
 	return s, nil
-}
-
-// ConsumeRolledForward reports whether Open finished a committed
-// re-enrollment (a crash after its commit point), with the boot that
-// re-enrollment was sent under ("" if no longer known), and clears it:
-// only the first caller sees it.
-func (s *State) ConsumeRolledForward() (ok bool, bootID string) {
-	ok, bootID = s.rolledForward, s.rolledBootID
-	s.rolledForward, s.rolledBootID = false, ""
-	return ok, bootID
 }
 
 // Close releases the lock.
