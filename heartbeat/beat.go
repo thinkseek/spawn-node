@@ -25,12 +25,12 @@ type beatInputs struct {
 // ok is false when even that does not fit. An unready node beats
 // "draining" with its reasons.
 func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
-	specBody, pools := l.SpecPools()
+	specBody, pools, tmpfsTotal := l.specPoolsTmpfs()
 	in, err := l.liveInputs()
 	if err != nil {
 		return nil, false, err
 	}
-	return l.encodeBeat(edge, specBody, pools, in)
+	return l.encodeBeat(edge, specBody, pools, tmpfsTotal, in)
 }
 
 // BeatFits reports whether the next beat would fit the 4 KiB budget if
@@ -40,11 +40,17 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 // would report now: its leases, the power sample the next beat sends
 // (one queued, else a fresh one), storage telemetry, warm bases. It
 // changes nothing: a queued power sample stays queued, no readiness check
-// runs. A config reload asks it before committing.
+// runs. The tmpfs budget total is the one in force (see BeatFitsTmpfs).
 func (l *Loop) BeatFits(specBody []byte, pools proto.Pools, unready []proto.UnreadyReason) bool {
+	return l.BeatFitsTmpfs(specBody, pools, l.TmpfsTotalMB(), unready)
+}
+
+// BeatFitsTmpfs is BeatFits with the tmpfs budget total the beat would
+// advertise. A config reload asks it before committing.
+func (l *Loop) BeatFitsTmpfs(specBody []byte, pools proto.Pools, tmpfsTotalMB int64, unready []proto.UnreadyReason) bool {
 	in := l.quietInputs()
 	in.unready = slices.Compact(slices.Sorted(slices.Values(unready)))
-	_, ok, err := l.encodeBeat(proto.EdgeCompleted, specBody, append(proto.Pools(nil), pools...), in)
+	_, ok, err := l.encodeBeat(proto.EdgeCompleted, specBody, append(proto.Pools(nil), pools...), tmpfsTotalMB, in)
 	return err == nil && ok
 }
 
@@ -145,8 +151,11 @@ func (l *Loop) warmBases() []string {
 
 // encodeBeat builds the beat from its parts and trims it to the budget.
 // pools is the caller's own copy (its Free is reduced by running leases).
-func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, in beatInputs) (body []byte, ok bool, err error) {
-	tmpfsFree := l.cfg.TmpfsTotalMB
+// The tmpfs Free is held within [0, tmpfsTotal]: after a reload lowered
+// the total under what running leases hold, the beat says nothing is free
+// rather than a negative amount.
+func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfsTotal int64, in beatInputs) (body []byte, ok bool, err error) {
+	tmpfsFree := tmpfsTotal
 	for _, h := range in.running {
 		for name, n := range h.Cost {
 			if name == "tmpfs_mb" {
@@ -160,6 +169,7 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, in be
 			}
 		}
 	}
+	tmpfsFree = min(max(tmpfsFree, 0), max(tmpfsTotal, 0))
 	state := "idle"
 	if len(in.running)+len(in.pending) > 0 {
 		state = "active"
@@ -175,7 +185,7 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, in be
 	}
 	hb := proto.Heartbeat{
 		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(specBody),
-		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: l.cfg.TmpfsTotalMB},
+		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: tmpfsTotal},
 		LeaseResultsPending: in.pending, Edge: edge,
 		Load1Milli: in.load1Milli, MemAvailableMB: memAvailMB,
 		BuildSHA: l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,

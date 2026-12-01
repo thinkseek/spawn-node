@@ -309,6 +309,10 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	if minFreeGB == 0 {
 		minFreeGB = executor.DefaultMinFreeGB
 	}
+	var tmpfsBudgetMB int64 // omitted: reported as 0, as before
+	if cfg.TmpfsBudgetMB != nil {
+		tmpfsBudgetMB = *cfg.TmpfsBudgetMB
+	}
 
 	rep := &gateReadinessReport{
 		ConfigPath:          cfgPath,
@@ -318,7 +322,7 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 		Tools:               make(map[string]toolCheck),
 		ForbidReadableCount: len(cfg.ForbidReadablePaths),
 		ForbidReadableOK:    true,
-		TmpfsBudgetMB:       cfg.TmpfsBudgetMB,
+		TmpfsBudgetMB:       tmpfsBudgetMB,
 		GateCapMB:           gateCapMB,
 		MinFreeGB:           minFreeGB,
 		Enrolled: enrolledFilesReport{
@@ -384,9 +388,9 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	if !rep.F4BudgetOK {
 		rep.Issues = append(rep.Issues, fmt.Sprintf("invalid F4 budget: min_free_gb=%d gate_cap_mb=%d", minFreeGB, gateCapMB))
 	}
-	if cfg.TmpfsBudgetMB > 0 && gateCapMB > cfg.TmpfsBudgetMB {
+	if tmpfsBudgetMB > 0 && gateCapMB > tmpfsBudgetMB {
 		rep.F4BudgetOK = false
-		rep.Issues = append(rep.Issues, fmt.Sprintf("gate_cap_mb=%d exceeds tmpfs_budget_mb=%d", gateCapMB, cfg.TmpfsBudgetMB))
+		rep.Issues = append(rep.Issues, fmt.Sprintf("gate_cap_mb=%d exceeds tmpfs_budget_mb=%d", gateCapMB, tmpfsBudgetMB))
 	}
 
 	if !rep.Enrolled.StateDirExists || !rep.Enrolled.NodeKeyExists || !rep.Enrolled.PrimaryPubExists || !rep.Enrolled.EnrolledSpecExists {
