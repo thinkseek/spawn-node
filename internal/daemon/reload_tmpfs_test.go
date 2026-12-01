@@ -198,12 +198,18 @@ exit 0
 	}
 	tn.d = n.startWith(func(o *Options) { o.ConfigPath, o.Reload = tn.path, tn.reload })
 	// Registered after the node's own cleanup, so it runs first: release
-	// the job and wait for it to exit before the node stops.
+	// the job, wait for it to exit and then for a beat without its lease
+	// (the lease retires only once the daemon has reaped the process),
+	// before the node stops. The node beats until then, so a job released
+	// earlier by the test is seen gone just the same.
 	t.Cleanup(func() {
 		tn.release()
 		eventually(t, 15*time.Second, "the gate job exited", func() bool {
 			_, err := os.Stat(exitedFile)
 			return err == nil
+		})
+		n.waitBeat("the gate lease retired after process reap", func(hb proto.Heartbeat) bool {
+			return len(hb.Leases) == 0
 		})
 	})
 	eventually(t, 15*time.Second, "the gate job started", func() bool {
