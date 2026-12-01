@@ -1028,7 +1028,7 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 	j.mu.Unlock()
 	if e.cfg.Watchdog != nil && j.pid > 0 {
 		if _, onL1 := j.backing.(Dir); onL1 {
-			e.cfg.Watchdog.Watch(j.id, j.kill) // D2 only: it holds no tmpfs
+			e.cfg.Watchdog.Watch(j.id, 0, j.kill) // D2 only: it holds no tmpfs
 		} else {
 			e.cfg.Watchdog.Add(watchdog.Job{ID: j.id, Pid: j.pid, Slot: p.plan.Slot, ChargeBytes: j.charge << 20, Kill: j.kill})
 		}

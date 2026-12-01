@@ -33,9 +33,11 @@ func Read() (Sample, error) {
 	}
 	for {
 		dir := filepath.Join(CgroupRoot, p)
-		mx, err1 := os.ReadFile(filepath.Join(dir, "memory.max"))
-		cur, err2 := os.ReadFile(filepath.Join(dir, "memory.current"))
-		if err1 == nil && err2 == nil {
+		if mx, err := os.ReadFile(filepath.Join(dir, "memory.max")); err == nil {
+			cur, err := os.ReadFile(filepath.Join(dir, "memory.current"))
+			if err != nil {
+				cur = nil // absent: the limit still binds
+			}
 			if cg, err := ParseCgroupMax(mx, cur); err == nil {
 				s = s.Bound(cg)
 			}

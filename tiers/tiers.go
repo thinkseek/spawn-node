@@ -294,6 +294,19 @@ func (t *Tiers) Release(id string) {
 	}
 }
 
+// Held lists the ids holding a reservation (their job directories are
+// in use even before the lease ledger records them).
+func (t *Tiers) Held() []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ids := make([]string, 0, len(t.held))
+	for id := range t.held {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 // Newest is the most recently reserved job on tier (the watchdog's
 // victim: W3 for L0, D2 for L1).
 func (t *Tiers) Newest(tier Tier) (id string, ok bool) {
@@ -308,21 +321,17 @@ func (t *Tiers) Newest(tier Tier) (id string, ok bool) {
 	return id, ok
 }
 
-// Pressure is the watchdog's reading (§1.3): W3 (memory under its
-// pre-OOM floor) and D2 (the L1 root under half its floor).
-type Pressure struct {
-	PreOOM bool // W3
-	L1Kill bool // D2
+// PreOOM reports W3 now: available memory under max(2 GiB, T/32).
+func (t *Tiers) PreOOM() bool {
+	_, s, ok := t.budgetB()
+	return ok && PreOOM(s)
 }
 
-// Pressure measures W3 and D2 now: D2 only for the roots L1 jobs hold.
-func (t *Tiers) Pressure() Pressure {
-	var p Pressure
-	if _, s, ok := t.budgetB(); ok {
-		p.PreOOM = PreOOM(s)
-	}
+// L1Pressured lists, sorted, the L1 roots some lease holds whose free
+// space is under F_L1/2 now (D2): the watchdog evicts only from these.
+func (t *Tiers) L1Pressured() []string {
 	if t.cfg.Statfs == nil {
-		return p
+		return nil
 	}
 	var floor uint64
 	if t.cfg.FloorL1 != nil {
@@ -336,12 +345,27 @@ func (t *Tiers) Pressure() Pressure {
 		}
 	}
 	t.mu.Unlock()
+	var out []string
 	for r := range roots {
 		if u, err := t.cfg.Statfs(r); err == nil && L1Kill(u.AvailBytes, floor) {
-			p.L1Kill = true
+			out = append(out, r)
 		}
 	}
-	return p
+	slices.Sort(out)
+	return out
+}
+
+// NewestL1On is the most recently reserved L1 job on one of roots.
+func (t *Tiers) NewestL1On(roots []string) (id string, ok bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var seq uint64
+	for k, l := range t.held {
+		if l.Tier == L1 && slices.Contains(roots, l.Root) && l.seq > seq {
+			id, seq, ok = k, l.seq, true
+		}
+	}
+	return id, ok
 }
 
 // Watch adapts t to the watchdog's tier rules.
@@ -349,10 +373,10 @@ func Watch(t *Tiers) watchdog.Tiers { return watch{t} }
 
 type watch struct{ t *Tiers }
 
-func (w watch) PreOOM() bool                   { return w.t.Pressure().PreOOM }
-func (w watch) L1Kill() bool                   { return w.t.Pressure().L1Kill }
-func (w watch) NewestL0() (id string, ok bool) { return w.t.Newest(L0) }
-func (w watch) NewestL1() (id string, ok bool) { return w.t.Newest(L1) }
+func (w watch) PreOOM() bool                                   { return w.t.PreOOM() }
+func (w watch) L1Pressured() []string                          { return w.t.L1Pressured() }
+func (w watch) NewestL0() (id string, ok bool)                 { return w.t.Newest(L0) }
+func (w watch) NewestL1On(roots []string) (id string, ok bool) { return w.t.NewestL1On(roots) }
 
 // Best is the L1 root with the most room above F_L1 now.
 func (t *Tiers) Best() (string, bool) {

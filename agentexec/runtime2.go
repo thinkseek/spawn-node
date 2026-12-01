@@ -1,8 +1,10 @@
 package agentexec
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,7 +14,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/heartbeat"
@@ -39,13 +40,18 @@ type Mirrors interface {
 
 // TierWatchdog is the watchdog's tier rules (watchdog.Watchdog).
 type TierWatchdog interface {
-	Watch(id string, kill func(reason string))
+	Watch(id string, chargeBytes int64, kill func(reason string))
 	Unwatch(id string)
 }
 
-// DefaultEngineBinary is the binary an engine runs when agent_engines
-// names none: ccr is Claude Code with its own config directory.
-func DefaultEngineBinary(engine string) string {
+// EngineBinary is the one resolution of the binary an engine runs, for the
+// probe and every launch alike: the configured agent_engines path, else
+// the engine's own name on PATH (ccr is Claude Code, `claude`, with its
+// own config directory).
+func EngineBinary(engine, configured string) string {
+	if configured = strings.TrimSpace(configured); configured != "" {
+		return configured
+	}
 	if engine == "ccr" {
 		return "claude"
 	}
@@ -87,11 +93,13 @@ type r2 struct {
 	reserved   bool   // the tier lease is held
 	dir        string // the job directory
 	home       string // the engine home
+	jail       *Jail  // the jail in force at admission (nil: none)
 	configDir  string // Claude's config directory ("": not a Claude engine)
 	setConfig  bool   // CLAUDE_CONFIG_DIR = configDir
 	session    string // the native session id the engine writes
 	unattended bool
 	release    func() // the mirror hold
+	herdrSock  string // the spawn-hc socket this job's terminal runs under ("": injected)
 	tailer     *agentobs.SessionTailer
 	usageSent  bool
 }
@@ -137,7 +145,7 @@ func (e *Executor) agentDirRoot(root string) (string, error) {
 // unattended, the tier, the slots; the job directory is made now.
 func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resultDir string) (*Job, error) {
 	e.mu.Lock()
-	home := e.homes[in.Engine]
+	home, jail := e.homes[in.Engine], e.jail // one generation
 	e.mu.Unlock()
 	if home == "" {
 		return nil, refuse("%s: no engine home for %s", proto.UnreadyExecutorMissing, in.Engine)
@@ -146,7 +154,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		return nil, refuse("%s: engine home of %s is not a directory", proto.UnreadyExecutorMissing, in.Engine)
 	}
 	unattended := in.PromptMode == "oneshot"
-	if unattended && e.cfg.Jail == nil {
+	if unattended && jail == nil {
 		return nil, refuse("an unattended agent needs the jail, which this node has not")
 	}
 	if unattended && !unattendedEngine(in.Engine) {
@@ -162,7 +170,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	if !hasAsk {
 		ask = tiers.Ask{Tier: tiers.L1} // attended: scratch on the operator's disk, unreserved
 	}
-	if ask.Tier == tiers.L0 && e.cfg.Jail == nil {
+	if ask.Tier == tiers.L0 && jail == nil {
 		return nil, refuse("an L0 workspace needs the jail's tmpfs")
 	}
 	if hasAsk && e.cfg.Tiers == nil {
@@ -173,7 +181,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		return nil, err
 	}
 	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
-	st := &r2{ask: ask, home: home, unattended: unattended}
+	st := &r2{ask: ask, home: home, jail: jail, unattended: unattended}
 	undo := func() {
 		e.release(charges)
 		if st.reserved {
@@ -230,7 +238,11 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	j.r2 = st
 	j.nativeSessID = st.session
 	if e.cfg.Watchdog != nil && hasAsk {
-		e.cfg.Watchdog.Watch(id, j.Cancel)
+		var charge int64
+		if ask.Tier == tiers.L0 {
+			charge = ask.MB << 20 // its own tmpfs fills the host's Shmem
+		}
+		e.cfg.Watchdog.Watch(id, charge, j.Cancel)
 	}
 	return j, nil
 }
@@ -263,11 +275,7 @@ func (j *Job) r2Env(env map[string]string) {
 // its prompt through the pane. Codex runs `exec` unattended.
 func (j *Job) r2EngineArgv() []string {
 	st, in := j.r2, j.in
-	bin := j.engineBin
-	if bin == "" {
-		bin = DefaultEngineBinary(in.Engine)
-	}
-	a := []string{bin}
+	a := []string{EngineBinary(in.Engine, j.engineBin)}
 	switch {
 	case claudeFamily(in.Engine):
 		if st.unattended {
@@ -320,13 +328,17 @@ func (j *Job) r2Argv() ([]string, error) {
 		}
 	}
 	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, Self: self, Mirror: mirror, Base: in.Workspace.Base, Engine: j.r2EngineArgv()}
-	if j.e.cfg.Jail == nil {
+	if st.jail == nil {
 		return WrapArgv(l), nil
 	}
 	if p, err := lookEngine(l.Engine[0], j.e.cfg.Path); err == nil {
 		l.Visible = append(l.Visible, p)
 	}
-	return j.e.cfg.Jail.Argv(l)
+	// The socket this very job's terminal runs under: its directory is
+	// hidden whatever the static mask set says (a reachable spawn-hc lets
+	// the engine open an unjailed pane: probe H5).
+	l.Masks = HerdrMaskDirs(st.herdrSock, nil)
+	return st.jail.Argv(l)
 }
 
 // usageKey dedups and keys one usage line of this job's terminal.
@@ -360,22 +372,21 @@ func (j *Job) tailUsage(drain bool) {
 	}
 }
 
-// UsageAckWait bounds how long a finishing job waits for its last usage
-// push to be acknowledged (the cost fold must see every message before the
-// job is consumed).
-const UsageAckWait = 30 * time.Second
+// MaxHandoffBytes bounds handoff.json.
+const MaxHandoffBytes = 4 << 10
 
 // agentReturn reads the wrapper's handoff and report into an AgentReturn
-// and moves the bundle into the result directory; nil when the wrapper
-// handed nothing back.
+// and copies the bundle into the result directory; nil when the wrapper
+// handed nothing back. Every file is agent-controlled: read through
+// readOut/openOut only (no symlink, no FIFO, bounded before reading).
 func (j *Job) agentReturn() (*result.AgentReturn, error) {
 	out := OutDir(j.r2.dir)
-	b, err := os.ReadFile(filepath.Join(out, HandoffFile))
+	b, err := readOut(out, HandoffFile, MaxHandoffBytes)
 	if err != nil {
 		return nil, err
 	}
 	var h Handoff
-	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&h); err != nil {
 		return nil, fmt.Errorf("handoff.json: %v", err)
@@ -383,8 +394,11 @@ func (j *Job) agentReturn() (*result.AgentReturn, error) {
 	if h.Base != j.in.Workspace.Base {
 		return nil, errors.New("handoff.json names another base")
 	}
-	report, err := os.ReadFile(filepath.Join(out, ReportFile))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	report, err := readOut(out, ReportFile, proto.MaxAgentReport)
+	if errors.Is(err, os.ErrNotExist) {
+		report, err = nil, nil
+	}
+	if err != nil {
 		return nil, err
 	}
 	ret := &result.AgentReturn{Base: h.Base, Head: h.Head, BundleBytes: h.BundleBytes, BundleSHA256: h.BundleSHA256, Report: string(report)}
@@ -394,56 +408,54 @@ func (j *Job) agentReturn() (*result.AgentReturn, error) {
 	dst := filepath.Join(j.dir, result.BundleFile)
 	_ = os.Remove(dst)
 	if h.BundleBytes > 0 {
-		src := filepath.Join(out, BundleFile)
-		if err := copyChecked(src, dst, h.BundleBytes, h.BundleSHA256); err != nil {
+		if err := copyChecked(out, BundleFile, dst, h.BundleBytes, h.BundleSHA256); err != nil {
 			return nil, err
 		}
 	}
 	return ret, nil
 }
 
-// copyChecked copies src to dst, refusing a size or digest other than
-// declared.
-func copyChecked(src, dst string, size int64, sum string) error {
-	in, err := os.Open(src)
+// copyChecked copies out/name to dst (tmp + rename), refusing a size or
+// digest other than declared; the original is never touched.
+func copyChecked(out, name, dst string, size int64, sum string) error {
+	in, n, err := openOut(out, name, proto.MaxResultBundle)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst+".part", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if n != size {
+		return fmt.Errorf("bundle is %d bytes, handoff says %d", n, size)
+	}
+	tmp := dst + ".part"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(out, io.LimitReader(in, size+1))
-	if cerr := out.Close(); err == nil {
+	h := sha256.New()
+	copied, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(in, size+1))
+	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	if err == nil && n != size {
-		err = fmt.Errorf("bundle is %d bytes, handoff says %d", n, size)
-	}
-	if err == nil {
-		var got string
-		if got, err = fileSHA256(dst + ".part"); err == nil && got != sum {
-			err = errors.New("bundle digest differs from handoff.json")
-		}
+	switch {
+	case err != nil:
+	case copied != size:
+		err = fmt.Errorf("bundle changed size while copied (%d bytes)", copied)
+	case hex.EncodeToString(h.Sum(nil)) != sum:
+		err = errors.New("bundle digest differs from handoff.json")
 	}
 	if err != nil {
-		_ = os.Remove(dst + ".part")
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(dst+".part", dst)
+	return os.Rename(tmp, dst)
 }
 
-func fileSHA256(p string) (string, error) {
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return "", err
-	}
-	return proto.SHA256Hex(b), nil
-}
-
-// r2Done releases what a runtime-2 job held and removes its directory (the
-// result directory holds the bundle until the gateway acknowledges it).
+// r2Done releases what a runtime-2 job held and removes its scratch (the
+// workspace). The job directory itself, with out/ (the original handoff,
+// report and bundle), stays until no lease holds the job any more: the
+// daemon's GC removes it once the gateway acknowledged the result
+// (daemon.SweepJobDirs), so a crash before the result is durably published
+// or acknowledged never loses the agent's work.
 func (j *Job) r2Done() {
 	st := j.r2
 	if st == nil {
@@ -456,8 +468,8 @@ func (j *Job) r2Done() {
 	if st.release != nil {
 		st.release()
 	}
-	if err := os.RemoveAll(st.dir); err != nil {
-		j.logf("remove job directory: %v", err)
+	if err := os.RemoveAll(ScratchDir(st.dir, st.ask.Tier)); err != nil {
+		j.logf("remove scratch: %v", err)
 	}
 	if st.reserved {
 		j.e.cfg.Tiers.Release(id)

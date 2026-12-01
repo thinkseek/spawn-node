@@ -199,6 +199,11 @@ func (o WrapOptions) handBack(ctx context.Context) error {
 	if _, err := o.git(ctx, ws, "add", "-A", "--", ".", ":(exclude).spawn"); err != nil {
 		return err
 	}
+	// What the engine itself staged under .spawn goes back to HEAD's
+	// state: .spawn is the agent's hand-back channel, never work.
+	if _, err := o.git(ctx, ws, "reset", "-q", "HEAD", "--", ".spawn"); err != nil {
+		return err
+	}
 	if _, err := o.git(ctx, ws, "diff", "--cached", "--quiet"); err != nil {
 		if _, err := o.git(ctx, ws, "commit", "--quiet", "--no-verify", "-m", "spawn agent: uncommitted work at exit"); err != nil {
 			return err

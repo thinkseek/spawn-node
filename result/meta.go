@@ -93,6 +93,9 @@ func (a *AgentReturn) Validate() error {
 	if !proto.IsLowerHex(a.BundleSHA256, 64) {
 		return errors.New("agent_return: bundle_sha256 must be 64 lowercase hex")
 	}
+	if a.BundleBytes == 0 && a.BundleSHA256 != proto.EmptySHA256Hex {
+		return errors.New("agent_return: an empty bundle's bundle_sha256 is the empty file's")
+	}
 	if len(a.Report) > proto.MaxAgentReport || !utf8.ValidString(a.Report) {
 		return errors.New("agent_return: report over 64 KiB or not UTF-8")
 	}

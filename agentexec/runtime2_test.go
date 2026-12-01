@@ -3,7 +3,12 @@ package agentexec
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +19,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
 )
@@ -109,19 +115,15 @@ func git(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// An attended runtime-2 ccr job, end to end without a jail: agent-wrap
-// clones the base from the mirror, the engine (a script) runs with its
-// engine home as a Claude config directory, edits and reports; the
-// wrapper commits, bundles and hands back; the result carries
-// agent_return, the bundle sits in the result directory, the job
-// directory is gone.
-func TestRuntime2AttendedEndToEnd(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("no git")
-	}
-	root, _ := filepath.EvalSymlinks(t.TempDir())
+// r2Setup is a runtime-2 fixture: a mirror with one commit (base), a ccr
+// home that is a CLAUDE_CONFIG_DIR, and a fake Claude that writes one usage
+// line to its transcript, edits a.txt, stages a report under .spawn and
+// exits 3.
+func r2Setup(t *testing.T) (root, mirror, base, home, engine string) {
+	t.Helper()
+	root, _ = filepath.EvalSymlinks(t.TempDir())
 	src := filepath.Join(root, "src")
-	mirror := filepath.Join(root, "repos", "spawn.git")
+	mirror = filepath.Join(root, "repos", "spawn.git")
 	if err := os.MkdirAll(src, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -131,17 +133,17 @@ func TestRuntime2AttendedEndToEnd(t *testing.T) {
 	}
 	git(t, src, "add", ".")
 	git(t, src, "commit", "-q", "-m", "base")
-	base := git(t, src, "rev-parse", "HEAD")
+	base = git(t, src, "rev-parse", "HEAD")
 	git(t, root, "clone", "-q", "--bare", src, mirror)
 
-	home := filepath.Join(root, "homes", "ccr")
+	home = filepath.Join(root, "homes", "ccr")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	engine := filepath.Join(root, "bin", "fake-claude")
+	engine = filepath.Join(root, "bin", "fake-claude")
 	if err := os.MkdirAll(filepath.Dir(engine), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -153,11 +155,26 @@ printf '%s\n' '{"type":"assistant","timestamp":"2026-11-04T05:46:12.345Z","messa
 echo "$HOME|$GIT_CONFIG_NOSYSTEM|$GIT_AUTHOR_EMAIL" >env.txt
 echo work >>a.txt
 mkdir -p .spawn && printf 'did the work\n' >.spawn/report.md
+git add -A .spawn
 exit 3
 `
 	if err := os.WriteFile(engine, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	return root, mirror, base, home, engine
+}
+
+// An attended runtime-2 ccr job, end to end without a jail: agent-wrap
+// clones the base from the mirror, the engine (a script) runs with its
+// engine home as a Claude config directory, edits and reports; the
+// wrapper commits, bundles and hands back; the result carries
+// agent_return, the bundle sits in the result directory, the job
+// directory is gone.
+func TestRuntime2AttendedEndToEnd(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root, mirror, base, home, engine := r2Setup(t)
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -231,9 +248,18 @@ exit 3
 	if out := git(t, mirror, "ls-tree", "-r", "--name-only", ret.Head); strings.Contains(out, ".spawn") || !strings.Contains(out, "env.txt") {
 		t.Fatalf("tree: %s", out)
 	}
-	// The job directory is gone; the transcript the engine wrote parses.
-	if ents, _ := os.ReadDir(filepath.Join(root, "agent-work")); len(ents) != 0 {
-		t.Fatalf("job directory left: %v", ents)
+	// The crash window (High #5): the workspace is gone, but the job
+	// directory keeps the original hand-back until no lease holds the job
+	// (the daemon's sweep removes it after the gateway's acknowledgement),
+	// so a crash before the result is durably published loses nothing.
+	jobDir := filepath.Join(root, "agent-work", "agent-0123456789.2")
+	if _, err := os.Stat(filepath.Join(jobDir, "l1")); !os.IsNotExist(err) {
+		t.Fatalf("scratch left: %v", err)
+	}
+	for _, f := range []string{HandoffFile, ReportFile, BundleFile} {
+		if _, err := os.Stat(filepath.Join(OutDir(jobDir), f)); err != nil {
+			t.Fatalf("original %s gone before the result was acknowledged: %v", f, err)
+		}
 	}
 	tl := agentobs.NewSessionTailer(home, sessionOf(h.req.Argv), func(u agentobs.UsageLine) string { return u.MessageID })
 	if us := tl.Poll(true); len(us) != 1 || us[0].InputTokens != 1 {
@@ -311,5 +337,134 @@ func TestClaudeConfigDir(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(home, "settings.json"), []byte("{}"), 0o600)
 	if d, cfg := ClaudeConfigDir(home); d != home || !cfg {
 		t.Fatalf("config-dir home: %s %v", d, cfg)
+	}
+}
+
+type r2Signer struct {
+	priv   ed25519.PrivateKey
+	nodeID string
+	bootID string
+	mu     sync.Mutex
+	seq    uint64
+}
+
+func (f *r2Signer) NewRequest(method, target string, body []byte) (*proto.SignedRequest, error) {
+	f.mu.Lock()
+	f.seq++
+	seq := f.seq
+	f.mu.Unlock()
+	return proto.NewSignedRequest(f.priv, method, target, f.nodeID, f.bootID, seq, uint64(time.Now().UnixMilli()), body)
+}
+
+// M1: a runtime-2 result is published only once the gateway acknowledged
+// the job's usage. The gateway refuses the pushes for 4 s (a signed
+// beat_first, then transient 503s), longer than a bounded flush; the
+// executor keeps retrying, and the result appears only after the signed
+// 200.
+func TestRuntime2ResultWaitsForUsageAck(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root, mirror, _, home, engine := r2Setup(t)
+	base := git(t, mirror, "rev-parse", "HEAD")
+	resDir := filepath.Join(root, "results", "agent-0123456789.2")
+
+	_, primPriv, _ := ed25519.GenerateKey(rand.Reader)
+	_, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
+	signer := &r2Signer{priv: nodePriv, nodeID: proto.KeyID(nodePriv.Public().(ed25519.PublicKey)), bootID: strings.Repeat("a", 32)}
+	const refuseFor = 4 * time.Second // past the 3 s an unacknowledged flush used to get
+	var (
+		mu        sync.Mutex
+		first     time.Time
+		refused   int
+		acked     int
+		metaEarly bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var push proto.AgentEventsPush
+		_ = json.Unmarshal(b, &push)
+		mu.Lock()
+		defer mu.Unlock()
+		if _, err := os.Stat(filepath.Join(resDir, result.MetaFile)); err == nil {
+			metaEarly = true
+		}
+		now := uint64(time.Now().UnixMilli())
+		seq, _ := proto.ParseDecimal(r.Header.Get(proto.HeaderNodeSeq))
+		env := proto.Envelope{NodeID: signer.nodeID, BootID: signer.bootID, Seq: seq}
+		answer := func(status int, ans []byte) {
+			hdr, _ := proto.SignResponse(primPriv, env, status, now, ans)
+			for k, v := range hdr {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(status)
+			_, _ = w.Write(ans)
+		}
+		if first.IsZero() {
+			first = time.Now()
+		}
+		switch {
+		case refused == 0: // a signed beat_first
+			refused++
+			answer(http.StatusConflict, []byte(`{"error":"beat_first"}`))
+			return
+		case time.Since(first) < refuseFor: // unsigned and transient, longer than any bounded flush
+			refused++
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		acked++
+		ans, _ := json.Marshal(proto.AgentEventsAnswer{V: 1, ServerTimeMs: now, TerminalAddress: "n1/" + push.Terminal,
+			Received: uint64(len(push.Events)), Inserted: uint64(len(push.Events))})
+		answer(200, ans)
+	}))
+	defer srv.Close()
+	gw, _ := transport.ParseGateway(srv.URL, srv.Client())
+	cs, err := agentobs.OpenCursorStore(filepath.Join(root, agentobs.CursorsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pusher, err := agentobs.NewPusher(agentobs.PusherConfig{Gateway: gw, Signer: signer, Primary: primPriv.Public().(ed25519.PublicKey), Cursors: cs,
+		FlushInterval: time.Hour}) // only the executor's own flushes push
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, _ := os.Executable()
+	gitPath, _ := exec.LookPath("git")
+	h := &procHerdr{}
+	e, err := New(Config{
+		WorkRoot: filepath.Join(root, "agent-work"), Node: "n1", BootID: signer.bootID,
+		Capacities: map[string]int64{"agent_ccr": 1}, Engines: map[string]string{"ccr": engine},
+		EngineHomes: map[string]string{"ccr": home}, Mirrors: fixedMirror{mirror}, Self: self,
+		Path: filepath.Dir(gitPath) + ":/usr/bin:/bin", Herdr: h, PollInterval: 20 * time.Millisecond,
+		Pusher: pusher, Cursors: cs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "ccr", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: base}, PromptMode: "interactive"})
+	g := &proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent, Cost: map[string]int64{"agent_ccr": 1}, Inputs: inputs}
+	job, err := e.Start(g, resDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-job.Done():
+	case <-time.After(60 * time.Second):
+		t.Fatal("job did not finish")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if refused < 2 || acked == 0 {
+		t.Fatalf("pushes: %d refused, %d acknowledged", refused, acked)
+	}
+	if metaEarly {
+		t.Fatal("the result was written before the gateway acknowledged the usage")
+	}
+	if pusher.Pending(LocalTerminalName(g.JobID)) != 0 {
+		t.Fatal("usage still queued after the result")
+	}
+	if _, err := os.Stat(filepath.Join(resDir, result.MetaFile)); err != nil {
+		t.Fatalf("no result after the acknowledgement: %v\n%s", err, h.out.String())
 	}
 }

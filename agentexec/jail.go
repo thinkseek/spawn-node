@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/thinkseek/spawn-node/tiers"
 )
@@ -57,6 +58,7 @@ type Launch struct {
 	Engine  []string  // the engine's argv
 	Extra   []string  // paths bound read-write besides (absolute)
 	Visible []string  // paths the launch needs to read: refused if a mask hides one
+	Masks   []string  // masks of this launch besides the jail's (the spawn-hc socket directory)
 }
 
 // Scratch is the job's writable scratch: <dir>/l0 (a tmpfs) or <dir>/l1.
@@ -88,13 +90,16 @@ type mask struct {
 // resolve resolves j.Masks now, skipping (and logging) a missing path or
 // one that is neither a directory nor a regular file.
 func (j Jail) resolve() []mask {
-	logf := j.Logf
+	return resolveMasks(j.Masks, j.Logf)
+}
+
+func resolveMasks(paths []string, logf func(string, ...any)) []mask {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	var out []mask
 	seen := map[string]bool{}
-	for _, p := range j.Masks {
+	for _, p := range paths {
 		if !filepath.IsAbs(p) || filepath.Clean(p) == "/" {
 			logf("jail: skip %q: not an absolute path below /", p)
 			continue
@@ -138,7 +143,7 @@ func (j Jail) Argv(l Launch) ([]string, error) {
 	if l.Ask.Tier == tiers.L0 && l.Ask.MB <= 0 {
 		return nil, errors.New("agent jail: an L0 job needs its tmpfs size")
 	}
-	masks := j.resolve()
+	masks := Jail{Masks: append(append([]string(nil), j.Masks...), l.Masks...), Logf: j.Logf}.resolve()
 	// The launch must still read these through the masks (the writable
 	// binds re-expose only the job's own paths).
 	writable := append([]string{l.Dir, l.Home}, l.Extra...)
@@ -200,6 +205,8 @@ type MaskSet struct {
 	Home            string   // the node user's home
 	XDGConfigHome   string   // "": <home>/.config
 	XDGRuntimeDir   string   // herdr-core and the user's sockets
+	HerdrSocket     string   // the configured spawn-hc socket ("": discovered)
+	Environ         []string // the daemon's environment (where herdr-core sockets are discovered)
 }
 
 // Masks lists s's paths, plus /tmp, /dev/shm, $XDG_CONFIG_HOME/herdr and
@@ -217,6 +224,7 @@ func (s MaskSet) Masks() []string {
 	add(s.EngineHomeRoots...)
 	add(s.ForbidReadable...)
 	add("/tmp", "/dev/shm")
+	add(HerdrMaskDirs(s.HerdrSocket, s.Environ)...)
 	cfg := s.XDGConfigHome
 	if cfg == "" && s.Home != "" {
 		cfg = filepath.Join(s.Home, ".config")
@@ -235,6 +243,49 @@ func (s MaskSet) Masks() []string {
 		} {
 			add(filepath.Join(h, rel))
 		}
+	}
+	return out
+}
+
+// HerdrMaskDirs are the directories a spawn-hc (herdr-core) socket may sit
+// in: the configured socket's directory, those of SPAWN_HERDR_SOCKET and
+// HERDR_SOCKET, and every directory DiscoverHerdrSockets searches
+// ($XDG_RUNTIME_DIR/herdr-core, /run/user/<uid>/herdr-core,
+// $TMPDIR/herdr-core, the temp dir's herdr-core), each also resolved
+// through symlinks. Masking them all keeps the endpoint a job runs under
+// unreachable from inside the jail.
+func HerdrMaskDirs(sock string, environ []string) []string {
+	env := map[string]string{}
+	for _, kv := range environ {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	var out []string
+	add := func(d string) {
+		d = filepath.Clean(d)
+		if !filepath.IsAbs(d) || d == "/" {
+			return
+		}
+		out = append(out, d)
+		if real, err := filepath.EvalSymlinks(d); err == nil && real != d && real != "/" {
+			out = append(out, real)
+		}
+	}
+	for _, s := range []string{sock, env["SPAWN_HERDR_SOCKET"], env["HERDR_SOCKET"]} {
+		if s = strings.TrimSpace(s); s != "" {
+			add(filepath.Dir(s))
+		}
+	}
+	if environ != nil {
+		if x := env["XDG_RUNTIME_DIR"]; x != "" {
+			add(filepath.Join(x, "herdr-core"))
+		}
+		add(filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "herdr-core"))
+		if t := env["TMPDIR"]; t != "" {
+			add(filepath.Join(t, "herdr-core"))
+		}
+		add(filepath.Join(os.TempDir(), "herdr-core"))
 	}
 	return out
 }

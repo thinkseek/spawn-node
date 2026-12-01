@@ -11,11 +11,13 @@ import (
 )
 
 // Cgroup is the memory a cgroup v2 limit leaves the daemon: memory.max
-// (Unlimited for "max") and memory.current, in bytes.
+// (Unlimited for "max") and memory.current, in bytes; NoCurrent when
+// memory.current is absent or unreadable (the limit still binds).
 type Cgroup struct {
 	Max       uint64
 	Current   uint64
 	Unlimited bool
+	NoCurrent bool
 }
 
 // Bound is s as the daemon's cgroup sees it (§1.2):
@@ -23,15 +25,20 @@ type Cgroup struct {
 //	T = min(MemTotal, memory.max)
 //	A = min(MemAvailable, memory.max - memory.current)
 //
-// A node under a systemd MemoryMax= (or in a container) never lends Tier-0
-// storage the host has but its slice may not take.
+// without memory.current, A = min(MemAvailable, memory.max). A node under
+// a systemd MemoryMax= (or in a container) never lends Tier-0 storage the
+// host has but its slice may not take.
 func (s Sample) Bound(cg Cgroup) Sample {
 	if cg.Unlimited {
 		return s
 	}
-	left := uint64(0)
-	if cg.Max > cg.Current {
+	left := cg.Max
+	switch {
+	case cg.NoCurrent:
+	case cg.Max > cg.Current:
 		left = cg.Max - cg.Current
+	default:
+		left = 0
 	}
 	return Sample{TotalBytes: min(s.TotalBytes, cg.Max), AvailBytes: min(s.AvailBytes, left)}
 }
@@ -54,20 +61,27 @@ func ParseCgroupPath(b []byte) (string, error) {
 	return "", errors.New("hostmem: no cgroup v2 entry")
 }
 
-// ParseCgroupMax reads a memory.max ("max" or bytes) and a
-// memory.current (bytes) text.
+// ParseCgroupMax reads a memory.max ("max" or bytes) and a memory.current
+// (bytes) text; currentText nil is an absent memory.current. Only a bad
+// memory.max is an error: a finite limit binds even when memory.current
+// is absent or malformed (NoCurrent).
 func ParseCgroupMax(maxText, currentText []byte) (Cgroup, error) {
-	cur, err := strconv.ParseUint(string(bytes.TrimSpace(currentText)), 10, 64)
-	if err != nil {
-		return Cgroup{}, fmt.Errorf("hostmem: memory.current %q", bytes.TrimSpace(currentText))
-	}
+	var cg Cgroup
 	m := string(bytes.TrimSpace(maxText))
 	if m == "max" {
-		return Cgroup{Unlimited: true, Current: cur}, nil
+		cg.Unlimited = true
+	} else {
+		v, err := strconv.ParseUint(m, 10, 64)
+		if err != nil {
+			return Cgroup{}, fmt.Errorf("hostmem: memory.max %q", m)
+		}
+		cg.Max = v
 	}
-	v, err := strconv.ParseUint(m, 10, 64)
-	if err != nil {
-		return Cgroup{}, fmt.Errorf("hostmem: memory.max %q", m)
+	cur, err := strconv.ParseUint(string(bytes.TrimSpace(currentText)), 10, 64)
+	if currentText == nil || err != nil {
+		cg.NoCurrent = true
+	} else {
+		cg.Current = cur
 	}
-	return Cgroup{Max: v, Current: cur}, nil
+	return cg, nil
 }

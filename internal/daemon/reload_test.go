@@ -16,6 +16,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/internal/readiness"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/spec"
 )
 
 // reloadNode starts a node whose configuration is the file it returns
@@ -336,5 +337,74 @@ func TestReloadKeysCoverConfig(t *testing.T) {
 		if !reloadableKeys[k] {
 			t.Fatalf("spec key %q is not reloadable", k)
 		}
+	}
+}
+
+// H3: new agent_engine_homes are validated before anything is applied: a
+// jail that no longer probes, or homes on the root device of a node with
+// unattended capacity, fail the reload with the previous homes and jail
+// kept; a jail that probes is swapped in with the homes, together.
+func TestReloadEngineHomesReprobesJail(t *testing.T) {
+	h1, h2 := t.TempDir(), t.TempDir()
+	cfg := func(h string) string {
+		return `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{"claude":"` + h + `"}}`
+	}
+	_, d, path := reloadNode(t, cfg(h1))
+	d.reloadMu.Lock()
+	wired := d.buildJail != nil && d.unattended != nil && d.rootPaths != nil && slices.Contains(d.rootPaths(d.cfg), h1)
+	d.reloadMu.Unlock()
+	if !wired {
+		t.Fatal("Run left a reload hook unset (jail build, unattended check or root paths)")
+	}
+	old := &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}
+	d.AgentExecutor.UpdateRuntime(map[string]string{"claude": h1}, old)
+	d.reloadMu.Lock()
+	var next *agentexec.Jail
+	built := 0
+	d.buildJail = func(context.Context, *Config) (*agentexec.Jail, string) { built++; return next, "bwrap 0.11.0" }
+	offered, onRoot := false, false
+	d.unattended = func(*spec.Spec, *Config) bool { return offered }
+	d.rootPaths = func(c *Config) []string {
+		if onRoot {
+			return []string{"/"}
+		}
+		return nil
+	}
+	d.reloadMu.Unlock()
+	kept := func(what string) {
+		t.Helper()
+		if d.AgentExecutor.Jail() != old || d.Config().AgentEngineHomes["claude"] != h1 {
+			t.Fatalf("%s: the previous homes and jail were not kept", what)
+		}
+	}
+
+	writeConfig(t, path, cfg(h2))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonJailProbe {
+		t.Fatalf("a jail that does not probe: %+v", res)
+	}
+	kept("probe failed")
+
+	offered, onRoot = true, true
+	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonHomesOnRoot {
+		t.Fatalf("homes on the root device: %+v", res)
+	}
+	kept("on the root device")
+	if built != 1 {
+		t.Fatalf("the jail was built %d times; a refused root check builds none", built)
+	}
+
+	onRoot = false
+	next = &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("a jail that probes: %+v", res)
+	}
+	if d.AgentExecutor.Jail() != next || d.Config().AgentEngineHomes["claude"] != h2 {
+		t.Fatal("the new homes and jail were not swapped in together")
+	}
+	d.reloadMu.Lock()
+	v := d.jailVersion
+	d.reloadMu.Unlock()
+	if v != "bwrap 0.11.0" {
+		t.Fatalf("jail version %q", v)
 	}
 }

@@ -175,15 +175,13 @@ func TestNamespaceReapsSetsidDescendantOnExit(t *testing.T) {
 	userNamespacesWork(t)
 	root := t.TempDir()
 	slot := filepath.Join(root, "w", "g03")
-	pidDir := filepath.Join(root, "pids")
-	for _, d := range []string{slot, pidDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(slot, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	pidFile := filepath.Join(pidDir, "detached.pid")
+	// The pid goes out on stdout: "/" (the host's temp dir with it) is
+	// read-only inside the gate.
 	script := `setsid sleep 300 </dev/null >/dev/null 2>&1 &
-echo $! > "` + pidFile + `"
+echo "detached $!"
 printf '{"v":1,"verdict":"accepted"}\n' > o/verdict
 exit 0
 `
@@ -210,16 +208,90 @@ exit 0
 	if o.WrapperError != "" || o.ExitCode == nil || *o.ExitCode != 0 {
 		t.Fatalf("unexpected outcome: %+v stderr=%s", o, errb.String())
 	}
-	raw, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("read detached pid: %v", err)
+	raw, ok := strings.CutPrefix(strings.TrimSpace(out.String()), "detached ")
+	if !ok {
+		t.Fatalf("no detached pid on stdout: %q", out.String())
 	}
-	dpid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	dpid, err := strconv.Atoi(raw)
 	if err != nil || dpid <= 1 {
 		t.Fatalf("invalid detached pid %q: %v", string(raw), err)
 	}
 	if syscall.Kill(dpid, 0) == nil {
 		_ = syscall.Kill(dpid, syscall.SIGKILL)
 		t.Fatalf("setsid descendant %d survived sandbox helper exit", dpid)
+	}
+}
+
+// rootDeviceWritableDir is a directory on the root device this user may
+// write on the host ("" when there is none).
+func rootDeviceWritableDir() string {
+	var root syscall.Stat_t
+	if syscall.Stat("/", &root) != nil {
+		return ""
+	}
+	home, _ := os.UserHomeDir()
+	for _, d := range []string{home, "/var/tmp", "/tmp", os.TempDir()} {
+		var st syscall.Stat_t
+		if d == "" || syscall.Stat(d, &st) != nil || st.Dev != root.Dev {
+			continue
+		}
+		f, err := os.CreateTemp(d, ".spawn-rw-host-")
+		if err != nil {
+			continue
+		}
+		f.Close()
+		os.Remove(f.Name())
+		return d
+	}
+	return ""
+}
+
+// H4 (§1.5): inside the gate "/" is read-only. A directory the user may
+// write on the host's root device answers EROFS, while the slot stays
+// writable.
+func TestNamespaceRootReadOnly(t *testing.T) {
+	userNamespacesWork(t)
+	rw := rootDeviceWritableDir()
+	if rw == "" {
+		t.Skip("no user-writable directory on the root device")
+	}
+	root := t.TempDir()
+	slot := filepath.Join(root, "g03")
+	os.MkdirAll(slot, 0o700)
+	probe := filepath.Join(rw, ".spawn-gate-rw-"+strconv.Itoa(os.Getpid()))
+	t.Cleanup(func() { os.Remove(probe) })
+	script := strings.Join([]string{
+		`echo x > "$PROBE" && echo LEAK-root`,
+		`echo ok > "$SLOT/o/slot-write" && echo SLOT-OK`,
+		`printf '{"v":1,"verdict":"accepted"}\n' > "$SLOT/o/verdict"`,
+	}, "\n")
+	plan := &Plan{Slot: slot, TmpfsMB: 16, Mkdirs: []string{"o"}, Argv: []string{"sh", "-c", script},
+		Env: []string{"PATH=/usr/bin:/bin", "PROBE=" + probe, "SLOT=" + slot}, Verdict: "o/verdict"}
+	exe, _ := os.Executable()
+	var out, errb bytes.Buffer
+	p, err := Namespace{Exe: exe}.Start(context.Background(), plan, &out, &errb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(30 * time.Second):
+		t.Fatal("helper hung")
+	}
+	o := p.Outcome()
+	if o.WrapperError != "" {
+		t.Fatalf("outcome %+v stderr %q", o, errb.String())
+	}
+	if strings.Contains(out.String(), "LEAK-root") {
+		t.Fatalf("the gate wrote %s on the root device", probe)
+	}
+	if !strings.Contains(errb.String(), "Read-only file system") {
+		t.Fatalf("writing %s: %q, want EROFS", probe, errb.String())
+	}
+	if !strings.Contains(out.String(), "SLOT-OK") {
+		t.Fatalf("the slot is not writable: %q %q", out.String(), errb.String())
+	}
+	if _, err := os.Stat(probe); !os.IsNotExist(err) {
+		t.Fatalf("%s exists on the host", probe)
 	}
 }

@@ -116,6 +116,7 @@ type Executor struct {
 	used       map[string]int64
 	engines    map[string]string
 	homes      map[string]string
+	jail       *Jail // the agent jail in force (nil: none); a reload swaps it with the homes
 }
 
 // New constructs a new Agent Executor.
@@ -158,10 +159,31 @@ func New(cfg Config) (*Executor, error) {
 		cfg:        cfg,
 		capacities: caps,
 		used:       map[string]int64{},
+		jail:       cfg.Jail,
 	}
 	e.UpdateEngines(cfg.Engines)
 	e.UpdateEngineHomes(cfg.EngineHomes)
 	return e, nil
+}
+
+// UpdateRuntime replaces the engine homes and the jail built and probed
+// for them together (config reload): a new grant sees both or neither; a
+// running job keeps the home and the jail it started with.
+func (e *Executor) UpdateRuntime(homes map[string]string, jail *Jail) {
+	m := make(map[string]string, len(homes))
+	for k, v := range homes {
+		m[k] = v
+	}
+	e.mu.Lock()
+	e.homes, e.jail = m, jail
+	e.mu.Unlock()
+}
+
+// Jail is the agent jail in force (nil: none).
+func (e *Executor) Jail() *Jail {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.jail
 }
 
 // UpdateEngineHomes replaces the engine homes (config reload); a running
@@ -199,20 +221,27 @@ func (e *Executor) UpdateCapacities(caps map[string]int64) {
 }
 
 func (e *Executor) herdrClient() (HerdrAPI, error) {
+	c, _, err := e.herdrEndpoint()
+	return c, err
+}
+
+// herdrEndpoint is the spawn-hc client and the socket it speaks over (""
+// for an injected client).
+func (e *Executor) herdrEndpoint() (HerdrAPI, string, error) {
 	if e.cfg.Herdr != nil {
-		return e.cfg.Herdr, nil
+		return e.cfg.Herdr, "", nil
 	}
 	sock := e.cfg.HerdrSocket
 	if sock == "" {
 		cands := DiscoverHerdrSockets(os.Environ())
 		if len(cands) == 0 {
-			return nil, errors.New("no spawn-hc socket available")
+			return nil, "", errors.New("no spawn-hc socket available")
 		}
 		sock = cands[0]
 	} else if err := verifySocketOwnerAndMode(sock, false); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return NewHerdrClient(sock), nil
+	return NewHerdrClient(sock), sock, nil
 }
 
 // reserve takes the grant's slots and, in the same critical section, the
@@ -277,7 +306,7 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
 	}
 	if in.Workspace != nil {
-		client, err := e.herdrClient()
+		client, sock, err := e.herdrEndpoint()
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
 		}
@@ -286,10 +315,11 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 			return nil, err
 		}
 		j.client = client
+		j.r2.herdrSock = sock
 		go j.run()
 		return j, nil
 	}
-	if e.cfg.Jail != nil {
+	if e.Jail() != nil {
 		// Runtime 1 runs the engine in place, unjailed: never on a node
 		// that jails its engines.
 		return nil, fmt.Errorf("%w: a jailed node runs agent grants with a workspace only", heartbeat.ErrRefused)
@@ -533,11 +563,7 @@ func (j *Job) buildWorkerEnv(tmpDir string) ([]string, map[string]string, error)
 }
 
 func (j *Job) engineArgv() []string {
-	bin := j.engineBin
-	if bin == "" {
-		bin = j.in.Engine
-	}
-	args := []string{bin}
+	args := []string{EngineBinary(j.in.Engine, j.engineBin)}
 	if j.in.Model != "" {
 		args = append(args, "--model", j.in.Model)
 	}
@@ -864,23 +890,20 @@ loop:
 	j.setPhase(proto.PhaseCollecting)
 	j.tailUsage(true) // the run is over: its last message too
 	if j.e.cfg.Pusher != nil {
-		wait := 3 * time.Second
 		if j.r2 != nil && j.r2.usageSent {
-			// The last usage push must be acknowledged before the job is
-			// consumed, so the cost fold has seen every message.
-			wait = UsageAckWait
-			j.mu.Lock()
-			dl := j.drainDeadline
-			j.mu.Unlock()
-			if !dl.IsZero() {
-				wait = min(wait, max(dl.Sub(j.e.cfg.Now())-DefaultDrainCutoffReserve, time.Second))
+			// The result is published only once the gateway acknowledged
+			// every usage entry, so the cost fold has seen each message
+			// before the job is consumed. A fence, revocation or drain
+			// timeout ends the wait (cancelling j.ctx): then no result is
+			// sent at all.
+			j.awaitUsageAck()
+		} else {
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
+				j.logf("flush events on finish: %v", err)
 			}
+			flushCancel()
 		}
-		flushCtx, flushCancel := context.WithTimeout(context.Background(), wait)
-		if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
-			j.logf("flush events on finish: %v", err)
-		}
-		flushCancel()
 		if handoff != nil {
 			j.mu.Lock()
 			handoff.LatestKey = j.latestKey
@@ -888,6 +911,35 @@ loop:
 		}
 	}
 	j.finishResult(exitCode, wrapErr, handoff)
+}
+
+// UsageRetry spaces flush attempts while usage waits for its
+// acknowledgement (a beat_first or a transient failure).
+const UsageRetry = time.Second
+
+// awaitUsageAck flushes the terminal's queue until the gateway acknowledged
+// all of it (a signed 200; a poison batch the gateway refused with 400 is
+// dropped by the pusher and counted as settled), retrying beat_first and
+// transient failures, until j.ctx ends. It reports whether it settled.
+func (j *Job) awaitUsageAck() bool {
+	for attempt := 0; ; attempt++ {
+		err := j.e.cfg.Pusher.FlushTerminal(j.ctx, j.localTerm)
+		if j.e.cfg.Pusher.Pending(j.localTerm) == 0 {
+			if err != nil {
+				j.logf("usage flush settled with: %v", err)
+			}
+			return true
+		}
+		if attempt == 0 || attempt%30 == 0 {
+			j.logf("usage not acknowledged yet (%v): the result waits", err)
+		}
+		select {
+		case <-j.ctx.Done():
+			j.logf("usage never acknowledged before the lease ended: no result")
+			return false
+		case <-time.After(UsageRetry):
+		}
+	}
 }
 
 func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentHandoff) {
