@@ -9,5 +9,5 @@ func processStartID(int) (string, bool) {
 func processExited(int) bool { return false }
 
 // reapJobProcesses has no process-table scan here (agent capacity runs on
-// Linux only): it finds nothing.
-func reapJobProcesses(string, string) (int, error) { return 0, nil }
+// Linux only): only spawn-hc can confirm an agent's exit.
+func reapJobProcesses([]string) (int, error) { return 0, ErrNoProcessScan }

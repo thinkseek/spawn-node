@@ -295,8 +295,9 @@ func Run(ctx context.Context, o Options) error {
 			return err
 		}
 	}
-	// Engine homes never overlap node data, the spawn-hc sockets or each
-	// other, nor contain a masked credential (boot and every reload).
+	// Engine homes never overlap node data, the spawn-hc sockets, a
+	// forbid_readable_paths entry or each other, nor contain a masked
+	// credential (boot and every reload).
 	homeConflict := func(c *Config) error {
 		wr, awr := c.WorkRoots(o.Root)
 		node := []string{st.Dir, filepath.Join(o.Root, "cas"), filepath.Join(o.Root, "results"), wr, awr, o.ConfigPath}
@@ -305,9 +306,8 @@ func Run(ctx context.Context, o Options) error {
 			node = append(node, filepath.Join(r, "spawn-node"))
 		}
 		userHome, _ := os.UserHomeDir()
-		creds := agentexec.MaskSet{Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
-			ForbidReadable: c.ForbidReadablePaths}.Masks()
-		return engineHomeConflict(c.AgentEngineHomes, node, creds)
+		creds := agentexec.MaskSet{Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR")}.Masks()
+		return engineHomeConflict(c.AgentEngineHomes, node, c.ForbidReadablePaths, creds)
 	}
 	if err := homeConflict(c); err != nil {
 		return fmt.Errorf("config: %w", err)
@@ -454,6 +454,13 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	// After the leases closed (defers run last-first), agents still
+	// settling stop waiting: their charges are withheld, shutdown goes on.
+	defer func() {
+		if n.AgentExecutor != nil {
+			n.AgentExecutor.Close()
+		}
+	}()
 	defer n.Leases.Close()
 	n.Submitter.Leases = n.Leases
 	if rm := n.sweepJobDirs(); len(rm) > 0 {
@@ -601,6 +608,12 @@ func Run(ctx context.Context, o Options) error {
 		DrainTimeout: drainTimeout, Drain: o.Drain,
 		BuildSHA: buildinfo.SHA(), NodeVersion: buildinfo.Version,
 		Readiness: n.Readiness.Check, Storage: n.storageTelemetry, Load1: loadProbe,
+		Withheld: func(running []leases.Held) map[string]int64 {
+			if n.AgentExecutor == nil {
+				return nil
+			}
+			return n.AgentExecutor.Withheld(running)
+		},
 	})
 	if err != nil {
 		return err
@@ -643,6 +656,7 @@ func Run(ctx context.Context, o Options) error {
 		Mirrors:        n.Executor,
 		Watchdog:       n.Watchdog,
 		Logf:           logf,
+		OnFault:        n.MarkTelemetryDirty,
 		OnFinished: func(proto.JobEpoch) {
 			n.MarkTelemetryDirty()
 			n.Submitter.Notify()

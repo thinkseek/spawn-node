@@ -43,30 +43,43 @@ func TestProcessAliveRejectsZombie(t *testing.T) {
 	reaped = true
 }
 
-// reapJobProcesses kills a process carrying the job's markers and leaves
-// one of another epoch alone.
-func TestReapJobProcessesKillsMarkedOnly(t *testing.T) {
-	start := func(epoch string) *exec.Cmd {
+// P1-2: reapJobProcesses kills only the launch whose identity it is given:
+// another job sharing the terminal name and the epoch (another job id and
+// launch nonce) is left alone, as is the same job's other epoch.
+func TestReapJobProcessesKillsOwnLaunchOnly(t *testing.T) {
+	start := func(job, epoch, launch string) *exec.Cmd {
 		c := exec.Command("sleep", "60")
-		c.Env = []string{"SPAWN_AGENT_TERMINAL=a-reap", "SPAWN_JOB_EPOCH=" + epoch}
+		c.Env = []string{"SPAWN_AGENT_TERMINAL=shared", "SPAWN_JOB_ID=" + job, "SPAWN_JOB_EPOCH=" + epoch, "SPAWN_LAUNCH=" + launch}
 		if err := c.Start(); err != nil {
 			t.Fatal(err)
 		}
 		return c
 	}
-	mine, other := start("7"), start("8")
-	defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
-	n, err := reapJobProcesses("a-reap", "7")
+	mine := start("agent-a", "7", "n1")
+	sameTermEpoch := start("agent-b", "7", "n2")
+	otherEpoch := start("agent-a", "8", "n3")
+	defer func() {
+		for _, c := range []*exec.Cmd{sameTermEpoch, otherEpoch} {
+			_ = c.Process.Kill()
+			_ = c.Wait()
+		}
+	}()
+	n, err := reapJobProcesses([]string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"})
 	if err != nil || n != 1 {
 		t.Fatalf("reap = %d, %v; want 1", n, err)
 	}
 	if err := mine.Wait(); err == nil {
 		t.Fatal("marked process exited cleanly instead of being killed")
 	}
-	if !processAlive(other.Process.Pid) {
-		t.Fatal("another epoch's process was killed")
+	for name, c := range map[string]*exec.Cmd{"same terminal and epoch": sameTermEpoch, "other epoch": otherEpoch} {
+		if !processAlive(c.Process.Pid) {
+			t.Fatalf("%s: killed", name)
+		}
 	}
-	if n, _ := reapJobProcesses("a-reap", "7"); n != 0 {
+	if n, _ := reapJobProcesses([]string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}); n != 0 {
 		t.Fatalf("second scan found %d", n)
+	}
+	if _, err := reapJobProcesses(nil); err == nil {
+		t.Fatal("an empty identity matched everything")
 	}
 }

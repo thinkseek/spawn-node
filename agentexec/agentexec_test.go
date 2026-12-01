@@ -764,8 +764,10 @@ func TestAgentExecutorHerdrUnreachableFailClosedAndCancelFallbackPID(t *testing.
 		Herdr:          api,
 		MaxHerdrErrors: 3,
 		PollInterval:   15 * time.Millisecond,
-		// The agent's process is gone too: no blind tolerance applies.
-		ProcessAlive: func(int) bool { return false },
+		// The agent's process is gone too: no blind tolerance applies, and
+		// the process table (scanned) confirms its exit.
+		ProcessAlive:     func(int) bool { return false },
+		ReapJobProcesses: func([]string) (int, error) { return 0, nil },
 		ProcessStartID: func(pid int) (string, bool) {
 			if pid == 424242 {
 				return "test-start-424242", true

@@ -439,15 +439,18 @@ func TestReloadCapacityChecksRootDevice(t *testing.T) {
 // home is refused on reload, the homes in force kept.
 func TestReloadRefusesOverlappingEngineHomes(t *testing.T) {
 	h1 := t.TempDir()
+	forbid := t.TempDir() // P1-5: a forbid_readable_paths entry no home may overlap
 	cfg := func(homes string) string {
-		return `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{` + homes + `}}`
+		return `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"forbid_readable_paths":["` + forbid + `"],"agent_engine_homes":{` + homes + `}}`
 	}
 	n, d, path := reloadNode(t, cfg(`"claude":"`+h1+`"`))
 	for name, homes := range map[string]string{
-		"the state dir":       `"claude":"` + filepath.Join(n.root, "state") + `"`,
-		"below the state dir": `"claude":"` + filepath.Join(n.root, "state", "x") + `"`,
-		"an ancestor of cas":  `"claude":"` + n.root + `"`,
-		"each other":          `"claude":"` + h1 + `","codex":"` + filepath.Join(h1, "codex") + `"`,
+		"below a forbidden path": `"claude":"` + filepath.Join(forbid, "relay-claude") + `"`,
+		"a forbidden path":       `"claude":"` + forbid + `"`,
+		"the state dir":          `"claude":"` + filepath.Join(n.root, "state") + `"`,
+		"below the state dir":    `"claude":"` + filepath.Join(n.root, "state", "x") + `"`,
+		"an ancestor of cas":     `"claude":"` + n.root + `"`,
+		"each other":             `"claude":"` + h1 + `","codex":"` + filepath.Join(h1, "codex") + `"`,
 	} {
 		writeConfig(t, path, cfg(homes))
 		if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonHomesOverlap {

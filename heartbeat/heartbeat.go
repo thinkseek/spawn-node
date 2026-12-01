@@ -84,7 +84,13 @@ type Config struct {
 	Drain <-chan struct{}
 
 	Leases *leases.Manager
-	Runner Runner
+	// Withheld, when set, is what executors still hold for work no lease
+	// in running lists (a killed lease whose agent's exit is not yet
+	// confirmed, or one never confirmed: held until restart). Beats and
+	// the pre-claim check count it as held, so such a slot is never
+	// advertised or taken as free. Called from the loop; it must not block.
+	Withheld func(running []leases.Held) map[string]int64
+	Runner   Runner
 
 	// OnNeedSync receives a signed answer's non-empty need_sync (called
 	// from the loop; it must not block).
@@ -1122,6 +1128,9 @@ func (l *Loop) fits(cost map[string]int64) bool {
 			used[k] += v
 		}
 	}
+	for k, v := range l.withheld(running) {
+		used[k] += v
+	}
 	used["tmpfs_mb"] = max(used["tmpfs_mb"], l.tmpfsUsed())
 	pools, tmpfsTotal := l.getPools(), l.TmpfsTotalMB()
 	var l0, l1 proto.FreeTotal
@@ -1166,4 +1175,12 @@ func (l *Loop) sendSpec(ctx context.Context) outcome {
 		return outcome{kind: beatOK}
 	}
 	return l.refusal("/node/v1/spec", res.Status, ack, res.Body)
+}
+
+// withheld is Config.Withheld for running (nil without one).
+func (l *Loop) withheld(running []leases.Held) map[string]int64 {
+	if l.cfg.Withheld == nil {
+		return nil
+	}
+	return l.cfg.Withheld(running)
 }

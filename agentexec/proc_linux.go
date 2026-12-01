@@ -4,6 +4,7 @@ package agentexec
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -60,17 +61,24 @@ func processExited(pid int) bool {
 	return false
 }
 
-// reapJobProcesses SIGKILLs every live process whose environment carries
-// the job's markers (set on the pane by terminal.run, inherited by bwrap and
-// its children) and reports how many it found. A process whose start time
-// changed between the read and the kill is a reused pid and is left alone;
-// one whose environment is unreadable (gone, or another user's) is skipped.
-func reapJobProcesses(terminal, epoch string) (int, error) {
+// reapJobProcesses SIGKILLs every live process whose environment holds
+// all of markers (the launch identity set on the pane by terminal.run,
+// inherited by bwrap and its children) and reports how many it found. A
+// process whose start time changed between the read and the kill is a
+// reused pid and is left alone; one whose environment is unreadable (gone,
+// or another user's) is skipped.
+func reapJobProcesses(markers []string) (int, error) {
+	if len(markers) == 0 {
+		return 0, errors.New("reap: no launch identity")
+	}
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
 		return 0, err
 	}
-	want := [][]byte{[]byte("SPAWN_AGENT_TERMINAL=" + terminal), []byte("SPAWN_JOB_EPOCH=" + epoch)}
+	want := make([][]byte, len(markers))
+	for i, m := range markers {
+		want[i] = []byte(m)
+	}
 	self, n := os.Getpid(), 0
 	for _, e := range ents {
 		pid, err := strconv.Atoi(e.Name())

@@ -365,6 +365,7 @@ func (f *r2Signer) NewRequest(method, target string, body []byte) (*proto.Signed
 type r2Gateway struct {
 	mu        sync.Mutex
 	metaEarly bool // a push arrived after the result was written
+	acked     bool // the job dir held the durable usage acknowledgement
 }
 
 // runR2WithGateway runs one attended runtime-2 claude job whose usage goes
@@ -442,6 +443,12 @@ func runR2WithGateway(t *testing.T, gw *r2Gateway, reply func(w http.ResponseWri
 		t.Fatal("job did not finish")
 	}
 	meta, _ := os.ReadFile(filepath.Join(resDir, result.MetaFile))
+	_ = filepath.WalkDir(filepath.Join(root, "agent-work"), func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.Name() == UsageAckedFile {
+			gw.acked = true
+		}
+		return nil
+	})
 	return string(meta), pusher, LocalTerminalName(g.JobID)
 }
 
@@ -491,8 +498,8 @@ func TestRuntime2ResultWaitsForUsageAck(t *testing.T) {
 	if pusher.Pending(term) != 0 {
 		t.Fatal("usage still queued after the result")
 	}
-	if !strings.Contains(meta, `"agent_return"`) || strings.Contains(meta, "wrapper_error") {
-		t.Fatalf("no completed result after the acknowledgement: %s", meta)
+	if !strings.Contains(meta, `"agent_return"`) || strings.Contains(meta, "wrapper_error") || !gw.acked {
+		t.Fatalf("no completed result (or no durable ack, %v) after the acknowledgement: %s", gw.acked, meta)
 	}
 }
 
@@ -508,7 +515,7 @@ func TestRuntime2RefusedUsageIsNoCompletedResult(t *testing.T) {
 	if pusher.Pending(term) != 0 || pusher.UsageLost(term) == 0 {
 		t.Fatalf("pending %d, lost %d", pusher.Pending(term), pusher.UsageLost(term))
 	}
-	if strings.Contains(meta, `"agent_return"`) || !strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) {
+	if strings.Contains(meta, `"agent_return"`) || !strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) || gw.acked {
 		t.Fatalf("refused usage, yet a completed result: %s", meta)
 	}
 }

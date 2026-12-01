@@ -126,8 +126,10 @@ func TestDefiniteHerdrFailuresStrikeEndToEnd(t *testing.T) {
 				Herdr:          agentexec.NewHerdrClient(h.sock),
 				MaxHerdrErrors: 3,
 				PollInterval:   10 * time.Millisecond,
-				ProcessAlive:   func(pid int) bool { return pid == 4242 && !killed.Load() },
-				ProcessStartID: func(pid int) (string, bool) { return "linux:4242", pid == 4242 },
+				// Linux's process table, scanned: nothing of the launch runs.
+				ReapJobProcesses: func([]string) (int, error) { return 0, nil },
+				ProcessAlive:     func(pid int) bool { return pid == 4242 && !killed.Load() },
+				ProcessStartID:   func(pid int) (string, bool) { return "linux:4242", pid == 4242 },
 				KillProcessGroup: func(_ int, _ string, sig syscall.Signal) error {
 					if sig == syscall.SIGKILL {
 						killed.Store(true)

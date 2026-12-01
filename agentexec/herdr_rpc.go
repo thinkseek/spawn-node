@@ -4,6 +4,7 @@ package agentexec
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -221,6 +222,71 @@ func (c *HerdrClient) ListTerminals(ctx context.Context) ([]string, error) {
 				out = append(out, obj.Name)
 			}
 		}
+	}
+	return out, nil
+}
+
+// LabeledTerminal is a spawn-hc pane with the labels terminal.run gave it
+// (nil: spawn-hc reported none, so whose launch it is stays unknown).
+type LabeledTerminal struct {
+	Address string
+	Labels  map[string]string
+}
+
+// LabeledLister lists spawn-hc panes with their labels: how a job whose
+// terminal.run answer was lost finds the pane it may have started.
+type LabeledLister interface {
+	ListTerminalLabels(ctx context.Context) ([]LabeledTerminal, error)
+}
+
+// ListTerminalLabels calls `terminal.list` and, for a pane it lists
+// without labels, `terminal.get`; any failure fails the listing.
+func (c *HerdrClient) ListTerminalLabels(ctx context.Context) ([]LabeledTerminal, error) {
+	res, err := c.call(ctx, "terminal.list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(res, &items); err != nil {
+		var wrap struct {
+			Terminals []json.RawMessage `json:"terminals"`
+		}
+		if err2 := json.Unmarshal(res, &wrap); err2 != nil {
+			return nil, fmt.Errorf("herdr terminal.list parse: %w", err)
+		}
+		items = wrap.Terminals
+	}
+	type entry struct {
+		Address  string            `json:"address"`
+		Terminal string            `json:"terminal"`
+		Name     string            `json:"name"`
+		Labels   map[string]string `json:"labels"`
+	}
+	out := make([]LabeledTerminal, 0, len(items))
+	for _, it := range items {
+		var e entry
+		var s string
+		if json.Unmarshal(it, &s) == nil {
+			e.Address = s
+		} else if err := json.Unmarshal(it, &e); err != nil {
+			return nil, fmt.Errorf("herdr terminal.list entry: %w", err)
+		}
+		addr := cmp.Or(e.Address, e.Terminal, e.Name)
+		if addr == "" {
+			return nil, errors.New("herdr terminal.list: an entry without an address")
+		}
+		if e.Labels == nil {
+			g, err := c.call(ctx, "terminal.get", map[string]any{"terminal": addr})
+			if err != nil {
+				return nil, err
+			}
+			var got entry
+			if err := json.Unmarshal(g, &got); err != nil {
+				return nil, fmt.Errorf("herdr terminal.get parse: %w", err)
+			}
+			e.Labels = got.Labels
+		}
+		out = append(out, LabeledTerminal{Address: addr, Labels: e.Labels})
 	}
 	return out, nil
 }

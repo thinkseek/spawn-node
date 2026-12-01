@@ -2,11 +2,14 @@ package agentexec
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -102,17 +105,22 @@ type Config struct {
 	ProcessStartID   func(pid int) (string, bool)
 	ProcessAlive     func(pid int) bool // kill(pid, 0); nil: this host's
 	KillProcessGroup func(pid int, expectedStartID string, sig syscall.Signal) error
-	// ReapJobProcesses SIGKILLs every live process carrying the job's
-	// markers (SPAWN_AGENT_TERMINAL, SPAWN_JOB_EPOCH) and reports how many
-	// it found; nil: this host's process table.
-	ReapJobProcesses func(terminal, epoch string) (int, error)
-	// ReconcileQuiet: after an ambiguous terminal.run, how long the
-	// markers must stay absent before nothing can still start under them
-	// (0: DefaultReconcileQuiet).
-	ReconcileQuiet time.Duration
-	Logf           func(format string, a ...any)
-	Now            func() time.Time
-	OnFinished     func(proto.JobEpoch)
+	// ReapJobProcesses SIGKILLs every live process whose environment
+	// holds all of markers (the launch identity: SPAWN_JOB_ID,
+	// SPAWN_JOB_EPOCH, SPAWN_LAUNCH) and reports how many it found;
+	// ErrNoProcessScan where the host has no process table to scan. nil:
+	// this host's.
+	ReapJobProcesses func(markers []string) (int, error)
+	// SettleTimeout bounds how long a finished or killed job waits for its
+	// agent's confirmed exit before its charges are withheld for good
+	// (0: DefaultSettleTimeout).
+	SettleTimeout time.Duration
+	// OnFault is told when a job's exit could not be confirmed and its
+	// charges are withheld until restart (Faults lists them).
+	OnFault    func()
+	Logf       func(format string, a ...any)
+	Now        func() time.Time
+	OnFinished func(proto.JobEpoch)
 }
 
 // Executor launches and supervises `JobKind::Agent` leases via `spawn-hc`.
@@ -125,6 +133,14 @@ type Executor struct {
 	engines    map[string]string
 	homes      map[string]string
 	jail       *Jail // the agent jail in force (nil: none); a reload swaps it with the homes
+
+	// live holds every job whose charges are not released: running,
+	// settling after its lease ended, or tainted (exit never confirmed:
+	// held until restart). Withheld reports those no lease lists.
+	live   map[proto.JobEpoch]*Job
+	faults []string
+	stop   chan struct{} // closed by Close: settling gives up (and taints)
+	once   sync.Once
 }
 
 // New constructs a new Agent Executor.
@@ -159,8 +175,11 @@ func New(cfg Config) (*Executor, error) {
 	if cfg.ReapJobProcesses == nil {
 		cfg.ReapJobProcesses = reapJobProcesses
 	}
-	if cfg.ReconcileQuiet <= 0 {
-		cfg.ReconcileQuiet = DefaultReconcileQuiet
+	if cfg.SettleTimeout <= 0 {
+		cfg.SettleTimeout = DefaultSettleTimeout
+	}
+	if cfg.OnFault == nil {
+		cfg.OnFault = func() {}
 	}
 	if cfg.BlindWindow <= 0 || cfg.BlindWindow > MaxBlindWindow {
 		cfg.BlindWindow = MaxBlindWindow
@@ -174,6 +193,8 @@ func New(cfg Config) (*Executor, error) {
 		capacities: caps,
 		used:       map[string]int64{},
 		jail:       cfg.Jail,
+		live:       map[proto.JobEpoch]*Job{},
+		stop:       make(chan struct{}),
 	}
 	e.UpdateEngines(cfg.Engines)
 	e.UpdateEngineHomes(cfg.EngineHomes)
@@ -370,7 +391,10 @@ func (e *Executor) newJob(g *proto.Grant, in proto.AgentGrantInputs, resultDir, 
 	if e.cfg.Pusher != nil {
 		lost0 = e.cfg.Pusher.UsageLost(localTerm)
 	}
-	return &Job{
+	var nonce [16]byte
+	_, _ = rand.Read(nonce[:]) // crypto/rand never fails (Go 1.24+)
+	j := &Job{
+		launch:     hex.EncodeToString(nonce[:]),
 		usageLost0: lost0,
 		e:          e,
 		g:          g,
@@ -389,6 +413,10 @@ func (e *Executor) newJob(g *proto.Grant, in proto.AgentGrantInputs, resultDir, 
 		phase:      proto.PhaseFetching,
 		logBuf:     boundedTailBuffer{max: e.cfg.MaxLogBytes},
 	}
+	e.mu.Lock()
+	e.live[proto.JobEpoch{JobID: g.JobID, LeaseEpoch: g.LeaseEpoch}] = j
+	e.mu.Unlock()
+	return j
 }
 
 // Job is one active supervised `JobKind::Agent` lease implementing leases.Job,
@@ -406,6 +434,9 @@ type Job struct {
 	r2        *r2    // runtime 2 (a workspace grant); nil: runtime 1
 
 	launched    bool   // terminal.run was called: a pane may exist
+	launch      string // the launch identity's nonce (SPAWN_LAUNCH, label spawn_launch)
+	tainted     bool   // exit unconfirmed: charges withheld until restart (e.mu)
+	cleanLists  int    // consecutive spawn-hc listings without this launch's pane
 	usageLost0  uint64 // Pusher.UsageLost of the terminal at start
 	usageFailed bool   // usage evicted, refused or unacknowledged: no completed result
 
@@ -567,6 +598,12 @@ func (j *Job) buildWorkerEnv(tmpDir string) ([]string, map[string]string, error)
 	for k, v := range j.g.Env {
 		envMap[k] = v
 	}
+	// The launch identity the reaper matches: set last, so no grant env
+	// can borrow another job's.
+	for _, kv := range j.markers() {
+		k, v, _ := strings.Cut(kv, "=")
+		envMap[k] = v
+	}
 
 	envList := make([]string, 0, len(envMap))
 	keys := make([]string, 0, len(envMap))
@@ -643,9 +680,14 @@ func (j *Job) emitObservation(fidelity, eventKind, summary string, origins []str
 
 func (j *Job) run() {
 	defer func() {
-		j.settle() // the slot, scratch and watchdog outlive the pane
-		j.e.release(j.charges)
-		j.r2Done()
+		// The slot, scratch and watchdog registration outlive the pane:
+		// released on a confirmed exit, withheld for good otherwise.
+		if j.settle() {
+			j.e.forget(j)
+			j.r2Done()
+		} else {
+			j.e.taint(j)
+		}
 		close(j.done)
 		r := j.getReason()
 		if r != leases.KillFenced && r != leases.KillRevoked && r != leases.KillDrainTimeout {
@@ -685,9 +727,11 @@ func (j *Job) run() {
 		Cols: 200,
 		Rows: 120,
 		Labels: map[string]string{
-			"spawn_job_id":   j.g.JobID,
-			"spawn_terminal": j.localTerm,
-			"spawn_engine":   j.in.Engine,
+			"spawn_job_id":    j.g.JobID,
+			"spawn_job_epoch": strconv.FormatUint(j.g.LeaseEpoch, 10),
+			"spawn_launch":    j.launch,
+			"spawn_terminal":  j.localTerm,
+			"spawn_engine":    j.in.Engine,
 		},
 		Env: envMap,
 	})
@@ -940,6 +984,14 @@ loop:
 			j.mu.Unlock()
 		}
 	}
+	if j.r2 != nil && !j.usageFailed {
+		// Durably, before the result: a restart recovers a hand-back only
+		// once its usage was delivered (P1-4).
+		if err := markUsageAcked(j.r2.dir); err != nil {
+			j.appendLog("usage acknowledgement not recorded: " + err.Error())
+			j.usageFailed = true
+		}
+	}
 	j.finishResult(exitCode, wrapErr, handoff)
 }
 
@@ -1073,26 +1125,41 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 	j.mu.Unlock()
 }
 
-// DefaultReconcileQuiet: after an ambiguous terminal.run (an error, no
-// address) the job's markers must stay absent this long, past the spawn-hc
-// call timeout, before nothing can still start under them.
-const DefaultReconcileQuiet = 10 * time.Second
+// DefaultSettleTimeout bounds the wait for a job's confirmed exit.
+const DefaultSettleTimeout = 2 * time.Minute
 
 // settleRetryMax caps the backoff between kill retries while settling.
 const settleRetryMax = 2 * time.Second
 
-// settle returns once nothing of the job's pane runs any more, retrying the
+// ErrNoProcessScan: the host has no process table to scan for a launch.
+var ErrNoProcessScan = errors.New("no process table scan on this host")
+
+// markers is the job's launch identity in its environment: the job, its
+// epoch and a nonce no other launch shares.
+func (j *Job) markers() []string {
+	return []string{
+		"SPAWN_JOB_ID=" + j.g.JobID,
+		"SPAWN_JOB_EPOCH=" + strconv.FormatUint(j.g.LeaseEpoch, 10),
+		"SPAWN_LAUNCH=" + j.launch,
+	}
+}
+
+// settle reports once nothing of the job's pane runs any more, retrying the
 // kill until then, so the tier reservation, scratch and Shmem watchdog
 // registration are released only after a confirmed exit: never on the
 // Cancel wake while kills are still in flight, and never on a terminal.run
-// error that may still have started a pane.
-func (j *Job) settle() {
+// error that may still have started a pane. It gives up (false) after
+// SettleTimeout or on Close: the caller then withholds the charges.
+func (j *Job) settle() bool {
 	if !j.launched {
-		return
+		return true
 	}
-	var quiet time.Time
-	wait := 100 * time.Millisecond
-	for n := 1; !j.gone(&quiet); n++ {
+	deadline := time.Now().Add(j.e.cfg.SettleTimeout)
+	wait := 50 * time.Millisecond
+	for n := 1; !j.gone(); n++ {
+		if !time.Now().Before(deadline) {
+			return false
+		}
 		if n%30 == 0 {
 			j.logf("still waiting for the agent to exit (%d checks)", n)
 		}
@@ -1105,43 +1172,158 @@ func (j *Job) settle() {
 				_ = j.e.cfg.KillProcessGroup(pid, sid, syscall.SIGKILL)
 			}
 		}
-		time.Sleep(wait)
+		select {
+		case <-j.e.stop:
+			return j.gone()
+		case <-time.After(min(wait, time.Until(deadline))):
+		}
 		wait = min(wait*2, settleRetryMax)
 	}
+	return true
 }
 
-// gone reports a confirmed exit: spawn-hc reported the pane exited, or no
-// live process carries the job's markers (those found are SIGKILLed) and
-// its recorded pid is gone. Without an address (an ambiguous terminal.run)
-// the markers must stay absent for ReconcileQuiet, from *quiet on.
-func (j *Job) gone(quiet *time.Time) bool {
+// gone reports a confirmed exit, SIGKILLing what of the launch it finds.
+// It is confirmed when no process carries the launch identity and the
+// recorded pid is not alive, where the host can scan for them, and:
+//   - the pane has an address and a recorded pid (the process evidence is
+//     whole; spawn-hc is not asked), or
+//   - spawn-hc confirms it: the pane reported exited, or (no address: an
+//     ambiguous terminal.run) two listings in a row with labels for every
+//     pane and none of this launch (a pane found is adopted and killed).
+//
+// Without a process scan only spawn-hc can confirm it.
+func (j *Job) gone() bool {
 	j.mu.Lock()
-	addr, pid, sid, exited := j.herdrAddr, j.herdrPID, j.herdrStartID, j.herdrExited
+	exited := j.herdrExited
 	j.mu.Unlock()
 	if exited {
 		return true
 	}
-	found, err := j.e.cfg.ReapJobProcesses(j.localTerm, strconv.FormatUint(j.g.LeaseEpoch, 10))
-	if err != nil {
+	found, err := j.e.cfg.ReapJobProcesses(j.markers())
+	scanned := err == nil
+	if err != nil && !errors.Is(err, ErrNoProcessScan) {
 		j.logf("scan for the agent's processes: %v", err)
-		*quiet = time.Time{}
 		return false
 	}
-	if found == 0 && pid > 1 && sid != "" {
+	j.mu.Lock()
+	addr, pid, sid := j.herdrAddr, j.herdrPID, j.herdrStartID
+	j.mu.Unlock()
+	if pid > 1 && sid != "" {
 		if cur, ok := j.e.cfg.ProcessStartID(pid); ok && cur == sid && j.e.cfg.ProcessAlive(pid) {
-			found = 1
+			return false
 		}
 	}
 	if found > 0 {
-		*quiet = time.Time{}
 		return false
 	}
-	if addr != "" {
+	if scanned && addr != "" && pid > 1 && sid != "" {
 		return true
 	}
-	now := j.e.cfg.Now()
-	if quiet.IsZero() {
-		*quiet = now
+	return j.paneGone()
+}
+
+// paneGone asks spawn-hc whether this launch's pane is gone; no answer
+// is no confirmation.
+func (j *Job) paneGone() bool {
+	j.mu.Lock()
+	addr := j.herdrAddr
+	j.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if addr != "" {
+		info, err := j.client.GetTerminal(ctx, addr)
+		if err != nil {
+			return false
+		}
+		if !info.Alive || info.Exit != nil {
+			j.mu.Lock()
+			j.herdrExited = true
+			j.mu.Unlock()
+			return true
+		}
+		return false
 	}
-	return now.Sub(*quiet) >= j.e.cfg.ReconcileQuiet
+	lister, ok := j.client.(LabeledLister)
+	if !ok {
+		return false
+	}
+	panes, err := lister.ListTerminalLabels(ctx)
+	if err != nil {
+		return false
+	}
+	for _, p := range panes {
+		if p.Labels == nil {
+			j.cleanLists = 0 // a pane of unknown launch: not confirmed
+			return false
+		}
+		if p.Labels["spawn_launch"] == j.launch {
+			j.logf("terminal.run failed, yet its pane %s exists: killing it", p.Address)
+			j.mu.Lock()
+			j.herdrAddr = p.Address
+			j.mu.Unlock()
+			j.cleanLists = 0
+			return false
+		}
+	}
+	j.cleanLists++
+	return j.cleanLists >= 2
+}
+
+// forget releases a settled job's charges and drops it from the registry.
+func (e *Executor) forget(j *Job) {
+	e.release(j.charges)
+	e.mu.Lock()
+	delete(e.live, proto.JobEpoch{JobID: j.g.JobID, LeaseEpoch: j.g.LeaseEpoch})
+	e.mu.Unlock()
+}
+
+// taint withholds a job's charges until restart: its exit could not be
+// confirmed, so its slot, scratch, tier reservation and watchdog
+// registration may still be in use.
+func (e *Executor) taint(j *Job) {
+	f := fmt.Sprintf("agent %s@%d: exit not confirmed; its charges are withheld until restart", j.g.JobID, j.g.LeaseEpoch)
+	e.mu.Lock()
+	j.tainted = true
+	e.faults = append(e.faults, f)
+	e.mu.Unlock()
+	e.cfg.Logf("%s", f)
+	e.cfg.OnFault()
+}
+
+// Withheld is what jobs hold that no lease in running lists: a killed
+// lease still settling, or a tainted one. A heartbeat counts it as held,
+// so the slot is never advertised free while its agent may still run.
+func (e *Executor) Withheld(running []leases.Held) map[string]int64 {
+	listed := make(map[proto.JobEpoch]bool, len(running))
+	for _, h := range running {
+		listed[h.JobEpoch] = true
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out map[string]int64
+	for je, j := range e.live {
+		if listed[je] && !j.tainted {
+			continue
+		}
+		for k, v := range j.charges {
+			if out == nil {
+				out = map[string]int64{}
+			}
+			out[k] += v
+		}
+	}
+	return out
+}
+
+// Faults lists the jobs whose charges are withheld until restart.
+func (e *Executor) Faults() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.faults)
+}
+
+// Close stops waiting for agents' exits: a job still settling withholds
+// its charges (shutdown never waits on an unkillable agent).
+func (e *Executor) Close() {
+	e.once.Do(func() { close(e.stop) })
 }
