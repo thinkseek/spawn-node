@@ -32,13 +32,14 @@ var reloadableKeys = map[string]bool{
 	"labels": true, "resources_total": true, "capacities_total": true, "versions": true,
 	"agent_engines": true, "gate_cap_mb": true, "min_free_gb": true,
 	"root_min_free_gb": true, "work_min_free_gb": true, "mem_min_free_gb": true,
-	"gc_quotas": true,
+	"gc_quotas": true, "tmpfs_budget_mb": true,
 }
 
 // specKeys rebuild the advertised spec (BaseSpec, agent probes) and are
 // sent before the next beat (SetSpec/SetPools).
 var specKeys = map[string]bool{
 	"labels": true, "resources_total": true, "capacities_total": true, "versions": true, "agent_engines": true,
+	"tmpfs_budget_mb": true,
 }
 
 // ReloadResult is what one reload did. Keys are configuration key names.
@@ -165,6 +166,7 @@ type stagedReload struct {
 const (
 	reasonSpecTooBig = "new spec does not encode with the holds now in force; nothing applied"
 	reasonBeatTooBig = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
+	reasonTmpfsBad   = "the tmpfs budget would be out of bounds; nothing applied"
 )
 
 // applyReload commits st as a whole; it runs inside Loop.Between. It first
@@ -172,7 +174,10 @@ const (
 // in force now, and checks that the next heartbeat fits its budget with
 // them and with the readiness verdict the new floors and node data would
 // give (previewed: the live verdicts do not move); if either fails it
-// returns why, having changed nothing.
+// returns why, having changed nothing. A new tmpfs_budget_mb total moves
+// the local budget and the beat's advertised total together; reservations
+// of running jobs are kept whole even when they exceed a lower total (no
+// job is refunded or killed; new grants fit once enough are released).
 func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	next := st.next
 	n.baseMu.Lock()
@@ -202,7 +207,11 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	if gateCap > 0 {
 		missing = n.probeGate()
 	}
-	if !n.Loop.BeatFits(body, pools, n.Readiness.Preview(next.Floors(), previewDirs, missing)) {
+	tmpfsTotal := base.TmpfsBudgetMB
+	if CheckTmpfsBudget(tmpfsTotal) != nil {
+		return reasonTmpfsBad
+	}
+	if !n.Loop.BeatFitsTmpfs(body, pools, tmpfsTotal, n.Readiness.Preview(next.Floors(), previewDirs, missing)) {
 		return reasonBeatTooBig
 	}
 	// Nothing below can fail.
@@ -224,7 +233,8 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	n.gcPol = pol
 	n.policyMu.Unlock()
 	if st.eff != nil {
-		n.Loop.SetSpecPools(body, pools)
+		_ = n.Budget.SetTotal(tmpfsTotal) // cannot fail: CheckTmpfsBudget passed
+		n.Loop.SetSpecPoolsTmpfs(body, pools, tmpfsTotal)
 	}
 	return ""
 }

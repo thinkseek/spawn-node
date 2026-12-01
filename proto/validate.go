@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"strings"
 	"unicode"
@@ -309,6 +310,10 @@ func ValidatePower(p *PowerTelemetry) error {
 	return nil
 }
 
+// MaxTmpfsBudgetMB bounds a tmpfs budget or charge in MB so that its size
+// in bytes (mb << 20) fits int64: 2^43-1 MB, under MaxWireSize.
+const MaxTmpfsBudgetMB = math.MaxInt64 >> 20
+
 // ValidateHeartbeat validates required fields, digests, job IDs, power
 // bounds, the optional build_sha/node_version, and the optional readiness
 // and storage telemetry.
@@ -365,6 +370,9 @@ func ValidateHeartbeat(hb Heartbeat) error {
 	}
 	if hb.MemAvailableMB != nil && (*hb.MemAvailableMB < 0 || *hb.MemAvailableMB > MaxWireSize) {
 		return fmt.Errorf("heartbeat: mem_available_mb %d out of bounds", *hb.MemAvailableMB)
+	}
+	if t := hb.TmpfsBudgetMB; t.Free < 0 || t.Free > t.Total || t.Total > MaxTmpfsBudgetMB {
+		return fmt.Errorf("heartbeat: tmpfs_budget_mb free %d / total %d out of bounds (want 0 <= free <= total <= %d)", t.Free, t.Total, int64(MaxTmpfsBudgetMB))
 	}
 	return ValidatePower(hb.Power)
 }

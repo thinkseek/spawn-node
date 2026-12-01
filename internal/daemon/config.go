@@ -19,6 +19,7 @@ import (
 	"github.com/thinkseek/spawn-node/executor"
 	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/internal/readiness"
+	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/spec"
 )
 
@@ -26,12 +27,14 @@ import (
 // without one, the enrolled spec says what the node is.
 type Config struct {
 	// Spec facts (section 3.3); empty fields come from the enrolled spec.
-	Name          string               `json:"name"`
-	CellID        string               `json:"cell_id"`
-	Labels        []string             `json:"labels"`
-	Resources     *spec.Resources      `json:"resources_total"`
-	Capacities    spec.Ordered[int64]  `json:"capacities_total"`
-	TmpfsBudgetMB int64                `json:"tmpfs_budget_mb"`
+	Name       string              `json:"name"`
+	CellID     string              `json:"cell_id"`
+	Labels     []string            `json:"labels"`
+	Resources  *spec.Resources     `json:"resources_total"`
+	Capacities spec.Ordered[int64] `json:"capacities_total"`
+	// TmpfsBudgetMB: nil (omitted) keeps the enrolled spec's budget; a
+	// value, 0 included, replaces it. Reloadable.
+	TmpfsBudgetMB *int64               `json:"tmpfs_budget_mb"`
 	Holds         map[string]string    `json:"holds"` // fixed at setup: pg (and toolchain)
 	Versions      spec.Ordered[string] `json:"versions"`
 
@@ -280,6 +283,11 @@ func (c *Config) validate() error {
 			return invalidField(f.name, "%s %d must be 0 (the default) to %d GiB", f.name, f.gb, maxFloorGB)
 		}
 	}
+	if c.TmpfsBudgetMB != nil {
+		if err := CheckTmpfsBudget(*c.TmpfsBudgetMB); err != nil {
+			return err
+		}
+	}
 	if c.GateCapMB < 0 {
 		return invalidField("gate_cap_mb", "gate_cap_mb %d must be 0 (the default) or positive", c.GateCapMB)
 	}
@@ -293,6 +301,16 @@ func (c *Config) validate() error {
 		if q <= 0 || q > maxQuotaBytes {
 			return invalidField("gc_quotas", "gc_quotas[%q] %d must be 1 to %d bytes", ns, q, int64(maxQuotaBytes))
 		}
+	}
+	return nil
+}
+
+// CheckTmpfsBudget bounds a tmpfs_budget_mb (from the file or the enrolled
+// spec) to what a heartbeat can carry: 0 (no tmpfs reservation fits, so no
+// tmpfs-backed gate runs) to proto.MaxTmpfsBudgetMB MB (its bytes fit int64).
+func CheckTmpfsBudget(mb int64) error {
+	if mb < 0 || mb > proto.MaxTmpfsBudgetMB {
+		return invalidField("tmpfs_budget_mb", "tmpfs_budget_mb %d must be 0 to %d", mb, int64(proto.MaxTmpfsBudgetMB))
 	}
 	return nil
 }

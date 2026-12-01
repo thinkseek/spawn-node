@@ -30,10 +30,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 // ErrInsufficient is a reservation that does not fit.
@@ -46,17 +49,18 @@ type Budget struct {
 	used  map[string]int64
 }
 
-// NewBudget makes a budget of totalMB.
+// NewBudget makes a budget of totalMB, held within [0, MaxTmpfsBudgetMB]
+// (callers validate it first; this only keeps a direct caller in range).
 func NewBudget(totalMB int64) *Budget {
-	return &Budget{total: totalMB, used: map[string]int64{}}
+	return &Budget{total: min(max(totalMB, 0), proto.MaxTmpfsBudgetMB), used: map[string]int64{}}
 }
 
 // Reserve charges mb to id, or refuses with ErrInsufficient.
 func (b *Budget) Reserve(id string, mb int64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if mb < 0 {
-		return fmt.Errorf("tmpfs budget: negative charge %d", mb)
+	if mb < 0 || mb > proto.MaxTmpfsBudgetMB {
+		return fmt.Errorf("tmpfs budget: charge %d MB out of bounds (0 to %d)", mb, int64(proto.MaxTmpfsBudgetMB))
 	}
 	if _, ok := b.used[id]; ok {
 		return fmt.Errorf("tmpfs budget: %s already holds a reservation", id)
@@ -65,7 +69,7 @@ func (b *Budget) Reserve(id string, mb int64) error {
 	for _, v := range b.used {
 		sum += v
 	}
-	if sum+mb > b.total {
+	if sum+mb > b.total || sum+mb > proto.MaxTmpfsBudgetMB {
 		return fmt.Errorf("%w: %d MB asked, %d of %d free", ErrInsufficient, mb, b.total-sum, b.total)
 	}
 	b.used[id] = mb
@@ -79,7 +83,41 @@ func (b *Budget) Release(id string) {
 	delete(b.used, id)
 }
 
-// Free is what is not reserved.
+// SetTotal replaces the budget's total (a config reload). Reservations
+// already held are kept as they are, even when they now exceed the new
+// total: no running job is refunded or killed, and new reservations fit
+// only once enough of them are released. A negative total is refused.
+func (b *Budget) SetTotal(totalMB int64) error {
+	if totalMB < 0 || totalMB > proto.MaxTmpfsBudgetMB {
+		return fmt.Errorf("tmpfs budget: total %d MB out of bounds (0 to %d)", totalMB, int64(proto.MaxTmpfsBudgetMB))
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.total = totalMB
+	return nil
+}
+
+// Total is the budget's total.
+func (b *Budget) Total() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.total
+}
+
+// Used is the sum of the reservations held (it may exceed Total after a
+// reload lowered the total).
+func (b *Budget) Used() int64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var sum int64
+	for _, v := range b.used {
+		sum += v
+	}
+	return sum
+}
+
+// Free is what is not reserved (0 when reservations held from before a
+// smaller total exceed it).
 func (b *Budget) Free() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -87,7 +125,15 @@ func (b *Budget) Free() int64 {
 	for _, v := range b.used {
 		free -= v
 	}
-	return free
+	return max(free, 0)
+}
+
+// addBytes is a+b for non-negative byte counts, saturating at MaxInt64.
+func addBytes(a, b int64) int64 {
+	if b > math.MaxInt64-a {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 // Probe reads the host.
@@ -171,6 +217,9 @@ func (w *Watchdog) Add(j Job) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.seq++
+	// A charge is at most MaxTmpfsBudgetMB << 20 bytes; held within that
+	// range so the sums below cannot wrap.
+	j.ChargeBytes = min(max(j.ChargeBytes, 0), int64(proto.MaxTmpfsBudgetMB)<<20)
 	w.jobs[j.ID] = &entry{Job: j, added: w.Now(), seq: w.seq}
 }
 
@@ -212,14 +261,14 @@ func (w *Watchdog) Tick() string {
 	var newest *entry
 	dying := false // a victim still running, or ended within the grace
 	for _, e := range w.jobs {
-		allowed += e.ChargeBytes
+		allowed = addBytes(allowed, e.ChargeBytes)
 		dying = dying || e.killed
 		if !e.killed && (newest == nil || e.seq > newest.seq) {
 			newest = e
 		}
 	}
 	for _, x := range w.exits {
-		allowed += x.charge
+		allowed = addBytes(allowed, x.charge)
 		dying = dying || x.killed
 	}
 	growth := shmem - w.baseline

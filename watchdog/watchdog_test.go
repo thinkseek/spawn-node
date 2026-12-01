@@ -2,9 +2,12 @@ package watchdog
 
 import (
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 func TestBudget(t *testing.T) {
@@ -194,5 +197,94 @@ func TestParseShmem(t *testing.T) {
 	}
 	if _, err := ParseShmem([]byte("MemTotal: 1 kB\n")); err == nil {
 		t.Fatal("no Shmem line accepted")
+	}
+}
+
+// SetTotal moves the total without touching reservations: lowered under
+// what is held, nothing is free and nothing new fits until enough is
+// released; a negative total is refused and changes nothing.
+func TestBudgetSetTotalKeepsReservations(t *testing.T) {
+	b := NewBudget(65536)
+	if err := b.Reserve("a", 20480); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetTotal(16384); err != nil {
+		t.Fatal(err)
+	}
+	if b.Total() != 16384 || b.Free() != 0 {
+		t.Fatalf("free %d of %d", b.Free(), b.Total())
+	}
+	if err := b.Reserve("b", 1); !errors.Is(err, ErrInsufficient) {
+		t.Fatalf("reserve on an over-committed budget: %v", err)
+	}
+	if err := b.SetTotal(-1); err == nil || b.Total() != 16384 {
+		t.Fatalf("negative total: %v, total %d", err, b.Total())
+	}
+	b.Release("a")
+	if b.Free() != 16384 {
+		t.Fatalf("free %d after release", b.Free())
+	}
+	if err := b.Reserve("b", 16384); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetTotal(32768); err != nil || b.Free() != 16384 {
+		t.Fatalf("raised: %v, free %d", err, b.Free())
+	}
+}
+
+// Budgets and charges are bounded so that their bytes (mb << 20) fit
+// int64; the watchdog's sums of charges saturate instead of wrapping.
+func TestBudgetBoundsAndSaturatingCharges(t *testing.T) {
+	b := NewBudget(0)
+	if err := b.SetTotal(proto.MaxTmpfsBudgetMB); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.SetTotal(proto.MaxTmpfsBudgetMB + 1); err == nil || b.Total() != proto.MaxTmpfsBudgetMB {
+		t.Fatalf("total over the bound: %v, total %d", err, b.Total())
+	}
+	if err := b.Reserve("over", proto.MaxTmpfsBudgetMB+1); err == nil {
+		t.Fatal("a charge over the bound was reserved")
+	}
+	if err := b.Reserve("max", proto.MaxTmpfsBudgetMB); err != nil {
+		t.Fatal(err)
+	}
+	if b.Used() != proto.MaxTmpfsBudgetMB || b.Free() != 0 {
+		t.Fatalf("used %d free %d", b.Used(), b.Free())
+	}
+	if addBytes(math.MaxInt64-1, 5) != math.MaxInt64 || addBytes(3, 4) != 7 {
+		t.Fatal("addBytes does not saturate")
+	}
+	w := New(nil)
+	w.Add(Job{ID: "huge", ChargeBytes: math.MaxInt64})
+	w.Add(Job{ID: "negative", ChargeBytes: -1})
+	if got := w.jobs["huge"].ChargeBytes; got != int64(proto.MaxTmpfsBudgetMB)<<20 {
+		t.Fatalf("huge charge held at %d", got)
+	}
+	if got := w.jobs["negative"].ChargeBytes; got != 0 {
+		t.Fatalf("negative charge held at %d", got)
+	}
+}
+
+// A budget made over the bound is held at it: nothing past
+// MaxTmpfsBudgetMB is ever reserved, in one charge or in several.
+func TestNewBudgetHeldWithinBound(t *testing.T) {
+	b := NewBudget(proto.MaxTmpfsBudgetMB + 1)
+	if b.Total() != proto.MaxTmpfsBudgetMB {
+		t.Fatalf("total %d", b.Total())
+	}
+	if err := b.Reserve("over", proto.MaxTmpfsBudgetMB+1); err == nil {
+		t.Fatal("reserved past the bound in one charge")
+	}
+	if err := b.Reserve("max", proto.MaxTmpfsBudgetMB); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Reserve("one", 1); err == nil {
+		t.Fatal("reserved past the bound in two charges")
+	}
+	if b.Used() != proto.MaxTmpfsBudgetMB {
+		t.Fatalf("used %d", b.Used())
+	}
+	if NewBudget(-5).Total() != 0 {
+		t.Fatal("a negative total was kept")
 	}
 }

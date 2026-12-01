@@ -55,12 +55,20 @@ type Gateway struct {
 
 	// OnBeat answers a verified heartbeat; nil answers an idle signed ACK.
 	OnBeat func(env proto.Envelope, beat proto.Heartbeat, raw []byte) Reply
-	// OnEnroll may rewrite the enrollment answer (forgeries).
+	// OnEnroll may rewrite the enrollment answer (forgeries); the
+	// enrollment itself has already happened.
 	OnEnroll func(r Reply) Reply
+	// PreEnroll, when it returns true, answers an enrollment with its
+	// reply before (instead of) enrolling: a refusal that commits nothing.
+	PreEnroll func() (Reply, bool)
 	// OnSpec answers a verified spec; nil answers a signed 200.
 	OnSpec func(env proto.Envelope, body []byte) Reply
 	// Now is the gateway's clock in Unix ms.
 	Now func() uint64
+	// RefuseUnknownNodes answers a request (other than enroll) from a node
+	// the gateway does not know with a signed 401 unknown_node, as the real
+	// gateway does, instead of recording a violation.
+	RefuseUnknownNodes bool
 
 	// Artifacts are served at GET /node/v1/artifacts/<digest> with Range
 	// (unsigned bodies: the content address verifies them).
@@ -152,6 +160,13 @@ func (g *Gateway) AddNode(pub ed25519.PublicKey) {
 	g.nodes[proto.KeyID(pub)] = pub
 }
 
+func (g *Gateway) preEnroll() (Reply, bool) {
+	if g.PreEnroll == nil {
+		return Reply{}, false
+	}
+	return g.PreEnroll()
+}
+
 // Seen returns a copy of every accepted request.
 func (g *Gateway) Seen() []Seen {
 	g.mu.Lock()
@@ -221,6 +236,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
 		pub = g.nodes[r.Header.Get(proto.HeaderNodeID)]
 		g.mu.Unlock()
+		if pub == nil && g.RefuseUnknownNodes {
+			seq, _ := proto.ParseDecimal(r.Header.Get(proto.HeaderNodeSeq))
+			env := proto.Envelope{Method: r.Method, Path: r.RequestURI, NodeID: r.Header.Get(proto.HeaderNodeID),
+				BootID: r.Header.Get(proto.HeaderNodeBoot), Seq: seq}
+			g.mu.Lock()
+			g.seen = append(g.seen, Seen{env, body, time.Now()})
+			g.mu.Unlock()
+			g.write(w, env, g.Refusal(401, "unknown_node"))
+			return
+		}
 		if pub == nil {
 			pub = make(ed25519.PublicKey, ed25519.PublicKeySize) // verification fails below
 		}
@@ -240,6 +265,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var reply Reply
 	switch {
 	case env.Path == "/node/v1/enroll":
+		if pre, ok := g.preEnroll(); ok {
+			reply = pre
+			break
+		}
 		reply = g.enroll(env, enrollBody.Token, pub, enrollBody.Spec)
 		if g.OnEnroll != nil {
 			reply = g.OnEnroll(reply)

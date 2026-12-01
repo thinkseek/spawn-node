@@ -15,6 +15,7 @@
 package leases
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -209,6 +210,71 @@ func Open(stateDir, resultsDir string, opt Options) (*Manager, error) {
 	}
 	go m.fenceLoop()
 	return m, nil
+}
+
+// Outstanding counts, without opening the table or changing anything, the
+// leases stateDir/leases.json still holds: running ones (a process that
+// stopped uncleanly; the next boot fences them with the node's key) and
+// finished ones whose result the primary has not acknowledged (uploaded
+// and signed with the node's key). Both belong to the node's current
+// identity, so a re-enrollment must not replace it while either is left.
+// No table is none; an unreadable one is an error (the caller cannot
+// know).
+func Outstanding(stateDir string) (running, finished int, err error) {
+	b, err := os.ReadFile(filepath.Join(stateDir, FileName))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	// Exactly the table this package writes: one strict JSON object (no
+	// duplicate keys) whose keys are exactly "v" (1), "leases" and "gc".
+	// Go's decoder matches keys case-insensitively, so the keys are checked
+	// as written: "V" or "Leases" is not understood, never ignored.
+	if !bytes.HasPrefix(bytes.TrimSpace(b), []byte("{")) {
+		return 0, 0, fmt.Errorf("%s: not a JSON object", FileName)
+	}
+	if err := proto.ValidateJSON(b); err != nil {
+		return 0, 0, fmt.Errorf("%s: not strict JSON", FileName)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(b, &top); err != nil {
+		return 0, 0, fmt.Errorf("%s: unreadable", FileName)
+	}
+	for k := range top {
+		if k != "v" && k != "leases" && k != "gc" {
+			return 0, 0, fmt.Errorf("%s: unexpected key", FileName)
+		}
+	}
+	if v, ok := top["v"]; !ok || string(bytes.TrimSpace(v)) != "1" {
+		return 0, 0, fmt.Errorf("%s: not a version 1 lease table", FileName)
+	}
+	// leases is a JSON array, always written; gc is an array too, or null
+	// or absent in tables written before it was always "[]".
+	isArray := func(raw json.RawMessage) bool { return bytes.HasPrefix(bytes.TrimSpace(raw), []byte("[")) }
+	raw, ok := top["leases"]
+	if !ok || !isArray(raw) {
+		return 0, 0, fmt.Errorf("%s: leases is not an array", FileName)
+	}
+	var entries []Entry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return 0, 0, fmt.Errorf("%s: unreadable leases", FileName)
+	}
+	if gc, ok := top["gc"]; ok {
+		var gcEntries []proto.JobEpoch // null decodes as none; anything but an array of entries fails
+		if err := json.Unmarshal(gc, &gcEntries); err != nil {
+			return 0, 0, fmt.Errorf("%s: gc is not an array of entries", FileName)
+		}
+	}
+	for _, e := range entries {
+		if e.State == Finished {
+			finished++
+		} else {
+			running++
+		}
+	}
+	return running, finished, nil
 }
 
 // ResultDir is results/<job>.<epoch>/.
