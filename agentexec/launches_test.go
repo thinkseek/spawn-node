@@ -566,3 +566,16 @@ func TestReconcileKeepsPanesOfFirstListing(t *testing.T) {
 		t.Fatalf("records %+v withheld %v: released on a pane gone within the window", recs, exec.Withheld(nil))
 	}
 }
+
+// Round 10 (P2-4): LaunchJobDirs reads each launch's recorded job
+// directory; no file is none.
+func TestLaunchJobDirs(t *testing.T) {
+	path := writeRecord(t, map[string]any{"job_dir": "/removed/spawn-node/agent/agent-old01.2"})
+	got := agentexec.LaunchJobDirs(path)
+	if len(got) != 1 || got[proto.JobEpoch{JobID: "agent-old01", LeaseEpoch: 2}] != "/removed/spawn-node/agent/agent-old01.2" {
+		t.Fatalf("LaunchJobDirs = %v", got)
+	}
+	if got := agentexec.LaunchJobDirs(filepath.Join(t.TempDir(), "none.json")); len(got) != 0 {
+		t.Fatalf("no file: %v", got)
+	}
+}

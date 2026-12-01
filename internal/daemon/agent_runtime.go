@@ -244,13 +244,25 @@ var jobDirRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{7,63}\.[0-9]{1,20}$`)
 
 // jobDirCandidates are where e's runtime-2 job directory can be: on an L1
 // root, or under agent_work_root on a node without one.
-func jobDirCandidates(c *Config, agentWorkRoot string, e leases.Entry) []string {
+//
+// The directory the lease recorded (e.JobDir) and the one its launch
+// recorded (launchDir) come first: on a root since removed from l1_roots
+// they are the only way to it.
+func jobDirCandidates(c *Config, agentWorkRoot string, e leases.Entry, launchDir string) []string {
 	id := fmt.Sprintf("%s.%d", e.JobID, e.LeaseEpoch)
 	var out []string
-	for _, r := range c.L1Roots {
-		out = append(out, filepath.Join(r, "spawn-node", "agent", id))
+	add := func(d string) {
+		if d != "" && !slices.Contains(out, d) {
+			out = append(out, d)
+		}
 	}
-	return append(out, filepath.Join(agentWorkRoot, id))
+	add(e.JobDir)
+	add(launchDir)
+	for _, r := range c.L1Roots {
+		add(filepath.Join(r, "spawn-node", "agent", id))
+	}
+	add(filepath.Join(agentWorkRoot, id))
+	return out
 }
 
 // recoverAgentResult rebuilds the result of an agent lease the previous

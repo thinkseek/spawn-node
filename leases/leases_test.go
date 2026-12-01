@@ -292,3 +292,55 @@ func TestOpenRecoversRunningEntries(t *testing.T) {
 		t.Fatal("an unrecovered entry's work was kept")
 	}
 }
+
+// dirJob is a Job with a directory of its own, never finishing.
+type dirJob struct {
+	dir  string
+	done chan struct{}
+}
+
+func (d dirJob) Pgid() int             { return 0 }
+func (d dirJob) Done() <-chan struct{} { return d.done }
+func (d dirJob) ExitCode() int         { return 0 }
+func (d dirJob) JobDir() string        { return d.dir }
+
+// Round 10 (P2-4): a lease records its job's own directory (Add, from a
+// JobDirOwner; SetJobDir), persisted with the table, so a restart finds it
+// on a root since removed from the configuration.
+func TestLeaseRecordsJobDir(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	_ = os.MkdirAll(state, 0o700)
+	m, err := leases.Open(state, filepath.Join(dir, "results"), leases.Options{Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := dirJob{dir: "/removed/spawn-node/agent/agent-a.1", done: make(chan struct{})}
+	if err := m.Add(grant("agent-a", 1), proto.SignedGrant{}, "b", job, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Add(grant("agent-b", 1), proto.SignedGrant{}, "b", nil, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	m.SetJobDir("agent-b", 1, "/old/spawn-node/agent/agent-b.1")
+	m.SetJobDir("agent-none", 9, "/x") // not held: nothing
+	b, err := os.ReadFile(filepath.Join(state, leases.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Leases []leases.Entry `json:"leases"`
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range f.Leases {
+		got[e.JobID] = e.JobDir
+	}
+	if len(got) != 2 || got["agent-a"] != job.dir || got["agent-b"] != "/old/spawn-node/agent/agent-b.1" {
+		t.Fatalf("persisted job dirs %v", got)
+	}
+	close(job.done)
+	m.Close()
+}

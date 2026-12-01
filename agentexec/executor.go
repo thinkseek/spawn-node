@@ -30,6 +30,8 @@ const (
 	DefaultTurnTimeout = time.Hour
 	// DefaultDrainCutoffReserve leaves time before DrainTimeout to flush events and upload meta/log.
 	DefaultDrainCutoffReserve = 15 * time.Second
+	// DefaultExitProbeTimeout bounds asking spawn-hc how a gone pane ended.
+	DefaultExitProbeTimeout = time.Second
 	// DefaultPollInterval sets how often running terminals are sampled.
 	DefaultPollInterval = 250 * time.Millisecond
 	// MaxConsecutiveHerdrErrors aborts a supervised agent job fail-closed if spawn-hc is unreachable.
@@ -120,6 +122,9 @@ type Config struct {
 	// in flight): a restart within it never takes an empty listing for
 	// its absence (0: RunTerminalTimeout).
 	PendingLaunchWindow time.Duration
+	// ExitProbeTimeout bounds asking spawn-hc how a pane ended once its
+	// process is known gone (0: DefaultExitProbeTimeout).
+	ExitProbeTimeout time.Duration
 	// LaunchesPath, when set, is where the executor records the launches
 	// whose exit is not confirmed (<state>/LaunchesFile), for a restart to
 	// reconcile them (ReconcileDetached).
@@ -192,6 +197,9 @@ func New(cfg Config) (*Executor, error) {
 	}
 	if cfg.PendingLaunchWindow <= 0 {
 		cfg.PendingLaunchWindow = RunTerminalTimeout
+	}
+	if cfg.ExitProbeTimeout <= 0 {
+		cfg.ExitProbeTimeout = DefaultExitProbeTimeout
 	}
 	if cfg.OnFault == nil {
 		cfg.OnFault = func() {}
@@ -504,6 +512,16 @@ type Job struct {
 
 // Done closes once the job finishes, flushes events, and writes its result metadata.
 func (j *Job) Done() <-chan struct{} { return j.done }
+
+// JobDir is a runtime-2 job's directory ("" for another job): the lease
+// records it, so a restart finds its usage acknowledgement on a root
+// since removed from l1_roots.
+func (j *Job) JobDir() string {
+	if j.r2 == nil {
+		return ""
+	}
+	return j.r2.dir
+}
 
 // Pgid returns 0 because agent subprocesses are owned inside detached spawn-hc PTYs;
 // Cancel implements direct kill retries plus OS PID/process-group SIGTERM/SIGKILL fallback.
@@ -1081,6 +1099,7 @@ loop:
 		j.appendLog("the agent's exit was not confirmed: no usage delivered, no work returned")
 		j.usageFailed = true
 		usageComplete = false
+		handoff = nil // no drain hand-off of an agent that may still run
 		if j.getReason() == "" {
 			wrapErr = result.WrapSandboxFailed
 		}
@@ -1135,7 +1154,7 @@ loop:
 			j.mu.Unlock()
 		}
 	}
-	if j.r2 != nil && usageComplete && !j.usageFailed && wrapErr == "" && !abnormalEnd(j.lost()) {
+	if j.r2 != nil && usageComplete && !j.usageFailed && wrapErr == "" && j.getReason() == "" && !abnormalEnd(j.lost()) {
 		// Durably, before the result: a restart recovers a hand-back only
 		// once its usage was read to the end and delivered, and only of a
 		// run no wrapper error (a loss, a drain, a sandbox failure) ended:
@@ -1238,7 +1257,11 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 	var ret *result.AgentReturn
 	switch {
 	case j.usageFailed:
-		wrapErr = result.WrapSandboxFailed
+		// Usage never claimed delivered, no work returned; a watchdog
+		// kill keeps its own wrapper error (it says why the run ended).
+		if w := killedFor(reason); w == "" || wrapErr != w {
+			wrapErr = result.WrapSandboxFailed
+		}
 	case j.r2 != nil && !j.agentReturnReady:
 		// Not settled, drained and acknowledged: a hand-back on disk is
 		// not returned.
@@ -1362,11 +1385,23 @@ func (j *Job) probePaneExit(ctx context.Context, addr string) {
 	if struck {
 		return // spawn-hc stopped answering: supervision already struck it out
 	}
-	gctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	info, err := j.client.GetTerminal(gctx, addr)
-	cancel()
-	if err == nil && !info.Alive {
-		j.noteEnd(info)
+	// spawn-hc may answer "alive" for a moment after the process died
+	// (its holder's exit not processed yet): asked again, within
+	// ExitProbeTimeout, until it says how the pane ended or fails.
+	pctx, cancel := context.WithTimeout(ctx, j.e.cfg.ExitProbeTimeout)
+	defer cancel()
+	for {
+		info, err := j.client.GetTerminal(pctx, addr)
+		switch {
+		case err != nil:
+			return
+		case !info.Alive:
+			j.noteEnd(info)
+			return
+		}
+		if !sleepCtx(pctx, 25*time.Millisecond) {
+			return
+		}
 	}
 }
 

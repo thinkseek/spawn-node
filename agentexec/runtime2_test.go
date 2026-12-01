@@ -28,6 +28,7 @@ import (
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/tiers"
+	"github.com/thinkseek/spawn-node/watchdog"
 )
 
 // TestMain lets the test binary stand in for spawn-node: the executor runs
@@ -678,7 +679,7 @@ func appendUsage(p *procHerdr, id string) {
 
 // P1-4: at a turn timeout the kill takes a moment, and the engine writes
 // one more usage line before its pane ends. The exit is confirmed first,
-// so the final drain sees that line: it is acknowledged before usage.acked.
+// so the final drain sees that line: it is acknowledged before the result.
 func TestRuntime2LateUsageBeforeExitIsDelivered(t *testing.T) {
 	r2EngineExtra = `sleep 3`
 	r2Wrap = func(p *procHerdr) HerdrAPI {
@@ -702,7 +703,9 @@ func TestRuntime2LateUsageBeforeExitIsDelivered(t *testing.T) {
 	if !late {
 		t.Fatal("the usage line written while the pane ended was never delivered")
 	}
-	if !gw.acked || gw.metaEarly {
+	// Round 10: a run its turn timeout ended (a kill reason) writes no
+	// usage.acked: a restart never rebuilds a completed result from it.
+	if gw.acked || gw.metaEarly {
 		t.Fatalf("acked=%v metaEarly=%v", gw.acked, gw.metaEarly)
 	}
 }
@@ -862,13 +865,16 @@ func TestRuntime2LaunchRecordsScratchRoot(t *testing.T) {
 			}})
 	}
 	r2Grant = func(g *proto.Grant) { g.Cost[tiers.KeyL1] = 64 }
-	t.Cleanup(func() { r2Wrap, r2Config, r2Grant = nil, nil, nil })
+	var jobDir string
+	r2Start = func(j *Job) { jobDir = leases.JobDirOwner(j).JobDir() } // what the lease records
+	t.Cleanup(func() { r2Wrap, r2Config, r2Grant, r2Start = nil, nil, nil, nil })
 	var gw r2Gateway
 	runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
 		ackPush(push, sign)
 	})
 	if len(spy.seen) != 1 || spy.seen[0]["scratch_root"] != l1 || spy.seen[0]["scratch_tier"] != "l1" ||
-		spy.seen[0]["scratch_mb"] != float64(64) || spy.seen[0]["created_at_ms"] == nil {
+		spy.seen[0]["scratch_mb"] != float64(64) || spy.seen[0]["created_at_ms"] == nil ||
+		jobDir == "" || spy.seen[0]["job_dir"] != jobDir || !strings.HasPrefix(jobDir, l1+"/") {
 		t.Fatalf("record at terminal.run: %+v", spy.seen)
 	}
 }
@@ -879,6 +885,7 @@ type endHerdr struct {
 	*procHerdr
 	reason string
 	killed atomic.Bool
+	stale  atomic.Int32 // answers still "alive" once the process died
 }
 
 func (h *endHerdr) KillTerminal(ctx context.Context, addr string) error {
@@ -888,6 +895,9 @@ func (h *endHerdr) KillTerminal(ctx context.Context, addr string) error {
 
 func (h *endHerdr) GetTerminal(ctx context.Context, addr string) (agentobs.HerdrTerminalInfo, error) {
 	info, err := h.procHerdr.GetTerminal(ctx, addr)
+	if err == nil && info.Exit != nil && h.stale.Add(-1) >= 0 {
+		return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: info.PID}, nil // its holder's exit not seen yet
+	}
 	if err == nil && info.Exit != nil {
 		info.State, info.Reason = "finished", h.reason
 		if h.killed.Load() {
@@ -908,10 +918,14 @@ func (h *endHerdr) alive() bool {
 // then ending with reason (and, killed, exit code 7), the process scan and
 // the pid's start identity proving it gone; it returns the meta and
 // whether a drain_handoff observation was pushed.
-func drainCutoffRun(t *testing.T, reason string) (string, bool, *r2Gateway) {
+func drainCutoffRun(t *testing.T, reason string, stale int32) (string, bool, *r2Gateway) {
 	r2EngineExtra = `sleep 3`
 	var h *endHerdr
-	r2Wrap = func(p *procHerdr) HerdrAPI { h = &endHerdr{procHerdr: p, reason: reason}; return h }
+	r2Wrap = func(p *procHerdr) HerdrAPI {
+		h = &endHerdr{procHerdr: p, reason: reason}
+		h.stale.Store(stale)
+		return h
+	}
 	r2Config = func(c *Config) {
 		onlyPaneKills(c)
 		c.ProcessStartID = func(int) (string, bool) { return "s-engine", h.alive() }
@@ -942,7 +956,7 @@ func drainCutoffRun(t *testing.T, reason string) (string, bool, *r2Gateway) {
 // ended: sandbox_failed with that exit code, no hand-off, no
 // drain_handoff observation, no usage.acked.
 func TestRuntime2LostAfterDrainCutoffProcGone(t *testing.T) {
-	meta, handoffEv, gw := drainCutoffRun(t, "server_stop")
+	meta, handoffEv, gw := drainCutoffRun(t, "server_stop", 0)
 	gw.mu.Lock()
 	defer gw.mu.Unlock()
 	if !strings.Contains(meta, `"exit_code":7`) || !strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) ||
@@ -955,7 +969,7 @@ func TestRuntime2LostAfterDrainCutoffProcGone(t *testing.T) {
 // loss): agent_drained with its drain hand-off, observed as drain_handoff
 // once the settle stood it; a drain's result carries no exit code.
 func TestRuntime2DrainHandoffObservedAfterSettle(t *testing.T) {
-	meta, handoffEv, gw := drainCutoffRun(t, "")
+	meta, handoffEv, gw := drainCutoffRun(t, "", 0)
 	gw.mu.Lock()
 	defer gw.mu.Unlock()
 	if !strings.Contains(meta, `"wrapper_error":"agent_drained"`) || !strings.Contains(meta, `"handoff_reason":"drain"`) ||
@@ -988,5 +1002,107 @@ func TestRuntime2AbnormalEndWritesNoUsageAck(t *testing.T) {
 				t.Fatalf("acked=%v meta=%s", gw.acked, meta)
 			}
 		})
+	}
+}
+
+// Round 10 (P2-2): the process died, but spawn-hc still answers "alive"
+// for a moment (its holder's exit not processed yet): the settle's probe
+// asks again and still learns the loss (server_stop) and the exit code.
+func TestRuntime2EndProbeOutwaitsStaleAlive(t *testing.T) {
+	meta, handoffEv, gw := drainCutoffRun(t, "server_stop", 2)
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	if !strings.Contains(meta, `"exit_code":7`) || !strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) ||
+		strings.Contains(meta, `"agent_handoff"`) || handoffEv || gw.acked {
+		t.Fatalf("drain_handoff=%v acked=%v meta=%s", handoffEv, gw.acked, meta)
+	}
+}
+
+// Round 10 (P2-1): at the drain cutoff the kill never takes (the exit is
+// not confirmed): no drain hand-off, no drain_handoff, sandbox_failed.
+func TestRuntime2UnconfirmedDrainHasNoHandoff(t *testing.T) {
+	r2EngineExtra = `sleep 3`
+	var stuck *lateHerdr
+	r2Wrap = func(p *procHerdr) HerdrAPI { stuck = &lateHerdr{procHerdr: p, stuck: true}; return stuck }
+	r2Config = func(c *Config) { onlyPaneKills(c); c.SettleTimeout = 500 * time.Millisecond }
+	r2Start = func(j *Job) {
+		go func() {
+			time.Sleep(400 * time.Millisecond)
+			j.RequestDrain(time.Now().Add(150 * time.Millisecond))
+		}()
+	}
+	t.Cleanup(func() {
+		r2EngineExtra, r2Wrap, r2Config, r2Start = "", nil, nil, nil
+		if stuck != nil {
+			_ = stuck.procHerdr.KillTerminal(context.Background(), "")
+		}
+	})
+	var (
+		gw        r2Gateway
+		handoffEv bool
+	)
+	meta, _, _ := runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		b, _ := json.Marshal(push.Events)
+		handoffEv = handoffEv || strings.Contains(string(b), "drain_handoff")
+		ackPush(push, sign)
+	})
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	if !strings.Contains(meta, `"wrapper_error":"sandbox_failed"`) || strings.Contains(meta, `"agent_handoff"`) ||
+		strings.Contains(meta, `"agent_return"`) || handoffEv || gw.acked {
+		t.Fatalf("drain_handoff=%v acked=%v meta=%s", handoffEv, gw.acked, meta)
+	}
+}
+
+// hiddenExitHerdr hides the engine's exit until reveal: the job is killed
+// (the watchdog) after its hand-back reached disk.
+type hiddenExitHerdr struct {
+	*procHerdr
+	reveal atomic.Bool
+}
+
+func (h *hiddenExitHerdr) GetTerminal(ctx context.Context, addr string) (agentobs.HerdrTerminalInfo, error) {
+	info, err := h.procHerdr.GetTerminal(ctx, addr)
+	if err == nil && info.Exit != nil && !h.reveal.Load() {
+		return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: info.PID}, nil
+	}
+	return info, err
+}
+
+// Round 10 (P2-3): the watchdog kills a job whose hand-back is already on
+// disk: no usage.acked (a restart never rebuilds a completed result from
+// it), the watchdog's wrapper error, no agent_return.
+func TestRuntime2WatchdogKillWritesNoUsageAck(t *testing.T) {
+	var h *hiddenExitHerdr
+	r2Wrap = func(p *procHerdr) HerdrAPI { h = &hiddenExitHerdr{procHerdr: p}; return h }
+	handBack := make(chan bool, 1)
+	r2Start = func(j *Job) {
+		go func() {
+			out := filepath.Join(OutDir(j.r2.dir), HandoffFile)
+			for range 500 {
+				if _, err := os.Stat(out); err == nil {
+					time.Sleep(50 * time.Millisecond)
+					j.Cancel(watchdog.Reason)
+					h.reveal.Store(true)
+					handBack <- true
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			handBack <- false
+		}()
+	}
+	t.Cleanup(func() { r2Wrap, r2Start = nil, nil })
+	var gw r2Gateway
+	meta, _, _ := runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		ackPush(push, sign)
+	})
+	if !<-handBack {
+		t.Fatal("no hand-back on disk: the test proves nothing")
+	}
+	gw.mu.Lock()
+	defer gw.mu.Unlock()
+	if gw.acked || strings.Contains(meta, `"agent_return"`) || !strings.Contains(meta, `"wrapper_error":"`+result.WrapTmpfsBudgetExceeded+`"`) {
+		t.Fatalf("acked=%v meta=%s", gw.acked, meta)
 	}
 }

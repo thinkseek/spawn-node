@@ -194,6 +194,24 @@ func loadLaunches(path string) (map[proto.JobEpoch]launchRecord, error) {
 	return out, nil
 }
 
+// LaunchJobDirs reads the job directory each launch recorded in the
+// launches file at path (none, or unreadable: none): a restart looks there
+// for a lease's usage acknowledgement, its root possibly no longer in
+// l1_roots, before the lease itself recorded its directory.
+func LaunchJobDirs(path string) map[proto.JobEpoch]string {
+	recs, err := loadLaunches(path)
+	if err != nil {
+		return nil
+	}
+	out := map[proto.JobEpoch]string{}
+	for je, r := range recs {
+		if r.JobDir != "" {
+			out[je] = r.JobDir
+		}
+	}
+	return out
+}
+
 // ReconcileDetached settles, at startup and before any sweep or beat, every
 // launch a previous run of the node left behind: those LaunchesFile lists
 // and any spawn-hc pane labelled with a launch it does not. leased reports
