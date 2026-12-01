@@ -351,7 +351,8 @@ func TestReloadEngineHomesReprobesJail(t *testing.T) {
 	}
 	_, d, path := reloadNode(t, cfg(h1))
 	d.reloadMu.Lock()
-	wired := d.buildJail != nil && d.unattended != nil && d.rootPaths != nil && slices.Contains(d.rootPaths(d.cfg), h1)
+	wired := d.buildJail != nil && d.unattended != nil && d.rootPaths != nil && slices.Contains(d.rootPaths(d.cfg), h1) &&
+		d.homeConflict != nil && d.homeConflict(d.cfg) == nil
 	d.reloadMu.Unlock()
 	if !wired {
 		t.Fatal("Run left a reload hook unset (jail build, unattended check or root paths)")
@@ -385,7 +386,7 @@ func TestReloadEngineHomesReprobesJail(t *testing.T) {
 	kept("probe failed")
 
 	offered, onRoot = true, true
-	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonHomesOnRoot {
+	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonDataOnRoot {
 		t.Fatalf("homes on the root device: %+v", res)
 	}
 	kept("on the root device")
@@ -406,5 +407,54 @@ func TestReloadEngineHomesReprobesJail(t *testing.T) {
 	d.reloadMu.Unlock()
 	if v != "bwrap 0.11.0" {
 		t.Fatalf("jail version %q", v)
+	}
+}
+
+// H4 (round 3): a reload that turns unattended capacity on (here gates,
+// through capacities_total alone) runs the root-device check as boot does;
+// the configuration in force is kept.
+func TestReloadCapacityChecksRootDevice(t *testing.T) {
+	_, d, path := reloadNode(t, baseConfig)
+	d.reloadMu.Lock()
+	d.unattended = func(b *spec.Spec, _ *Config) bool {
+		g, _ := b.CapacitiesTotal.Get("gate_sandbox")
+		return g > 0
+	}
+	d.rootPaths = func(*Config) []string { return []string{"/"} }
+	d.reloadMu.Unlock()
+	writeConfig(t, path, `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"capacities_total":{"gate_sandbox":0}}`)
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("no unattended capacity: %+v", res)
+	}
+	writeConfig(t, path, `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"capacities_total":{"gate_sandbox":3}}`)
+	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonDataOnRoot {
+		t.Fatalf("gates on over node data on /: %+v", res)
+	}
+	if n, _ := d.Config().Capacities.Get("gate_sandbox"); n != 0 {
+		t.Fatalf("the refused generation was applied: gate_sandbox %d", n)
+	}
+}
+
+// H2/H3 (round 3): an engine home overlapping a protected path or another
+// home is refused on reload, the homes in force kept.
+func TestReloadRefusesOverlappingEngineHomes(t *testing.T) {
+	h1 := t.TempDir()
+	cfg := func(homes string) string {
+		return `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{` + homes + `}}`
+	}
+	n, d, path := reloadNode(t, cfg(`"claude":"`+h1+`"`))
+	for name, homes := range map[string]string{
+		"the state dir":       `"claude":"` + filepath.Join(n.root, "state") + `"`,
+		"below the state dir": `"claude":"` + filepath.Join(n.root, "state", "x") + `"`,
+		"an ancestor of cas":  `"claude":"` + n.root + `"`,
+		"each other":          `"claude":"` + h1 + `","codex":"` + filepath.Join(h1, "codex") + `"`,
+	} {
+		writeConfig(t, path, cfg(homes))
+		if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonHomesOverlap {
+			t.Fatalf("%s: %+v", name, res)
+		}
+		if d.Config().AgentEngineHomes["claude"] != h1 {
+			t.Fatalf("%s: the homes in force changed", name)
+		}
 	}
 }

@@ -94,6 +94,10 @@ func TestRealJailIsolation(t *testing.T) {
 	if err := EnsureEmptyFile(empty); err != nil {
 		t.Fatal(err)
 	}
+	emptyDir := filepath.Join(state, "jail-empty.d")
+	if err := EnsureEmptyDir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
 	// The test binary stands in for spawn-node (TestMain runs agent-wrap);
 	// copied out of the build dir, which may sit under the masked /tmp.
 	exe, _ := os.Executable()
@@ -126,6 +130,15 @@ else case $err in *"Read-only file system"*) ;; *) echo "root-write-not-erofs: $
 [ -n "$(ls -A /tmp 2>/dev/null)" ] && echo tmp-visible >>"$r"
 [ -e "$other/auth.json" ] && echo other-home-visible >>"$r"
 [ -e "$sock" ] && echo herdr-socket-visible >>"$r"
+( : >/dev/spawn-jail-test ) 2>/dev/null && echo dev-writable >>"$r"
+( : >/dev/shm/spawn-jail-test ) 2>/dev/null && echo shm-writable >>"$r"
+( : >/tmp/spawn-jail-test ) 2>/dev/null && echo tmp-writable >>"$r"
+# M2: the only writable tmpfs is the job's own sized L0 scratch.
+scratch=$(dirname "$TMPDIR")
+grep ' - tmpfs ' /proc/self/mountinfo | awk '{print $5, $6}' | while read -r mp opts; do
+  [ -d "$mp" ] || continue # a device node bound from the host /dev holds no storage
+  case "$opts" in rw*) [ "$mp" = "$scratch" ] || echo "writable-tmpfs $mp" >>"$r";; esac
+done
 kill -0 "$hostpid" 2>/dev/null && echo host-pid-signalable >>"$r"
 dd if=/dev/zero of="$TMPDIR/small" bs=1048576 count=1 2>/dev/null || echo l0-unwritable >>"$r"
 rm -f "$TMPDIR/small"
@@ -142,7 +155,7 @@ echo done >>"$r"
 		res := filepath.Join(out, "res")
 		_ = os.Remove(res)
 		_ = os.RemoveAll(filepath.Join(out, HandoffFile))
-		j := Jail{Bwrap: bwrap, Empty: empty, Masks: append(masks, "/tmp", "/dev/shm", homes)}
+		j := Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: append(masks, "/tmp", "/dev/shm", homes)}
 		argv, err := j.Argv(Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 4}, Dir: dir, Home: home, Self: self, Mirror: mirror, Base: baseCommit,
 			Engine: []string{"/bin/sh", script, res, key, other, strconv.Itoa(hostPID), root, sock}, Visible: []string{script},
 			Masks: HerdrMaskDirs(sock, nil)})
@@ -206,17 +219,45 @@ func TestJailProbeRun(t *testing.T) {
 	if err := EnsureEmptyFile(empty); err != nil {
 		t.Fatal(err)
 	}
+	emptyDir := filepath.Join(state, "jail-empty.d")
+	if err := EnsureEmptyDir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
 	sock := filepath.Join(sockDir, "herdr.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	p := JailProbe{Bwrap: bwrap, Empty: empty, Masks: HerdrMaskDirs(sock, nil), NodeKey: key, Unreachable: []string{sock}, Scratch: root}
+	p := JailProbe{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: HerdrMaskDirs(sock, nil), NodeKey: key, Unreachable: []string{sock}, Scratch: root}
 	v, err := p.Run(context.Background())
 	if err != nil || !strings.HasPrefix(v, "bwrap ") {
 		t.Fatalf("probe: %q %v", v, err)
 	}
+	// H2/H3: the probe runs each engine home bound read-write under its
+	// masked parent, as a launch does.
+	homes := filepath.Join(root, "homes")
+	for _, h := range []string{"claude", "codex"} {
+		if err := os.MkdirAll(filepath.Join(homes, h), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.Masks = append(p.Masks, homes)
+	p.Homes = []string{filepath.Join(homes, "claude"), filepath.Join(homes, "codex")}
+	if v, err = p.Run(context.Background()); err != nil {
+		t.Fatalf("probe with engine homes: %q %v", v, err)
+	}
+	for _, h := range p.Homes {
+		if ents, _ := os.ReadDir(h); len(ents) != 0 {
+			t.Fatalf("the probe left %v in %s", ents, h)
+		}
+	}
+	bad := p
+	bad.Homes = []string{filepath.Join(homes, "missing")}
+	if _, err := bad.Run(context.Background()); err == nil {
+		t.Fatal("a probe over a missing engine home passed")
+	}
+	p.Homes = nil
 	p.Masks = nil
 	if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "reachable") {
 		t.Fatalf("mutation: an unmasked spawn-hc socket passed the probe: %v", err)

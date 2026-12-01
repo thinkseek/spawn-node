@@ -42,3 +42,31 @@ func TestProcessAliveRejectsZombie(t *testing.T) {
 	_ = cmd.Wait()
 	reaped = true
 }
+
+// reapJobProcesses kills a process carrying the job's markers and leaves
+// one of another epoch alone.
+func TestReapJobProcessesKillsMarkedOnly(t *testing.T) {
+	start := func(epoch string) *exec.Cmd {
+		c := exec.Command("sleep", "60")
+		c.Env = []string{"SPAWN_AGENT_TERMINAL=a-reap", "SPAWN_JOB_EPOCH=" + epoch}
+		if err := c.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	mine, other := start("7"), start("8")
+	defer func() { _ = other.Process.Kill(); _ = other.Wait() }()
+	n, err := reapJobProcesses("a-reap", "7")
+	if err != nil || n != 1 {
+		t.Fatalf("reap = %d, %v; want 1", n, err)
+	}
+	if err := mine.Wait(); err == nil {
+		t.Fatal("marked process exited cleanly instead of being killed")
+	}
+	if !processAlive(other.Process.Pid) {
+		t.Fatal("another epoch's process was killed")
+	}
+	if n, _ := reapJobProcesses("a-reap", "7"); n != 0 {
+		t.Fatalf("second scan found %d", n)
+	}
+}

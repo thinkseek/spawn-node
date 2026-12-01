@@ -131,8 +131,47 @@ type Meta struct {
 }
 
 // Marshal is the single metadata line (no newline): compact, no HTML
-// escaping, every JSON rule of section 2.2, under 256 KiB.
+// escaping, every JSON rule of section 2.2, under 256 KiB. An agent's
+// report (at most 64 KiB raw) can escape to six times that (\u0000 per
+// control byte): when it would push the line over 256 KiB the report is
+// cut on a UTF-8 boundary and ends in ReportTruncated, so a finished
+// result always has its metadata.
 func (m Meta) Marshal() ([]byte, error) {
+	line, err := m.fit()
+	if err != nil {
+		return nil, err
+	}
+	return line, nil
+}
+
+func (m Meta) fit() ([]byte, error) {
+	line, err := m.marshal()
+	if err == nil || m.AgentReturn == nil || m.AgentReturn.Report == "" || !errors.Is(err, errMetaTooBig) {
+		return line, err
+	}
+	ret := *m.AgentReturn
+	m.AgentReturn = &ret
+	report := ret.Report
+	for over := len(line) - proto.MaxResultMeta; over > 0 && report != ""; over = len(line) - proto.MaxResultMeta {
+		keep := max(len(report)-over-len(ReportTruncated), 0)
+		for keep > 0 && !utf8.RuneStart(report[keep]) {
+			keep--
+		}
+		report = report[:keep]
+		ret.Report = report + ReportTruncated
+		if line, err = m.marshal(); err == nil || !errors.Is(err, errMetaTooBig) {
+			return line, err
+		}
+	}
+	return line, err
+}
+
+// ReportTruncated ends a report cut to keep the metadata under 256 KiB.
+const ReportTruncated = "\n[report truncated: the metadata line is at most 256 KiB]\n"
+
+var errMetaTooBig = errors.New("result: metadata over 256 KiB")
+
+func (m Meta) marshal() ([]byte, error) {
 	m.V = 1
 	if m.AgentReturn != nil {
 		if err := m.AgentReturn.Validate(); err != nil {
@@ -150,7 +189,7 @@ func (m Meta) Marshal() ([]byte, error) {
 		return nil, errors.New("result: metadata is not one line")
 	}
 	if len(line) > proto.MaxResultMeta {
-		return nil, errors.New("result: metadata over 256 KiB")
+		return line, errMetaTooBig
 	}
 	if err := proto.ValidateJSON(line); err != nil {
 		return nil, err

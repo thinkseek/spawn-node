@@ -49,7 +49,8 @@ func straddle(t *testing.T, d *Node, head string, unready []proto.UnreadyReason)
 		if err != nil {
 			t.Fatal(err)
 		}
-		sp := d.reprobe(context.Background(), base, c, d.jailVersion).WithHolds(d.Syncer.Holds())
+		eff, _ := d.reprobe(context.Background(), base, c, d.jailVersion)
+		sp := eff.WithHolds(d.Syncer.Holds())
 		body, err := sp.Marshal()
 		if err != nil {
 			t.Fatal(err)

@@ -135,13 +135,25 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 		return ReloadResult{Event: EventReloadRefused, Generation: gen, Keys: refused}
 	}
 	st := &stagedReload{next: next, jailVersion: n.jailVersion}
+	// Zero writes to "/" (§1.5) holds for every generation: a reload that
+	// offers unattended capacity (gates turned on through
+	// capacities_total, agent homes, ...) is checked as boot is.
+	if n.unattended != nil && n.rootPaths != nil {
+		b := base
+		if b == nil {
+			b = n.base
+		}
+		if n.unattended(b, next) && RootWritesErr(n.disks, n.rootPaths(next)) != nil {
+			return n.reloadFailed(reasonDataOnRoot)
+		}
+	}
 	if slices.Contains(keys, "agent_engine_homes") {
-		if reason := n.stageJail(ctx, st, base); reason != "" {
+		if reason := n.stageJail(ctx, st); reason != "" {
 			return n.reloadFailed(reason)
 		}
 	}
 	if needSpec {
-		st.eff = n.reprobe(ctx, base, next, st.jailVersion)
+		st.eff, st.engines = n.reprobe(ctx, base, next, st.jailVersion)
 		if _, err := st.eff.WithHolds(n.Syncer.Holds()).Marshal(); err != nil {
 			return n.reloadFailed("new spec does not encode (labels, capacities or versions invalid)")
 		}
@@ -164,8 +176,9 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 // stagedReload is one validated generation: the configuration and, when
 // a spec key changed, the re-probed spec.
 type stagedReload struct {
-	next *Config
-	eff  *spec.Spec
+	next    *Config
+	eff     *spec.Spec
+	engines map[string]string // with eff: each engine's resolved binary
 	// swapJail: the engine homes changed; jail (nil: none) is built and
 	// probed for them, and jailVersion is its versions["agent-jail"].
 	swapJail    bool
@@ -173,19 +186,14 @@ type stagedReload struct {
 	jailVersion string
 }
 
-// stageJail validates new engine homes before anything is applied: off the
-// root device when the node offers unattended capacity, and a jail rebuilt
-// over them (their parents masked) that passes the probe again. A jail in
+// stageJail validates new engine homes before anything is applied: clear
+// of every protected path (engineHomeConflict), and a jail rebuilt over
+// them (their parents masked) that passes the probe again. A jail in
 // force is never lost to a reload: one that does not probe fails it.
-func (n *Node) stageJail(ctx context.Context, st *stagedReload, base *spec.Spec) (reason string) {
+func (n *Node) stageJail(ctx context.Context, st *stagedReload) (reason string) {
 	next := st.next
-	if base == nil {
-		base = n.base
-	}
-	if n.unattended != nil && n.unattended(base, next) && n.rootPaths != nil {
-		if RootWritesErr(n.disks, n.rootPaths(next)) != nil {
-			return reasonHomesOnRoot
-		}
+	if n.homeConflict != nil && n.homeConflict(next) != nil {
+		return reasonHomesOverlap
 	}
 	if n.buildJail == nil {
 		return ""
@@ -200,11 +208,12 @@ func (n *Node) stageJail(ctx context.Context, st *stagedReload, base *spec.Spec)
 
 // Commit-time failures of a reload (fixed text: never a value).
 const (
-	reasonSpecTooBig  = "new spec does not encode with the holds now in force; nothing applied"
-	reasonBeatTooBig  = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
-	reasonTmpfsBad    = "the tmpfs budget would be out of bounds; nothing applied"
-	reasonHomesOnRoot = "agent_engine_homes would put node data on the root device; nothing applied"
-	reasonJailProbe   = "the agent jail does not probe with the new agent_engine_homes; nothing applied"
+	reasonSpecTooBig   = "new spec does not encode with the holds now in force; nothing applied"
+	reasonBeatTooBig   = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
+	reasonTmpfsBad     = "the tmpfs budget would be out of bounds; nothing applied"
+	reasonDataOnRoot   = "the reloaded configuration offers unattended capacity with node data on the root device; nothing applied"
+	reasonJailProbe    = "the agent jail does not probe with the new agent_engine_homes; nothing applied"
+	reasonHomesOverlap = "agent_engine_homes overlap node data, a spawn-hc socket, a masked path or each other; nothing applied"
 )
 
 // applyReload commits st as a whole; it runs inside Loop.Between. It first
@@ -256,7 +265,9 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	n.base = base
 	n.gateOffered.Store(gateCap > 0)
 	n.AgentExecutor.UpdateCapacities(agentCaps)
-	n.AgentExecutor.UpdateEngines(next.AgentEngines)
+	if st.eff != nil {
+		n.AgentExecutor.UpdateEngines(st.engines)
+	}
 	if st.swapJail {
 		n.AgentExecutor.UpdateRuntime(next.AgentEngineHomes, st.jail)
 		n.jailVersion = st.jailVersion

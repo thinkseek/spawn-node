@@ -142,6 +142,12 @@ type Options struct {
 	Edge func(edge string)
 	// Logf logs (default: nothing).
 	Logf func(format string, a ...any)
+	// Recover, when set, is offered each entry a previous process left
+	// running, before it is dropped: a job whose work completed before the
+	// crash (an agent's hand-back) can rebuild its result in resultDir and
+	// report its exit code; the entry is then kept as finished (and
+	// advertised in lease_results_pending) instead of dropped.
+	Recover func(e Entry, resultDir string) (exitCode int, ok bool)
 }
 
 // Manager is the lease table.
@@ -162,7 +168,8 @@ type Manager struct {
 
 // Open loads stateDir/leases.json. Entries a previous process left running
 // are dropped with their work (that process is gone, and this boot's first
-// beat fences them in the ledger); finished ones are kept and advertised in
+// beat fences them in the ledger), unless Options.Recover rebuilds their
+// result first; finished ones are kept and advertised in
 // lease_results_pending until acknowledged or fenced.
 func Open(stateDir, resultsDir string, opt Options) (*Manager, error) {
 	if opt.Grace == 0 {
@@ -199,8 +206,17 @@ func Open(stateDir, resultsDir string, opt Options) (*Manager, error) {
 			case Finished:
 				m.leases[key{e.JobID, e.LeaseEpoch}] = &lease{Entry: e}
 			default:
+				dir := m.ResultDir(e.JobID, e.LeaseEpoch)
+				if opt.Recover != nil {
+					if code, ok := opt.Recover(e, dir); ok {
+						opt.Logf("leases: %s@%d was running in boot %s; its result was recovered", e.JobID, e.LeaseEpoch, e.BootID)
+						e.State, e.ExitCode, e.FinishedMs = Finished, &code, time.Now().UnixMilli()
+						m.leases[key{e.JobID, e.LeaseEpoch}] = &lease{Entry: e}
+						continue
+					}
+				}
 				opt.Logf("leases: %s@%d was running in boot %s; dropped", e.JobID, e.LeaseEpoch, e.BootID)
-				_ = os.RemoveAll(m.ResultDir(e.JobID, e.LeaseEpoch))
+				_ = os.RemoveAll(dir)
 			}
 		}
 		m.gc = f.GC

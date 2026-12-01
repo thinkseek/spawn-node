@@ -142,21 +142,23 @@ type Node struct {
 	syncErrs        int
 
 	// Config reload (reload.go); reloadMu guards cfg and agentRouted.
-	reloadMu    sync.Mutex
-	cfg         *Config
-	enrolled    []byte
-	tier        string
-	agentRouted bool
-	dataDirs    []string // readiness's work dirs at boot
-	gateOffered atomic.Bool
-	probeGate   func() []string // the gate executor's missing programs
-	reprobe     func(ctx context.Context, base *spec.Spec, c *Config, jailVersion string) *spec.Spec
-	buildJail   func(ctx context.Context, c *Config) (*agentexec.Jail, string)
-	unattended  func(base *spec.Spec, c *Config) bool
-	rootPaths   func(c *Config) []string
-	jailVersion string // versions["agent-jail"] of the jail in force (reloadMu)
-	reloads     reloadCounters
-	logf        func(format string, a ...any)
+	reloadMu     sync.Mutex
+	cfg          *Config
+	enrolled     []byte
+	tier         string
+	agentRouted  bool
+	dataDirs     []string // readiness's work dirs at boot
+	gateOffered  atomic.Bool
+	probeGate    func() []string // the gate executor's missing programs
+	reprobe      func(ctx context.Context, base *spec.Spec, c *Config, jailVersion string) (*spec.Spec, map[string]string)
+	buildJail    func(ctx context.Context, c *Config) (*agentexec.Jail, string)
+	unattended   func(base *spec.Spec, c *Config) bool
+	rootPaths    func(c *Config) []string
+	homeConflict func(c *Config) error // engine homes overlapping protected paths
+	beforeClaim  func()                // tests: between the lease snapshot and the claim
+	jailVersion  string                // versions["agent-jail"] of the jail in force (reloadMu)
+	reloads      reloadCounters
+	logf         func(format string, a ...any)
 }
 
 // BaseSpec merges the configuration over the enrolled spec.
@@ -293,6 +295,23 @@ func Run(ctx context.Context, o Options) error {
 			return err
 		}
 	}
+	// Engine homes never overlap node data, the spawn-hc sockets or each
+	// other, nor contain a masked credential (boot and every reload).
+	homeConflict := func(c *Config) error {
+		wr, awr := c.WorkRoots(o.Root)
+		node := []string{st.Dir, filepath.Join(o.Root, "cas"), filepath.Join(o.Root, "results"), wr, awr, o.ConfigPath}
+		node = append(node, agentexec.HerdrMaskDirs(c.HerdrSocket, os.Environ())...)
+		for _, r := range c.L1Roots {
+			node = append(node, filepath.Join(r, "spawn-node"))
+		}
+		userHome, _ := os.UserHomeDir()
+		creds := agentexec.MaskSet{Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
+			ForbidReadable: c.ForbidReadablePaths}.Masks()
+		return engineHomeConflict(c.AgentEngineHomes, node, creds)
+	}
+	if err := homeConflict(c); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
 	bootID, counter, err := st.NextBoot()
 	if err != nil {
 		return err
@@ -326,7 +345,12 @@ func Run(ctx context.Context, o Options) error {
 	}
 	probeEngineFn := o.ProbeEngine
 	if probeEngineFn == nil {
-		probeEngineFn = agentexec.ProbeEngine
+		// Resolved once in the workers' PATH (gate_path): the probe and
+		// every launch run the same binary.
+		workerPath := agentexec.WorkerPath(c.GatePath)
+		probeEngineFn = func(ctx context.Context, engine, bin string) agentexec.EngineProbeResult {
+			return agentexec.ProbeEngineIn(ctx, engine, bin, workerPath)
+		}
 	}
 	workRoot, agentWorkRoot := c.WorkRoots(o.Root)
 	home, _ := os.UserHomeDir()
@@ -357,18 +381,19 @@ func Run(ctx context.Context, o Options) error {
 		return unattendedOffered(base, c, nsSupported, o.Launcher == nil)
 	}
 	n.rootPaths = func(c *Config) []string { return rootWritePaths(st.Dir, o.Root, c) }
+	n.homeConflict = homeConflict
 	jail, jailVersion := n.buildJail(ctx, c)
 	n.jailVersion = jailVersion
 
 	var agentPoll bool
 	n.baseMu.Lock()
-	effSpec := prepareEffectiveSpec(ctx, n.base, c, nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
+	effSpec, engines := prepareEffectiveSpec(ctx, n.base, c, nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
 		func(what, detail string) { logf("agent probe: %s: %s", what, detail) })
 	n.base = effSpec
 	agentCaps := agentCapacitiesFromSpec(effSpec)
 	agentPoll = len(agentCaps) > 0 || len(c.AgentEngines) > 0 || o.HerdrClient != nil
 	n.baseMu.Unlock()
-	n.reprobe = func(ctx context.Context, base *spec.Spec, c *Config, jailVersion string) *spec.Spec {
+	n.reprobe = func(ctx context.Context, base *spec.Spec, c *Config, jailVersion string) (*spec.Spec, map[string]string) {
 		// A reload logs what the probe decided, never its detail (paths
 		// from the file, an engine's own output).
 		return prepareEffectiveSpec(ctx, base, c, nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
@@ -417,6 +442,14 @@ func Run(ctx context.Context, o Options) error {
 			}
 		},
 		Logf: logf,
+		// H5: an agent job running when the node stopped whose wrapper
+		// had handed its work back keeps it: its result is rebuilt from the
+		// hand-back before anything sweeps its job directory.
+		Recover: func(e leases.Entry, resultDir string) (int, bool) {
+			hostName, _ := os.Hostname()
+			env := result.Env{Host: strings.SplitN(hostName, ".", 2)[0], Node: base.Name, Tier: tierOf(base, c)}
+			return recoverAgentResult(e, resultDir, primary, identity.NodeID(key), jobDirCandidates(c, agentWorkRoot, e), env, logf)
+		},
 	})
 	if err != nil {
 		return err
@@ -596,7 +629,7 @@ func Run(ctx context.Context, o Options) error {
 		Tier:           tierOf(effSpec, c),
 		BootID:         bootID,
 		Capacities:     agentCaps,
-		Engines:        c.AgentEngines,
+		Engines:        engines,
 		Path:           c.GatePath,
 		Home:           home,
 		PollInterval:   o.AgentEventPollInterval,
@@ -690,7 +723,8 @@ func prepareEffectiveSpec(
 	probeHerdrFn func(context.Context, string) agentexec.HerdrProbeResult,
 	probeEngineFn func(context.Context, string, string) agentexec.EngineProbeResult,
 	note func(what, detail string), // what is fixed text and engine names; detail may quote config values
-) *spec.Spec {
+) (*spec.Spec, map[string]string) {
+	resolved := map[string]string{} // engine -> the binary its probe resolved (what every launch runs)
 	out := base.Clone()
 	capMap := map[string]int64{}
 	var order []string
@@ -799,6 +833,10 @@ func prepareEffectiveSpec(
 					continue
 				}
 				setVer(eng, ep.Version)
+				resolved[eng] = ep.Binary
+				if ep.Binary == "" {
+					resolved[eng] = engineSet[eng]
+				}
 			}
 		}
 
@@ -813,7 +851,7 @@ func prepareEffectiveSpec(
 	for _, k := range order {
 		newCaps = append(newCaps, spec.KV[int64]{K: k, V: capMap[k]})
 	}
-	return out.WithCapacities(newCaps)
+	return out.WithCapacities(newCaps), resolved
 }
 
 // needSync runs one sync at a time in the background; need_sync repeats on
@@ -959,7 +997,10 @@ func (n *Node) gcTargets(p readiness.Pressure) []nodegc.Target {
 
 // sweepJobDirs removes the L1 job directories neither the lease ledger
 // (running, or finished and not yet acknowledged) nor the tier ledger (a
-// job starting, not yet in the lease ledger) holds.
+// job reserved or admitted, its directory being made, not yet in the lease
+// ledger) holds. The lease snapshot and the claim run inside
+// Tiers.Exclusive: no admission interleaves between what is seen held and
+// what is taken. The removal runs after, outside it.
 func (n *Node) sweepJobDirs() []string {
 	if n.Leases == nil || n.Tiers == nil {
 		return nil
@@ -968,18 +1009,23 @@ func (n *Node) sweepJobDirs() []string {
 	if len(roots) == 0 {
 		return nil
 	}
-	held := map[string]bool{}
-	for _, id := range n.Tiers.Held() {
-		held[id] = true
-	}
-	running, pending := n.Leases.Snapshot()
-	for _, h := range running {
-		held[fmt.Sprintf("%s.%d", h.JobID, h.LeaseEpoch)] = true
-	}
-	for _, je := range pending {
-		held[fmt.Sprintf("%s.%d", je.JobID, je.LeaseEpoch)] = true
-	}
-	return SweepJobDirs(roots, held)
+	var claimed []string
+	n.Tiers.Exclusive(func(reserved func(string) bool) {
+		leased := map[string]bool{}
+		running, pending := n.Leases.Snapshot()
+		for _, h := range running {
+			leased[fmt.Sprintf("%s.%d", h.JobID, h.LeaseEpoch)] = true
+		}
+		for _, je := range pending {
+			leased[fmt.Sprintf("%s.%d", je.JobID, je.LeaseEpoch)] = true
+		}
+		if n.beforeClaim != nil {
+			n.beforeClaim()
+		}
+		claimed = ClaimJobDirs(roots, func(name string) bool { return leased[name] || reserved(name) })
+	})
+	RemoveClaimed(roots)
+	return claimed
 }
 
 // GCOnce is one GC pass: the L1 job directories no lease holds, the

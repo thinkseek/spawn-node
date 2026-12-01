@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
 )
 
 // r2Job is a finished runtime-2 job whose out/ the test fills.
@@ -120,5 +121,88 @@ func TestOutRefusesFIFOAndOversize(t *testing.T) {
 	ret, err := j.agentReturn()
 	if err != nil || ret.BundleBytes != 6 || ret.Report != "" {
 		t.Fatalf("good: %+v %v", ret, err)
+	}
+}
+
+// H1 (round 3): out is opened relative to the job directory's own root:
+// an out that is a symlink, even to another directory inside the job
+// directory, is refused.
+func TestOutRefusesSymlinkedOutInsideJobDir(t *testing.T) {
+	j, out := r2Job(t)
+	jobDir := filepath.Dir(out)
+	other := filepath.Join(jobDir, "l1")
+	if err := os.MkdirAll(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeHandoff(t, other, nil)
+	if err := os.RemoveAll(out); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("l1", out); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.agentReturn(); !errors.Is(err, ErrOutFile) {
+		t.Fatalf("a symlinked out inside the job directory: %v", err)
+	}
+}
+
+// H5 (round 3): a hand-back the wrapper completed before the daemon died
+// becomes the job's result (meta with agent_return and the engine's exit,
+// the bundle, a log saying so); without the engine's exit status, or
+// without a hand-back, nothing is recovered and no result is left.
+func TestRecoverHandBack(t *testing.T) {
+	root := t.TempDir()
+	jobDir := filepath.Join(root, "job.1")
+	out := OutDir(jobDir)
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bundle := []byte("bundle")
+	exit := 3
+	h := Handoff{Base: strings.Repeat("a", 40), Head: strings.Repeat("b", 40), BundleBytes: int64(len(bundle)), BundleSHA256: proto.SHA256Hex(bundle), EngineExit: &exit}
+	b, _ := json.Marshal(h)
+	_ = os.WriteFile(filepath.Join(out, HandoffFile), b, 0o600)
+	_ = os.WriteFile(filepath.Join(out, BundleFile), bundle, 0o600)
+	_ = os.WriteFile(filepath.Join(out, ReportFile), []byte("did it\n"), 0o600)
+	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: h.Base}})
+	g := &proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 1, Kind: proto.JobKindAgent, Inputs: inputs}
+	resDir := filepath.Join(root, "results", "agent-0123456789.1")
+	_ = os.MkdirAll(resDir, 0o700)
+	_ = os.WriteFile(filepath.Join(resDir, "log"), []byte("partial log of the dead run"), 0o600)
+	code, err := RecoverHandBack(jobDir, resDir, g, result.Env{Host: "n252", Node: "n252", Tier: "t"})
+	if err != nil || code != 3 {
+		t.Fatalf("recover: %d %v", code, err)
+	}
+	line, err := os.ReadFile(filepath.Join(resDir, result.MetaFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m result.Meta
+	if err := json.Unmarshal(line, &m); err != nil || m.ExitCode == nil || *m.ExitCode != 3 || m.AgentReturn == nil ||
+		m.AgentReturn.Head != h.Head || m.AgentReturn.Report != "did it\n" || m.WrapperError != "" {
+		t.Fatalf("meta: %s %v", line, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(resDir, result.BundleFile)); string(got) != "bundle" {
+		t.Fatal("bundle not recovered")
+	}
+	if got, _ := os.ReadFile(filepath.Join(resDir, "log")); string(got) != RecoveredLog || m.LogSHA256 != proto.SHA256Hex(got) {
+		t.Fatalf("log %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(out, HandoffFile)); err != nil {
+		t.Fatal("the original hand-back was consumed")
+	}
+	// An older wrapper's handoff (no engine_exit): not recovered.
+	h.EngineExit = nil
+	b, _ = json.Marshal(h)
+	_ = os.WriteFile(filepath.Join(out, HandoffFile), b, 0o600)
+	if _, err := RecoverHandBack(jobDir, resDir, g, result.Env{}); err == nil {
+		t.Fatal("a hand-back without the engine's exit was recovered")
+	}
+	if _, err := os.Stat(resDir); !os.IsNotExist(err) {
+		t.Fatal("a failed recovery left a result directory")
+	}
+	_ = os.Remove(filepath.Join(out, HandoffFile))
+	if _, err := RecoverHandBack(jobDir, resDir, g, result.Env{}); err == nil {
+		t.Fatal("no hand-back, yet recovered")
 	}
 }

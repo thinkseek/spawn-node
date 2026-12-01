@@ -294,17 +294,36 @@ func (t *Tiers) Release(id string) {
 	}
 }
 
-// Held lists the ids holding a reservation (their job directories are
-// in use even before the lease ledger records them).
-func (t *Tiers) Held() []string {
+// Admit registers job id's directory on the roomiest L1 root with nothing
+// reserved (an attended job: its scratch is the operator's disk). Like a
+// reservation it is taken before the directory is made and held until
+// Release, so the GC sweep (Exclusive) never takes a job directory being
+// made; it is never a pressure victim (it holds no bytes).
+func (t *Tiers) Admit(id string) (Lease, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	ids := make([]string, 0, len(t.held))
-	for id := range t.held {
-		ids = append(ids, id)
+	if _, dup := t.held[id]; dup {
+		return Lease{}, fmt.Errorf("tiers: %s already holds a reservation", id)
 	}
-	slices.Sort(ids)
-	return ids
+	root, _, ok := t.best(t.roots)
+	if !ok {
+		return Lease{}, fmt.Errorf("%w: L1: no l1_roots can be measured", ErrNoRoom)
+	}
+	t.seq++
+	l := Lease{Ask: Ask{Tier: L1}, Root: root, seq: t.seq}
+	t.held[id] = l
+	return l, nil
+}
+
+// Exclusive runs fn with every reservation and admission frozen: no
+// Reserve, Admit or Release interleaves, and held reports an id holding
+// one. The GC sweep takes job directories inside it, so a directory is
+// either held (reserved or admitted before it was made) or claimable,
+// never both.
+func (t *Tiers) Exclusive(fn func(held func(id string) bool)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	fn(func(id string) bool { _, ok := t.held[id]; return ok })
 }
 
 // Newest is the most recently reserved job on tier (the watchdog's
@@ -314,7 +333,7 @@ func (t *Tiers) Newest(tier Tier) (id string, ok bool) {
 	defer t.mu.Unlock()
 	var seq uint64
 	for k, l := range t.held {
-		if l.Tier == tier && l.seq > seq {
+		if l.Tier == tier && l.MB > 0 && l.seq > seq {
 			id, seq, ok = k, l.seq, true
 		}
 	}
@@ -361,7 +380,7 @@ func (t *Tiers) NewestL1On(roots []string) (id string, ok bool) {
 	defer t.mu.Unlock()
 	var seq uint64
 	for k, l := range t.held {
-		if l.Tier == L1 && slices.Contains(roots, l.Root) && l.seq > seq {
+		if l.Tier == L1 && l.MB > 0 && slices.Contains(roots, l.Root) && l.seq > seq {
 			id, seq, ok = k, l.seq, true
 		}
 	}

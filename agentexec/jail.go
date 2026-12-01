@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,7 +14,8 @@ import (
 
 // The agent jail (AR-5C §4.1; probe H5's rules, bwrap 0.9.0, herdr 0.9.5):
 //
-//	bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --unshare-pid
+//	bwrap --ro-bind / / --dev /dev --ro-bind <empty dir> /dev/shm --remount-ro /dev
+//	      --proc /proc --die-with-parent --unshare-pid
 //	      <masks> <writable binds> --setenv TMPDIR <scratch>/tmp --chdir <scratch>
 //	      -- <spawn-node> agent-wrap --dir <scratch> --out <dir>/out
 //	         --mirror <mirror> --base <base> -- <engine argv>
@@ -22,8 +24,15 @@ import (
 //     foreground process group and herdr's agent.get stops finding it.
 //   - Never --unshare-net: the engine calls its model API.
 //   - --unshare-pid: the engine cannot signal any host process.
+//   - No writable mount outside the job's charged scratch: every RAM the
+//     engine can write is the L0 tmpfs (--size, charged) or its L1
+//     directory. /dev (bwrap's own tmpfs) is remounted read-only and
+//     /dev/shm is an empty read-only directory; /tmp is the scratch's tmp
+//     on L1 (on L0 it stays masked: bwrap binds from the host, and the L0
+//     tmpfs is the jail's own; TMPDIR points into it).
 //   - Masks are re-resolved at every launch (filepath.EvalSymlinks, then
-//     os.Lstat): a directory gets an empty --tmpfs, a regular file an
+//     os.Lstat): a directory gets the empty directory bound read-only (no
+//     tmpfs: it would hold uncharged RAM), a regular file an
 //     empty 0444 file read-only (never /dev/null, which reads EACCES), a
 //     missing path is skipped and logged (bwrap cannot make a mount point
 //     on the read-only /), anything else (a socket) is skipped and logged.
@@ -41,6 +50,10 @@ type Jail struct {
 	// Empty is a private empty regular file of mode 0444 (in the node's
 	// state directory) bound over every masked regular file.
 	Empty string
+	// EmptyDir is a private empty directory of mode 0555 (in the node's
+	// state directory) bound read-only over every masked directory and
+	// /dev/shm.
+	EmptyDir string
 	// Masks are what no engine may see (see Masks); re-resolved at launch.
 	Masks []string
 	// Logf records each skipped mask.
@@ -81,7 +94,7 @@ func WrapArgv(l Launch) []string {
 // ErrMaskHides: a mask would hide a path the launch must read.
 var ErrMaskHides = errors.New("agent jail: a mask hides what the launch needs")
 
-// mask is one resolved mask: a directory (tmpfs) or a regular file.
+// mask is one resolved mask: a directory or a regular file.
 type mask struct {
 	path string
 	dir  bool
@@ -129,11 +142,25 @@ func resolveMasks(paths []string, logf func(string, ...any)) []mask {
 
 // Argv is the bwrap command line that runs l jailed.
 func (j Jail) Argv(l Launch) ([]string, error) {
-	if !filepath.IsAbs(j.Bwrap) || !filepath.IsAbs(j.Empty) {
-		return nil, errors.New("agent jail: bwrap and the empty file must be absolute")
+	a, err := j.mounts(l)
+	if err != nil {
+		return nil, err
+	}
+	return append(append(a, "--"), WrapArgv(l)...), nil
+}
+
+// mounts is bwrap and every mount and setting of l's jail, without the
+// command: launches and the startup probe (JailProbe) share it, so the
+// probe checks the very layout an engine gets.
+func (j Jail) mounts(l Launch) ([]string, error) {
+	if !filepath.IsAbs(j.Bwrap) || !filepath.IsAbs(j.Empty) || !filepath.IsAbs(j.EmptyDir) {
+		return nil, errors.New("agent jail: bwrap, the empty file and the empty directory must be absolute")
 	}
 	if fi, err := os.Lstat(j.Empty); err != nil || !fi.Mode().IsRegular() || fi.Size() != 0 {
 		return nil, fmt.Errorf("agent jail: %s is not an empty regular file", j.Empty)
+	}
+	if err := checkEmptyDir(j.EmptyDir); err != nil {
+		return nil, err
 	}
 	for _, p := range append([]string{l.Dir, l.Home, l.Self, l.Mirror}, l.Extra...) {
 		if !filepath.IsAbs(p) {
@@ -158,28 +185,93 @@ func (j Jail) Argv(l Launch) ([]string, error) {
 			}
 		}
 	}
-	a := []string{j.Bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-		"--die-with-parent", "--unshare-pid"}
+	a := []string{j.Bwrap, "--ro-bind", "/", "/",
+		"--dev", "/dev", "--ro-bind", j.EmptyDir, "/dev/shm", "--remount-ro", "/dev",
+		"--proc", "/proc", "--die-with-parent", "--unshare-pid"}
+	scratch := l.Scratch()
+	out := OutDir(l.Dir)
+	binds := append([]string{scratch, out, l.Home}, l.Extra...)
+	if l.Ask.Tier == tiers.L1 {
+		binds = append(binds, "/tmp")
+	}
+	// A masked directory with nothing mounted below it is the empty
+	// directory, read-only. One with mounts below (a nested mask, the
+	// job's own paths) is a tiny tmpfs in which bwrap makes their mount
+	// points, remounted read-only before any binds bind: either way
+	// no mask holds a binds byte.
+	targets := slices.Clone(binds)
 	for _, m := range masks {
-		if m.dir {
-			a = append(a, "--tmpfs", m.path)
-		} else {
+		targets = append(targets, m.path)
+	}
+	var shells []string // the tmpfs masks, remounted read-only
+	for _, m := range masks {
+		switch {
+		case m.path == "/dev/shm": // already the empty directory
+		case !m.dir:
 			a = append(a, "--ro-bind", j.Empty, m.path)
+		case hasBelow(m.path, targets):
+			a = append(a, "--size", strconv.Itoa(maskShellBytes), "--tmpfs", m.path)
+			shells = append(shells, m.path)
+		default:
+			a = append(a, "--ro-bind", j.EmptyDir, m.path)
 		}
 	}
-	scratch := l.Scratch()
+	for _, w := range binds {
+		if underAny(shells, w) {
+			a = append(a, "--dir", w) // its mount point, before the shell is read-only
+		}
+	}
+	for _, sh := range shells {
+		a = append(a, "--remount-ro", sh)
+	}
 	if l.Ask.Tier == tiers.L0 {
 		a = append(a, "--size", strconv.FormatInt(l.Ask.MB<<20, 10), "--tmpfs", scratch)
 	} else {
-		a = append(a, "--bind", scratch, scratch)
+		a = append(a, "--bind", scratch, scratch, "--bind", filepath.Join(scratch, "tmp"), "/tmp")
 	}
-	out := OutDir(l.Dir)
 	a = append(a, "--bind", out, out, "--bind", l.Home, l.Home)
 	for _, p := range l.Extra {
 		a = append(a, "--bind", p, p)
 	}
-	a = append(a, "--setenv", "TMPDIR", filepath.Join(scratch, "tmp"), "--chdir", scratch, "--")
-	return append(a, WrapArgv(l)...), nil
+	return append(a, "--setenv", "TMPDIR", filepath.Join(scratch, "tmp"), "--chdir", scratch), nil
+}
+
+// maskShellBytes bounds a mask that holds mount points (read-only once
+// they are made).
+const maskShellBytes = 1 << 20
+
+// hasBelow reports a path of ps strictly below dir.
+func hasBelow(dir string, ps []string) bool {
+	for _, p := range ps {
+		if p != dir && withinDir(dir, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkEmptyDir: dir is a real (not symlinked) empty directory.
+func checkEmptyDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil || !fi.IsDir() {
+		return fmt.Errorf("agent jail: %s is not a directory", dir)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(ents) != 0 {
+		return fmt.Errorf("agent jail: %s is not an empty directory", dir)
+	}
+	return nil
+}
+
+// EnsureEmptyDir makes (or checks) the jail's private empty 0555 directory.
+func EnsureEmptyDir(dir string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if err := checkEmptyDir(dir); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o555)
 }
 
 func underAny(roots []string, p string) bool {

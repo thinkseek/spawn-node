@@ -102,9 +102,17 @@ type Config struct {
 	ProcessStartID   func(pid int) (string, bool)
 	ProcessAlive     func(pid int) bool // kill(pid, 0); nil: this host's
 	KillProcessGroup func(pid int, expectedStartID string, sig syscall.Signal) error
-	Logf             func(format string, a ...any)
-	Now              func() time.Time
-	OnFinished       func(proto.JobEpoch)
+	// ReapJobProcesses SIGKILLs every live process carrying the job's
+	// markers (SPAWN_AGENT_TERMINAL, SPAWN_JOB_EPOCH) and reports how many
+	// it found; nil: this host's process table.
+	ReapJobProcesses func(terminal, epoch string) (int, error)
+	// ReconcileQuiet: after an ambiguous terminal.run, how long the
+	// markers must stay absent before nothing can still start under them
+	// (0: DefaultReconcileQuiet).
+	ReconcileQuiet time.Duration
+	Logf           func(format string, a ...any)
+	Now            func() time.Time
+	OnFinished     func(proto.JobEpoch)
 }
 
 // Executor launches and supervises `JobKind::Agent` leases via `spawn-hc`.
@@ -147,6 +155,12 @@ func New(cfg Config) (*Executor, error) {
 	}
 	if cfg.KillProcessGroup == nil {
 		cfg.KillProcessGroup = defaultKillProcessGroup
+	}
+	if cfg.ReapJobProcesses == nil {
+		cfg.ReapJobProcesses = reapJobProcesses
+	}
+	if cfg.ReconcileQuiet <= 0 {
+		cfg.ReconcileQuiet = DefaultReconcileQuiet
 	}
 	if cfg.BlindWindow <= 0 || cfg.BlindWindow > MaxBlindWindow {
 		cfg.BlindWindow = MaxBlindWindow
@@ -352,23 +366,28 @@ func (e *Executor) newJob(g *proto.Grant, in proto.AgentGrantInputs, resultDir, 
 		localTerm = LocalTerminalName(g.JobID)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	var lost0 uint64
+	if e.cfg.Pusher != nil {
+		lost0 = e.cfg.Pusher.UsageLost(localTerm)
+	}
 	return &Job{
-		e:         e,
-		g:         g,
-		in:        in,
-		dir:       resultDir,
-		workDir:   workDir,
-		localTerm: localTerm,
-		charges:   charges,
-		engineBin: bin,
-		ctx:       ctx,
-		cancel:    cancel,
-		drainCh:   make(chan struct{}),
-		done:      make(chan struct{}),
-		started:   e.cfg.Now(),
-		code:      -1,
-		phase:     proto.PhaseFetching,
-		logBuf:    boundedTailBuffer{max: e.cfg.MaxLogBytes},
+		usageLost0: lost0,
+		e:          e,
+		g:          g,
+		in:         in,
+		dir:        resultDir,
+		workDir:    workDir,
+		localTerm:  localTerm,
+		charges:    charges,
+		engineBin:  bin,
+		ctx:        ctx,
+		cancel:     cancel,
+		drainCh:    make(chan struct{}),
+		done:       make(chan struct{}),
+		started:    e.cfg.Now(),
+		code:       -1,
+		phase:      proto.PhaseFetching,
+		logBuf:     boundedTailBuffer{max: e.cfg.MaxLogBytes},
 	}
 }
 
@@ -385,6 +404,10 @@ type Job struct {
 	charges   map[string]int64
 	engineBin string // agent_engines[engine] when the slot was reserved ("": PATH)
 	r2        *r2    // runtime 2 (a workspace grant); nil: runtime 1
+
+	launched    bool   // terminal.run was called: a pane may exist
+	usageLost0  uint64 // Pusher.UsageLost of the terminal at start
+	usageFailed bool   // usage evicted, refused or unacknowledged: no completed result
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -620,6 +643,7 @@ func (j *Job) emitObservation(fidelity, eventKind, summary string, origins []str
 
 func (j *Job) run() {
 	defer func() {
+		j.settle() // the slot, scratch and watchdog outlive the pane
 		j.e.release(j.charges)
 		j.r2Done()
 		close(j.done)
@@ -654,6 +678,7 @@ func (j *Job) run() {
 	} else {
 		argv = j.engineArgv()
 	}
+	j.launched = true
 	addr, err := j.client.RunTerminal(j.ctx, RunTerminalReq{
 		Argv: argv,
 		Cwd:  j.workDir,
@@ -894,9 +919,14 @@ loop:
 			// The result is published only once the gateway acknowledged
 			// every usage entry, so the cost fold has seen each message
 			// before the job is consumed. A fence, revocation or drain
-			// timeout ends the wait (cancelling j.ctx): then no result is
-			// sent at all.
-			j.awaitUsageAck()
+			// timeout ends the wait (cancelling j.ctx): the lease is then
+			// killed and its result dropped. Usage evicted or refused is
+			// never claimed delivered: the result is a sandbox failure
+			// without agent_return.
+			if err := j.awaitUsageAck(); err != nil {
+				j.appendLog("usage not delivered: " + err.Error())
+				j.usageFailed = true
+			}
 		} else {
 			flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
@@ -917,18 +947,26 @@ loop:
 // acknowledgement (a beat_first or a transient failure).
 const UsageRetry = time.Second
 
+// errUsageUnacked: the lease ended before the gateway acknowledged the
+// job's usage.
+var errUsageUnacked = errors.New("usage never acknowledged before the lease ended")
+
 // awaitUsageAck flushes the terminal's queue until the gateway acknowledged
-// all of it (a signed 200; a poison batch the gateway refused with 400 is
-// dropped by the pusher and counted as settled), retrying beat_first and
-// transient failures, until j.ctx ends. It reports whether it settled.
-func (j *Job) awaitUsageAck() bool {
+// all of it with a signed 200, retrying beat_first and transient failures,
+// until j.ctx ends. An empty queue is not enough: an entry the pusher
+// evicted at its cap or the gateway refused (400/413) left it
+// unacknowledged (Pusher.UsageLost), and then the usage was not delivered.
+func (j *Job) awaitUsageAck() error {
 	for attempt := 0; ; attempt++ {
 		err := j.e.cfg.Pusher.FlushTerminal(j.ctx, j.localTerm)
 		if j.e.cfg.Pusher.Pending(j.localTerm) == 0 {
+			if lost := j.e.cfg.Pusher.UsageLost(j.localTerm) - j.usageLost0; lost > 0 {
+				return fmt.Errorf("%d usage entries were evicted or refused, never acknowledged", lost)
+			}
 			if err != nil {
 				j.logf("usage flush settled with: %v", err)
 			}
-			return true
+			return nil
 		}
 		if attempt == 0 || attempt%30 == 0 {
 			j.logf("usage not acknowledged yet (%v): the result waits", err)
@@ -936,7 +974,7 @@ func (j *Job) awaitUsageAck() bool {
 		select {
 		case <-j.ctx.Done():
 			j.logf("usage never acknowledged before the lease ended: no result")
-			return false
+			return errUsageUnacked
 		case <-time.After(UsageRetry):
 		}
 	}
@@ -979,7 +1017,9 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		wrapErr = w
 	}
 	var ret *result.AgentReturn
-	if j.r2 != nil {
+	if j.usageFailed {
+		wrapErr = result.WrapSandboxFailed
+	} else if j.r2 != nil {
 		r, err := j.agentReturn()
 		switch {
 		case err == nil:
@@ -1031,4 +1071,77 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		j.code = *exitCode
 	}
 	j.mu.Unlock()
+}
+
+// DefaultReconcileQuiet: after an ambiguous terminal.run (an error, no
+// address) the job's markers must stay absent this long, past the spawn-hc
+// call timeout, before nothing can still start under them.
+const DefaultReconcileQuiet = 10 * time.Second
+
+// settleRetryMax caps the backoff between kill retries while settling.
+const settleRetryMax = 2 * time.Second
+
+// settle returns once nothing of the job's pane runs any more, retrying the
+// kill until then, so the tier reservation, scratch and Shmem watchdog
+// registration are released only after a confirmed exit: never on the
+// Cancel wake while kills are still in flight, and never on a terminal.run
+// error that may still have started a pane.
+func (j *Job) settle() {
+	if !j.launched {
+		return
+	}
+	var quiet time.Time
+	wait := 100 * time.Millisecond
+	for n := 1; !j.gone(&quiet); n++ {
+		if n%30 == 0 {
+			j.logf("still waiting for the agent to exit (%d checks)", n)
+		}
+		j.forceTerminate()
+		if n > 1 { // spawn-hc acknowledged a kill yet the agent lives on
+			j.mu.Lock()
+			pid, sid := j.herdrPID, j.herdrStartID
+			j.mu.Unlock()
+			if pid > 1 && sid != "" {
+				_ = j.e.cfg.KillProcessGroup(pid, sid, syscall.SIGKILL)
+			}
+		}
+		time.Sleep(wait)
+		wait = min(wait*2, settleRetryMax)
+	}
+}
+
+// gone reports a confirmed exit: spawn-hc reported the pane exited, or no
+// live process carries the job's markers (those found are SIGKILLed) and
+// its recorded pid is gone. Without an address (an ambiguous terminal.run)
+// the markers must stay absent for ReconcileQuiet, from *quiet on.
+func (j *Job) gone(quiet *time.Time) bool {
+	j.mu.Lock()
+	addr, pid, sid, exited := j.herdrAddr, j.herdrPID, j.herdrStartID, j.herdrExited
+	j.mu.Unlock()
+	if exited {
+		return true
+	}
+	found, err := j.e.cfg.ReapJobProcesses(j.localTerm, strconv.FormatUint(j.g.LeaseEpoch, 10))
+	if err != nil {
+		j.logf("scan for the agent's processes: %v", err)
+		*quiet = time.Time{}
+		return false
+	}
+	if found == 0 && pid > 1 && sid != "" {
+		if cur, ok := j.e.cfg.ProcessStartID(pid); ok && cur == sid && j.e.cfg.ProcessAlive(pid) {
+			found = 1
+		}
+	}
+	if found > 0 {
+		*quiet = time.Time{}
+		return false
+	}
+	if addr != "" {
+		return true
+	}
+	now := j.e.cfg.Now()
+	if quiet.IsZero() {
+		*quiet = now
+	}
+	return now.Sub(*quiet) >= j.e.cfg.ReconcileQuiet
 }

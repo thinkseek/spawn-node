@@ -11,29 +11,41 @@ import (
 
 // The job's out directory is writable from inside the jail: everything in
 // it is agent-controlled. The daemon reads it only through openOut, which
-// opens a plain name directly beneath the out directory, never following a
-// symlink (the out directory itself, or the file), never blocking on a
-// FIFO, and accepts a regular file of at most max bytes, its size checked
-// on the open descriptor before a byte is read.
+// opens "out" relative to the daemon-owned job directory (one os.Root, no
+// path walked twice: no symlink between the job directory and out, none
+// in out, never a swap between a check and the open), then a plain name
+// directly beneath it, never blocking on a FIFO, and accepts a regular
+// file of at most max bytes, its size checked on the open descriptor
+// before a byte is read.
 
 // ErrOutFile is an out-directory entry the daemon refuses to read.
 var ErrOutFile = errors.New("agent out: not a regular file within bounds")
 
-// openOut opens name beneath out (see above). The caller closes the file.
-func openOut(out, name string, max int64) (*os.File, int64, error) {
+// openOut opens <jobDir>/out/name (see above). The caller closes the file.
+func openOut(jobDir, name string, max int64) (*os.File, int64, error) {
 	if name == "" || name != filepath.Base(name) || name == "." || name == ".." {
 		return nil, 0, fmt.Errorf("%w: name %q", ErrOutFile, name)
 	}
-	if fi, err := os.Lstat(out); err != nil {
+	parent, err := os.OpenRoot(jobDir)
+	if err != nil {
 		return nil, 0, err
-	} else if !fi.IsDir() {
-		return nil, 0, fmt.Errorf("%w: %s is not a directory", ErrOutFile, out)
 	}
-	root, err := os.OpenRoot(out)
+	defer parent.Close()
+	ofi, err := parent.Lstat("out")
+	if err != nil {
+		return nil, 0, err
+	}
+	if !ofi.IsDir() {
+		return nil, 0, fmt.Errorf("%w: out is %v, not a directory", ErrOutFile, ofi.Mode().Type())
+	}
+	root, err := parent.OpenRoot("out")
 	if err != nil {
 		return nil, 0, err
 	}
 	defer root.Close()
+	if rfi, err := root.Stat("."); err != nil || !os.SameFile(rfi, ofi) {
+		return nil, 0, fmt.Errorf("%w: out changed while opened", ErrOutFile)
+	}
 	lfi, err := root.Lstat(name)
 	if err != nil {
 		return nil, 0, err
@@ -57,9 +69,9 @@ func openOut(out, name string, max int64) (*os.File, int64, error) {
 	return f, fi.Size(), nil
 }
 
-// readOut reads name beneath out whole (at most max bytes).
-func readOut(out, name string, max int64) ([]byte, error) {
-	f, size, err := openOut(out, name, max)
+// readOut reads <jobDir>/out/name whole (at most max bytes).
+func readOut(jobDir, name string, max int64) ([]byte, error) {
+	f, size, err := openOut(jobDir, name, max)
 	if err != nil {
 		return nil, err
 	}

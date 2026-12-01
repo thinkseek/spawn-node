@@ -56,6 +56,7 @@ func TestJailArgv(t *testing.T) {
 		t.Fatal(err)
 	}
 	cred := mk("home/.git-credentials", false)
+	cas := mk("cas", true) // a leaf mask: nothing mounted below it
 	agentRoot := mk("data01/spawn-node/agent", true)
 	homes := mk("data01/homes", true)
 	home := mk("data01/homes/claude", true)
@@ -66,8 +67,12 @@ func TestJailArgv(t *testing.T) {
 	if err := EnsureEmptyFile(empty); err != nil {
 		t.Fatal(err)
 	}
+	emptyDir := filepath.Join(root, "empty.d")
+	if err := EnsureEmptyDir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
 	var logs []string
-	j := Jail{Bwrap: "/usr/bin/bwrap", Empty: empty, Masks: []string{state, link, key, cred, agentRoot, homes, filepath.Join(root, "missing")},
+	j := Jail{Bwrap: "/usr/bin/bwrap", Empty: empty, EmptyDir: emptyDir, Masks: []string{state, link, key, cred, cas, agentRoot, homes, filepath.Join(root, "missing")},
 		Logf: func(f string, a ...any) { logs = append(logs, f) }}
 	l := Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 32768}, Dir: dir, Home: home, Self: self, Mirror: mirror,
 		Base: strings.Repeat("a", 40), Engine: []string{"claude", "-p", "hi"}}
@@ -76,8 +81,30 @@ func TestJailArgv(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := strings.Join(argv, " ")
-	if !strings.HasPrefix(s, "/usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent --unshare-pid ") {
+	if !strings.HasPrefix(s, "/usr/bin/bwrap --ro-bind / / --dev /dev --ro-bind "+emptyDir+" /dev/shm --remount-ro /dev --proc /proc --die-with-parent --unshare-pid ") {
 		t.Fatalf("prefix: %s", s)
+	}
+	// M2: no writable tmpfs but the job's own sized L0 scratch. A leaf
+	// mask is the empty directory read-only; a mask with mounts below is a
+	// 1 MiB shell remounted read-only before the first writable bind.
+	if !strings.Contains(s, "--size "+itoa64(32768<<20)+" --tmpfs "+dir+"/l0") {
+		t.Fatalf("no charged L0 scratch: %s", s)
+	}
+	firstBind := slices.Index(argv, "--bind")
+	for i, a := range argv {
+		if a != "--tmpfs" || argv[i+1] == dir+"/l0" {
+			continue
+		}
+		shell := argv[i+1]
+		ro := -1
+		for k := i; k+1 < len(argv); k++ {
+			if argv[k] == "--remount-ro" && argv[k+1] == shell {
+				ro = k
+			}
+		}
+		if argv[i-2] != "--size" || argv[i-1] != "1048576" || ro < 0 || ro > firstBind {
+			t.Fatalf("mask %s is a writable tmpfs: %s", shell, s)
+		}
 	}
 	for _, never := range []string{"--new-session", "--unshare-net", "--unshare-all", "/dev/null"} {
 		if slices.Contains(argv, never) {
@@ -86,7 +113,8 @@ func TestJailArgv(t *testing.T) {
 	}
 	for _, want := range []string{
 		"--tmpfs " + state, "--ro-bind " + empty + " " + key, "--ro-bind " + empty + " " + cred,
-		"--tmpfs " + agentRoot, "--tmpfs " + homes,
+		"--ro-bind " + emptyDir + " " + cas, "--tmpfs " + agentRoot, "--tmpfs " + homes,
+		"--dir " + dir + "/l0", "--dir " + dir + "/out", "--dir " + home,
 		"--size " + itoa64(32768<<20) + " --tmpfs " + dir + "/l0",
 		"--bind " + dir + "/out " + dir + "/out", "--bind " + home + " " + home,
 		"--setenv TMPDIR " + dir + "/l0/tmp --chdir " + dir + "/l0 -- " + self + " agent-wrap --dir " + dir + "/l0 --out " + dir + "/out --mirror " + mirror + " --base " + l.Base + " -- claude -p hi",
@@ -108,8 +136,22 @@ func TestJailArgv(t *testing.T) {
 	l.Ask = tiers.Ask{Tier: tiers.L1, MB: 1024}
 	argv, _ = j.Argv(l)
 	s = strings.Join(argv, " ")
-	if strings.Contains(s, "--size") || !strings.Contains(s, "--bind "+dir+"/l1 "+dir+"/l1") {
+	if strings.Contains(s, "--size "+itoa64(1024<<20)) || strings.Contains(s, "--tmpfs "+dir) || !strings.Contains(s, "--bind "+dir+"/l1 "+dir+"/l1 --bind "+dir+"/l1/tmp /tmp") {
 		t.Fatalf("L1: %s", s)
+	}
+	// The empty directory must be empty: a file in it would show under
+	// every mask.
+	if err := os.Chmod(emptyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyDir, "leak"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.Argv(l); err == nil {
+		t.Fatal("a non-empty mask directory was accepted")
+	}
+	if err := os.Remove(filepath.Join(emptyDir, "leak")); err != nil {
+		t.Fatal(err)
 	}
 	// A mask over the mirror or the wrapper's binary is refused.
 	j.Masks = append(j.Masks, filepath.Join(root, "repos"))

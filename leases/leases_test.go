@@ -244,3 +244,51 @@ func TestAdaptiveSelfFenceMarginAndLongTurnRenewal(t *testing.T) {
 		t.Fatalf("self-fence under %v TTL finished after primary expiry", shortTTL)
 	}
 }
+
+// H5 (round 3): Open offers each entry left running to Recover before
+// dropping it; one it recovers is kept finished with its exit code (its
+// result directory kept), the others are dropped with theirs.
+func TestOpenRecoversRunningEntries(t *testing.T) {
+	state := t.TempDir()
+	results := filepath.Join(state, "results")
+	m, err := leases.Open(state, results, leases.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, job := range []string{"agent-0000000001", "agent-0000000002"} {
+		if err := m.Add(&proto.Grant{JobID: job, LeaseEpoch: 1, Kind: "agent"}, proto.SignedGrant{}, "b1", nil, time.Now(), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(m.ResultDir(job, 1), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.Close()
+	var offered []string
+	dirs := map[string]string{}
+	m, err = leases.Open(state, results, leases.Options{Recover: func(e leases.Entry, dir string) (int, bool) {
+		offered = append(offered, e.JobID)
+		dirs[e.JobID] = dir
+		return 7, e.JobID == "agent-0000000001"
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if len(offered) != 2 {
+		t.Fatalf("offered %v", offered)
+	}
+	running, pending := m.Snapshot()
+	if len(running) != 0 || len(pending) != 1 || pending[0].JobID != "agent-0000000001" {
+		t.Fatalf("running %v pending %v", running, pending)
+	}
+	if dirs["agent-0000000001"] != m.ResultDir("agent-0000000001", 1) {
+		t.Fatalf("Recover got %v", dirs)
+	}
+	if _, err := os.Stat(m.ResultDir("agent-0000000001", 1)); err != nil {
+		t.Fatal("the recovered result directory was removed")
+	}
+	if _, err := os.Stat(m.ResultDir("agent-0000000002", 1)); !os.IsNotExist(err) {
+		t.Fatal("an unrecovered entry's work was kept")
+	}
+}
