@@ -119,7 +119,7 @@ func TestEnrollReplaceFailureLeavesStateUntouched(t *testing.T) {
 		},
 		"signed refusal": func(_ *testing.T, e *env, token string) enroll.Config {
 			e.gw.AddToken(token, "n252")
-			e.gw.OnEnroll = func(fakegw.Reply) fakegw.Reply { return e.gw.Refusal(409, "name_taken") }
+			e.gw.PreEnroll = func() (fakegw.Reply, bool) { return e.gw.Refusal(409, "name_taken"), true }
 			return e.cfg
 		},
 		"gateway offline": func(t *testing.T, e *env, _ string) enroll.Config {
@@ -137,6 +137,7 @@ func TestEnrollReplaceFailureLeavesStateUntouched(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e, token, _ := enrolledEnv(t)
+			e.gw.RefuseUnknownNodes = true // a probe of an unknown key: signed 401 unknown_node
 			before := snapshotEnrolled(t, e.state.Dir)
 			c := arrange(t, e, token)
 			c.Replace = true
@@ -149,9 +150,9 @@ func TestEnrollReplaceFailureLeavesStateUntouched(t *testing.T) {
 				t.Fatalf("re-enrollment accepted: %+v", res)
 			}
 			assertEnrolledUntouched(t, e.state.Dir, before)
-			// A refusal the token's primary signed drops the staged
-			// candidate; an answer that proves nothing keeps it for the
-			// next attempt to probe.
+			// A refusal the token's primary signed, its candidate then
+			// verified unknown, drops the staged candidate; an answer that
+			// proves nothing keeps it for the next attempt to probe.
 			_, statErr := os.Stat(filepath.Join(e.state.Dir, identity.ReplaceDir))
 			if wantKept := name != "spent token" && name != "signed refusal"; (statErr == nil) != wantKept {
 				t.Fatalf("staged candidate kept %v, want %v", statErr == nil, wantKept)
@@ -509,6 +510,151 @@ func TestEnrollReplaceRecoversALateCommit(t *testing.T) {
 	if live, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.KeyFile)); !bytes.Equal(live, key) {
 		t.Fatal("node.key is not the staged candidate")
 	}
+}
+
+// tokenHashOf is the receipt's token_hash of t.
+func tokenHashOf(t *enroll.Token) string {
+	sum := sha256.Sum256([]byte(t.Raw))
+	return hex.EncodeToString(sum[:])
+}
+
+// receiptHash is the token_hash of the live receipt.
+func receiptHash(t *testing.T, e *env) string {
+	t.Helper()
+	rc, err := e.state.LoadReceipt()
+	if err != nil || rc == nil {
+		t.Fatalf("receipt %+v: %v", rc, err)
+	}
+	return rc.TokenHash
+}
+
+// The late commit across two tokens: attempt A's answer is lost; the
+// retry carries a fresh token B, its probe says unknown_node, then A
+// commits late and B's enrollment is refused (signed 4xx). The probe that
+// follows finds A's commit: the receipt names A, whose rerun is recovered
+// without a request, while B (never spent) is a new re-enrollment. A
+// retry whose own enrollment B is accepted names B instead.
+func TestEnrollReplaceLateCommitAcrossTokens(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	e.gw.OnEnroll = lostAnswer
+	a := e.cfg
+	a.Replace = true
+	if _, err := enroll.Enroll(context.Background(), a); err == nil {
+		t.Fatal("a lost answer enrolled")
+	}
+	e.gw.OnEnroll = nil
+	var committed atomic.Bool
+	e.gw.OnSpec = func(proto.Envelope, []byte) fakegw.Reply {
+		if !committed.Load() {
+			return e.gw.Refusal(401, "unknown_node")
+		}
+		return e.gw.Ack(proto.Ack{})
+	}
+	e.gw.PreEnroll = func() (fakegw.Reply, bool) { // A commits first; B is refused
+		committed.Store(true)
+		return e.gw.Refusal(409, "key_in_use"), true
+	}
+	b := a
+	b.Token = tokenFor(t, e.gw, e.gw.Primary)
+	res, err := enroll.Enroll(context.Background(), b)
+	if err != nil || !res.Recovered {
+		t.Fatalf("retry with B: %+v, %v; want A's late commit recovered", res, err)
+	}
+	if got := receiptHash(t, e); got != tokenHashOf(a.Token) {
+		t.Fatalf("receipt names %s, want A's token %s", got, tokenHashOf(a.Token))
+	}
+	e.gw.PreEnroll, e.gw.OnSpec = nil, nil
+	offline := a
+	offline.Gateway = closedGateway(t, e)
+	seen := len(e.gw.Seen())
+	if r, err := enroll.Enroll(context.Background(), offline); err != nil || !r.Recovered || r.NodeID != res.NodeID {
+		t.Fatalf("rerun A: %+v, %v; want %s recovered", r, err, res.NodeID)
+	}
+	if len(e.gw.Seen()) != seen {
+		t.Fatal("rerunning A contacted the gateway")
+	}
+	r, err := enroll.Enroll(context.Background(), b)
+	if err != nil || r.Recovered || r.NodeID == res.NodeID || len(e.gw.Seen()) == seen {
+		t.Fatalf("rerun B: %+v, %v; want a new enrollment sent", r, err)
+	}
+}
+
+// A retry with a fresh token whose own enrollment is accepted: the
+// receipt names that token, not the earlier attempt's.
+func TestEnrollReplaceRetryAcceptedRecordsItsToken(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	e.gw.OnEnroll = lostAnswer
+	a := e.cfg
+	a.Replace = true
+	if _, err := enroll.Enroll(context.Background(), a); err == nil {
+		t.Fatal("a lost answer enrolled")
+	}
+	e.gw.OnEnroll = nil
+	e.gw.OnSpec = func(proto.Envelope, []byte) fakegw.Reply { return e.gw.Refusal(401, "unknown_node") }
+	b := a
+	b.Token = tokenFor(t, e.gw, e.gw.Primary)
+	res, err := enroll.Enroll(context.Background(), b)
+	if err != nil || res.Recovered {
+		t.Fatalf("retry with B: %+v, %v; want B's enrollment accepted", res, err)
+	}
+	if got := receiptHash(t, e); got != tokenHashOf(b.Token) {
+		t.Fatalf("receipt names %s, want B's token %s", got, tokenHashOf(b.Token))
+	}
+}
+
+// A fresh candidate whose first POST a proxy duplicated: the first copy
+// committed it, the second (whose answer arrives) is refused with a
+// signed 4xx. The probe that follows finds the key taken and installs it,
+// instead of discarding the only copy of an accepted key. A refusal whose
+// candidate the probe verifies unknown still discards the staging.
+func TestEnrollReplaceFirstPostDuplicateRecovers(t *testing.T) {
+	paths := func(e *env, from int) string {
+		var p []string
+		for _, s := range e.gw.Seen()[from:] {
+			p = append(p, s.Env.Path)
+		}
+		return strings.Join(p, " ")
+	}
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	e.gw.RefuseUnknownNodes = true
+	e.gw.OnEnroll = func(fakegw.Reply) fakegw.Reply { return e.gw.Refusal(401, "unknown_node") } // committed, then refused
+	c := e.cfg
+	c.Replace = true
+	seen := len(e.gw.Seen())
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil || !res.Recovered {
+		t.Fatalf("duplicated first POST: %+v, %v; want the committed candidate recovered", res, err)
+	}
+	if got := paths(e, seen); got != "/node/v1/enroll /node/v1/spec" {
+		t.Fatalf("requests %q, want enroll then probe", got)
+	}
+	if k, err := e.state.LoadKey(); err != nil || identity.NodeID(k) != res.NodeID {
+		t.Fatalf("node.key is not the recovered candidate %s (%v)", res.NodeID, err)
+	}
+
+	// A genuine refusal: nothing committed, the probe verifies unknown.
+	e2, token2, _ := enrolledEnv(t)
+	e2.gw.AddToken(token2, "n252")
+	e2.gw.RefuseUnknownNodes = true
+	e2.gw.PreEnroll = func() (fakegw.Reply, bool) { return e2.gw.Refusal(409, "name_taken"), true }
+	before := snapshotEnrolled(t, e2.state.Dir)
+	c2 := e2.cfg
+	c2.Replace = true
+	seen = len(e2.gw.Seen())
+	_, err = enroll.Enroll(context.Background(), c2)
+	if re, ok := errors.AsType[*enroll.RefusedError](err); !ok || re.Status != 409 || errors.Is(err, enroll.ErrReplacementPending) {
+		t.Fatalf("genuine refusal: %v, want the signed 409, nothing pending", err)
+	}
+	if got := paths(e2, seen); got != "/node/v1/enroll /node/v1/spec" {
+		t.Fatalf("requests %q, want enroll then probe", got)
+	}
+	if _, err := os.Lstat(filepath.Join(e2.state.Dir, identity.ReplaceDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging kept after a verified refusal: %v", err)
+	}
+	assertEnrolledUntouched(t, e2.state.Dir, before)
 }
 
 // A staged record of a sent attempt that does not say which primary it
@@ -1196,6 +1342,12 @@ func TestEnrollReplaceRefusesInvalidReceipt(t *testing.T) {
 		"no token_hash":   `{"v":1,"node_id":"` + strings.Repeat("ab", 32) + `","boot_id":"","primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
 		"null token_hash": `{"v":1,"token_hash":null,"node_id":"` + strings.Repeat("ab", 32) + `","boot_id":"","primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
 		"invalid node_id": `{"v":1,"token_hash":"` + strings.Repeat("5a", 32) + `","node_id":"n","boot_id":"","primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
+		"TOKEN_HASH key":  `{"v":1,"TOKEN_HASH":"` + strings.Repeat("5a", 32) + `","node_id":"` + strings.Repeat("ab", 32) + `","boot_id":"","primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
+		"TOKEN_HASH too": `{"v":1,"token_hash":"` + strings.Repeat("5a", 32) + `","TOKEN_HASH":"` + strings.Repeat("6b", 32) +
+			`","node_id":"` + strings.Repeat("ab", 32) + `","boot_id":"","primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
+		"null boot_id":    `{"v":1,"token_hash":"` + strings.Repeat("5a", 32) + `","node_id":"` + strings.Repeat("ab", 32) + `","boot_id":null,"primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
+		"omitted boot_id": `{"v":1,"token_hash":"` + strings.Repeat("5a", 32) + `","node_id":"` + strings.Repeat("ab", 32) + `","primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
+		"string v":        `{"v":"1","token_hash":"` + strings.Repeat("5a", 32) + `","node_id":"` + strings.Repeat("ab", 32) + `","boot_id":"","primary_key_id":"` + strings.Repeat("cd", 32) + `"}`,
 	} {
 		if err := os.WriteFile(rp, []byte(body), 0o600); err != nil {
 			t.Fatal(err)

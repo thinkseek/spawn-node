@@ -55,8 +55,12 @@ type Gateway struct {
 
 	// OnBeat answers a verified heartbeat; nil answers an idle signed ACK.
 	OnBeat func(env proto.Envelope, beat proto.Heartbeat, raw []byte) Reply
-	// OnEnroll may rewrite the enrollment answer (forgeries).
+	// OnEnroll may rewrite the enrollment answer (forgeries); the
+	// enrollment itself has already happened.
 	OnEnroll func(r Reply) Reply
+	// PreEnroll, when it returns true, answers an enrollment with its
+	// reply before (instead of) enrolling: a refusal that commits nothing.
+	PreEnroll func() (Reply, bool)
 	// OnSpec answers a verified spec; nil answers a signed 200.
 	OnSpec func(env proto.Envelope, body []byte) Reply
 	// Now is the gateway's clock in Unix ms.
@@ -154,6 +158,13 @@ func (g *Gateway) AddNode(pub ed25519.PublicKey) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.nodes[proto.KeyID(pub)] = pub
+}
+
+func (g *Gateway) preEnroll() (Reply, bool) {
+	if g.PreEnroll == nil {
+		return Reply{}, false
+	}
+	return g.PreEnroll()
 }
 
 // Seen returns a copy of every accepted request.
@@ -254,6 +265,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var reply Reply
 	switch {
 	case env.Path == "/node/v1/enroll":
+		if pre, ok := g.preEnroll(); ok {
+			reply = pre
+			break
+		}
 		reply = g.enroll(env, enrollBody.Token, pub, enrollBody.Spec)
 		if g.OnEnroll != nil {
 			reply = g.OnEnroll(reply)

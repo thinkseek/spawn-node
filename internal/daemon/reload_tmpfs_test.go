@@ -148,6 +148,7 @@ func startTmpfsNode(t *testing.T) *tmpfsNode {
 	gateDir := t.TempDir()
 	startedFile := filepath.Join(gateDir, "started")
 	releaseFile := filepath.Join(gateDir, "release")
+	exitedFile := filepath.Join(gateDir, "exited")
 	var once sync.Once
 	tn.release = func() {
 		once.Do(func() {
@@ -156,13 +157,18 @@ func startTmpfsNode(t *testing.T) *tmpfsNode {
 			}
 		})
 	}
-	t.Cleanup(tn.release) // before the node stops
+	// The job ends on release, and on its own once gateDir is gone (the
+	// test is over), so it never outlives the test.
 	sg := n.grantFor(tn.job, 1, fmt.Sprintf(`#!/bin/sh
-: > %q
-while [ ! -f %q ]; do sleep 0.02; done
+trap ': > %[3]q' EXIT
+: > %[1]q
+while [ ! -f %[2]q ]; do
+	[ -d %[4]q ] || exit 1
+	sleep 0.02
+done
 printf '{"v":1,"verdict":"accepted"}\n' > "$SPAWN_GATE_VERDICT"
 exit 0
-`, startedFile, releaseFile))
+`, startedFile, releaseFile, exitedFile, gateDir))
 
 	var granted atomic.Bool
 	var first string
@@ -191,6 +197,15 @@ exit 0
 		return n.gw.Ack(a)
 	}
 	tn.d = n.startWith(func(o *Options) { o.ConfigPath, o.Reload = tn.path, tn.reload })
+	// Registered after the node's own cleanup, so it runs first: release
+	// the job and wait for it to exit before the node stops.
+	t.Cleanup(func() {
+		tn.release()
+		eventually(t, 15*time.Second, "the gate job exited", func() bool {
+			_, err := os.Stat(exitedFile)
+			return err == nil
+		})
+	})
 	eventually(t, 15*time.Second, "the gate job started", func() bool {
 		_, err := os.Stat(startedFile)
 		return err == nil
