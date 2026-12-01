@@ -22,6 +22,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/daemon"
+	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/sandbox"
 )
 
@@ -93,6 +94,7 @@ type gateReadinessReport struct {
 	ForbidReadableCount int                  `json:"forbid_readable_count"`
 	ForbidReadableOK    bool                 `json:"forbid_readable_ok"`
 	TmpfsBudgetMB       int64                `json:"tmpfs_budget_mb"`
+	TmpfsBudgetSource   string               `json:"tmpfs_budget_source"` // config, enrolled or unset
 	GateCapMB           int64                `json:"gate_cap_mb"`
 	MinFreeGB           int64                `json:"min_free_gb"`
 	F4BudgetOK          bool                 `json:"f4_budget_ok"`
@@ -124,7 +126,11 @@ type diagnosticReport struct {
 	Telemetry      *daemon.NodeTelemetry `json:"telemetry,omitempty"`
 	GateReadiness  *gateReadinessReport  `json:"gate_readiness,omitempty"`
 	AgentReadiness *agentReadinessReport `json:"agent_readiness,omitempty"`
-	Healthy        bool                  `json:"healthy"`
+	// TmpfsBudgetIssue: the effective tmpfs_budget_mb (config over the
+	// enrolled spec) is out of range, so the daemon would refuse to start,
+	// gate or no gate.
+	TmpfsBudgetIssue string `json:"tmpfs_budget_issue,omitempty"`
+	Healthy          bool   `json:"healthy"`
 }
 
 // Probe hooks overridden in unit tests for deterministic platform/agent scenarios.
@@ -220,9 +226,9 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 
 	var readiness *gateReadinessReport
 	var agentReadiness *agentReadinessReport
+	tmpfsIssue := tmpfsBudgetIssue(cfg, stateDir) // with or without --config
 	if cfg != nil {
-		hasAgent := configHasAgent(cfg)
-		hasGate := !hasAgent || configHasGate(cfg)
+		hasGate, hasAgent := doctorScopes(cfg, stateDir)
 		if hasGate {
 			readiness = evaluateGateReadiness(cfgAbs, cfg, dir, stateDir, stateExists, nsSupported, bwrapRes)
 		}
@@ -245,7 +251,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 			healthy = healthy && agentReadiness.Ready
 		}
 	}
-	healthy = healthy && storage.Ready
+	healthy = healthy && storage.Ready && tmpfsIssue == ""
 
 	rep := diagnosticReport{
 		Mode:           mode,
@@ -263,12 +269,13 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 			NamespaceSupported: nsSupported,
 			Bwrap:              bwrapRes,
 		},
-		CAS:            casRes,
-		Storage:        storage,
-		Telemetry:      tel,
-		GateReadiness:  readiness,
-		AgentReadiness: agentReadiness,
-		Healthy:        healthy,
+		CAS:              casRes,
+		Storage:          storage,
+		Telemetry:        tel,
+		GateReadiness:    readiness,
+		AgentReadiness:   agentReadiness,
+		Healthy:          healthy,
+		TmpfsBudgetIssue: tmpfsIssue,
 	}
 
 	if *asJSON {
@@ -309,6 +316,7 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	if minFreeGB == 0 {
 		minFreeGB = executor.DefaultMinFreeGB
 	}
+	tmpfsBudgetMB, tmpfsSource, gateOffered, _ := resolveTmpfsBudget(cfg, stateDir) // an unreadable spec: tmpfsBudgetIssue
 
 	rep := &gateReadinessReport{
 		ConfigPath:          cfgPath,
@@ -318,7 +326,8 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 		Tools:               make(map[string]toolCheck),
 		ForbidReadableCount: len(cfg.ForbidReadablePaths),
 		ForbidReadableOK:    true,
-		TmpfsBudgetMB:       cfg.TmpfsBudgetMB,
+		TmpfsBudgetMB:       tmpfsBudgetMB,
+		TmpfsBudgetSource:   tmpfsSource,
 		GateCapMB:           gateCapMB,
 		MinFreeGB:           minFreeGB,
 		Enrolled: enrolledFilesReport{
@@ -384,9 +393,18 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	if !rep.F4BudgetOK {
 		rep.Issues = append(rep.Issues, fmt.Sprintf("invalid F4 budget: min_free_gb=%d gate_cap_mb=%d", minFreeGB, gateCapMB))
 	}
-	if cfg.TmpfsBudgetMB > 0 && gateCapMB > cfg.TmpfsBudgetMB {
+	switch {
+	case tmpfsSource == "unset":
+	case daemon.CheckTmpfsBudget(tmpfsBudgetMB) != nil:
 		rep.F4BudgetOK = false
-		rep.Issues = append(rep.Issues, fmt.Sprintf("gate_cap_mb=%d exceeds tmpfs_budget_mb=%d", gateCapMB, cfg.TmpfsBudgetMB))
+		rep.Issues = append(rep.Issues, fmt.Sprintf("tmpfs_budget_mb=%d is out of bounds (0 to %d)", tmpfsBudgetMB, int64(proto.MaxTmpfsBudgetMB)))
+	case tmpfsBudgetMB == 0 && gateOffered:
+		// 0 disables tmpfs reservations: every gate grant is refused.
+		rep.F4BudgetOK = false
+		rep.Issues = append(rep.Issues, "tmpfs_budget_mb=0 disables tmpfs reservations while gate_sandbox is offered: no gate can run")
+	case tmpfsBudgetMB > 0 && gateCapMB > tmpfsBudgetMB:
+		rep.F4BudgetOK = false
+		rep.Issues = append(rep.Issues, fmt.Sprintf("gate_cap_mb=%d exceeds tmpfs_budget_mb=%d", gateCapMB, tmpfsBudgetMB))
 	}
 
 	if !rep.Enrolled.StateDirExists || !rep.Enrolled.NodeKeyExists || !rep.Enrolled.PrimaryPubExists || !rep.Enrolled.EnrolledSpecExists {
@@ -429,6 +447,99 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	sort.Strings(rep.Issues)
 	rep.Ready = len(rep.Issues) == 0
 	return rep
+}
+
+// enrolledSpecLimit bounds the read of state/spec.json: the protocol's
+// spec body cap (64 KiB); a variable so tests can lower it.
+var enrolledSpecLimit int64 = proto.MaxSpecBody
+
+// readOpenedSpec reads an opened state/spec.json: it must be a regular
+// file (checked on the open file, so a swap after the open cannot change
+// what is read) of at most enrolledSpecLimit bytes.
+func readOpenedSpec(f *os.File) ([]byte, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("state/%s is not a regular file (%s)", enroll.SpecFile, fi.Mode().Type())
+	}
+	b, err := io.ReadAll(io.LimitReader(f, enrolledSpecLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > enrolledSpecLimit {
+		return nil, fmt.Errorf("state/%s is over %d bytes", enroll.SpecFile, enrolledSpecLimit)
+	}
+	return b, nil
+}
+
+// resolveTmpfsBudget is the tmpfs budget the daemon would run with: the
+// enrolled spec (state/spec.json) with the config laid over it, as
+// daemon.BaseSpec merges them (an omitted key inherits, an explicit 0
+// replaces), and whether gate_sandbox is offered (capacity > 0) there.
+// Without an enrolled spec it is the config's own value, or "unset" when
+// the config omits it. An enrolled spec that cannot be read or merged
+// (the daemon would not start on it) is err, with the config's own values.
+func resolveTmpfsBudget(cfg *daemon.Config, stateDir string) (mb int64, source string, gateOffered bool, err error) {
+	enrolled, err := readEnrolledSpec(stateDir)
+	if err == nil && enrolled != nil {
+		base, berr := daemon.BaseSpec(enrolled, cfg)
+		if berr == nil {
+			source = "enrolled"
+			if cfg.TmpfsBudgetMB != nil {
+				source = "config"
+			}
+			gate, _ := base.CapacitiesTotal.Get("gate_sandbox")
+			return base.TmpfsBudgetMB, source, gate > 0, nil
+		}
+		err = fmt.Errorf("state/%s: %v", enroll.SpecFile, berr)
+	}
+	for _, kv := range cfg.Capacities {
+		if kv.K == "gate_sandbox" && kv.V > 0 {
+			gateOffered = true
+		}
+	}
+	if cfg.TmpfsBudgetMB == nil {
+		return 0, "unset", gateOffered, err
+	}
+	return *cfg.TmpfsBudgetMB, "config", gateOffered, err
+}
+
+// tmpfsBudgetIssue checks the effective tmpfs_budget_mb as daemon.Run
+// does at every start, whatever the node offers ("" when in range or
+// unset). Without a config it is the enrolled spec's, as the daemon runs
+// it with an empty configuration. An enrolled spec the daemon could not
+// read or merge is an issue too.
+func tmpfsBudgetIssue(cfg *daemon.Config, stateDir string) string {
+	noConfig := cfg == nil
+	if noConfig {
+		cfg = &daemon.Config{}
+	}
+	mb, source, gateOffered, err := resolveTmpfsBudget(cfg, stateDir)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("the enrolled spec cannot be read or merged (%v): the daemon will not start", err)
+	case source == "unset":
+		return ""
+	case daemon.CheckTmpfsBudget(mb) != nil:
+		return fmt.Sprintf("tmpfs_budget_mb=%d (from %s) is out of range (0 to %d): the daemon will not start", mb, source, int64(proto.MaxTmpfsBudgetMB))
+	case noConfig && mb == 0 && gateOffered:
+		// The gate readiness check reports this with --config (the
+		// enrolled gate puts the gate in scope); without one, here.
+		return fmt.Sprintf("tmpfs_budget_mb=0 (from %s) disables tmpfs reservations while gate_sandbox is offered: no gate can run", source)
+	}
+	return ""
+}
+
+// doctorScopes is which readiness doctor evaluates: the agent side when
+// the config names agents, the gate side when it does not or when the
+// gate is offered, by the config or by the enrolled spec the daemon
+// merges it with (capacities_total omitted inherits gate_sandbox).
+func doctorScopes(cfg *daemon.Config, stateDir string) (hasGate, hasAgent bool) {
+	hasAgent = configHasAgent(cfg)
+	_, _, enrolledGate, _ := resolveTmpfsBudget(cfg, stateDir) // an unreadable spec: tmpfsBudgetIssue
+	return !hasAgent || configHasGate(cfg) || enrolledGate, hasAgent
 }
 
 func configHasAgent(cfg *daemon.Config) bool {
@@ -552,6 +663,9 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 	}
 	fmt.Fprintf(w, "mode: %s\n", rep.Mode)
 	fmt.Fprintf(w, "healthy: %t\n", rep.Healthy)
+	if rep.TmpfsBudgetIssue != "" {
+		fmt.Fprintf(w, "tmpfs_budget: %s\n", rep.TmpfsBudgetIssue)
+	}
 	fmt.Fprintf(w, "root: %s (state_dir_exists=%t)\n", rep.Root, rep.StateDirExists)
 	if rep.ZeroDBEnv.OK {
 		fmt.Fprintln(w, "zero_db_env: ok=true")

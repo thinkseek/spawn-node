@@ -208,7 +208,7 @@ func TestRunSignalsSIGUSR1DrainCompletesCleanly(t *testing.T) {
 		o.Config.Sandbox = "direct-unsafe"
 		o.Config.WorkRoot = workRoot
 		o.Config.Capacities = spec.Ordered[int64]{{K: "gate_sandbox", V: 2}}
-		o.Config.TmpfsBudgetMB = 65536
+		o.Config.TmpfsBudgetMB = new(int64(65536))
 		o.Config.Holds = map[string]string{"pg": "16"}
 		o.MinNextBeat = 20 * time.Millisecond
 		o.EdgeSpacing = 20 * time.Millisecond
@@ -311,7 +311,7 @@ func TestRunSignalsSecondSIGTERMForcesAbort(t *testing.T) {
 		o.Config.Sandbox = "direct-unsafe"
 		o.Config.WorkRoot = workRoot
 		o.Config.Capacities = spec.Ordered[int64]{{K: "gate_sandbox", V: 2}}
-		o.Config.TmpfsBudgetMB = 65536
+		o.Config.TmpfsBudgetMB = new(int64(65536))
 		o.Config.Holds = map[string]string{"pg": "16"}
 		o.MinNextBeat = 20 * time.Millisecond
 		o.EdgeSpacing = 20 * time.Millisecond

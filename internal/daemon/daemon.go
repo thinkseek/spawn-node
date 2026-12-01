@@ -172,8 +172,8 @@ func BaseSpec(enrolled []byte, c *Config) (*spec.Spec, error) {
 	if c.Capacities != nil {
 		s.CapacitiesTotal = c.Capacities
 	}
-	if c.TmpfsBudgetMB != 0 {
-		s.TmpfsBudgetMB = c.TmpfsBudgetMB
+	if c.TmpfsBudgetMB != nil {
+		s.TmpfsBudgetMB = *c.TmpfsBudgetMB
 	}
 	if c.Versions != nil {
 		s.Versions = c.Versions
@@ -261,6 +261,11 @@ func Run(ctx context.Context, o Options) error {
 	base, err := BaseSpec(enrolled, c)
 	if err != nil {
 		return err
+	}
+	// Fail closed before a boot is spent: a budget no beat could carry
+	// (also one inherited from spec.json) never starts the node.
+	if err := CheckTmpfsBudget(base.TmpfsBudgetMB); err != nil {
+		return fmt.Errorf("enrolled spec or config: %w", err)
 	}
 	bootID, counter, err := st.NextBoot()
 	if err != nil {
@@ -479,7 +484,7 @@ func Run(ctx context.Context, o Options) error {
 
 	n.Loop, err = heartbeat.New(heartbeat.Config{
 		Gateway: o.Gateway, Key: key, BootID: bootID, Primary: primary, CellID: initCell, Spec: enrolled,
-		Pools: initPools, TmpfsTotalMB: initTmpfs, Leases: n.Leases, Runner: runner,
+		Pools: initPools, TmpfsTotalMB: initTmpfs, TmpfsUsed: n.Budget.Used, Leases: n.Leases, Runner: runner,
 		OnNeedSync: func(need map[string]string) {
 			if n.Loop != nil && n.Loop.State() != heartbeat.WorkerRunning {
 				return
