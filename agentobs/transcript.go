@@ -30,7 +30,7 @@ const (
 var sessionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 // ErrTranscript is a transcript the tailer refuses to read (not a regular
-// file: a FIFO, a device, a socket).
+// file: a FIFO, a device, a socket), or a projects/ that is no directory.
 var ErrTranscript = errors.New("transcript: not a regular file")
 
 // SessionTailer follows one Claude Code session transcript,
@@ -72,12 +72,26 @@ func (t *SessionTailer) find(root *os.Root) (bool, error) {
 	if !sessionRE.MatchString(t.session) {
 		return false, fmt.Errorf("transcript: session id %q", t.session)
 	}
-	d, err := root.Open("projects")
+	// projects/ is opened only once Lstat says it is a directory, and then
+	// non-blocking and checked again on the open file: a FIFO (or one
+	// swapped in) never blocks supervision or the final drain.
+	fi, err := root.Lstat("projects")
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if !fi.IsDir() {
+		return false, fmt.Errorf("%w: projects", ErrTranscript)
+	}
+	d, err := root.OpenFile("projects", os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return false, err
+	}
+	if dfi, err := d.Stat(); err != nil || !dfi.IsDir() {
+		d.Close()
+		return false, fmt.Errorf("%w: projects", ErrTranscript)
 	}
 	ents, err := d.ReadDir(-1)
 	d.Close()
@@ -126,6 +140,18 @@ func (t *SessionTailer) open(root *os.Root) (*os.File, os.FileInfo, error) {
 // yet is complete). With drain, a last line without its '\n' at the end is
 // read too.
 func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err error) {
+	// os.OpenRoot opens configDir blocking: it is opened only once it is
+	// a directory (its parent is the node's, not the engine's to swap).
+	cfi, err := os.Stat(t.configDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) && t.rel == "" {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	if !cfi.IsDir() {
+		return nil, false, fmt.Errorf("%w: %s is no directory", ErrTranscript, t.configDir)
+	}
 	root, err := os.OpenRoot(t.configDir)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) && t.rel == "" {

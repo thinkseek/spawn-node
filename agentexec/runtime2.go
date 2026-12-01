@@ -488,10 +488,10 @@ func handBack(jobDir, resultDir, base string) (*result.AgentReturn, *int, *int, 
 	}
 	// out/ is agent-writable: only what the result's wire allows (an exit
 	// status 0..255, a signal 1..128).
-	if e := h.EngineExit; e != nil && (*e < 0 || *e > 255) {
+	if e := h.EngineExit; e != nil && !validExit(*e) {
 		return nil, nil, nil, fmt.Errorf("handoff.json: engine exit status %d out of range", *e)
 	}
-	if s := h.EngineSignal; s != nil && (*s <= 0 || *s > 128) {
+	if s := h.EngineSignal; s != nil && !validSignal(*s) {
 		return nil, nil, nil, fmt.Errorf("handoff.json: engine signal %d out of range", *s)
 	}
 	report, err := readOut(jobDir, ReportFile, proto.MaxAgentReport)
@@ -717,7 +717,7 @@ func usageAcked(jobDir string) bool {
 // never out/, which the jail can write): never published unacknowledged.
 func PersistedResult(resultDir, jobID string, epoch uint64, jobDirs ...string) (int, bool) {
 	m, err := result.ReadMeta(resultDir)
-	if err != nil || m.JobID != jobID || m.LeaseEpoch != epoch {
+	if err != nil || m.JobID != jobID || m.LeaseEpoch != epoch || !m.ValidOutcome() {
 		return 0, false
 	}
 	if !fileMatches(filepath.Join(resultDir, "log"), m.LogBytes, m.LogSHA256) {

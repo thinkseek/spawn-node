@@ -55,6 +55,11 @@ exit 0
 		"script: " + filepath.Join(slot, "c", "scripts", "rsi", "gate.sh") + "\n",
 		"argv: " + filepath.Join(slot, "r.git") + " " + h.repo.Base + " " + h.repo.Candidate + " " + filepath.Join(slot, "c", "rsi", "scenarios") + " " + filepath.Join(slot, "c", "rsi", "scenarios", "007-x") + "\n",
 		"TMPDIR=" + slot + "/t\n",
+		"HOME=" + slot + "/h\n",
+		"XDG_CACHE_HOME=" + slot + "/h/.cache\n",
+		"XDG_CONFIG_HOME=" + slot + "/h/.config\n",
+		"XDG_STATE_HOME=" + slot + "/h/.state\n",
+		"RUSTUP_HOME=" + filepath.Join(h.exec.cfg.Home, ".rustup") + "\n",
 		"SPAWN_GATE_VERDICT=" + slot + "/o/verdict\n",
 		"CARGO_HOME=" + h.syncer.RegistryDir(r) + "\n",
 		"SPAWN_GATE_PG_BIN=/data00/spawn-toolchain/bin\n",
@@ -69,6 +74,50 @@ exit 0
 	}
 	if strings.Contains(log, "SPAWN_NODE_DAEMON_ONLY") {
 		t.Error("the daemon's environment leaked into the gate")
+	}
+}
+
+// Review round 11 (P1-3): the gate's HOME and XDG directories (where
+// the controller keeps $XDG_CACHE_HOME/spawn/gate-base and gate-pg) are
+// directories in its slot, made before it starts; RUSTUP_HOME and, with no
+// registry, CARGO_HOME still name the host's toolchain under the node's
+// home.
+func TestGateHomeAndCachesInSlot(t *testing.T) {
+	h := newHarness(t)
+	script := `#!/bin/sh
+set -eu
+test -d "$HOME"
+mkdir -p "$XDG_CACHE_HOME/spawn/gate-base" && echo cached > "$XDG_CACHE_HOME/spawn/gate-base/x"
+echo "home: $HOME"
+echo "cache: $XDG_CACHE_HOME"
+echo "rustup: $RUSTUP_HOME"
+echo "cargo: $CARGO_HOME"
+exit 0
+`
+	ctl := h.controller(fakeGate{}, map[string]testrepo.File{"scripts/rsi/gate.sh": {Body: script, Exec: true}})
+	g := h.grant(1, ctl, 60, nil)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	meta, log := h.read(g)
+	slot := filepath.Join(h.exec.cfg.WorkRoot, "w", "g00")
+	for _, want := range []string{
+		"home: " + slot + "/h\n",
+		"cache: " + slot + "/h/.cache\n",
+		"rustup: " + filepath.Join(h.exec.cfg.Home, ".rustup") + "\n",
+		"cargo: " + filepath.Join(h.exec.cfg.Home, ".cargo") + "\n",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("log lacks %q:\n%s\nmeta %s", want, log, meta)
+		}
+	}
+	if !strings.Contains(meta, `"exit_code":0`) {
+		t.Errorf("meta %s\nlog %s", meta, log)
+	}
+	if _, err := os.Stat(filepath.Join(h.exec.cfg.Home, ".cache")); !os.IsNotExist(err) {
+		t.Errorf("the node's home got a cache: %v", err)
 	}
 }
 

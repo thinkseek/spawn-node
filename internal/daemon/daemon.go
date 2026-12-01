@@ -373,9 +373,10 @@ func Run(ctx context.Context, o Options) error {
 		baseMasks.EngineHomeRoots = append(baseMasks.EngineHomeRoots, filepath.Join(r, "spawn-node"))
 	}
 	// jailMasks is what the jail hides for a configuration: the parents of
-	// its engine homes (each job's own home bound back), and every engine
-	// home a reload retired since boot (never readable again, even under a
-	// parent no longer masked).
+	// its engine homes, as configured and as resolved (a home named through
+	// a symlink lives under its target's parent; each job's own home is
+	// bound back), and every engine home a reload retired since boot (never
+	// readable again, even under a parent no longer masked).
 	n.noteEngineHomes(c.AgentEngineHomes)
 	n.jailMasks = func(c *Config) agentexec.MaskSet {
 		masks := baseMasks
@@ -383,6 +384,9 @@ func Run(ctx context.Context, o Options) error {
 		masks.ForbidReadable = slices.Clone(c.ForbidReadablePaths)
 		for _, h := range c.AgentEngineHomes {
 			masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Dir(h))
+			if r, err := filepath.EvalSymlinks(h); err == nil && filepath.Dir(r) != filepath.Dir(h) {
+				masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Dir(r))
+			}
 		}
 		masks.ForbidReadable = append(masks.ForbidReadable, n.retiredEngineHomes(c.AgentEngineHomes)...)
 		return masks
@@ -396,7 +400,18 @@ func Run(ctx context.Context, o Options) error {
 		return unattendedOffered(base, c, nsSupported, o.Launcher == nil)
 	}
 	n.rootPaths = func(c *Config) []string { return rootWritePaths(st.Dir, o.Root, c) }
-	n.homeConflict = homeConflict
+	// A reload's engine homes also never overlap a home retired since boot
+	// (an active home over or under it would bind it back writable); a
+	// retired home configured again is in force, not retired.
+	n.homeConflict = func(c *Config) error {
+		if err := homeConflict(c); err != nil {
+			return err
+		}
+		if retired := n.retiredEngineHomes(c.AgentEngineHomes); len(retired) > 0 {
+			return engineHomeConflict(c.AgentEngineHomes, nil, retired, nil)
+		}
+		return nil
+	}
 	jail, jailVersion := n.buildJail(ctx, c)
 	n.jailVersion = jailVersion
 

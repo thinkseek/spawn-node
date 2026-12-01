@@ -114,3 +114,19 @@ func TestHerdrClientErrorClasses(t *testing.T) {
 		}
 	}
 }
+
+// Review round 11 (P1-5): terminal.get answering only {"alive":false} or
+// {"running":false} is a pane that ended with no outcome: not alive, no
+// exit code, no signal (nothing is made up).
+func TestHerdrGetTerminalBareEndHasNoOutcome(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, body := range []string{`{"alive":false}`, `{"running":false}`} {
+		c := agentexec.NewHerdrClient(herdrServer(t, `{"jsonrpc":"2.0","id":1,"result":`+body+`}`+"\n"))
+		c.Timeout = time.Second
+		info, err := c.GetTerminal(ctx, "a-1")
+		if err != nil || info.Alive || info.Exit != nil || info.Signal != nil || info.State != "" {
+			t.Fatalf("%s: %+v %v", body, info, err)
+		}
+	}
+}

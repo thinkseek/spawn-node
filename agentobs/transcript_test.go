@@ -2,6 +2,7 @@ package agentobs
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -160,5 +161,36 @@ func TestSessionTailerCompleteness(t *testing.T) {
 	}
 	if fi, _ := os.Stat(file); tl.offset != fi.Size() {
 		t.Fatalf("offset %d after the drain", tl.offset)
+	}
+}
+
+// Review round 11 (P2-8): projects/ (or the config directory itself) being
+// a FIFO never blocks a poll: the tailer answers ErrTranscript at once.
+func TestSessionTailerProjectsFIFODoesNotBlock(t *testing.T) {
+	for _, which := range []string{"projects", "config dir"} {
+		t.Run(which, func(t *testing.T) {
+			cfg := filepath.Join(t.TempDir(), "claude")
+			fifo := cfg
+			if which == "projects" {
+				if err := os.Mkdir(cfg, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				fifo = filepath.Join(cfg, "projects")
+			}
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tl := NewSessionTailer(cfg, "sess-1", func(u UsageLine) string { return u.MessageID })
+			done := make(chan error, 1)
+			go func() { _, _, err := tl.Poll(true); done <- err }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrTranscript) {
+					t.Fatalf("a FIFO %s: %v, want ErrTranscript", which, err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("a FIFO %s blocked the poll", which)
+			}
+		})
 	}
 }

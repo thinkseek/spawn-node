@@ -969,23 +969,20 @@ func (j *Job) run() {
 			if info.Reason != "" {
 				j.appendLog("spawn-hc: the pane ended: " + info.Reason)
 			}
-			switch {
-			case info.Exit != nil:
+			if info.Exit != nil {
 				c := *info.Exit
 				return true, &c, false
-			case info.Signal != nil || info.State != "" || info.Reason != "":
-				// Ended without an exit code (a signal, or spawn-hc lost the
-				// holder): none is made up.
-				if info.Signal != nil {
-					sig := *info.Signal
-					j.mu.Lock()
-					j.exitSignal = &sig
-					j.mu.Unlock()
-				}
-				return true, nil, false
 			}
-			c := 0 // a bare "not alive" (no state, reason, signal or exit)
-			return true, &c, false
+			// Ended without an exit code (a signal, spawn-hc lost the
+			// holder, or a bare "not alive"): none is made up; with no
+			// signal either, the run has no outcome.
+			if info.Signal != nil {
+				sig := *info.Signal
+				j.mu.Lock()
+				j.exitSignal = &sig
+				j.mu.Unlock()
+			}
+			return true, nil, false
 		}
 		return false, nil, false
 	}
@@ -1139,6 +1136,25 @@ loop:
 		handoff = nil
 		if j.getReason() == "" {
 			wrapErr = result.WrapSandboxFailed
+		}
+	}
+	// The result's wire (upstream ResultMeta::validate): an exit status
+	// 0..255 or a signal 1..128, never both. Checked before the commit
+	// point: a run with an outcome the wire cannot carry is no completed
+	// run (no usage.acked, no agent_return); a kill reason stands.
+	if exitCode != nil && j.signal() != nil {
+		exitCode = nil
+	}
+	badExit := exitCode != nil && !validExit(*exitCode)
+	if s := j.signal(); badExit || (s != nil && !validSignal(*s)) {
+		j.appendLog(fmt.Sprintf("the pane's outcome is out of range (exit %v, signal %v): no outcome", fmtOutcome(exitCode), fmtOutcome(s)))
+		if badExit {
+			exitCode = nil
+		} else {
+			j.clearSignal()
+		}
+		if j.getReason() == "" {
+			wrapErr, handoff = result.WrapSandboxFailed, nil
 		}
 	}
 	if wrapErr == "" && j.getReason() == "" && exitCode == nil && j.signal() == nil {
@@ -1331,13 +1347,17 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 			wrapErr = result.WrapSandboxFailed // the wrapper handed nothing back
 		}
 	}
-	// The result's wire: an exit status 0..255 or a signal, never both.
+	// The result's wire, checked again on what is published (the
+	// hand-back's signal included): one of an exit status 0..255 and a
+	// signal 1..128. An outcome out of range is dropped, nothing returned;
+	// the check below then makes the run sandbox_failed unless a wrapper
+	// error, timed_out or self_fenced already says how it ended.
 	if exitCode != nil && sig != nil {
 		exitCode = nil
 	}
-	if (exitCode != nil && (*exitCode < 0 || *exitCode > 255)) || (sig != nil && *sig <= 0) {
-		j.logf("the run's outcome is out of range (exit %v, signal %v): no outcome", exitCode, sig)
-		exitCode, sig, wrapErr, ret = nil, nil, result.WrapSandboxFailed, nil
+	if (exitCode != nil && !validExit(*exitCode)) || (sig != nil && !validSignal(*sig)) {
+		j.logf("the run's outcome is out of range (exit %s, signal %s): no outcome", fmtOutcome(exitCode), fmtOutcome(sig))
+		exitCode, sig, ret = nil, nil, nil
 	}
 	if exitCode == nil && sig == nil && reason != "timed_out" && reason != leases.KillSelfFenced && wrapErr == "" {
 		// No outcome at all (the gateway refuses such a result).
@@ -1493,6 +1513,26 @@ func (j *Job) endExit() *int {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.settledExit
+}
+
+// clearSignal drops the signal kept for the pane (one out of range).
+func (j *Job) clearSignal() {
+	j.mu.Lock()
+	j.exitSignal = nil
+	j.mu.Unlock()
+}
+
+// validExit and validSignal are the result's ranges (upstream
+// ResultMeta::validate): an exit status 0..255, a signal 1..128.
+func validExit(c int) bool   { return c >= 0 && c <= 255 }
+func validSignal(s int) bool { return s >= 1 && s <= 128 }
+
+// fmtOutcome prints an optional exit status or signal.
+func fmtOutcome(v *int) string {
+	if v == nil {
+		return "none"
+	}
+	return strconv.Itoa(*v)
 }
 
 // signal is the signal that ended the pane, nil when none.

@@ -136,6 +136,23 @@ type Meta struct {
 	AgentReturn  *AgentReturn  `json:"agent_return,omitempty"`
 }
 
+// ValidOutcome reports a result outcome upstream's ResultMeta::validate
+// accepts: not both an exit code and a signal, an exit code 0..255, a
+// signal 1..128, not both timed_out and self_fenced, at least one outcome
+// (self_fenced, a wrapper error, timed_out, a signal or an exit code), and
+// a valid agent_return when there is one.
+func (m Meta) ValidOutcome() bool {
+	switch {
+	case m.ExitCode != nil && m.Signal != nil,
+		m.ExitCode != nil && (*m.ExitCode < 0 || *m.ExitCode > 255),
+		m.Signal != nil && (*m.Signal < 1 || *m.Signal > 128),
+		m.TimedOut && m.SelfFenced,
+		!m.SelfFenced && m.WrapperError == "" && !m.TimedOut && m.Signal == nil && m.ExitCode == nil:
+		return false
+	}
+	return m.AgentReturn == nil || m.AgentReturn.Validate() == nil
+}
+
 // Marshal is the single metadata line (no newline): compact, no HTML
 // escaping, every JSON rule of section 2.2, under 256 KiB. An agent's
 // report (at most 64 KiB raw, no NUL: see AgentReturn.Validate) can escape
