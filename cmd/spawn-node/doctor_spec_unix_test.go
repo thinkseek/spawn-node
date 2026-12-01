@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -98,7 +99,7 @@ func TestDoctorDoesNotOpenAFIFOSpec(t *testing.T) {
 		}
 	})
 	code, rep := runDoctor(t, root)
-	if code == exitOK || rep.Healthy || rep.TmpfsBudgetIssue == "" {
+	if code == exitOK || rep.Healthy || !strings.Contains(rep.TmpfsBudgetIssue, "not a regular file") {
 		t.Fatalf("FIFO spec: exit %d healthy %v issue %q", code, rep.Healthy, rep.TmpfsBudgetIssue)
 	}
 }
@@ -113,5 +114,38 @@ func TestDoctorHealthyWithValidEnrolledSpec(t *testing.T) {
 	})
 	if code, rep := runDoctor(t, root); code != exitOK || !rep.Healthy || rep.TmpfsBudgetIssue != "" {
 		t.Fatalf("valid spec: exit %d healthy %v issue %q", code, rep.Healthy, rep.TmpfsBudgetIssue)
+	}
+}
+
+// A symlinked spec.json is refused (never followed), and one over the
+// read bound fails cleanly; both are unhealthy.
+func TestDoctorRefusesSymlinkedAndOversizedSpec(t *testing.T) {
+	valid := `{"v":1,"name":"n","cell_id":"c0","labels":["linux"],"resources_total":{"cores":1,"mem_mb":1,"disk_mb":1},"capacities_total":{"gate_sandbox":2},"tmpfs_budget_mb":65536}`
+	root := doctorRoot(t, func(p string) {
+		target := filepath.Join(filepath.Dir(p), "elsewhere.json")
+		if err := os.WriteFile(target, []byte(valid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if code, rep := runDoctor(t, root); code == exitOK || rep.Healthy || rep.TmpfsBudgetIssue == "" {
+		t.Fatalf("symlinked spec: exit %d healthy %v issue %q", code, rep.Healthy, rep.TmpfsBudgetIssue)
+	}
+	orig := enrolledSpecLimit
+	t.Cleanup(func() { enrolledSpecLimit = orig })
+	root = doctorRoot(t, func(p string) {
+		if err := os.WriteFile(p, []byte(valid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	enrolledSpecLimit = int64(len(valid))
+	if code, rep := runDoctor(t, root); code != exitOK || !rep.Healthy {
+		t.Fatalf("spec at the bound: exit %d healthy %v issue %q", code, rep.Healthy, rep.TmpfsBudgetIssue)
+	}
+	enrolledSpecLimit = int64(len(valid)) - 1
+	if code, rep := runDoctor(t, root); code == exitOK || rep.Healthy || !strings.Contains(rep.TmpfsBudgetIssue, "over") {
+		t.Fatalf("oversized spec: exit %d healthy %v issue %q", code, rep.Healthy, rep.TmpfsBudgetIssue)
 	}
 }

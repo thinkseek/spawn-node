@@ -125,6 +125,24 @@ func (s *State) openStaging() (exists bool, err error) {
 // may fail it, simulating a crash part way through.
 var renameHook func(name string) error
 
+// stageWriteHook, when set (tests), runs before StageReplacement writes
+// each file and may fail the write; syncDirHook likewise fails syncDir.
+var (
+	stageWriteHook func(name string) error
+	syncDirHook    func(dir string) error
+)
+
+// stageWrite is WriteFileDurable (or the key write) of a staged file,
+// behind stageWriteHook.
+func stageWrite(name string, write func() error) error {
+	if stageWriteHook != nil {
+		if err := stageWriteHook(name); err != nil {
+			return err
+		}
+	}
+	return write()
+}
+
 // Replacement is a staged re-enrollment.
 type Replacement struct {
 	Key ed25519.PrivateKey // the candidate node key
@@ -138,6 +156,10 @@ type Replacement struct {
 	// PinPrefix is the hex of the token's 16-byte pin (the primary the
 	// attempt targets); "" from a staging that did not record it.
 	PinPrefix string
+	// PrimaryPub is the primary that accepted the candidate, when a
+	// commit wrote it into the staging and did not finish (nil if none):
+	// it verifies a probe even when the live identity pins another one.
+	PrimaryPub ed25519.PublicKey
 }
 
 type replaceRecord struct {
@@ -178,7 +200,29 @@ func (s *State) LoadReplacement() (*Replacement, error) {
 		(rec.PinPrefix != "" && !proto.IsLowerHex(rec.PinPrefix, 32)) || rec.NextSeq > proto.MaxWireSize {
 		return nil, fmt.Errorf("%s/%s: unreadable", ReplaceDir, ReplaceRecordFile)
 	}
-	return &Replacement{Key: priv, Spec: spec, BootID: rec.BootID, NextSeq: rec.NextSeq, PinPrefix: rec.PinPrefix}, nil
+	r := &Replacement{Key: priv, Spec: spec, BootID: rec.BootID, NextSeq: rec.NextSeq, PinPrefix: rec.PinPrefix}
+	// primary.pub, when there, is the accepting primary of a commit that
+	// did not finish: a file that is not a private regular file holding a
+	// key is an error, never ignored (only its absence is).
+	p := s.replacePath(PrimaryPubFile)
+	if _, err := os.Lstat(p); err == nil {
+		if err := checkPrivate(p, false); err != nil {
+			return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
+		}
+		if r.PrimaryPub, err = readPrimaryPub(p); err != nil {
+			return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
+	}
+	return r, nil
+}
+
+// HasStagedKey reports whether a candidate key is staged: ReplaceDir
+// holds a node.key that is a regular file (not followed if a symlink).
+func (s *State) HasStagedKey() bool {
+	fi, err := os.Lstat(s.replacePath(KeyFile))
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // StageReplacement durably writes r into ReplaceDir (creating it 0700),
@@ -197,7 +241,10 @@ func (s *State) StageReplacement(r *Replacement) error {
 		return errors.New("replacement: next_seq out of range")
 	}
 	dir := filepath.Join(s.Dir, ReplaceDir)
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	created := true
+	if err := os.Mkdir(dir, 0o700); errors.Is(err, os.ErrExist) {
+		created = false
+	} else if err != nil {
 		return err
 	}
 	if err := checkPrivate(dir, true); err != nil { // never through a symlink
@@ -209,14 +256,19 @@ func (s *State) StageReplacement(r *Replacement) error {
 	if err := cleanStaging(dir); err != nil {
 		return err
 	}
-	if err := writeKeyFile(s.replacePath(KeyFile), r.Key); err != nil {
+	if err := stageWrite(KeyFile, func() error { return writeKeyFile(s.replacePath(KeyFile), r.Key) }); err != nil {
+		if created {
+			// Best effort: no staging is left without a key (os.Remove
+			// only removes an empty directory).
+			_ = os.Remove(dir)
+		}
 		return err
 	}
-	if err := WriteFileDurable(s.replacePath(SpecFile), r.Spec, 0o600); err != nil {
+	if err := stageWrite(SpecFile, func() error { return WriteFileDurable(s.replacePath(SpecFile), r.Spec, 0o600) }); err != nil {
 		return err
 	}
 	rec, _ := json.Marshal(replaceRecord{V: 1, BootID: r.BootID, NextSeq: r.NextSeq, PinPrefix: r.PinPrefix})
-	if err := WriteFileDurable(s.replacePath(ReplaceRecordFile), rec, 0o600); err != nil {
+	if err := stageWrite(ReplaceRecordFile, func() error { return WriteFileDurable(s.replacePath(ReplaceRecordFile), rec, 0o600) }); err != nil {
 		return err
 	}
 	return syncDir(s.Dir)
@@ -271,28 +323,46 @@ func (s *State) CommitReplacement(primary ed25519.PublicKey) error {
 	if err := WriteFileDurable(s.replacePath(CommittedFile), []byte("1\n"), 0o600); err != nil {
 		return err
 	}
-	return s.rollForward()
+	_, _, err = s.rollForward()
+	return err
 }
 
 // rollForward finishes a committed replacement (nothing without one):
 // every staged file still there is renamed over the live one, the state
-// directory is synced, and only then the staging is removed.
-func (s *State) rollForward() error {
+// directory is synced, and only then the staging is removed. done reports
+// a replacement finished; bootID is the boot its record names ("" if the
+// record is gone or unreadable).
+func (s *State) rollForward() (done bool, bootID string, err error) {
 	// A staging that is not a private directory of its own (a symlink
 	// anywhere else) or holds anything but its own regular files fails
 	// Open closed, committed or not; an empty one is removed.
 	if exists, err := s.openStaging(); err != nil || !exists {
-		return err
+		return false, "", err
 	}
 	dir := filepath.Join(s.Dir, ReplaceDir)
 	if _, err := os.Lstat(filepath.Join(dir, CommittedFile)); errors.Is(err, os.ErrNotExist) {
-		return nil
+		return false, "", nil
 	} else if err != nil {
-		return err
+		return false, "", err
 	}
 	if err := cleanStaging(dir); err != nil {
-		return fmt.Errorf("%w; not rolled forward", err)
+		return false, "", fmt.Errorf("%w; not rolled forward", err)
 	}
+	if b, err := os.ReadFile(filepath.Join(dir, ReplaceRecordFile)); err == nil {
+		var rec replaceRecord
+		if json.Unmarshal(b, &rec) == nil && proto.IsLowerHex(rec.BootID, 32) {
+			bootID = rec.BootID
+		}
+	}
+	if err := s.finishRollForward(dir); err != nil {
+		return false, "", err
+	}
+	return true, bootID, nil
+}
+
+// finishRollForward is rollForward past its checks: the renames, then the
+// removal of the staging.
+func (s *State) finishRollForward(dir string) error {
 	for _, name := range replacedFiles {
 		src := filepath.Join(dir, name)
 		if _, err := os.Lstat(src); errors.Is(err, os.ErrNotExist) {
@@ -337,6 +407,11 @@ func (s *State) rollForward() error {
 }
 
 func syncDir(dir string) error {
+	if syncDirHook != nil {
+		if err := syncDirHook(dir); err != nil {
+			return err
+		}
+	}
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

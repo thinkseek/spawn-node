@@ -70,7 +70,7 @@ CGO_ENABLED=0 go build -trimpath \
 
 省略 `tmpfs_budget_mb` 时沿用注册时 spec 中的预算；给出任何值（包括 `0`）都会替换它（0 到 2^43-1 MB，使其字节数能放进有符号 64 位整数）。`0` 表示关闭 tmpfs 预留：任何依赖 tmpfs 的 gate 都无法运行，`gate_sandbox` 开放时 `doctor` 会报告这一点。
 
-`enroll --replace` 为已固定 `primary.pub` 的节点重新注册。只要 `leases.json` 中还有租约或未确认的结果，它就拒绝执行（先启动守护进程，等这些租约被隔离或确认后再排空）。新的节点密钥和 spec 会在发送 token 之前暂存到 `state/replace-pending/`；只有在验证了网关的签名应答之后，`node.key`、`spec.json` 和 `primary.pub` 才会一起被替换（此后若崩溃，下次启动时会完成替换）。在此之前，旧身份逐字节保持不变。如果应答丢失，再次运行同一命令会用暂存的密钥询问网关上一次尝试是否已被接受。
+`enroll --replace` 为已固定 `primary.pub` 的节点重新注册。只要 `leases.json` 中还有租约或未确认的结果，它就拒绝执行（先启动守护进程，等这些租约被隔离或确认后再排空）。新的节点密钥和 spec 会在发送 token 之前暂存到 `state/replace-pending/`；只有在验证了网关的签名应答之后，`node.key`、`spec.json` 和 `primary.pub` 才会一起被替换（此后若崩溃，下次启动时会完成替换）。在此之前，旧身份逐字节保持不变。如果应答丢失，再次运行同一命令会用暂存的密钥询问网关上一次尝试是否已被接受。若无法验证（该尝试指向的不是当前固定的主控，且其公钥未被记录），命令会给出候选的 `node_id`：在目标主控上确认该候选是否已被接受之前，不要删除 `state/replace-pending/`。若替换在提交点之后崩溃，在守护进程启动之前用同一 token 再次运行该命令，会完成替换并报告已恢复，不联系网关。
 
 `root_min_free_gb`、`work_min_free_gb` 与 `mem_min_free_gb` 分别设定 "/"、每个存放节点数据的文件系统和可用内存的就绪下限，单位 GiB（默认 4、16 与 max(2, RAM/16)）。低于下限时节点心跳为 `draining` 并附带 `unready_reasons`，不接受授权；回到下限的 5/4 时重新就绪。低于两倍下限时，GC 先清扫遗弃的 agent 工作目录（`agent_work_root` 下的 `<job_id>.<epoch>`）、TMPDIR 残留（`spawn-*`、`pr<数字>*`）以及 Spawn 自有的 Tier-0 tmpfs 目录（`spawn-*`）。GC 以 Fail-Closed 方式运行：凡是租约指名、活进程使用（包括内存映射的文件）或被锁持有的条目都会保留；内含挂载点、其他文件系统或其他用户文件的条目也会保留；无法证明未被使用（无 `/proc`）的条目同样保留。删除时从不跟随符号链接，也不会越出条目所在的文件系统。空闲时 GC 每十分钟清扫一次超过一天未改动的条目。
 

@@ -532,7 +532,8 @@ func TestEnrollReplaceRefusesStagingWithoutPin(t *testing.T) {
 	c := e.cfg
 	c.Replace = true
 	_, err = enroll.Enroll(context.Background(), c)
-	if !errors.Is(err, enroll.ErrReplacementPending) || !strings.Contains(err.Error(), "did not record which primary") {
+	assertUnconfirmed(t, err, identity.NodeID(priv))
+	if !strings.Contains(err.Error(), "did not record which primary") {
 		t.Fatalf("retry: %v, want ErrReplacementPending for a staging without a pin", err)
 	}
 	if !bytes.Equal(stagedKey(t, e), key) || len(e.gw.Seen()) != seen {
@@ -629,10 +630,9 @@ func TestEnrollReplaceCrossPrimaryLostAnswerKeepsCandidate(t *testing.T) {
 	key := stagedKey(t, e)
 	e.gw.OnEnroll = nil
 	seen := len(e.gw.Seen())
+	accepted := lastNodeID(e)
 	_, err := enroll.Enroll(context.Background(), c)
-	if !errors.Is(err, enroll.ErrReplacementPending) || !strings.Contains(err.Error(), identity.ReplaceDir) {
-		t.Fatalf("retry: %v, want ErrReplacementPending naming the staging", err)
-	}
+	assertUnconfirmed(t, err, accepted)
 	if !bytes.Equal(stagedKey(t, e), key) {
 		t.Fatal("the staged candidate key changed")
 	}
@@ -653,13 +653,14 @@ func TestEnrollReplaceRefusesTokenForAnotherPrimary(t *testing.T) {
 	if _, err := enroll.Enroll(context.Background(), c); err == nil {
 		t.Fatal("a lost answer enrolled")
 	}
-	key := stagedKey(t, e)
+	key, accepted := stagedKey(t, e), lastNodeID(e)
 	_, other, _ := ed25519.GenerateKey(nil)
 	c.Token = tokenFor(t, e.gw, other)
 	seen := len(e.gw.Seen())
 	_, err := enroll.Enroll(context.Background(), c)
-	if !errors.Is(err, enroll.ErrReplacementPending) || !strings.Contains(err.Error(), "different primary") {
-		t.Fatalf("retry: %v, want ErrReplacementPending for a different primary", err)
+	assertUnconfirmed(t, err, accepted)
+	if !strings.Contains(err.Error(), "different primary") {
+		t.Fatalf("retry: %v, want it to name a different primary", err)
 	}
 	if !bytes.Equal(stagedKey(t, e), key) || len(e.gw.Seen()) != seen {
 		t.Fatal("the staged key changed or the gateway was contacted")
@@ -1005,5 +1006,130 @@ func finishByOpen(t *testing.T, e *env, nodeID string) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, identity.ReplaceDir)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging left after Open: %v", err)
+	}
+}
+
+// assertUnconfirmed: refused (ErrReplacementPending) naming the candidate
+// node_id, warning against removing the staging unconfirmed, never
+// advising it.
+func assertUnconfirmed(t *testing.T, err error, nodeID string) {
+	t.Helper()
+	if !errors.Is(err, enroll.ErrReplacementPending) {
+		t.Fatalf("error %v: want ErrReplacementPending", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, nodeID) || !strings.Contains(msg, "do NOT remove state/"+identity.ReplaceDir+
+		" until you confirm on the target primary whether that candidate was already accepted") || strings.Contains(msg, "abandon") {
+		t.Fatalf("error %q: want node_id %s and a warning against removing the staging unconfirmed", msg, nodeID)
+	}
+}
+
+// lastNodeID is the node id of the last request the gateway accepted.
+func lastNodeID(e *env) string {
+	seen := e.gw.Seen()
+	return seen[len(seen)-1].Env.NodeID
+}
+
+// Toward a new primary, the gateway accepts the candidate and the commit
+// fails after writing primary.pub into the staging, before COMMITTED: the
+// retry verifies its probe with that staged primary and finishes, though
+// the live identity pins another one.
+func TestEnrollReplaceCrossPrimaryRecoversFromStagedPrimary(t *testing.T) {
+	e, _, _ := enrolledEnv(t)
+	_, newPrimary, _ := ed25519.GenerateKey(nil)
+	e.gw.Primary = newPrimary
+	c := e.cfg
+	c.Replace, c.Token = true, tokenFor(t, e.gw, newPrimary)
+	e.gw.OnEnroll = lostAnswer
+	if _, err := enroll.Enroll(context.Background(), c); err == nil {
+		t.Fatal("a lost answer enrolled")
+	}
+	accepted, key := lastNodeID(e), stagedKey(t, e)
+	pub := newPrimary.Public().(ed25519.PublicKey)
+	if err := identity.WriteFileDurable(filepath.Join(e.state.Dir, identity.ReplaceDir, identity.PrimaryPubFile),
+		[]byte(proto.B64U(pub)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.gw.OnEnroll = nil
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil {
+		t.Fatalf("retry: %v, want it recovered", err)
+	}
+	if !res.Recovered || res.NodeID != accepted || res.PrimaryKeyID != proto.KeyID(pub) {
+		t.Fatalf("result %+v, want recovered %s", res, accepted)
+	}
+	if live, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.KeyFile)); !bytes.Equal(live, key) {
+		t.Fatal("node.key is not the accepted candidate")
+	}
+	if p, err := e.state.PrimaryPub(); err != nil || !p.Equal(pub) {
+		t.Fatalf("primary.pub is not the new primary (%v)", err)
+	}
+}
+
+// stageCommitted leaves state/replace-pending as a crash right after the
+// commit point does (primary.pub and COMMITTED written, nothing renamed),
+// after an attempt whose answer was lost; it returns the accepted node id
+// and the staged boot.
+func stageCommitted(t *testing.T, e *env, c enroll.Config) (nodeID, bootID string) {
+	t.Helper()
+	e.gw.OnEnroll = lostAnswer
+	if _, err := enroll.Enroll(context.Background(), c); err == nil {
+		t.Fatal("a lost answer enrolled")
+	}
+	e.gw.OnEnroll = nil
+	seen := e.gw.Seen()
+	nodeID, bootID = seen[len(seen)-1].Env.NodeID, seen[len(seen)-1].Env.BootID
+	pending := filepath.Join(e.state.Dir, identity.ReplaceDir)
+	if err := identity.WriteFileDurable(filepath.Join(pending, identity.PrimaryPubFile),
+		[]byte(proto.B64U(e.gw.Primary.Public().(ed25519.PublicKey))+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := identity.WriteFileDurable(filepath.Join(pending, identity.CommittedFile), []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return nodeID, bootID
+}
+
+// A crash after COMMITTED: the next enroll --replace with the same (now
+// spent) token reports the finished re-enrollment as recovered without
+// contacting the gateway; a token for another primary is refused, also
+// without contacting it.
+func TestEnrollReplaceAfterRolledForwardCommit(t *testing.T) {
+	for _, sameToken := range []bool{true, false} {
+		e, token, _ := enrolledEnv(t)
+		e.gw.AddToken(token, "n252")
+		c := e.cfg
+		c.Replace = true
+		accepted, bootID := stageCommitted(t, e, c)
+		dir := e.state.Dir
+		e.state.Close()
+		st, err := identity.Open(dir) // rolls the commit forward
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		c.State, c.Gateway = st, closedGateway(t, e)
+		if !sameToken {
+			_, other, _ := ed25519.GenerateKey(nil)
+			c.Token = tokenFor(t, e.gw, other)
+		}
+		seen := len(e.gw.Seen())
+		res, err := enroll.Enroll(context.Background(), c)
+		if len(e.gw.Seen()) != seen {
+			t.Fatal("the gateway was contacted")
+		}
+		if !sameToken {
+			if err == nil || !strings.Contains(err.Error(), "nothing sent") {
+				t.Fatalf("token for another primary: %v, %+v; want a refusal", res, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("after a rolled-forward commit: %v", err)
+		}
+		if !res.Recovered || res.NodeID != accepted || res.BootID != bootID ||
+			res.PrimaryKeyID != proto.KeyID(e.gw.Primary.Public().(ed25519.PublicKey)) {
+			t.Fatalf("result %+v, want recovered %s boot %s", res, accepted, bootID)
+		}
 	}
 }
