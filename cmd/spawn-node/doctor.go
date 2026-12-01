@@ -226,9 +226,8 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 
 	var readiness *gateReadinessReport
 	var agentReadiness *agentReadinessReport
-	var tmpfsIssue string
+	tmpfsIssue := tmpfsBudgetIssue(cfg, stateDir) // with or without --config
 	if cfg != nil {
-		tmpfsIssue = tmpfsBudgetIssue(cfg, stateDir)
 		hasGate, hasAgent := doctorScopes(cfg, stateDir)
 		if hasGate {
 			readiness = evaluateGateReadiness(cfgAbs, cfg, dir, stateDir, stateExists, nsSupported, bwrapRes)
@@ -478,14 +477,14 @@ func resolveTmpfsBudget(cfg *daemon.Config, stateDir string) (mb int64, source s
 	return *cfg.TmpfsBudgetMB, "config", gateOffered
 }
 
-// doctorScopes is which readiness doctor evaluates: the agent side when
-// the config names agents, the gate side when it does not or when the
-// gate is offered, by the config or by the enrolled spec the daemon
-// merges it with (capacities_total omitted inherits gate_sandbox).
 // tmpfsBudgetIssue checks the effective tmpfs_budget_mb as daemon.Run
 // does at every start, whatever the node offers ("" when in range or
-// unset).
+// unset). Without a config it is the enrolled spec's, as the daemon runs
+// it with an empty configuration.
 func tmpfsBudgetIssue(cfg *daemon.Config, stateDir string) string {
+	if cfg == nil {
+		cfg = &daemon.Config{}
+	}
 	mb, source, _ := resolveTmpfsBudget(cfg, stateDir)
 	if source == "unset" || daemon.CheckTmpfsBudget(mb) == nil {
 		return ""
@@ -493,6 +492,10 @@ func tmpfsBudgetIssue(cfg *daemon.Config, stateDir string) string {
 	return fmt.Sprintf("tmpfs_budget_mb=%d (from %s) is out of range (0 to %d): the daemon will not start", mb, source, int64(proto.MaxTmpfsBudgetMB))
 }
 
+// doctorScopes is which readiness doctor evaluates: the agent side when
+// the config names agents, the gate side when it does not or when the
+// gate is offered, by the config or by the enrolled spec the daemon
+// merges it with (capacities_total omitted inherits gate_sandbox).
 func doctorScopes(cfg *daemon.Config, stateDir string) (hasGate, hasAgent bool) {
 	hasAgent = configHasAgent(cfg)
 	_, _, enrolledGate := resolveTmpfsBudget(cfg, stateDir)

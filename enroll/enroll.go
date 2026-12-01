@@ -355,8 +355,18 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 				"and its answer cannot be verified without that primary's key; remove state/%s and use a fresh token to abandon it; nothing changed",
 				ErrReplacementPending, identity.ReplaceDir)
 		}
+		if !bytes.Equal(r.Spec, c.Spec) {
+			// The gateway may hold the earlier spec with this key; the
+			// staging keeps it, never replaced by a retry's.
+			return nil, fmt.Errorf("%w: an earlier attempt for this candidate sent a different spec; retry with that spec "+
+				"(state/%s/%s), or remove state/%s to abandon it; nothing changed",
+				ErrReplacementPending, identity.ReplaceDir, identity.SpecFile, identity.ReplaceDir)
+		}
 		if res, done, err := recoverIfTaken(ctx, c, r, pinned); done || err != nil {
-			return res, err
+			if err != nil {
+				return nil, keptCandidate(err)
+			}
+			return res, nil
 		}
 		// Not taken: try again with the same candidate.
 	} else {
@@ -364,7 +374,7 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		r = &identity.Replacement{Key: priv}
+		r = &identity.Replacement{Key: priv, Spec: c.Spec}
 	}
 	if !sentBefore {
 		// A fresh candidate gets a boot of its own; a candidate sent before
@@ -377,7 +387,7 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		r.BootID, r.NextSeq = bootID, 1
 	}
 	bootID := r.BootID
-	r.Spec, r.PinPrefix = c.Spec, tokenPin
+	r.PinPrefix = tokenPin // r.Spec is c.Spec: fresh, or checked equal above
 	if err := c.State.StageReplacement(r); err != nil {
 		return nil, err
 	}
@@ -388,7 +398,7 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 			// No answer, an unverified one, or a signed 5xx (the primary
 			// may have committed with its reply lost): keep the candidate
 			// for the next attempt to probe.
-			return nil, err
+			return nil, keptCandidate(err)
 		}
 		if sentBefore {
 			// A signed 4xx for a candidate an earlier attempt also sent
@@ -398,7 +408,7 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 			// the key is never dropped here: only the operator abandons it.
 			if res, done, perr := recoverIfTaken(ctx, c, r, pinned); done || perr != nil {
 				if perr != nil {
-					return nil, errors.Join(err, perr)
+					return nil, keptCandidate(errors.Join(err, perr))
 				}
 				return res, nil
 			}
@@ -419,9 +429,18 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 	return ans.result(r.Key, bootID), nil
 }
 
-// ErrReplacementPending refuses a re-enrollment that would put at risk a
-// staged candidate the gateway may already have accepted.
-var ErrReplacementPending = errors.New("re-enrollment refused: an earlier attempt's candidate key is kept")
+// ErrReplacementPending marks every re-enrollment that ends with a staged
+// candidate kept in state/replace-pending (the gateway may have accepted
+// it, or may yet): refused, or not finished. errors.Is holds for all of
+// them; only a run that discards or commits the staging returns without it.
+var ErrReplacementPending = errors.New("re-enrollment not completed: a candidate key is kept in state/" + identity.ReplaceDir)
+
+// keptCandidate is err for a re-enrollment that keeps its staged
+// candidate: the next run probes it before anything else.
+func keptCandidate(err error) error {
+	return fmt.Errorf("%w (retry to ask the gateway about it, or remove state/%s to abandon it): %w",
+		ErrReplacementPending, identity.ReplaceDir, err)
+}
 
 // recoverIfTaken probes the staged candidate and, if the gateway knows
 // it, commits it (done). An unknown candidate is neither done nor an

@@ -835,3 +835,89 @@ func TestEnrollReplaceProbeSeqExhausted(t *testing.T) {
 		t.Fatal("replace.json changed")
 	}
 }
+
+// A retry refused (signed 4xx) whose second probe fails (here an answer
+// nobody signed) keeps the staged candidate, and says so:
+// errors.Is(err, ErrReplacementPending), with both failures in the error.
+func TestEnrollReplaceInconclusiveSecondProbeIsPending(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	var probes atomic.Int64
+	e.gw.OnSpec = func(proto.Envelope, []byte) fakegw.Reply {
+		if probes.Add(1) == 1 {
+			return e.gw.Refusal(401, "unknown_node")
+		}
+		return fakegw.Reply{Status: 200, Body: []byte(`{"v":1,"server_time_ms":1}`), Unsigned: true}
+	}
+	e.gw.OnEnroll = lostAnswer
+	c := e.cfg
+	c.Replace = true
+	if _, err := enroll.Enroll(context.Background(), c); !errors.Is(err, enroll.ErrReplacementPending) {
+		t.Fatalf("a lost answer: %v, want ErrReplacementPending (the candidate is kept)", err)
+	}
+	key := stagedKey(t, e)
+	e.gw.OnEnroll = nil
+	_, err := enroll.Enroll(context.Background(), c)
+	if !errors.Is(err, enroll.ErrReplacementPending) {
+		t.Fatalf("retry: %v, want ErrReplacementPending", err)
+	}
+	if re, ok := errors.AsType[*enroll.RefusedError](err); !ok || re.Status != 401 {
+		t.Fatalf("retry: %v, want the signed 401 kept in the error", err)
+	}
+	if probes.Load() != 2 || !strings.Contains(err.Error(), "not signed") {
+		t.Fatalf("probes %d, error %v: want the second probe's failure reported", probes.Load(), err)
+	}
+	if !bytes.Equal(stagedKey(t, e), key) {
+		t.Fatal("the staged key changed")
+	}
+}
+
+// A retry of a sent candidate with another spec is refused before
+// anything is sent: the gateway may hold the earlier spec with that key.
+// The staged spec stays as it was, and a retry with it recovers.
+func TestEnrollReplaceRetryKeepsTheSentSpec(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	var committed atomic.Bool
+	e.gw.OnSpec = func(proto.Envelope, []byte) fakegw.Reply {
+		if !committed.Load() {
+			return e.gw.Refusal(401, "unknown_node")
+		}
+		return e.gw.Ack(proto.Ack{})
+	}
+	specA, _ := enroll.DefaultSpec("n252", "c1")
+	specB, _ := enroll.DefaultSpec("n252", "c2")
+	e.gw.OnEnroll = lostAnswer
+	c := e.cfg
+	c.Replace, c.Spec = true, specA
+	if _, err := enroll.Enroll(context.Background(), c); err == nil {
+		t.Fatal("a lost answer enrolled")
+	}
+	e.gw.OnEnroll = nil
+	key := stagedKey(t, e)
+	stagedSpec := filepath.Join(e.state.Dir, identity.ReplaceDir, identity.SpecFile)
+	if b, _ := os.ReadFile(stagedSpec); !bytes.Equal(b, specA) {
+		t.Fatal("setup: spec A not staged")
+	}
+	committed.Store(true) // the first attempt has committed by now
+	seen := len(e.gw.Seen())
+	c.Spec = specB
+	_, err := enroll.Enroll(context.Background(), c)
+	if !errors.Is(err, enroll.ErrReplacementPending) || !strings.Contains(err.Error(), "different spec") {
+		t.Fatalf("retry with spec B: %v", err)
+	}
+	if len(e.gw.Seen()) != seen {
+		t.Fatal("the retry with another spec sent a request")
+	}
+	if b, _ := os.ReadFile(stagedSpec); !bytes.Equal(b, specA) || !bytes.Equal(stagedKey(t, e), key) {
+		t.Fatal("the staged spec or key changed")
+	}
+	c.Spec = specA
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil || !res.Recovered {
+		t.Fatalf("retry with spec A: %+v %v", res, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.state.Dir, enroll.SpecFile)); !bytes.Equal(b, specA) {
+		t.Fatalf("spec.json %s, want spec A", b)
+	}
+}
