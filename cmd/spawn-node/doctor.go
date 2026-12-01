@@ -126,7 +126,11 @@ type diagnosticReport struct {
 	Telemetry      *daemon.NodeTelemetry `json:"telemetry,omitempty"`
 	GateReadiness  *gateReadinessReport  `json:"gate_readiness,omitempty"`
 	AgentReadiness *agentReadinessReport `json:"agent_readiness,omitempty"`
-	Healthy        bool                  `json:"healthy"`
+	// TmpfsBudgetIssue: the effective tmpfs_budget_mb (config over the
+	// enrolled spec) is out of range, so the daemon would refuse to start,
+	// gate or no gate.
+	TmpfsBudgetIssue string `json:"tmpfs_budget_issue,omitempty"`
+	Healthy          bool   `json:"healthy"`
 }
 
 // Probe hooks overridden in unit tests for deterministic platform/agent scenarios.
@@ -222,7 +226,9 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 
 	var readiness *gateReadinessReport
 	var agentReadiness *agentReadinessReport
+	var tmpfsIssue string
 	if cfg != nil {
+		tmpfsIssue = tmpfsBudgetIssue(cfg, stateDir)
 		hasGate, hasAgent := doctorScopes(cfg, stateDir)
 		if hasGate {
 			readiness = evaluateGateReadiness(cfgAbs, cfg, dir, stateDir, stateExists, nsSupported, bwrapRes)
@@ -246,7 +252,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 			healthy = healthy && agentReadiness.Ready
 		}
 	}
-	healthy = healthy && storage.Ready
+	healthy = healthy && storage.Ready && tmpfsIssue == ""
 
 	rep := diagnosticReport{
 		Mode:           mode,
@@ -264,12 +270,13 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 			NamespaceSupported: nsSupported,
 			Bwrap:              bwrapRes,
 		},
-		CAS:            casRes,
-		Storage:        storage,
-		Telemetry:      tel,
-		GateReadiness:  readiness,
-		AgentReadiness: agentReadiness,
-		Healthy:        healthy,
+		CAS:              casRes,
+		Storage:          storage,
+		Telemetry:        tel,
+		GateReadiness:    readiness,
+		AgentReadiness:   agentReadiness,
+		Healthy:          healthy,
+		TmpfsBudgetIssue: tmpfsIssue,
 	}
 
 	if *asJSON {
@@ -475,6 +482,17 @@ func resolveTmpfsBudget(cfg *daemon.Config, stateDir string) (mb int64, source s
 // the config names agents, the gate side when it does not or when the
 // gate is offered, by the config or by the enrolled spec the daemon
 // merges it with (capacities_total omitted inherits gate_sandbox).
+// tmpfsBudgetIssue checks the effective tmpfs_budget_mb as daemon.Run
+// does at every start, whatever the node offers ("" when in range or
+// unset).
+func tmpfsBudgetIssue(cfg *daemon.Config, stateDir string) string {
+	mb, source, _ := resolveTmpfsBudget(cfg, stateDir)
+	if source == "unset" || daemon.CheckTmpfsBudget(mb) == nil {
+		return ""
+	}
+	return fmt.Sprintf("tmpfs_budget_mb=%d (from %s) is out of range (0 to %d): the daemon will not start", mb, source, int64(proto.MaxTmpfsBudgetMB))
+}
+
 func doctorScopes(cfg *daemon.Config, stateDir string) (hasGate, hasAgent bool) {
 	hasAgent = configHasAgent(cfg)
 	_, _, enrolledGate := resolveTmpfsBudget(cfg, stateDir)
@@ -602,6 +620,9 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 	}
 	fmt.Fprintf(w, "mode: %s\n", rep.Mode)
 	fmt.Fprintf(w, "healthy: %t\n", rep.Healthy)
+	if rep.TmpfsBudgetIssue != "" {
+		fmt.Fprintf(w, "tmpfs_budget: %s\n", rep.TmpfsBudgetIssue)
+	}
 	fmt.Fprintf(w, "root: %s (state_dir_exists=%t)\n", rep.Root, rep.StateDirExists)
 	if rep.ZeroDBEnv.OK {
 		fmt.Fprintln(w, "zero_db_env: ok=true")

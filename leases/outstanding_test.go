@@ -3,6 +3,7 @@ package leases_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/leases"
@@ -32,6 +33,15 @@ func TestOutstandingValidatesTheTable(t *testing.T) {
 		{`[]`, 0, 0, false},
 		{`"v"`, 0, 0, false},
 		{`{"v":1,"leases":[`, 0, 0, false},
+		{`{"v":1}`, 0, 0, false},
+		{`{"v":1,"leases":null,"gc":[]}`, 0, 0, false},
+		{`{"v":1,"leases":{},"gc":[]}`, 0, 0, false},
+		{`{"v":1,"leases":[],"gc":"invalid"}`, 0, 0, false},
+		{`{"v":1,"leases":[],"gc":{}}`, 0, 0, false},
+		{`{"v":1,"leases":[],"gc":[{"job_id":1}]}`, 0, 0, false},
+		{`{"v":1,"leases":[],"gc":null}`, 0, 0, true}, // written before gc was always []
+		{`{"v":1,"leases":[]}`, 0, 0, true},
+		{"{\n  \"v\": 1,\n  \"leases\": [],\n  \"gc\": []\n}", 0, 0, true}, // a live table
 		{`{"v":1,"leases":[{"job_id":"a","lease_epoch":1,"state":"running"}],"leases":[]}`, 0, 0, false},
 		{`{"V":1,"leases":[]}`, 0, 0, false},
 		{`{"v":1,"Leases":[{"job_id":"a","lease_epoch":1,"state":"running"}]}`, 0, 0, false},
@@ -58,5 +68,8 @@ func TestOutstandingReadsAManagersTable(t *testing.T) {
 	m.Close()
 	if r, f, err := leases.Outstanding(dir); err != nil || r+f != 0 {
 		t.Fatalf("empty manager table: %d %d %v", r, f, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, leases.FileName)); !strings.Contains(string(b), `"gc": []`) && !strings.Contains(string(b), `"gc":[]`) {
+		t.Fatalf("the manager wrote gc as something other than []: %s", b)
 	}
 }

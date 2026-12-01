@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -543,26 +544,71 @@ func TestEnrollReplaceRefusesStagingWithoutPin(t *testing.T) {
 	assertEnrolledUntouched(t, e.state.Dir, before)
 }
 
-// A signed 4xx for a candidate sent before, which one more probe finds
-// unknown, is definitive: the staging is dropped, the identity kept.
-func TestEnrollReplaceDropsCandidateAfterDefinitiveRefusal(t *testing.T) {
-	e, _, _ := enrolledEnv(t) // the fixture token is spent
-	e.gw.RefuseUnknownNodes = true
+// A signed 4xx for a candidate sent before, which one more probe still
+// finds unknown, does not drop its key: an earlier request for it may yet
+// commit. The retry is refused (ErrReplacementPending), the staging kept
+// byte for byte; once the earlier request commits, the next retry
+// recovers it.
+func TestEnrollReplaceKeepsSentCandidateAfterRefusal(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	var committed atomic.Bool
+	e.gw.OnSpec = func(proto.Envelope, []byte) fakegw.Reply {
+		if !committed.Load() {
+			return e.gw.Refusal(401, "unknown_node")
+		}
+		return e.gw.Ack(proto.Ack{})
+	}
+	// The first attempt spends the token; its commit is still pending and
+	// its answer is lost.
+	e.gw.OnEnroll = lostAnswer
 	before := snapshotEnrolled(t, e.state.Dir)
 	c := e.cfg
-	c.Replace, c.Gateway = true, closedGateway(t, e)
+	c.Replace = true
 	if _, err := enroll.Enroll(context.Background(), c); err == nil {
-		t.Fatal("enrolled through a closed gateway")
+		t.Fatal("a lost answer enrolled")
 	}
-	c.Gateway = e.cfg.Gateway
+	key := stagedKey(t, e)
+	rec, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.ReplaceDir, identity.ReplaceRecordFile))
+
+	// The retry: probe unknown, enrollment refused (token spent), probe
+	// still unknown: refused, nothing dropped.
+	e.gw.OnEnroll = nil
+	seen := len(e.gw.Seen())
 	_, err := enroll.Enroll(context.Background(), c)
-	if re, ok := errors.AsType[*enroll.RefusedError](err); !ok || re.Status != 401 {
-		t.Fatalf("retry: %v, want a signed 401", err)
+	if !errors.Is(err, enroll.ErrReplacementPending) {
+		t.Fatalf("retry: %v, want ErrReplacementPending", err)
 	}
-	if _, err := os.Stat(filepath.Join(e.state.Dir, identity.ReplaceDir)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("staging kept after a definitive refusal: %v", err)
+	if re, ok := errors.AsType[*enroll.RefusedError](err); !ok || re.Status != 401 {
+		t.Fatalf("retry: %v, want it to carry the signed 401", err)
+	}
+	var paths []string
+	for _, s := range e.gw.Seen()[seen:] {
+		paths = append(paths, s.Env.Path)
+	}
+	if strings.Join(paths, " ") != "/node/v1/spec /node/v1/enroll /node/v1/spec" {
+		t.Fatalf("requests %v, want probe, enroll, probe", paths)
+	}
+	if !bytes.Equal(stagedKey(t, e), key) {
+		t.Fatal("the staged key was dropped or changed")
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.ReplaceDir, identity.ReplaceRecordFile)); bytes.Equal(b, rec) {
+		t.Fatal("replace.json did not record the probes' sequence numbers")
 	}
 	assertEnrolledUntouched(t, e.state.Dir, before)
+
+	// The earlier request commits; the next retry finds it and commits.
+	committed.Store(true)
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Recovered {
+		t.Fatalf("result %+v, want recovered", res)
+	}
+	if live, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.KeyFile)); !bytes.Equal(live, key) {
+		t.Fatal("node.key is not the kept candidate")
+	}
 }
 
 // Re-enrolling toward a new primary (the token pins a key other than the
@@ -739,5 +785,53 @@ func TestEnrollProbeTransportErrorsHidePeerText(t *testing.T) {
 				t.Fatal("the staged key changed")
 			}
 		})
+	}
+}
+
+// An empty staging directory (a crash at the very end of a roll-forward)
+// is no obstacle: it is cleaned up and the re-enrollment runs.
+func TestEnrollReplaceOverEmptyStaging(t *testing.T) {
+	e, token, first := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	if err := os.Mkdir(filepath.Join(e.state.Dir, identity.ReplaceDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := e.cfg
+	c.Replace = true
+	res, err := enroll.Enroll(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Recovered || res.NodeID == first.NodeID {
+		t.Fatalf("result %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(e.state.Dir, identity.ReplaceDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging left behind: %v", err)
+	}
+}
+
+// A staged candidate whose boot has no sequence number left is not probed
+// (the seq would leave the wire's range): refused, nothing changed.
+func TestEnrollReplaceProbeSeqExhausted(t *testing.T) {
+	e, token, _ := enrolledEnv(t)
+	e.gw.AddToken(token, "n252")
+	_, priv, _ := ed25519.GenerateKey(nil)
+	pin := e.cfg.Token.PinPrefix
+	if err := e.state.StageReplacement(&identity.Replacement{Key: priv, Spec: e.cfg.Spec,
+		BootID: identity.BootID(99, [8]byte{1}), NextSeq: proto.MaxWireSize, PinPrefix: hex.EncodeToString(pin[:])}); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.ReplaceDir, identity.ReplaceRecordFile))
+	seen := len(e.gw.Seen())
+	c := e.cfg
+	c.Replace = true
+	if _, err := enroll.Enroll(context.Background(), c); err == nil || !strings.Contains(err.Error(), "sequence number") {
+		t.Fatalf("probe at the last seq: %v", err)
+	}
+	if len(e.gw.Seen()) != seen {
+		t.Fatal("the gateway was contacted")
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.state.Dir, identity.ReplaceDir, identity.ReplaceRecordFile)); !bytes.Equal(b, rec) {
+		t.Fatal("replace.json changed")
 	}
 }
