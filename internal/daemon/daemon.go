@@ -432,6 +432,9 @@ func Run(ctx context.Context, o Options) error {
 		Logf:        logf,
 		OnTelemetry: n.MarkTelemetryDirty,
 	}
+	// Each launch's job directory as the launches file recorded it (a
+	// lease from before Entry.JobDir, or one recorded before its Add).
+	launchDirs := agentexec.LaunchJobDirs(filepath.Join(st.Dir, agentexec.LaunchesFile))
 	n.Leases, err = leases.Open(st.Dir, n.results, leases.Options{
 		Edge: func(e string) {
 			if n.Loop != nil {
@@ -448,7 +451,7 @@ func Run(ctx context.Context, o Options) error {
 		Recover: func(e leases.Entry, resultDir string) (int, bool) {
 			hostName, _ := os.Hostname()
 			env := result.Env{Host: strings.SplitN(hostName, ".", 2)[0], Node: base.Name, Tier: tierOf(base, c)}
-			return recoverAgentResult(e, resultDir, primary, identity.NodeID(key), jobDirCandidates(c, agentWorkRoot, e), env, logf)
+			return recoverAgentResult(e, resultDir, primary, identity.NodeID(key), jobDirCandidates(c, agentWorkRoot, e, launchDirs[proto.JobEpoch{JobID: e.JobID, LeaseEpoch: e.LeaseEpoch}]), env, logf)
 		},
 	})
 	if err != nil {

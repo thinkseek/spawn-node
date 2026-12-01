@@ -604,3 +604,95 @@ func TestRecoverRefusesUnackedPersistedAgentReturn(t *testing.T) {
 		t.Fatalf("an acknowledged agent_return: %d %v", code, ok)
 	}
 }
+
+// Round 10 (P2-4): a lease whose job directory is on an L1 root since
+// removed from l1_roots: startup recovery finds its usage acknowledgement
+// through the directory the lease recorded, or the one its launch
+// recorded, and keeps its completed (agent_return) result. Neither
+// recorded, the result is refused and the lease dropped.
+func TestRecoverFindsJobDirOnRemovedRoot(t *testing.T) {
+	for _, via := range []string{"lease", "launch", "neither"} {
+		t.Run(via, func(t *testing.T) {
+			_, primary, _ := ed25519.GenerateKey(nil)
+			pub := primary.Public().(ed25519.PublicKey)
+			root := t.TempDir()
+			state, results := filepath.Join(root, "state"), filepath.Join(root, "state", "results")
+			_ = os.MkdirAll(state, 0o700)
+			m, err := leases.Open(state, results, leases.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := strings.Repeat("a", 40)
+			inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: base}})
+			g := proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, NodeID: "node-1", Kind: proto.JobKindAgent, ExpiresMs: 1,
+				Cost: map[string]int64{"agent_claude": 1}, Inputs: inputs}
+			raw, _ := json.Marshal(g)
+			if err := m.Add(&g, proto.SignedGrant{Grant: proto.B64U(raw), Sig: proto.B64U(ed25519.Sign(primary, proto.GrantSigningInput(raw)))},
+				"b1", nil, time.Now(), time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			jobDir := filepath.Join(root, "removed-ssd", "spawn-node", "agent", "agent-0123456789.2")
+			_ = os.MkdirAll(jobDir, 0o700)
+			if err := os.WriteFile(filepath.Join(jobDir, agentexec.UsageAckedFile), []byte("acked\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			switch via {
+			case "lease":
+				m.SetJobDir(g.JobID, g.LeaseEpoch, jobDir)
+			case "launch":
+				recs, _ := json.Marshal([]map[string]any{{"job_id": g.JobID, "lease_epoch": 2, "launch": "n", "job_dir": jobDir}})
+				_ = os.WriteFile(filepath.Join(state, agentexec.LaunchesFile), recs, 0o600)
+			}
+			res := m.ResultDir(g.JobID, g.LeaseEpoch)
+			_ = os.MkdirAll(res, 0o700)
+			logText, bundle := []byte("done\n"), []byte("bundle-bytes")
+			_ = os.WriteFile(filepath.Join(res, "log"), logText, 0o600)
+			_ = os.WriteFile(filepath.Join(res, result.BundleFile), bundle, 0o600)
+			exit := 0
+			line, err := result.Meta{V: 1, JobID: g.JobID, LeaseEpoch: 2, ExitCode: &exit,
+				LogBytes: int64(len(logText)), StdoutBytes: int64(len(logText)), LogSHA256: proto.SHA256Hex(logText),
+				AgentReturn: &result.AgentReturn{Base: base, Head: strings.Repeat("b", 40), BundleBytes: int64(len(bundle)), BundleSHA256: proto.SHA256Hex(bundle)},
+			}.Marshal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := result.WriteMeta(res, line); err != nil {
+				t.Fatal(err)
+			}
+			m.Close()
+
+			cfg := &Config{L1Roots: []string{filepath.Join(root, "l1-now")}} // the removed root is not configured
+			launchDirs := agentexec.LaunchJobDirs(filepath.Join(state, agentexec.LaunchesFile))
+			m, err = leases.Open(state, results, leases.Options{Recover: func(e leases.Entry, resultDir string) (int, bool) {
+				je := proto.JobEpoch{JobID: e.JobID, LeaseEpoch: e.LeaseEpoch}
+				return recoverAgentResult(e, resultDir, pub, "node-1", jobDirCandidates(cfg, filepath.Join(root, "work"), e, launchDirs[je]), result.Env{}, t.Logf)
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			_, pending := m.Snapshot()
+			kept := len(pending) == 1 && pending[0].JobID == g.JobID
+			if kept != (via != "neither") {
+				t.Fatalf("kept %v (pending %v)", kept, pending)
+			}
+			if got, _ := os.ReadFile(filepath.Join(res, result.MetaFile)); kept && string(got) != string(line) {
+				t.Fatalf("the persisted meta changed: %s", got)
+			}
+		})
+	}
+}
+
+// Round 10 (P2-4): the recorded directories come first, deduplicated.
+func TestJobDirCandidatesRecordedFirst(t *testing.T) {
+	cfg := &Config{L1Roots: []string{"/l1a"}}
+	e := leases.Entry{JobID: "agent-x", LeaseEpoch: 3, JobDir: "/gone/spawn-node/agent/agent-x.3"}
+	got := jobDirCandidates(cfg, "/work", e, "/gone/spawn-node/agent/agent-x.3")
+	want := []string{"/gone/spawn-node/agent/agent-x.3", "/l1a/spawn-node/agent/agent-x.3", "/work/agent-x.3"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("candidates %v, want %v", got, want)
+	}
+	if got := jobDirCandidates(cfg, "/work", leases.Entry{JobID: "agent-x", LeaseEpoch: 3}, ""); !slices.Equal(got, want[1:]) {
+		t.Fatalf("nothing recorded: %v", got)
+	}
+}

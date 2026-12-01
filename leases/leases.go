@@ -111,6 +111,15 @@ type Entry struct {
 	StartedMs  int64            `json:"started_ms"`
 	FinishedMs int64            `json:"finished_ms,omitempty"`
 	ExitCode   *int             `json:"exit_code,omitempty"`
+	// JobDir is the job's own directory, where it keeps state a restart
+	// recovers from (an agent's usage acknowledgement), "" when none.
+	JobDir string `json:"job_dir,omitempty"`
+}
+
+// JobDirOwner is a Job with a directory of its own (JobDir, "" when
+// none): Add records it with the lease.
+type JobDirOwner interface {
+	JobDir() string
 }
 
 type file struct {
@@ -385,6 +394,9 @@ func (m *Manager) Add(g *proto.Grant, signed proto.SignedGrant, bootID string, j
 			BootID: bootID, Grant: signed.Grant, GrantSig: signed.Sig, StartedMs: time.Now().UnixMilli()},
 		job: job, ttl: ttl, deadline: beatSent.Add(ttl - EffectiveSelfFenceMargin(ttl)), started: time.Now(),
 	}
+	if o, ok := job.(JobDirOwner); ok {
+		l.JobDir = o.JobDir()
+	}
 	m.leases[k] = l
 	m.save()
 	m.poke()
@@ -392,6 +404,17 @@ func (m *Manager) Add(g *proto.Grant, signed proto.SignedGrant, bootID string, j
 		go m.watch(k, l, job)
 	}
 	return nil
+}
+
+// SetJobDir records dir as the job directory of the lease (jobID, epoch),
+// persisted at once; no-op for a lease not held.
+func (m *Manager) SetJobDir(jobID string, epoch uint64, dir string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.leases[key{jobID, epoch}]; ok && l.JobDir != dir {
+		l.JobDir = dir
+		m.save()
+	}
 }
 
 // MarkFinished records a job that ended without a process (for example a
