@@ -255,6 +255,7 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 
 	finishedCh := make(chan proto.JobEpoch, 1)
 	exec, err := agentexec.New(agentexec.Config{
+		Confinement:  agentexec.Unconfined{},
 		WorkRoot:     t.TempDir(),
 		Host:         "n252",
 		Node:         "n252",
@@ -551,6 +552,7 @@ func TestAgentExecutorBoundedLogTruncatedAndUTF8Safe(t *testing.T) {
 	}
 
 	exec, err := agentexec.New(agentexec.Config{
+		Confinement:  agentexec.Unconfined{},
 		WorkRoot:     t.TempDir(),
 		Capacities:   map[string]int64{"agent_claude": 1},
 		Engines:      map[string]string{"claude": "claude"},
@@ -617,6 +619,7 @@ func TestAgentExecutorWorkDirConfinementAndCostBypassRefused(t *testing.T) {
 		},
 	}
 	exec, err := agentexec.New(agentexec.Config{
+		Confinement:    agentexec.Unconfined{},
 		WorkRoot:       workRoot,
 		ForbiddenRoots: []string{stateDir, casDir},
 		Capacities:     map[string]int64{"agent_claude": 1, "agent_agy": 0, "agent_session": 5},
@@ -683,6 +686,7 @@ func TestAgentExecutorRefusesWorkRootContainingForbiddenAndSameFile(t *testing.T
 		},
 	}
 	exec, err := agentexec.New(agentexec.Config{
+		Confinement:    agentexec.Unconfined{},
 		WorkRoot:       base,
 		ForbiddenRoots: []string{stateDir, casDir},
 		Capacities:     map[string]int64{"agent_claude": 1},
@@ -720,6 +724,7 @@ func TestAgentExecutorRefusesWorkRootContainingForbiddenAndSameFile(t *testing.T
 		t.Fatal(err)
 	}
 	aliasExec, err := agentexec.New(agentexec.Config{
+		Confinement:    agentexec.Unconfined{},
 		WorkRoot:       cleanWork,
 		ForbiddenRoots: []string{forbState},
 		Capacities:     map[string]int64{"agent_claude": 1},
@@ -759,6 +764,7 @@ func TestAgentExecutorHerdrUnreachableFailClosedAndCancelFallbackPID(t *testing.
 		},
 	}
 	exec, err := agentexec.New(agentexec.Config{
+		Confinement:    agentexec.Unconfined{},
 		WorkRoot:       t.TempDir(),
 		Capacities:     map[string]int64{"agent_claude": 1},
 		Engines:        map[string]string{"claude": "claude"},
@@ -838,6 +844,7 @@ func TestAgentExecutorCancelSkipsKillProcessGroupWhenHerdrExited(t *testing.T) {
 		},
 	}
 	exec, err := agentexec.New(agentexec.Config{
+		Confinement:  agentexec.Unconfined{},
 		WorkRoot:     t.TempDir(),
 		Capacities:   map[string]int64{"agent_claude": 1},
 		Engines:      map[string]string{"claude": "claude"},

@@ -96,6 +96,7 @@ func newBlindRigStrikes(t *testing.T, window, poll time.Duration, maxErrors int)
 		killFn: func(int, string) error { return errors.New("spawn-hc unreachable") },
 	}
 	exec, err := agentexec.New(agentexec.Config{
+		Confinement:    agentexec.Unconfined{},
 		WorkRoot:       t.TempDir(),
 		Capacities:     map[string]int64{"agent_claude": 1},
 		Engines:        map[string]string{"claude": "claude"},

@@ -41,6 +41,10 @@ type ObservationInput struct {
 	ObservedAtMs    int64
 	Metadata        json.RawMessage
 	Seq             uint64
+	// SourceEventID, when set, is the entry's key as is (a stable key such
+	// as UsageSourceEventID); otherwise MakeSourceEventID derives one from
+	// boot, terminal, origin, Seq and payload.
+	SourceEventID string
 }
 
 // MakeSourceEventID produces a retry-safe deterministic key (`<= 256` bytes,
@@ -118,8 +122,14 @@ func BuildObservedEvent(in ObservationInput) (proto.AgentEventEntry, error) {
 		meta = json.RawMessage(`{}`)
 	}
 
+	key := in.SourceEventID
+	if key == "" {
+		key = MakeSourceEventID(in.BootID, in.Terminal, originTag, in.Seq, []byte(in.EventKind+"|"+in.Summary+"|"+string(meta)))
+	} else if !proto.ValidEventKey(key) {
+		return proto.AgentEventEntry{}, fmt.Errorf("agentobs: invalid source_event_id %q", key)
+	}
 	entry := proto.AgentEventEntry{
-		SourceEventID: MakeSourceEventID(in.BootID, in.Terminal, originTag, in.Seq, []byte(in.EventKind+"|"+in.Summary+"|"+string(meta))),
+		SourceEventID: key,
 		Kind: proto.AgentObservedKind{
 			Name: proto.AgentEventObservedKind,
 			Detail: proto.AgentObservedDetail{
@@ -141,7 +151,10 @@ func BuildObservedEvent(in ObservationInput) (proto.AgentEventEntry, error) {
 }
 
 // TailTranscriptFile incrementally reads complete newline-terminated lines from
-// path starting at offset, returning only lines complete up to the last '\n'.
+// path starting at offset, returning only lines complete up to the last '\n'
+// and the offset just past them. A partial last line is left for the next
+// call. A single line longer than maxBytes is skipped whole once its '\n'
+// is written (never parsed in part, never stalling the tail).
 func TailTranscriptFile(path string, offset int64, maxBytes int64) ([]string, int64, error) {
 	if maxBytes <= 0 {
 		maxBytes = 512 * 1024
@@ -167,7 +180,10 @@ func TailTranscriptFile(path string, offset int64, maxBytes int64) ([]string, in
 	}
 	lastNL := bytes.LastIndexByte(buf, '\n')
 	if lastNL < 0 {
-		return nil, offset, nil
+		if int64(len(buf)) < maxBytes {
+			return nil, offset, nil // a partial line: wait for its '\n'
+		}
+		return nil, skipOversizedLine(f, offset+int64(len(buf)), offset), nil
 	}
 	chunk := buf[:lastNL+1]
 	rawLines := bytes.Split(bytes.TrimSuffix(chunk, []byte("\n")), []byte("\n"))
@@ -179,4 +195,21 @@ func TailTranscriptFile(path string, offset int64, maxBytes int64) ([]string, in
 		}
 	}
 	return lines, offset + int64(len(chunk)), nil
+}
+
+// skipOversizedLine returns the offset just past the '\n' ending the line f
+// is positioned in (f already read up to pos), or stay while that line is
+// still being written.
+func skipOversizedLine(f *os.File, pos, stay int64) int64 {
+	buf := make([]byte, 64*1024)
+	for {
+		n, err := f.Read(buf)
+		if i := bytes.IndexByte(buf[:n], '\n'); i >= 0 {
+			return pos + int64(i) + 1
+		}
+		pos += int64(n)
+		if err != nil {
+			return stay
+		}
+	}
 }

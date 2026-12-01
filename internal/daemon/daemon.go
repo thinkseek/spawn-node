@@ -517,7 +517,9 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	confinement := agentConfinement(launcher, nsSupported, c, []string{st.Dir, store.Root, n.results}, logf)
 	n.AgentExecutor, err = agentexec.New(agentexec.Config{
+		Confinement:    confinement,
 		WorkRoot:       agentWorkRoot,
 		ForbiddenRoots: []string{st.Dir, filepath.Join(o.Root, "cas")},
 		Host:           strings.SplitN(host, ".", 2)[0],
@@ -593,6 +595,37 @@ func agentCapacitiesFromSpec(s *spec.Spec) map[string]int64 {
 		}
 	}
 	return out
+}
+
+// agentConfinement is how this node starts agent engines (spawn-node#25):
+// under bwrap where the namespace sandbox runs (the node the control plane
+// may give unattended sessions), unconfined only where it does not (no
+// Linux namespaces, or direct-unsafe: attended sessions only). bwrap hides
+// the node's own state (node.key), its CAS, results and
+// forbid_readable_paths, and the spawn-hc sockets.
+func agentConfinement(launcher sandbox.Launcher, nsSupported bool, c *Config, nodePaths []string, logf func(string, ...any)) agentexec.Confinement {
+	if !launcher.Isolated() || !nsSupported {
+		logf("agent: engines run unconfined (no namespace sandbox): attended sessions only")
+		return agentexec.Unconfined{}
+	}
+	hide := append(append([]string(nil), nodePaths...), c.ForbidReadablePaths...)
+	socks := agentexec.DiscoverHerdrSockets(os.Environ())
+	if c.HerdrSocket != "" {
+		socks = append(socks, c.HerdrSocket)
+	}
+	for _, s := range socks {
+		if d := filepath.Dir(s); filepath.IsAbs(d) && d != "/" && !slices.Contains(hide, d) {
+			hide = append(hide, d)
+		}
+	}
+	path := c.GatePath
+	if path == "" {
+		path = os.Getenv("PATH")
+	}
+	if _, err := sandbox.LookPath("bwrap", []string{"PATH=" + path}); err != nil {
+		logf("agent: bwrap not found in the engines' PATH: every agent grant is refused until it is installed")
+	}
+	return agentexec.Bwrap{Hide: hide}
 }
 
 func prepareEffectiveSpec(

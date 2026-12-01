@@ -119,6 +119,7 @@ func TestDefiniteHerdrFailuresStrikeEndToEnd(t *testing.T) {
 			)
 			logged := func(sub string) bool { logMu.Lock(); defer logMu.Unlock(); return strings.Contains(logs.String(), sub) }
 			exec, err := agentexec.New(agentexec.Config{
+				Confinement:      agentexec.Unconfined{},
 				WorkRoot:         t.TempDir(),
 				Capacities:       map[string]int64{"agent_claude": 1},
 				Engines:          map[string]string{"claude": "claude"},

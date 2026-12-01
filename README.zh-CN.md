@@ -70,7 +70,7 @@ CGO_ENABLED=0 go build -trimpath \
 
 `gc_quotas` 覆盖存储按命名空间的字节配额（`artifacts`、`base-cache`）。SIGHUP（`systemctl --user reload spawn-node`）把 `--config` 作为一个事务重新读取，并在两次心跳之间应用：`labels`、`resources_total`、`capacities_total`、`versions`、`agent_engines`、`gate_cap_mb`、`min_free_gb`、就绪下限与 `gc_quotas` 就地生效（`config.reloaded`）。其他任何键被改动，或文件含有未知的顶层键，整个重载被拒绝（`config.reload_refused`）。以下情况重载失败（`config.reload_failed`）：文件不是恰好一个合法 JSON 对象；某个值类型错误或超出范围；`resources_total` 这类有类型的嵌套对象含有未知字段；`min_free_gb` 超过 `gate_cap_mb`；新配置（新的容量，或新下限会带来的未就绪原因）会让下一次心跳超出 4 KiB 预算。两种情况都保留运行中的配置。这些事件只记录键名，从不记录值。
 
-`sandbox` 取 `namespace`（默认）或 `direct-unsafe`（无隔离，仅用于测试）。可通过 `./scripts/build-release.sh` 一键编译带完整 `SHA256SUMS` 校验文件的 `linux/amd64` + `linux/arm64` 静态二进制；已发布的构建通过 `thinkseek/spawn` 中的 `scripts/fleet-build-manifest.sh` 与 `scripts/fleet-sync-node.sh` 分发到节点。
+`sandbox` 取 `namespace`（默认）或 `direct-unsafe`（无隔离，仅用于测试）。智能体引擎（`agent_engines`）随之而定：Linux 上取 `namespace` 时，每个引擎都在 `bwrap` 内启动（需安装 `bubblewrap`）：主机只读，`/tmp` 与 `$HOME` 为空，只有引擎自己的状态（`~/.claude`、`~/.claude.json`、`~/.codex`）和作业工作目录可写，节点状态（`node.key`）、CAS、结果目录、`forbid_readable_paths` 与 spawn-hc 套接字目录均被遮蔽。该处没有可用的 `bwrap` 时，所有智能体授权都被拒绝，绝不无隔离运行。其他情况（macOS、`direct-unsafe`）引擎无隔离运行，仅用于有人值守的会话。引擎运行期间，节点追踪其会话记录（Claude Code：`~/.claude/projects/<工作目录 slug>/*.jsonl`），每条助手消息推送一个 `model_usage` 事件。可通过 `./scripts/build-release.sh` 一键编译带完整 `SHA256SUMS` 校验文件的 `linux/amd64` + `linux/arm64` 静态二进制；已发布的构建通过 `thinkseek/spawn` 中的 `scripts/fleet-build-manifest.sh` 与 `scripts/fleet-sync-node.sh` 分发到节点。
 
 ## 安全与隔离
 

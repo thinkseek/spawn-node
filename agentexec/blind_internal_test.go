@@ -74,7 +74,7 @@ func TestBlindGuardWindowBoundary(t *testing.T) {
 // unclamped sample.
 func TestBlindCallClampedToDeadline(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	e, err := New(Config{BlindWindow: 10 * time.Second, Now: func() time.Time { return now }})
+	e, err := New(Config{Confinement: Unconfined{}, BlindWindow: 10 * time.Second, Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestBlindWindowClamped(t *testing.T) {
 		0: MaxBlindWindow, -time.Second: MaxBlindWindow, time.Hour: MaxBlindWindow,
 		5 * time.Second: 5 * time.Second, MaxBlindWindow: MaxBlindWindow,
 	} {
-		e, err := New(Config{BlindWindow: in})
+		e, err := New(Config{Confinement: Unconfined{}, BlindWindow: in})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -132,7 +132,7 @@ func TestProcessAliveSelfAndInvalid(t *testing.T) {
 // has not woken to clear it.
 func TestBlindAccessorEnforcesDeadline(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	e, err := New(Config{Now: func() time.Time { return now }})
+	e, err := New(Config{Confinement: Unconfined{}, Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
