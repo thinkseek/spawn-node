@@ -3,6 +3,7 @@ package heartbeat
 import (
 	"cmp"
 	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -94,24 +95,15 @@ func widest(vs ...int64) int64 {
 	return w
 }
 
-// negSat is -v held within int64.
-func negSat(v int64) int64 {
-	if v == math.MinInt64 {
-		return math.MaxInt64
-	}
-	return -v
-}
-
-// satAdd is a+b held within int64 (held costs come from disk and grants).
-func satAdd(a, b int64) int64 {
-	s := a + b
+// clampInt64 is v held within int64.
+func clampInt64(v *big.Int) int64 {
 	switch {
-	case a > 0 && b > 0 && s < 0:
+	case v.IsInt64():
+		return v.Int64()
+	case v.Sign() > 0:
 		return math.MaxInt64
-	case a < 0 && b < 0 && s >= 0:
-		return math.MinInt64
 	}
-	return s
+	return math.MinInt64
 }
 
 // liveInputs measures readiness (kept for Snapshot), takes any pending
@@ -219,44 +211,57 @@ func (l *Loop) warmBases() []string {
 // what running jobs hold, the beat says nothing is free rather than a
 // negative amount.
 func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfsTotal int64, in beatInputs) (body []byte, ok bool, err error) {
-	var declaredTmpfs int64
-	// held[name] sums the positive and the negative costs the running
-	// leases hold in each pool apart: releasing any subset of them moves
-	// the pool's free count anywhere between its two ends.
-	type held struct{ pos, neg int64 }
-	holds := map[string]held{}
+	// Sums are exact (math/big) and clamped to int64 only at the end, so
+	// no order of the costs changes them. held[name] keeps the positive
+	// and the negative costs the running leases hold in a pool apart:
+	// releasing any subset of them moves the pool's free count anywhere
+	// between base-pos (only the negative ones released) and base-neg
+	// (only the positive ones).
+	type held struct{ pos, neg big.Int }
+	holds := map[string]*held{}
+	var declaredTmpfs big.Int
 	for _, h := range in.running {
 		for name, n := range h.Cost {
 			if name == "tmpfs_mb" {
-				declaredTmpfs = satAdd(declaredTmpfs, n)
+				declaredTmpfs.Add(&declaredTmpfs, big.NewInt(n))
 				continue
 			}
 			hd := holds[name]
-			if n > 0 {
-				hd.pos = satAdd(hd.pos, n)
-			} else {
-				hd.neg = satAdd(hd.neg, n)
+			if hd == nil {
+				hd = &held{}
+				holds[name] = hd
 			}
-			holds[name] = hd
+			if n > 0 {
+				hd.pos.Add(&hd.pos, big.NewInt(n))
+			} else {
+				hd.neg.Add(&hd.neg, big.NewInt(n))
+			}
 		}
 	}
-	base := make([]int64, len(pools))
+	var zero held
+	ends := make([][2]int64, len(pools)) // base-pos, base-neg
 	for i := range pools {
-		base[i] = pools[i].Free
 		hd := holds[pools[i].Name]
-		pools[i].Free = satAdd(satAdd(base[i], -hd.pos), negSat(hd.neg))
+		if hd == nil {
+			hd = &zero
+		}
+		base := big.NewInt(pools[i].Free)
+		lo := new(big.Int).Sub(base, &hd.pos)
+		hi := new(big.Int).Sub(base, &hd.neg)
+		pools[i].Free = clampInt64(new(big.Int).Sub(lo, &hd.neg))
+		ends[i] = [2]int64{clampInt64(lo), clampInt64(hi)}
 	}
-	tmpfsFree := min(max(satAdd(tmpfsTotal, -max(declaredTmpfs, in.tmpfsUsed)), 0), max(tmpfsTotal, 0))
+	reserved := clampInt64(&declaredTmpfs)
+	free := new(big.Int).Sub(big.NewInt(tmpfsTotal), big.NewInt(max(reserved, in.tmpfsUsed)))
+	tmpfsFree := min(max(clampInt64(free), 0), max(tmpfsTotal, 0))
 	if in.worstFree {
 		// The widest each free count can be once any subset of what is
 		// held is released: tmpfs is held within [0, total], so its total;
-		// a pool's anywhere from base-pos (only the negative costs
-		// released) to base-neg (only the positive ones), with the total
-		// and the current value in between.
+		// a pool's anywhere between its two ends, with the total and the
+		// current value in between.
 		tmpfsFree = max(tmpfsTotal, 0)
 		for i := range pools {
-			hd := holds[pools[i].Name]
-			pools[i].Free = widest(pools[i].Free, pools[i].Total, satAdd(base[i], -hd.pos), satAdd(base[i], negSat(hd.neg)))
+			pools[i].Free = widest(pools[i].Free, pools[i].Total, ends[i][0], ends[i][1])
 		}
 	}
 	state := "idle"

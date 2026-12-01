@@ -49,9 +49,10 @@ type Budget struct {
 	used  map[string]int64
 }
 
-// NewBudget makes a budget of totalMB.
+// NewBudget makes a budget of totalMB, held within [0, MaxTmpfsBudgetMB]
+// (callers validate it first; this only keeps a direct caller in range).
 func NewBudget(totalMB int64) *Budget {
-	return &Budget{total: totalMB, used: map[string]int64{}}
+	return &Budget{total: min(max(totalMB, 0), proto.MaxTmpfsBudgetMB), used: map[string]int64{}}
 }
 
 // Reserve charges mb to id, or refuses with ErrInsufficient.
@@ -68,7 +69,7 @@ func (b *Budget) Reserve(id string, mb int64) error {
 	for _, v := range b.used {
 		sum += v
 	}
-	if sum+mb > b.total {
+	if sum+mb > b.total || sum+mb > proto.MaxTmpfsBudgetMB {
 		return fmt.Errorf("%w: %d MB asked, %d of %d free", ErrInsufficient, mb, b.total-sum, b.total)
 	}
 	b.used[id] = mb

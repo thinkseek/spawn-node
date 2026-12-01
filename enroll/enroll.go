@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -245,7 +246,7 @@ func sendEnroll(ctx context.Context, c Config, priv ed25519.PrivateKey, bootID s
 	}
 	res, err := c.Gateway.Do(ctx, req, c.Timeout, proto.MaxResponseBody)
 	if err != nil {
-		return nil, fmt.Errorf("enroll: %w", err)
+		return nil, fmt.Errorf("enroll: %w", transportError(err))
 	}
 	if res.Truncated {
 		return nil, errors.New("enroll: answer over cap")
@@ -287,6 +288,29 @@ func sendEnroll(ctx context.Context, c Config, priv ed25519.PrivateKey, bootID s
 	return &enrollAnswer{primary: primary, name: ans.Name}, nil
 }
 
+// Transport failures, as reported: the error of an HTTP exchange can
+// carry what the peer sent (a malformed status line, a redirect's
+// Location), so only its kind is kept.
+var (
+	ErrGatewayTimeout   = errors.New("the gateway did not answer in time")
+	ErrGatewayCanceled  = errors.New("canceled")
+	ErrGatewayUnreached = errors.New("cannot connect to the gateway")
+	ErrGatewayTransport = errors.New("gateway transport error (response not verified; its text is not shown)")
+)
+
+func transportError(err error) error {
+	var op *net.OpError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err):
+		return ErrGatewayTimeout
+	case errors.Is(err, context.Canceled):
+		return ErrGatewayCanceled
+	case errors.As(err, &op) && op.Op == "dial":
+		return ErrGatewayUnreached
+	}
+	return ErrGatewayTransport
+}
+
 func pinMatches(primary ed25519.PublicKey, t *Token) bool {
 	sum := sha256.Sum256(primary)
 	return bytes.Equal(sum[:16], t.PinPrefix[:])
@@ -318,7 +342,11 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		// An earlier attempt sent this candidate key: the gateway may have
 		// taken it (spending the token) and its answer been lost. Its key
 		// is never replaced until that is known.
-		if r.PinPrefix != "" && r.PinPrefix != tokenPin {
+		if r.PinPrefix == "" {
+			return nil, fmt.Errorf("%w: an earlier attempt did not record which primary it targeted; "+
+				"remove state/%s and use a fresh token to abandon it; nothing changed", ErrReplacementPending, identity.ReplaceDir)
+		}
+		if r.PinPrefix != tokenPin {
 			return nil, fmt.Errorf("%w: an earlier attempt targeted a different primary than this token; "+
 				"remove state/%s and use a fresh token for that primary to abandon it; nothing changed", ErrReplacementPending, identity.ReplaceDir)
 		}
@@ -338,11 +366,18 @@ func reenroll(ctx context.Context, c Config) (*Result, error) {
 		}
 		r = &identity.Replacement{Key: priv}
 	}
-	bootID, _, err := c.State.NextBoot()
-	if err != nil {
-		return nil, err
+	if !sentBefore {
+		// A fresh candidate gets a boot of its own; a candidate sent before
+		// keeps its boot (the gateway may hold it from a late commit) and
+		// its sequence numbers only move forward.
+		bootID, _, err := c.State.NextBoot()
+		if err != nil {
+			return nil, err
+		}
+		r.BootID, r.NextSeq = bootID, 1
 	}
-	r.Spec, r.BootID, r.NextSeq, r.PinPrefix = c.Spec, bootID, 1, tokenPin
+	bootID := r.BootID
+	r.Spec, r.PinPrefix = c.Spec, tokenPin
 	if err := c.State.StageReplacement(r); err != nil {
 		return nil, err
 	}
@@ -418,7 +453,7 @@ func probeCandidate(ctx context.Context, c Config, r *identity.Replacement, prim
 	}
 	res, err := c.Gateway.Do(ctx, req, c.Timeout, proto.MaxResponseBody)
 	if err != nil {
-		return false, err
+		return false, transportError(err)
 	}
 	if res.Truncated {
 		return false, errors.New("answer over cap")
