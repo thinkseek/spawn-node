@@ -278,3 +278,21 @@ func TestRootForPath(t *testing.T) {
 		}
 	}
 }
+
+// Round 9 (P2): a job directory laid out <root>/spawn-node/agent/<entry>
+// names its root even when that root is no longer configured and a
+// configured one lies above it: the hold, and the pressure, are its own.
+func TestRootForPathPrefersLayoutOverConfiguredAncestor(t *testing.T) {
+	d := disks{"/data": 3 * tib, "/data/ssd": 1 * gib}
+	tr := New(Config{L1CapMB: 1 << 20, L1Roots: []string{"/data"}, Statfs: d.statfs, FloorL1: func() uint64 { return 64 * gib }})
+	root := tr.RootForPath("/data/ssd/spawn-node/agent/job.1")
+	if root != "/data/ssd" {
+		t.Fatalf("RootForPath = %q, want /data/ssd", root)
+	}
+	if l := tr.ForceHold("job.1", Ask{L1, 4096}, root); l.Root != "/data/ssd" {
+		t.Fatalf("hold %+v", l)
+	}
+	if p := tr.L1Pressured(); len(p) != 1 || p[0] != "/data/ssd" {
+		t.Fatalf("pressure checked on %v, want /data/ssd", p)
+	}
+}

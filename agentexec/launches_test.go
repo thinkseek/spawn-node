@@ -124,15 +124,16 @@ func TestLaunchRecordLifecycle(t *testing.T) {
 // the last run, killable or not.
 type detachedHerdr struct {
 	*scriptedHerdrAPI
-	mu       sync.Mutex
-	panes    map[string]map[string]string // address: labels
-	dies     bool                         // a kill ends the pane (spawn-hc keeps its finished record)
-	vanish   bool                         // a pane's record is dropped instead (not_found)
-	ended    map[string]bool
-	room     []time.Duration // each listing's deadline headroom
-	killed   []string
-	removed  []string
-	listings atomic.Int64
+	mu        sync.Mutex
+	panes     map[string]map[string]string // address: labels
+	dies      bool                         // a kill ends the pane (spawn-hc keeps its finished record)
+	vanish    bool                         // a pane's record is dropped instead (not_found)
+	ended     map[string]bool
+	room      []time.Duration // each listing's deadline headroom
+	afterList func(n int64)   // after listing n (mu held)
+	killed    []string
+	removed   []string
+	listings  atomic.Int64
 }
 
 func newDetachedHerdr(dies bool, panes map[string]map[string]string) *detachedHerdr {
@@ -175,6 +176,9 @@ func (d *detachedHerdr) ListTerminalLabels(ctx context.Context) ([]agentexec.Lab
 	var out []agentexec.LabeledTerminal
 	for a, l := range d.panes {
 		out = append(out, agentexec.LabeledTerminal{Address: a, Labels: l})
+	}
+	if d.afterList != nil {
+		d.afterList(d.listings.Load())
 	}
 	return out, nil
 }
@@ -536,5 +540,29 @@ func TestReconcileRestoresScratchOnJobDirRoot(t *testing.T) {
 	_, l1 := tr.Free()
 	if want := before.Free - 4096; l1.Free != want {
 		t.Fatalf("L1 free %d, want %d (the full charge)", l1.Free, want)
+	}
+}
+
+// Round 9 (P1): the first listing showed two panes of the launch (t1, t2),
+// within its pending window. t1 is gone (not_found) before the launch's
+// own polls, t2 then finishes: t1 proves nothing, the launch stays held.
+func TestReconcileKeepsPanesOfFirstListing(t *testing.T) {
+	path := writeRecord(t, map[string]any{"created_at_ms": time.Now().UnixMilli()})
+	api := newDetachedHerdr(true, map[string]map[string]string{
+		"t1": launchLabels("agent-old01", "2", "nonce-old"),
+		"t2": launchLabels("agent-old01", "2", "nonce-old"),
+	})
+	api.afterList = func(n int64) {
+		if n == 1 {
+			delete(api.panes, "t1") // dropped right after the first listing
+		}
+	}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.LaunchesPath = path })
+	reconcile(t, exec, 600*time.Millisecond)
+	if !slices.Contains(api.killed, "t2") {
+		t.Fatalf("t2 was never killed: %v", api.killed)
+	}
+	if recs := readLaunches(t, path); len(recs) != 1 || exec.Withheld(nil)["agent_claude"] != 1 {
+		t.Fatalf("records %+v withheld %v: released on a pane gone within the window", recs, exec.Withheld(nil))
 	}
 }

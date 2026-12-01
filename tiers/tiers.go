@@ -315,12 +315,17 @@ func (t *Tiers) ForceHold(id string, a Ask, root string) Lease {
 	return l
 }
 
-// RootForPath is the L1 root a job directory path is under: the longest
-// configured root that is path or a directory above it, else, for a path
-// laid out <root>/spawn-node/{agent,gate}/<entry>, that <root> (a root no
-// longer configured); "" when neither.
+// RootForPath is the L1 root a job directory path is under: for a path
+// laid out <root>/spawn-node/{agent,gate}/<entry>, that <root> (configured
+// or not: a root since removed, nested in one still configured, is still
+// its own); else the longest configured root that is path or a directory
+// above it; "" when neither.
 func (t *Tiers) RootForPath(path string) string {
 	path = filepath.Clean(path)
+	kind, node := filepath.Dir(path), filepath.Dir(filepath.Dir(path))
+	if (filepath.Base(kind) == "agent" || filepath.Base(kind) == "gate") && filepath.Base(node) == "spawn-node" {
+		return filepath.Dir(node)
+	}
 	t.mu.Lock()
 	roots := slices.Clone(t.roots)
 	t.mu.Unlock()
@@ -331,14 +336,7 @@ func (t *Tiers) RootForPath(path string) string {
 			best = r
 		}
 	}
-	if best != "" {
-		return best
-	}
-	kind, node := filepath.Dir(path), filepath.Dir(filepath.Dir(path))
-	if (filepath.Base(kind) == "agent" || filepath.Base(kind) == "gate") && filepath.Base(node) == "spawn-node" {
-		return filepath.Dir(node)
-	}
-	return ""
+	return best
 }
 
 // Release refunds id's reservation (no-op when it holds none).
