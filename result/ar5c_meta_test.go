@@ -56,9 +56,14 @@ func TestAgentReturnBounds(t *testing.T) {
 	if err := ok.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	same := AgentReturn{Base: strings.Repeat("a", 40), Head: strings.Repeat("a", 40), BundleSHA256: strings.Repeat("c", 64)}
+	same := AgentReturn{Base: strings.Repeat("a", 40), Head: strings.Repeat("a", 40), BundleSHA256: proto.EmptySHA256Hex}
 	if err := same.Validate(); err != nil {
 		t.Fatal(err)
+	}
+	// M5: an empty bundle carries the empty file's digest, no other.
+	same.BundleSHA256 = strings.Repeat("c", 64)
+	if err := same.Validate(); err == nil {
+		t.Error("an empty bundle with another digest accepted")
 	}
 	for name, mut := range map[string]func(*AgentReturn){
 		"short base":          func(a *AgentReturn) { a.Base = "abc" },

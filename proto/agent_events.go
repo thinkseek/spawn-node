@@ -89,7 +89,7 @@ type AgentWorkspace struct {
 }
 
 var (
-	workspaceRepoRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	workspaceRepoRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	commitRE        = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 

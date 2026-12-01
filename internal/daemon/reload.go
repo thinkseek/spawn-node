@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/spec"
 )
 
@@ -39,7 +40,7 @@ var reloadableKeys = map[string]bool{
 // sent before the next beat (SetSpec/SetPools).
 var specKeys = map[string]bool{
 	"labels": true, "resources_total": true, "capacities_total": true, "versions": true, "agent_engines": true,
-	"tmpfs_budget_mb": true,
+	"tmpfs_budget_mb": true, "agent_engine_homes": true, // the homes decide the engine pools and the jail
 }
 
 // ReloadResult is what one reload did. Keys are configuration key names.
@@ -133,9 +134,14 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 			EventReloadRefused, gen, joinKeys(refused))
 		return ReloadResult{Event: EventReloadRefused, Generation: gen, Keys: refused}
 	}
-	st := &stagedReload{next: next}
+	st := &stagedReload{next: next, jailVersion: n.jailVersion}
+	if slices.Contains(keys, "agent_engine_homes") {
+		if reason := n.stageJail(ctx, st, base); reason != "" {
+			return n.reloadFailed(reason)
+		}
+	}
 	if needSpec {
-		st.eff = n.reprobe(ctx, base, next)
+		st.eff = n.reprobe(ctx, base, next, st.jailVersion)
 		if _, err := st.eff.WithHolds(n.Syncer.Holds()).Marshal(); err != nil {
 			return n.reloadFailed("new spec does not encode (labels, capacities or versions invalid)")
 		}
@@ -160,13 +166,45 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 type stagedReload struct {
 	next *Config
 	eff  *spec.Spec
+	// swapJail: the engine homes changed; jail (nil: none) is built and
+	// probed for them, and jailVersion is its versions["agent-jail"].
+	swapJail    bool
+	jail        *agentexec.Jail
+	jailVersion string
+}
+
+// stageJail validates new engine homes before anything is applied: off the
+// root device when the node offers unattended capacity, and a jail rebuilt
+// over them (their parents masked) that passes the probe again. A jail in
+// force is never lost to a reload: one that does not probe fails it.
+func (n *Node) stageJail(ctx context.Context, st *stagedReload, base *spec.Spec) (reason string) {
+	next := st.next
+	if base == nil {
+		base = n.base
+	}
+	if n.unattended != nil && n.unattended(base, next) && n.rootPaths != nil {
+		if RootWritesErr(n.disks, n.rootPaths(next)) != nil {
+			return reasonHomesOnRoot
+		}
+	}
+	if n.buildJail == nil {
+		return ""
+	}
+	jail, version := n.buildJail(ctx, next)
+	if jail == nil && len(next.AgentEngineHomes) > 0 && n.AgentExecutor != nil && n.AgentExecutor.Jail() != nil {
+		return reasonJailProbe
+	}
+	st.swapJail, st.jail, st.jailVersion = true, jail, version
+	return ""
 }
 
 // Commit-time failures of a reload (fixed text: never a value).
 const (
-	reasonSpecTooBig = "new spec does not encode with the holds now in force; nothing applied"
-	reasonBeatTooBig = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
-	reasonTmpfsBad   = "the tmpfs budget would be out of bounds; nothing applied"
+	reasonSpecTooBig  = "new spec does not encode with the holds now in force; nothing applied"
+	reasonBeatTooBig  = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
+	reasonTmpfsBad    = "the tmpfs budget would be out of bounds; nothing applied"
+	reasonHomesOnRoot = "agent_engine_homes would put node data on the root device; nothing applied"
+	reasonJailProbe   = "the agent jail does not probe with the new agent_engine_homes; nothing applied"
 )
 
 // applyReload commits st as a whole; it runs inside Loop.Between. It first
@@ -219,7 +257,12 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	n.gateOffered.Store(gateCap > 0)
 	n.AgentExecutor.UpdateCapacities(agentCaps)
 	n.AgentExecutor.UpdateEngines(next.AgentEngines)
-	n.AgentExecutor.UpdateEngineHomes(next.AgentEngineHomes)
+	if st.swapJail {
+		n.AgentExecutor.UpdateRuntime(next.AgentEngineHomes, st.jail)
+		n.jailVersion = st.jailVersion
+	} else {
+		n.AgentExecutor.UpdateEngineHomes(next.AgentEngineHomes)
+	}
 	n.Executor.SetGateSlots(gateCap)
 	if routeAgent {
 		n.agentRouted = true

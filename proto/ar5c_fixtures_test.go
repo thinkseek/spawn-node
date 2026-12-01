@@ -57,9 +57,19 @@ func TestAgentGrantV2(t *testing.T) {
 		`{"engine":"claude","workspace":{"repo":"spawn","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"},"working_dir":"x"}`,
 		`{"engine":"claude","workspace":{"repo":"../x","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"}}`,
 		`{"engine":"claude","workspace":{"repo":"spawn","base":"HEAD"}}`,
+		`{"engine":"claude","workspace":{"repo":"a..b","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"}}`,
+		`{"engine":"claude","workspace":{"repo":".Spawn","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"}}`,
+		`{"engine":"claude","workspace":{"repo":"sp/awn","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"}}`,
 	} {
 		if _, err := proto.ParseAgentGrantInputs(json.RawMessage(bad)); err == nil {
 			t.Errorf("accepted %s", bad)
+		}
+	}
+	// M5: a repo name may carry capitals (the mirror's own names do).
+	for _, repo := range []string{"Spawn", "spawn-node", "Spawn_Android.v2"} {
+		ok := `{"engine":"claude","workspace":{"repo":"` + repo + `","base":"5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"}}`
+		if _, err := proto.ParseAgentGrantInputs(json.RawMessage(ok)); err != nil {
+			t.Errorf("refused %s: %v", repo, err)
 		}
 	}
 }

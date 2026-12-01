@@ -232,7 +232,7 @@ func TestM2TimeoutAndCancelReapEphemeralPGAndBwrap(t *testing.T) {
 
 	t.Run("timeout_suppresses_decoy_verdict_and_reaps_bwrap", func(t *testing.T) {
 		h := newNamespaceExecutorHarness(t, gatePath, "/data00/spawn-toolchain/bin-m2-pg", nil)
-		pidDir := t.TempDir()
+		pidDir := gateWritableDir(t)
 		pidFile := filepath.Join(pidDir, "bwrap.pid")
 		files, err := testrepo.FixtureTree(fixtureDir, "rsi/scenarios")
 		if err != nil {
@@ -300,7 +300,7 @@ sleep 60
 		t.Cleanup(func() { _ = cas.RemoveTree(shortWork) })
 		h.exec.cfg.WorkRoot = shortWork
 
-		pidDir := t.TempDir()
+		pidDir := gateWritableDir(t)
 		pgPidFile := filepath.Join(pidDir, "postmaster.pid")
 		readyFile := filepath.Join(pidDir, "ready")
 
@@ -414,4 +414,29 @@ exit 0
 	if decoded.ExitCode == nil || *decoded.ExitCode != 0 || decoded.VerdictRaw != nil {
 		t.Fatalf("symlink verdict should be suppressed deterministically, got meta=%s", meta)
 	}
+}
+
+// gateWritableDir is a host directory a gate may write while it runs: "/"
+// is read-only inside the gate (§1.5), so a directory on another mount —
+// TMPDIR when it is off the root device (N252's /data01), else /dev/shm.
+func gateWritableDir(t *testing.T) string {
+	t.Helper()
+	var root syscall.Stat_t
+	if err := syscall.Stat("/", &root); err != nil {
+		t.Fatal(err)
+	}
+	for _, base := range []string{os.TempDir(), "/dev/shm"} {
+		var st syscall.Stat_t
+		if syscall.Stat(base, &st) != nil || st.Dev == root.Dev {
+			continue
+		}
+		dir, err := os.MkdirTemp(base, "spawn-m2-")
+		if err != nil {
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		return dir
+	}
+	t.Skip("no directory off the root device for the gate to write")
+	return ""
 }

@@ -4,6 +4,7 @@ package agentexec
 
 import (
 	"context"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,9 +37,10 @@ func bwrapOrSkip(t *testing.T) string {
 }
 
 // The real jail on a Linux node (§5 "PR-1: real bwrap jail"): from inside,
-// node.key reads empty, / is read-only (EROFS), /dev/shm and /tmp are
-// empty, the L0 tmpfs takes writes up to --size and then ENOSPC, a host
-// PID cannot be signalled, another engine's home is hidden, the job's out
+// node.key reads empty, / is read-only (EROFS on a host-writable path),
+// /dev/shm and /tmp are empty, the spawn-hc socket is unreachable, the L0
+// tmpfs takes a small write and then ENOSPC past --size, a host PID
+// cannot be signalled, another engine's home is hidden, the job's out
 // directory is writable. Mutation: without the state mask node.key is
 // readable, and the check says so.
 func TestRealJailIsolation(t *testing.T) {
@@ -104,28 +106,46 @@ func TestRealJailIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	hostPID := os.Getpid()
-	check := `r=$1; key=$2; other=$3; hostpid=$4
+	// A live spawn-hc socket in a herdr-core directory: masked, the
+	// engine cannot reach it (an unjailed pane).
+	sockDir := mk("run/herdr-core")
+	sock := filepath.Join(sockDir, "herdr.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	// The root-write probe targets a directory the user may write on the
+	// host (the test root, not a jail bind): only the read-only "/" stops
+	// it, and the error must be EROFS, not a permission error.
+	check := `r=$1; key=$2; other=$3; hostpid=$4; hostrw=$5; sock=$6
 [ -s "$key" ] && echo key-readable >>"$r"
-( : >/spawn-jail-test ) 2>/dev/null && echo root-writable >>"$r"
+if err=$( { : >"$hostrw/root-write"; } 2>&1 ); then echo root-writable >>"$r"
+else case $err in *"Read-only file system"*) ;; *) echo "root-write-not-erofs: $err" >>"$r";; esac; fi
 [ -n "$(ls -A /dev/shm 2>/dev/null)" ] && echo shm-visible >>"$r"
 [ -n "$(ls -A /tmp 2>/dev/null)" ] && echo tmp-visible >>"$r"
 [ -e "$other/auth.json" ] && echo other-home-visible >>"$r"
+[ -e "$sock" ] && echo herdr-socket-visible >>"$r"
 kill -0 "$hostpid" 2>/dev/null && echo host-pid-signalable >>"$r"
-dd if=/dev/zero of="$TMPDIR/fill" bs=1048576 count=8 2>/dev/null && echo over-size-written >>"$r"
 dd if=/dev/zero of="$TMPDIR/small" bs=1048576 count=1 2>/dev/null || echo l0-unwritable >>"$r"
+rm -f "$TMPDIR/small"
+dd if=/dev/zero of="$TMPDIR/fill" bs=1048576 count=8 2>/dev/null && echo over-size-written >>"$r"
+rm -f "$TMPDIR/fill" # the hand-back commits in this same tmpfs
 echo done >>"$r"
 `
 	script := filepath.Join(root, "check.sh")
 	if err := os.WriteFile(script, []byte(check), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	var lastOut string // the jail's output, for a failure
 	run := func(masks []string) string {
 		res := filepath.Join(out, "res")
 		_ = os.Remove(res)
 		_ = os.RemoveAll(filepath.Join(out, HandoffFile))
 		j := Jail{Bwrap: bwrap, Empty: empty, Masks: append(masks, "/tmp", "/dev/shm", homes)}
 		argv, err := j.Argv(Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 4}, Dir: dir, Home: home, Self: self, Mirror: mirror, Base: baseCommit,
-			Engine: []string{"/bin/sh", script, res, key, other, strconv.Itoa(hostPID)}, Visible: []string{script}})
+			Engine: []string{"/bin/sh", script, res, key, other, strconv.Itoa(hostPID), root, sock}, Visible: []string{script},
+			Masks: HerdrMaskDirs(sock, nil)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,6 +155,7 @@ echo done >>"$r"
 		cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home, "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@a",
 			"GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@a", "GIT_CONFIG_NOSYSTEM=1"}
 		o, err := cmd.CombinedOutput()
+		lastOut = string(o)
 		r, _ := os.ReadFile(res)
 		if !strings.Contains(string(r), "done") {
 			t.Fatalf("the check did not run: %v\n%s\n%s", err, o, r)
@@ -145,9 +166,59 @@ echo done >>"$r"
 		t.Fatalf("jail leaks:\n%s", got)
 	}
 	if _, err := os.Stat(filepath.Join(out, HandoffFile)); err != nil {
-		t.Fatalf("no handoff from inside the jail: %v", err)
+		t.Fatalf("no handoff from inside the jail: %v\n%s", err, lastOut)
+	}
+	if _, err := os.Stat(filepath.Join(root, "root-write")); !os.IsNotExist(err) {
+		t.Fatalf("the jail wrote the host: %v", err)
 	}
 	if got := run(nil); !strings.Contains(got, "key-readable") {
 		t.Fatalf("mutation: without the state mask node.key stayed hidden: %s", got)
+	}
+}
+
+// The startup probe (§4.8, H2): with the node's masks the smoke jail
+// hides node.key, gets EROFS on a host-writable path and cannot reach the
+// spawn-hc socket; without the herdr mask the socket is reachable and the
+// probe fails (no jail is offered).
+func TestJailProbeRun(t *testing.T) {
+	bwrap := bwrapOrSkip(t)
+	base := os.Getenv("SPAWN_JAIL_TEST_ROOT")
+	if base == "" {
+		base, _ = os.UserHomeDir()
+	}
+	root, err := os.MkdirTemp(base, "spawn-jail-probe-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	state := filepath.Join(root, "state")
+	sockDir := filepath.Join(root, "run", "herdr-core")
+	for _, d := range []string{state, sockDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := filepath.Join(state, "node.key")
+	if err := os.WriteFile(key, []byte("SECRET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(state, "jail-empty")
+	if err := EnsureEmptyFile(empty); err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(sockDir, "herdr.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	p := JailProbe{Bwrap: bwrap, Empty: empty, Masks: HerdrMaskDirs(sock, nil), NodeKey: key, Unreachable: []string{sock}, Scratch: root}
+	v, err := p.Run(context.Background())
+	if err != nil || !strings.HasPrefix(v, "bwrap ") {
+		t.Fatalf("probe: %q %v", v, err)
+	}
+	p.Masks = nil
+	if _, err := p.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "reachable") {
+		t.Fatalf("mutation: an unmasked spawn-hc socket passed the probe: %v", err)
 	}
 }

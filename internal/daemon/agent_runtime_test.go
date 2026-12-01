@@ -2,15 +2,24 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/thinkseek/spawn-node/agentexec"
+	"github.com/thinkseek/spawn-node/heartbeat"
+	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/fakehost"
+	"github.com/thinkseek/spawn-node/internal/hostdisk"
+	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/spec"
+	"github.com/thinkseek/spawn-node/tiers"
 )
 
 // Exit 78 (§1.5): node data on the root device is listed, data mounts and
@@ -65,20 +74,39 @@ func TestEffectiveSpecAgentRuntime(t *testing.T) {
 	engine := func(_ context.Context, e, _ string) agentexec.EngineProbeResult {
 		return agentexec.EngineProbeResult{Engine: e, OK: true, Version: "2.1.330"}
 	}
-	vers := func(jail string) map[string]string {
-		s := prepareEffectiveSpec(context.Background(), base, &Config{}, true, true, jail, herdr, engine, func(string, string) {})
+	home := t.TempDir()
+	homed := &Config{AgentEngineHomes: map[string]string{"claude": home}}
+	eff := func(c *Config, jail string) (map[string]string, int64) {
+		s := prepareEffectiveSpec(context.Background(), base, c, true, true, jail, herdr, engine, func(string, string) {})
 		m := map[string]string{}
 		for _, kv := range s.Versions {
 			m[kv.K] = kv.V
 		}
-		return m
+		n, _ := s.CapacitiesTotal.Get("agent_claude")
+		return m, n
 	}
-	m := vers("")
-	if m["agent-runtime"] != "2" || m["agent-jail"] != "" {
-		t.Fatalf("no jail: %v", m)
+	m, n := eff(homed, "")
+	if m["agent-runtime"] != "2" || m["agent-jail"] != "" || n != 2 {
+		t.Fatalf("no jail: %v %d", m, n)
 	}
-	if m = vers("bwrap built-for-codex"); m["agent-jail"] != "bwrap built-for-codex" || m["agent-runtime"] != "2" {
+	if m, _ = eff(homed, "bwrap built-for-codex"); m["agent-jail"] != "bwrap built-for-codex" || m["agent-runtime"] != "2" {
 		t.Fatalf("jail: %v", m)
+	}
+	// M4: no engine homes is runtime 1 only (its pools stay); with homes,
+	// an engine whose home is missing, relative or not a directory is no
+	// pool, and without one homed engine no runtime 2 is advertised.
+	if m, n = eff(&Config{}, "bwrap 0.11.0"); m["agent-runtime"] != "" || m["agent-jail"] != "" || n != 2 {
+		t.Fatalf("no homes: %v %d", m, n)
+	}
+	file := filepath.Join(home, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{filepath.Join(home, "missing"), "relative/home", file} {
+		c := &Config{AgentEngineHomes: map[string]string{"claude": h, "codex": home}}
+		if m, n = eff(c, "bwrap 0.11.0"); m["agent-runtime"] != "" || m["agent-jail"] != "" || n != 0 {
+			t.Fatalf("home %q: %v agent_claude=%d", h, m, n)
+		}
 	}
 }
 
@@ -120,5 +148,116 @@ func TestTierConfigValidation(t *testing.T) {
 		if err == nil {
 			t.Errorf("accepted %s", bad)
 		}
+	}
+}
+
+// The crash window (H5): a finished job whose result is not yet
+// acknowledged keeps its job directory (its out/ is the only copy until
+// the publish), as does a job starting (tier-reserved, not yet leased);
+// the GC pass removes the rest.
+func TestGCKeepsUnacknowledgedJobDirs(t *testing.T) {
+	root := t.TempDir()
+	state := t.TempDir()
+	statfs := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
+	}
+	n := &Node{Tiers: tiers.New(tiers.Config{L1CapMB: 1 << 20, L1Roots: []string{root}, Statfs: statfs,
+		FloorL1: func() uint64 { return 0 }})}
+	var err error
+	if n.Leases, err = leases.Open(state, filepath.Join(state, "results"), leases.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Leases.Close() })
+	mk := func(id string) string {
+		p := filepath.Join(root, "spawn-node", "agent", id)
+		if err := os.MkdirAll(filepath.Join(p, "out"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	done := mk("agent-0123456789.1")     // finished, result not acknowledged
+	starting := mk("agent-abcdef0123.1") // tier-reserved, not yet leased
+	orphan := mk("agent-fedcba9876.3")   // a crashed boot's leftover
+	g := &proto.Grant{JobID: "agent-0123456789", LeaseEpoch: 1, Kind: "agent"}
+	if err := n.Leases.Add(g, proto.SignedGrant{}, "boot", nil, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	n.Leases.MarkFinished(proto.JobEpoch{JobID: g.JobID, LeaseEpoch: 1}, 0)
+	if _, err := n.Tiers.Reserve("agent-abcdef0123.1", tiers.Ask{Tier: tiers.L1, MB: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if rm := n.sweepJobDirs(); !reflect.DeepEqual(rm, []string{orphan}) {
+		t.Fatalf("removed %v, want only %s", rm, orphan)
+	}
+	for _, p := range []string{done, starting} {
+		if _, err := os.Stat(filepath.Join(p, "out")); err != nil {
+			t.Fatalf("%s removed before its result was acknowledged", p)
+		}
+	}
+}
+
+// H4: a node that would offer unattended gates refuses node data on the
+// root device with exit 78 whether or not l1_roots is set, before a boot
+// is spent or the store is made; the helpers decide the same off Linux.
+func TestRootWriteCheckBeforeBoot(t *testing.T) {
+	base := &spec.Spec{V: 1, CapacitiesTotal: spec.Ordered[int64]{{K: "gate_sandbox", V: 2}}}
+	none := &spec.Spec{V: 1}
+	c := &Config{}
+	if got := unattendedOffered(base, c, true, true); got != (runtime.GOOS == "linux") {
+		t.Fatalf("gates in the namespace sandbox: offered = %v", got)
+	}
+	for _, tc := range []struct {
+		s       *spec.Spec
+		c       *Config
+		ns, def bool
+	}{
+		{none, c, true, true},
+		{base, &Config{Sandbox: "direct-unsafe"}, true, true},
+		{base, c, false, true},
+		{base, c, true, false},
+	} {
+		if unattendedOffered(tc.s, tc.c, tc.ns, tc.def) {
+			t.Fatalf("%+v offered", tc)
+		}
+	}
+	if got := unattendedOffered(none, &Config{AgentEngineHomes: map[string]string{"claude": "/data01/h"}}, true, true); got != (runtime.GOOS == "linux") {
+		t.Fatalf("the agent jail: offered = %v", got)
+	}
+	onRoot := fakehost.New("1 0 8:2 / / rw - ext4 /dev/sda2 rw\n")
+	err := checkRootWrites(onRoot, rootWritePaths("/home/n/.spawn-node/state", "/var/lib/spawn-node", c))
+	var ee *heartbeat.ExitError
+	if !errors.As(err, &ee) || ee.Code != ExitRootWrite {
+		t.Fatalf("node data on /: %v", err)
+	}
+	data := fakehost.New("1 0 8:2 / / rw - ext4 /dev/sda2 rw\n2 1 8:16 / /data01 rw - xfs /dev/sdb rw\n")
+	if err := checkRootWrites(data, rootWritePaths("/data01/state", "/data01/spawn-node", &Config{L1Roots: []string{"/data01"}})); err != nil {
+		t.Fatalf("node data on a data mount: %v", err)
+	}
+
+	if runtime.GOOS != "linux" {
+		return
+	}
+	n := newNode(t)
+	n.cfg.Sandbox = "" // the namespace sandbox, no l1_roots
+	st, err := identity.Open(filepath.Join(n.root, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	counter := func() string {
+		b, _ := os.ReadFile(filepath.Join(st.Dir, identity.BootCounterFile))
+		return string(b)
+	}
+	boot := counter()
+	err = Run(context.Background(), Options{Gateway: n.g, Root: n.root, State: st, Config: n.cfg,
+		SandboxSupported: func() bool { return true }, Disks: onRoot})
+	if !errors.As(err, &ee) || ee.Code != ExitRootWrite {
+		t.Fatalf("Run = %v, want exit %d", err, ExitRootWrite)
+	}
+	if counter() != boot {
+		t.Fatal("a boot was spent")
+	}
+	if _, err := os.Stat(filepath.Join(n.root, "cas")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the store was made: %v", err)
 	}
 }

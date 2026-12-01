@@ -183,8 +183,8 @@ type Watchdog struct {
 	Tiers Tiers
 
 	mu       sync.Mutex
-	killers  map[string]func(reason string) // jobs watched for the tier rules only
-	victims  map[string]bool                // tier victims not yet gone
+	killers  map[string]watched // jobs watched for the tier rules only (agents)
+	victims  map[string]bool    // tier victims not yet gone
 	jobs     map[string]*entry
 	exits    []exited
 	baseline int64
@@ -277,7 +277,7 @@ func (w *Watchdog) shmemTick() string {
 		w.mu.Unlock()
 		return ""
 	}
-	if len(w.jobs) == 0 && len(w.exits) == 0 || !w.haveBase {
+	if len(w.jobs) == 0 && len(w.exits) == 0 && len(w.killers) == 0 || !w.haveBase {
 		// Idle (and past every grace): the host's own Shmem, whatever it
 		// is now, is the baseline.
 		w.baseline, w.haveBase = shmem, true
@@ -297,6 +297,9 @@ func (w *Watchdog) shmemTick() string {
 	for _, x := range w.exits {
 		allowed = addBytes(allowed, x.charge)
 		dying = dying || x.killed
+	}
+	for _, k := range w.killers {
+		allowed = addBytes(allowed, k.charge) // an agent's own tmpfs
 	}
 	growth := shmem - w.baseline
 	jobs := make([]*entry, 0, len(w.jobs))

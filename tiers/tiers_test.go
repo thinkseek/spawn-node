@@ -126,16 +126,21 @@ func TestL1(t *testing.T) {
 	if err != nil || l.Root != "/data00" {
 		t.Fatalf("second reserve: %+v %v", l, err)
 	}
-	// D2: a root a lease holds under F_L1/2.
-	if p := tr.Pressure(); !p.L1Kill {
-		t.Fatalf("D2 not seen with /data01 at 10 GiB under a 64 GiB floor: %+v", p)
+	// D2: a root a lease holds under F_L1/2, and only that root.
+	if p := tr.L1Pressured(); len(p) != 1 || p[0] != "/data01" {
+		t.Fatalf("D2 not seen with /data01 at 10 GiB under a 64 GiB floor: %v", p)
 	}
 	if id, ok := tr.Newest(L1); !ok || id != "b.1" {
 		t.Fatalf("newest L1 %q %v", id, ok)
 	}
+	// The victim is on the pressured mount, never the newer job on the
+	// healthy one.
+	if id, ok := tr.NewestL1On(tr.L1Pressured()); !ok || id != "a.1" {
+		t.Fatalf("newest L1 on /data01 %q %v", id, ok)
+	}
 	tr.Release("a.1")
-	if p := tr.Pressure(); p.L1Kill {
-		t.Fatalf("D2 on a root no lease holds: %+v", p)
+	if p := tr.L1Pressured(); len(p) != 0 {
+		t.Fatalf("D2 on a root no lease holds: %v", p)
 	}
 	// No root measurable: L1 closed.
 	tr = New(Config{L1CapMB: 1024, L1Roots: []string{"/gone"}, Statfs: d.statfs})
@@ -189,7 +194,7 @@ func TestWatermarks(t *testing.T) {
 		t.Error("D2 is avail < F_L1/2")
 	}
 	tr := New(Config{L0: watchdog.NewBudget(1 << 20), Memory: memOf(hostmem.Sample{TotalBytes: 2 * tib, AvailBytes: 10 * gib})})
-	if p := tr.Pressure(); !p.PreOOM {
+	if !tr.PreOOM() {
 		t.Fatal("W3 not seen")
 	}
 }

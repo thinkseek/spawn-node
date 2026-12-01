@@ -228,6 +228,14 @@ func RunInit() int {
 			return fail(ErrMount, "bind %s: %v", b.Dst, err)
 		}
 	}
+	// 4b. "/" read-only (§1.5): the gate writes only its slot and the
+	// mounts below "/" (a tmpfs, an L1 data mount), never the root device.
+	if err := remountReadOnly("/", "/"); err != nil {
+		return fail(ErrMount, "/: %v", err)
+	}
+	if err := assertRootReadOnly(); err != nil {
+		return fail(ErrMount, "%v", err)
+	}
 	// 5. Drop everything; no_new_privs; verify; assert again.
 	if err := dropAllCaps(); err != nil {
 		return fail(ErrCapDrop, "%v", err)
@@ -289,6 +297,21 @@ func RunInit() int {
 	o.Verdict, o.HasVerdict = readVerdict(plan.at(plan.Verdict))
 	report(o)
 	return 0
+}
+
+// assertRootReadOnly: making a name directly under "/" fails with EROFS
+// (the mount's read-only check comes before any permission check).
+func assertRootReadOnly() error {
+	p := "/.spawn-node-rw-probe-" + strconv.Itoa(os.Getpid())
+	err := syscall.Mkdir(p, 0o700)
+	if err == nil {
+		_ = syscall.Rmdir(p)
+		return errors.New("/ is writable after the read-only remount")
+	}
+	if !errors.Is(err, syscall.EROFS) {
+		return fmt.Errorf("/ after the read-only remount: %v, want EROFS", err)
+	}
+	return nil
 }
 
 // assertMasked: each path must fail to open or list nothing.
@@ -376,8 +399,14 @@ func bindReadOnly(src, dst string) error {
 	if err := syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
 		return err
 	}
+	return remountReadOnly(dst, src)
+}
+
+// remountReadOnly makes the mount at dst read-only (nosuid, nodev), keeping
+// the flags a user namespace may not clear (statfs of statPath).
+func remountReadOnly(dst, statPath string) error {
 	var st syscall.Statfs_t
-	if err := syscall.Statfs(src, &st); err != nil {
+	if err := syscall.Statfs(statPath, &st); err != nil {
 		return err
 	}
 	flags := uintptr(syscall.MS_BIND | syscall.MS_REMOUNT | msRDOnly | syscall.MS_NOSUID | syscall.MS_NODEV)

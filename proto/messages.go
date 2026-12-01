@@ -129,8 +129,8 @@ func ValidLeasePhase(p LeasePhase) bool {
 }
 
 // BeatLease is one entry of a beat's `leases`. Phase and ElapsedS are
-// informational and are dropped, after the beat's disk telemetry, when a
-// beat nears 4 KiB.
+// informational: the first thing dropped when a beat nears 4 KiB (before
+// the disk telemetry).
 type BeatLease struct {
 	JobID      string     `json:"job_id"`
 	LeaseEpoch uint64     `json:"lease_epoch"`
@@ -185,8 +185,8 @@ type Heartbeat struct {
 	// ephemeral_ram_budget_bytes flat in the beat; nil omits all three
 	// (check it before reading them).
 	*Memory
-	// Disks and RootDiskMisuse are the host's storage telemetry, the first
-	// thing dropped when a beat nears 4 KiB.
+	// Disks and RootDiskMisuse are the host's storage telemetry, dropped
+	// when a beat nears 4 KiB after the leases' phase and elapsed_s.
 	Disks          []Disk          `json:"disks,omitempty"`
 	RootDiskMisuse *RootDiskMisuse `json:"root_disk_misuse,omitempty"`
 }

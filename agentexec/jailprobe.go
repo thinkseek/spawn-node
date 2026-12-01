@@ -59,16 +59,21 @@ func JailVersion(out string) string {
 
 // JailProbe is the startup jail check (§4.8).
 type JailProbe struct {
-	Bwrap   string // absolute
-	Empty   string // the jail's empty 0444 file
-	NodeKey string // a file the jail must hide (node.key)
-	Scratch string // a directory the probe may write under (L1)
-	Timeout time.Duration
+	Bwrap   string   // absolute
+	Empty   string   // the jail's empty 0444 file
+	Masks   []string // the jail's full mask set (the node key's directory among them)
+	NodeKey string   // a file the jail must hide (node.key)
+	// Unreachable are paths that must not exist inside the jail: the
+	// spawn-hc socket the node's terminals run under.
+	Unreachable []string
+	Scratch     string // a host-writable directory (L1) the probe works in
+	Timeout     time.Duration
 }
 
 // Run checks bwrap: `--version` answers, `--help` documents --size, and a
-// smoke jail (masking NodeKey's directory and file) can write its own
-// tmpfs, cannot write / (EROFS) and reads NodeKey as empty. It returns
+// smoke jail with the node's masks can write its own tmpfs, gets EROFS
+// writing a directory the host can write (the read-only root bind), reads
+// NodeKey as empty and reaches none of Unreachable. It returns
 // versions["agent-jail"].
 func (p JailProbe) Run(ctx context.Context) (string, error) {
 	if runtime.GOOS != "linux" {
@@ -105,22 +110,29 @@ func (p JailProbe) Run(ctx context.Context) (string, error) {
 	if err := os.Mkdir(l0, 0o700); err != nil {
 		return "", err
 	}
-	j := Jail{Bwrap: p.Bwrap, Empty: p.Empty, Masks: []string{p.NodeKey, filepath.Dir(p.NodeKey)}}
-	argv := []string{p.Bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--die-with-parent", "--unshare-pid"}
-	for _, m := range j.resolve() {
+	masks := append(append([]string(nil), p.Masks...), p.NodeKey, filepath.Dir(p.NodeKey))
+	argv := []string{"--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--die-with-parent", "--unshare-pid"}
+	for _, m := range resolveMasks(masks, nil) {
+		if withinDir(m.path, dir) {
+			continue // never hide the probe's own directory
+		}
 		if m.dir {
 			argv = append(argv, "--tmpfs", m.path)
 		} else {
-			argv = append(argv, "--ro-bind", j.Empty, m.path)
+			argv = append(argv, "--ro-bind", p.Empty, m.path)
 		}
 	}
 	script := `set -u
 echo ok > "$1/w" || { echo tmpfs-write; exit 3; }
-if ( : > /spawn-jail-probe ) 2>/dev/null; then echo root-writable; exit 4; fi
-if [ -s "$2" ]; then echo key-readable; exit 5; fi
+msg=$( ( : > "$2/root-write" ) 2>&1 ) && { echo root-writable; exit 4; }
+case "$msg" in *"Read-only file system"*) ;; *) echo "root-write-not-erofs: $msg"; exit 4;; esac
+[ -s "$3" ] && { echo key-readable; exit 5; }
+shift 3
+for p in "$@"; do [ -e "$p" ] && { echo "reachable: $p"; exit 6; }; done
 echo jailed`
-	argv = append(argv, "--size", "1048576", "--tmpfs", l0, "--", "/bin/sh", "-c", script, "sh", l0, p.NodeKey)
-	out, err := run(argv[1:]...)
+	argv = append(argv, "--size", "1048576", "--tmpfs", l0, "--", "/bin/sh", "-c", script, "sh", l0, dir, p.NodeKey)
+	argv = append(argv, p.Unreachable...)
+	out, err := run(argv...)
 	if err != nil || !strings.Contains(out, "jailed") {
 		return "", fmt.Errorf("agent jail: smoke jail failed: %v: %s", err, firstLineLimited(out, 160))
 	}

@@ -324,13 +324,16 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
 	}
-	hb.Disks, hb.RootDiskMisuse = nil, nil
-	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
-		return body, err == nil, err
-	}
+	// Over budget: the leases' phase and elapsed go first (progress
+	// detail), then the disks (the storage evidence a scheduler and the
+	// root-disk alarm act on).
 	for i := range hb.Leases {
 		hb.Leases[i].Phase, hb.Leases[i].ElapsedS = "", nil
 	}
+	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
+		return body, err == nil, err
+	}
+	hb.Disks, hb.RootDiskMisuse = nil, nil
 	if body, err = hb.Marshal(); err != nil {
 		return nil, false, err
 	}

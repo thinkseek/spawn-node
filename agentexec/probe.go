@@ -120,7 +120,7 @@ func ProbeEngine(ctx context.Context, engine, binPath string) EngineProbeResult 
 	}
 	resolved := strings.TrimSpace(binPath)
 	if resolved == "" {
-		lp, err := exec.LookPath(engine)
+		lp, err := exec.LookPath(EngineBinary(engine, ""))
 		if err != nil {
 			res.Error = err.Error()
 			return res
