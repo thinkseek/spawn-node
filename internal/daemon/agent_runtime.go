@@ -268,6 +268,11 @@ func recoverAgentResult(e leases.Entry, resultDir string, primary ed25519.Public
 		logf("leases: %s@%d: recovery: %v", e.JobID, e.LeaseEpoch, err)
 		return 0, false
 	}
+	// A result the node persisted before it stopped (sandbox_failed,
+	// inputs_missing, a completed one) stands, hand-back or not.
+	if code, ok := agentexec.PersistedResult(resultDir, g.JobID, g.LeaseEpoch); ok {
+		return code, true
+	}
 	for _, d := range dirs {
 		if _, err := os.Lstat(filepath.Join(d, "out", agentexec.HandoffFile)); err != nil {
 			continue

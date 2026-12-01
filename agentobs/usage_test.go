@@ -110,11 +110,18 @@ func TestSessionTailerParity(t *testing.T) {
 	}
 	key := func(u UsageLine) string { return UsageKey("b00tb00t", "a-job", u.ModelUsage) }
 	tl := NewSessionTailer(cfg, session, key)
-	got := tl.Poll(false)
+	got, _, err := tl.Poll(false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(f, src, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got = append(got, tl.Poll(true)...)
+	rest, complete, err := tl.Poll(true)
+	if err != nil || !complete {
+		t.Fatalf("drain: complete=%v err=%v", complete, err)
+	}
+	got = append(got, rest...)
 	want := []UsageLine{
 		{proto.ModelUsage{MessageID: "msg_1", Model: "claude-opus-5-5", InputTokens: 10, OutputTokens: 5, CacheWriteTokens: 20, CacheReadTokens: 30}, 1_793_771_172_345},
 		{proto.ModelUsage{MessageID: "msg_1", Model: "claude-opus-5-5", InputTokens: 10, OutputTokens: 9, CacheWriteTokens: 20, CacheReadTokens: 30}, 1_793_771_173_000},
@@ -130,7 +137,7 @@ func TestSessionTailerParity(t *testing.T) {
 			t.Errorf("entry %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}
-	if tl.Poll(true) != nil {
+	if again, _, _ := tl.Poll(true); again != nil {
 		t.Fatal("a re-poll yielded again")
 	}
 	// Each one is an entry spawn-core's `usage_of` reads back unchanged.

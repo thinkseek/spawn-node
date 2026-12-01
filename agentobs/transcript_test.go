@@ -14,6 +14,16 @@ func usageLine(id string) string {
 	return `{"type":"assistant","timestamp":"2026-11-04T05:46:12.345Z","message":{"id":"` + id + `","model":"m","usage":{"input_tokens":1}}}` + "\n"
 }
 
+// poll is Poll(drain) for the lines alone, failing t on an error.
+func poll(t *testing.T, tl *SessionTailer, drain bool) []UsageLine {
+	t.Helper()
+	got, _, err := tl.Poll(drain)
+	if err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	return got
+}
+
 func tailerFixture(t *testing.T) (cfg, file string, tl *SessionTailer) {
 	t.Helper()
 	cfg = t.TempDir()
@@ -27,16 +37,18 @@ func tailerFixture(t *testing.T) (cfg, file string, tl *SessionTailer) {
 	return cfg, file, NewSessionTailer(cfg, session, key)
 }
 
-// Only complete lines are read; a partial last line waits for its '\n';
-// a line over MaxUsageLineBytes is skipped whole, never parsed in part.
+// While the engine runs (no drain), only complete lines are read; a
+// partial last line waits for its '\n'; a line over MaxUsageLineBytes is
+// skipped whole, never parsed in part.
 func TestSessionTailerPartialAndOversizedLines(t *testing.T) {
 	_, file, tl := tailerFixture(t)
 	part := usageLine("msg_2")
 	if err := os.WriteFile(file, []byte(usageLine("msg_1")+part[:20]), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := tl.Poll(true); len(got) != 1 || got[0].MessageID != "msg_1" {
-		t.Fatalf("first poll %+v", got)
+	got, complete, err := tl.Poll(false)
+	if err != nil || complete || len(got) != 1 || got[0].MessageID != "msg_1" {
+		t.Fatalf("first poll %+v complete=%v err=%v", got, complete, err)
 	}
 	big := `{"x":"` + strings.Repeat("a", MaxUsageLineBytes+10) + `"}` + "\n"
 	f, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0)
@@ -45,8 +57,8 @@ func TestSessionTailerPartialAndOversizedLines(t *testing.T) {
 	}
 	f.WriteString(part[20:] + big + usageLine("msg_3"))
 	f.Close()
-	got := tl.Poll(true)
-	if len(got) != 2 || got[0].MessageID != "msg_2" || got[1].MessageID != "msg_3" {
+	got, complete, err = tl.Poll(true)
+	if err != nil || !complete || len(got) != 2 || got[0].MessageID != "msg_2" || got[1].MessageID != "msg_3" {
 		t.Fatalf("after the oversized line: %+v", got)
 	}
 }
@@ -59,12 +71,17 @@ func TestSessionTailerRefusesFIFOAndSymlinks(t *testing.T) {
 	if err := syscall.Mkfifo(file, 0o600); err != nil {
 		t.Skipf("mkfifo: %v", err)
 	}
-	done := make(chan []UsageLine, 1)
-	go func() { done <- tl.Poll(true) }()
+	type res struct {
+		got      []UsageLine
+		complete bool
+		err      error
+	}
+	done := make(chan res, 1)
+	go func() { g, c, e := tl.Poll(true); done <- res{g, c, e} }()
 	select {
-	case got := <-done:
-		if len(got) != 0 {
-			t.Fatalf("a FIFO yielded %+v", got)
+	case r := <-done:
+		if len(r.got) != 0 || r.complete || r.err == nil {
+			t.Fatalf("a FIFO yielded %+v (complete=%v err=%v)", r.got, r.complete, r.err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a FIFO transcript blocked the poll")
@@ -78,8 +95,8 @@ func TestSessionTailerRefusesFIFOAndSymlinks(t *testing.T) {
 	if err := os.Symlink(host, file); err != nil {
 		t.Fatal(err)
 	}
-	if got := tl.Poll(true); len(got) != 0 {
-		t.Fatalf("a symlinked transcript was read: %+v", got)
+	if got, complete, err := tl.Poll(true); len(got) != 0 || complete || err == nil {
+		t.Fatalf("a symlinked transcript was read: %+v (complete=%v err=%v)", got, complete, err)
 	}
 	cfg, file, tl := tailerFixture(t)
 	if err := os.RemoveAll(filepath.Dir(file)); err != nil {
@@ -91,12 +108,12 @@ func TestSessionTailerRefusesFIFOAndSymlinks(t *testing.T) {
 	if err := os.Rename(host, filepath.Join(filepath.Dir(host), filepath.Base(file))); err != nil {
 		t.Fatal(err)
 	}
-	if got := tl.Poll(true); len(got) != 0 {
+	if got, _, _ := tl.Poll(true); len(got) != 0 {
 		t.Fatalf("a symlinked project directory was followed: %+v", got)
 	}
 	cfg, _, _ = tailerFixture(t)
-	if got := NewSessionTailer(cfg, "../../x", func(u UsageLine) string { return u.MessageID }).Poll(true); got != nil {
-		t.Fatalf("a session id with a path: %+v", got)
+	if got, complete, err := NewSessionTailer(cfg, "../../x", func(u UsageLine) string { return u.MessageID }).Poll(true); got != nil || complete || err == nil {
+		t.Fatalf("a session id with a path: %+v (complete=%v err=%v)", got, complete, err)
 	}
 }
 
@@ -112,10 +129,36 @@ func TestSessionTailerPollBudget(t *testing.T) {
 	if err := os.WriteFile(file, b.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := tl.Poll(true); len(got) != 0 || tl.offset > MaxPollBytes {
-		t.Fatalf("one poll read past its budget: offset %d, %+v", tl.offset, got)
+	if got, complete, err := tl.Poll(true); len(got) != 0 || complete || err != nil || tl.offset > MaxPollBytes {
+		t.Fatalf("one poll read past its budget (or claimed it complete=%v): offset %d, %+v %v", complete, tl.offset, got, err)
 	}
-	if got := tl.Poll(true); len(got) != 1 || got[0].MessageID != "msg_end" {
-		t.Fatalf("the next poll: %+v", got)
+	if got, complete, err := tl.Poll(true); len(got) != 1 || got[0].MessageID != "msg_end" || !complete || err != nil {
+		t.Fatalf("the next poll: %+v complete=%v err=%v", got, complete, err)
+	}
+}
+
+// P1-4: no transcript yet is complete (nothing to deliver); a drain reads
+// a last line the engine left without its '\n' at the end of the file.
+func TestSessionTailerCompleteness(t *testing.T) {
+	cfg, file, tl := tailerFixture(t)
+	if got, complete, err := tl.Poll(true); got != nil || !complete || err != nil {
+		t.Fatalf("no transcript: %+v complete=%v err=%v", got, complete, err)
+	}
+	if got, complete, err := NewSessionTailer(filepath.Join(cfg, "none"), "s", nil).Poll(true); got != nil || !complete || err != nil {
+		t.Fatalf("no config directory: %+v complete=%v err=%v", got, complete, err)
+	}
+	last := strings.TrimSuffix(usageLine("msg_last"), "\n")
+	if err := os.WriteFile(file, []byte(usageLine("msg_1")+last), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, complete, _ := tl.Poll(false); len(got) != 1 || complete {
+		t.Fatalf("live poll: %+v complete=%v", got, complete)
+	}
+	got, complete, err := tl.Poll(true)
+	if err != nil || !complete || len(got) != 1 || got[0].MessageID != "msg_last" {
+		t.Fatalf("drain: %+v complete=%v err=%v", got, complete, err)
+	}
+	if fi, _ := os.Stat(file); tl.offset != fi.Size() {
+		t.Fatalf("offset %d after the drain", tl.offset)
 	}
 }

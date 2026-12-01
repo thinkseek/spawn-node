@@ -94,20 +94,31 @@ type rpcResponse struct {
 }
 
 func (c *HerdrClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	return c.callCtx(ctx, method, params, false)
+}
+
+// callCtx is call; with ctxDeadline a deadline ctx carries bounds the call
+// instead of Timeout (terminal.run: spawn-hc may take its whole spawn
+// timeout). Failures before any byte of the request left are marked
+// ErrRequestNotSent: spawn-hc cannot have acted on them.
+func (c *HerdrClient) callCtx(ctx context.Context, method string, params any, ctxDeadline bool) (json.RawMessage, error) {
 	if err := verifySocketOwnerAndMode(c.SocketPath, false); err != nil {
-		return nil, socketCheckError(method, c.SocketPath, err)
+		return nil, notSent(socketCheckError(method, c.SocketPath, err))
 	}
 	timeout := c.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	if _, ok := ctx.Deadline(); ok && ctxDeadline {
+		callCtx, cancel = context.WithCancel(ctx)
+	}
 	defer cancel()
 
 	var d net.Dialer
 	conn, err := d.DialContext(callCtx, "unix", c.SocketPath)
 	if err != nil {
-		return nil, transportError(err, "herdr %s connect %s", method, c.SocketPath)
+		return nil, notSent(transportError(err, "herdr %s connect %s", method, c.SocketPath))
 	}
 	defer conn.Close()
 	if dl, ok := callCtx.Deadline(); ok {
@@ -121,10 +132,13 @@ func (c *HerdrClient) call(ctx context.Context, method string, params any) (json
 		Params:  params,
 	})
 	if err != nil {
-		return nil, err
+		return nil, notSent(err)
 	}
 	reqBytes = append(reqBytes, '\n')
-	if _, err := conn.Write(reqBytes); err != nil {
+	if n, err := conn.Write(reqBytes); err != nil {
+		if n == 0 {
+			return nil, notSent(transportError(err, "herdr %s write", method))
+		}
 		return nil, transportError(err, "herdr %s write", method)
 	}
 
@@ -275,7 +289,7 @@ func (c *HerdrClient) ListTerminalLabels(ctx context.Context) ([]LabeledTerminal
 		if addr == "" {
 			return nil, errors.New("herdr terminal.list: an entry without an address")
 		}
-		if e.Labels == nil {
+		if len(e.Labels) == 0 {
 			g, err := c.call(ctx, "terminal.get", map[string]any{"terminal": addr})
 			if err != nil {
 				return nil, err
@@ -285,6 +299,9 @@ func (c *HerdrClient) ListTerminalLabels(ctx context.Context) ([]LabeledTerminal
 				return nil, fmt.Errorf("herdr terminal.get parse: %w", err)
 			}
 			e.Labels = got.Labels
+		}
+		if len(e.Labels) == 0 {
+			e.Labels = nil // still unknown
 		}
 		out = append(out, LabeledTerminal{Address: addr, Labels: e.Labels})
 	}
@@ -306,6 +323,9 @@ func (c *HerdrClient) GetTerminal(ctx context.Context, addr string) (agentobs.He
 		Running  *bool  `json:"running"`
 		Exit     *int   `json:"exit"`
 		ExitCode *int   `json:"exit_code"`
+		Signal   *int   `json:"signal"`
+		State    string `json:"state"`
+		Reason   string `json:"reason"`
 		PID      int    `json:"pid"`
 		Title    string `json:"title"`
 	}
@@ -316,6 +336,8 @@ func (c *HerdrClient) GetTerminal(ctx context.Context, addr string) (agentobs.He
 		Address: raw.Address,
 		PID:     raw.PID,
 		Title:   raw.Title,
+		Signal:  raw.Signal,
+		State:   raw.State,
 	}
 	if info.Address == "" {
 		info.Address = addr
@@ -325,14 +347,11 @@ func (c *HerdrClient) GetTerminal(ctx context.Context, addr string) (agentobs.He
 	} else if raw.ExitCode != nil {
 		info.Exit = raw.ExitCode
 	}
-	switch {
-	case raw.Alive != nil:
-		info.Alive = *raw.Alive
-	case raw.Running != nil:
-		info.Alive = *raw.Running
-	default:
-		info.Alive = info.Exit == nil
-	}
+	// Any sign of an end wins: herdr-core reports a finished pane as
+	// state "finished", possibly with no exit code and no pid (a signal).
+	ended := raw.State == "finished" || raw.Signal != nil || info.Exit != nil ||
+		(raw.Alive != nil && !*raw.Alive) || (raw.Running != nil && !*raw.Running)
+	info.Alive = !ended
 	if info.Alive && info.Exit == nil && info.PID <= 0 {
 		return agentobs.HerdrTerminalInfo{}, errors.New("herdr terminal.get: a live terminal without a pid")
 	}
@@ -397,7 +416,7 @@ func (c *HerdrClient) RunTerminal(ctx context.Context, req RunTerminalReq) (stri
 	if len(req.Env) > 0 {
 		params["env"] = req.Env
 	}
-	res, err := c.call(ctx, "terminal.run", params)
+	res, err := c.callCtx(ctx, "terminal.run", params, true)
 	if err != nil {
 		return "", err
 	}
@@ -413,10 +432,22 @@ func (c *HerdrClient) RunTerminal(ctx context.Context, req RunTerminalReq) (stri
 	return out.Address, nil
 }
 
-// KillTerminal stops a running terminal via `terminal.kill` and best-effort `terminal.rm`.
+// KillTerminal stops a running terminal via `terminal.kill` only: its
+// record stays, so terminal.get can still confirm it finished.
 func (c *HerdrClient) KillTerminal(ctx context.Context, addr string) error {
 	_, err := c.call(ctx, "terminal.kill", map[string]any{"terminal": addr})
-	_, _ = c.call(ctx, "terminal.rm", map[string]any{"terminal": addr})
+	return err
+}
+
+// TerminalRemover drops a finished terminal's record (`terminal.rm`).
+type TerminalRemover interface {
+	RemoveTerminal(ctx context.Context, addr string) error
+}
+
+// RemoveTerminal drops addr's record via `terminal.rm`: only once the
+// pane's exit is confirmed (it erases the evidence).
+func (c *HerdrClient) RemoveTerminal(ctx context.Context, addr string) error {
+	_, err := c.call(ctx, "terminal.rm", map[string]any{"terminal": addr})
 	return err
 }
 

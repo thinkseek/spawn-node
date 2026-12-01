@@ -484,3 +484,65 @@ func TestBootRefusesEngineHomeInForbiddenPath(t *testing.T) {
 		t.Fatal("a boot was spent")
 	}
 }
+
+// P2-5: a result the node persisted before it stopped (here sandbox_failed,
+// written when the hand-back was refused, no handoff.json anywhere)
+// survives the restart's leases.Open verbatim; a running entry without one
+// is dropped.
+func TestPersistedResultSurvivesLeasesOpen(t *testing.T) {
+	_, primary, _ := ed25519.GenerateKey(nil)
+	pub := primary.Public().(ed25519.PublicKey)
+	state := t.TempDir()
+	results := filepath.Join(state, "results")
+	m, err := leases.Open(state, results, leases.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := func(job string) (*proto.Grant, proto.SignedGrant) {
+		inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: strings.Repeat("a", 40)}})
+		g := proto.Grant{V: 1, JobID: job, LeaseEpoch: 1, NodeID: "node-1", Kind: proto.JobKindAgent, ExpiresMs: 1,
+			Cost: map[string]int64{"agent_claude": 1}, Inputs: inputs}
+		raw, _ := json.Marshal(g)
+		return &g, proto.SignedGrant{Grant: proto.B64U(raw), Sig: proto.B64U(ed25519.Sign(primary, proto.GrantSigningInput(raw)))}
+	}
+	for _, job := range []string{"agent-0000000001", "agent-0000000002"} {
+		g, sg := grant(job)
+		if err := m.Add(g, sg, "b1", nil, time.Now(), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(m.ResultDir(job, 1), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := m.ResultDir("agent-0000000001", 1)
+	logText := []byte("usage not delivered\n")
+	if err := os.WriteFile(filepath.Join(dir, "log"), logText, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	line, err := result.Meta{V: 1, JobID: "agent-0000000001", LeaseEpoch: 1, WrapperError: result.WrapSandboxFailed,
+		LogBytes: int64(len(logText)), StdoutBytes: int64(len(logText)), LogSHA256: proto.SHA256Hex(logText)}.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := result.WriteMeta(dir, line); err != nil {
+		t.Fatal(err)
+	}
+	m.Close()
+	m, err = leases.Open(state, results, leases.Options{Recover: func(e leases.Entry, resultDir string) (int, bool) {
+		return recoverAgentResult(e, resultDir, pub, "node-1", nil, result.Env{}, t.Logf)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	running, pending := m.Snapshot()
+	if len(running) != 0 || len(pending) != 1 || pending[0].JobID != "agent-0000000001" {
+		t.Fatalf("running %v pending %v", running, pending)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, result.MetaFile)); string(got) != string(line) {
+		t.Fatalf("the persisted meta changed: %s", got)
+	}
+	if _, err := os.Stat(m.ResultDir("agent-0000000002", 1)); !os.IsNotExist(err) {
+		t.Fatal("an entry with no result kept its directory")
+	}
+}

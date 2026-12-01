@@ -3,7 +3,12 @@
 package agentexec
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -55,6 +60,7 @@ func TestReapJobProcessesKillsOwnLaunchOnly(t *testing.T) {
 		}
 		return c
 	}
+	q := ReapQuery{Markers: []string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}, MinStartTick: procTicksNow()}
 	mine := start("agent-a", "7", "n1")
 	sameTermEpoch := start("agent-b", "7", "n2")
 	otherEpoch := start("agent-a", "8", "n3")
@@ -64,7 +70,7 @@ func TestReapJobProcessesKillsOwnLaunchOnly(t *testing.T) {
 			_ = c.Wait()
 		}
 	}()
-	n, err := reapJobProcesses([]string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"})
+	n, err := reapJobProcesses(q)
 	if err != nil || n != 1 {
 		t.Fatalf("reap = %d, %v; want 1", n, err)
 	}
@@ -76,10 +82,98 @@ func TestReapJobProcessesKillsOwnLaunchOnly(t *testing.T) {
 			t.Fatalf("%s: killed", name)
 		}
 	}
-	if n, _ := reapJobProcesses([]string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}); n != 0 {
-		t.Fatalf("second scan found %d", n)
+	if n, err := reapJobProcesses(q); n != 0 || err != nil {
+		t.Fatalf("second scan found %d (%v)", n, err)
 	}
-	if _, err := reapJobProcesses(nil); err == nil {
+	if _, err := reapJobProcesses(ReapQuery{}); err == nil {
 		t.Fatal("an empty identity matched everything")
+	}
+	if procTicksNow() == 0 {
+		t.Fatal("no /proc clock")
+	}
+}
+
+// fakeProc writes a /proc/<pid> entry: its state and start tick, its
+// real/effective uid, and its environment (env "" with unreadable: mode
+// 0; a nil env: no environ file).
+func fakeProc(t *testing.T, root string, pid int, state string, start uint64, uid int, env []string, unreadable bool) {
+	t.Helper()
+	dir := filepath.Join(root, strconv.Itoa(pid))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stat := fmt.Sprintf("%d (agent) %s%s %d 0 0\n", pid, state, strings.Repeat(" 0", 18), start)
+	status := fmt.Sprintf("Name:\tagent\nUid:\t%d\t%d\t%d\t%d\n", uid, uid, uid, uid)
+	for name, body := range map[string]string{"stat": stat, "status": status} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if env == nil {
+		return
+	}
+	mode := os.FileMode(0o600)
+	if unreadable {
+		mode = 0
+	}
+	if err := os.WriteFile(filepath.Join(dir, "environ"), []byte(strings.Join(env, "\x00")+"\x00"), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// P1-3: the scan is complete or an error. A process of the user that may
+// be the launch and whose environment cannot be read fails the scan (its
+// exit cannot be confirmed); one that predates the launch, another user's,
+// a zombie and one gone mid-scan are skipped.
+func TestReapJobProcessesAtCompleteness(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-0 files")
+	}
+	uid := os.Getuid()
+	ids := []string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}
+	const min = 50_000
+	scan := func(build func(root string)) (int, []int, error) {
+		root := t.TempDir()
+		build(root)
+		var killed []int
+		n, err := reapJobProcessesAt(root, uid, min, ids, func(pid int) { killed = append(killed, pid) })
+		return n, killed, err
+	}
+	n, killed, err := scan(func(root string) {
+		fakeProc(t, root, 100, "S", min+10, uid, ids, false)                 // the launch
+		fakeProc(t, root, 101, "S", min+10, uid+1, ids, false)               // another user's
+		fakeProc(t, root, 102, "Z", min+10, uid, ids, false)                 // a zombie
+		fakeProc(t, root, 103, "S", min-10, uid, []string{"X=1"}, true)      // predates the launch, not dumpable
+		fakeProc(t, root, 104, "S", min+10, uid, nil, false)                 // gone before its environ was read
+		fakeProc(t, root, 105, "S", min+10, uid, []string{"OTHER=1"}, false) // not this launch
+		_ = os.MkdirAll(filepath.Join(root, "106"), 0o755)                   // gone before its stat was read
+		_ = os.MkdirAll(filepath.Join(root, "self"), 0o755)
+	})
+	if err != nil || n != 1 || len(killed) != 1 || killed[0] != 100 {
+		t.Fatalf("scan = %d %v %v; want only pid 100", n, killed, err)
+	}
+	for name, build := range map[string]func(string){
+		"unreadable environ of a process started after the watermark": func(root string) {
+			fakeProc(t, root, 200, "S", min+10, uid, ids, true)
+		},
+		"unreadable stat": func(root string) {
+			fakeProc(t, root, 201, "S", min+10, uid, ids, false)
+			_ = os.Chmod(filepath.Join(root, "201", "stat"), 0)
+		},
+		"unreadable status": func(root string) {
+			fakeProc(t, root, 202, "S", min+10, uid, ids, false)
+			_ = os.Chmod(filepath.Join(root, "202", "status"), 0)
+		},
+	} {
+		if n, _, err := scan(build); err == nil {
+			t.Errorf("%s: scan claimed complete (%d found)", name, n)
+		}
+	}
+	// No watermark (no /proc clock): an unreadable environ of the user's
+	// is never assumed to predate the launch.
+	root := t.TempDir()
+	fakeProc(t, root, 300, "S", 1, uid, ids, true)
+	if _, err := reapJobProcessesAt(root, uid, 0, ids, nil); err == nil {
+		t.Fatal("without a watermark an unreadable process was skipped")
 	}
 }

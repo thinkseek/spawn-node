@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"regexp"
 	"slices"
@@ -64,19 +65,24 @@ func (t *SessionTailer) Path() string {
 }
 
 // find looks for the transcript: projects/<dir>/<session>.jsonl, <dir> a
-// real directory (not a symlink), the file a regular one.
-func (t *SessionTailer) find(root *os.Root) bool {
+// real directory (not a symlink), the file a regular one. Not there yet
+// (no projects/, no such file) is (false, nil); a failure to look is an
+// error.
+func (t *SessionTailer) find(root *os.Root) (bool, error) {
 	if !sessionRE.MatchString(t.session) {
-		return false
+		return false, fmt.Errorf("transcript: session id %q", t.session)
 	}
 	d, err := root.Open("projects")
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	ents, err := d.ReadDir(-1)
 	d.Close()
 	if err != nil {
-		return false
+		return false, err
 	}
 	slices.SortFunc(ents, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	for _, e := range ents {
@@ -84,12 +90,18 @@ func (t *SessionTailer) find(root *os.Root) bool {
 			continue
 		}
 		rel := "projects/" + e.Name() + "/" + t.session + ".jsonl"
-		if fi, err := root.Lstat(rel); err == nil && fi.Mode().IsRegular() {
+		fi, err := root.Lstat(rel)
+		switch {
+		case err == nil && fi.Mode().IsRegular():
 			t.rel = rel
-			return true
+			return true, nil
+		case err == nil:
+			return false, fmt.Errorf("%w: %s", ErrTranscript, rel)
+		case !errors.Is(err, fs.ErrNotExist):
+			return false, err
 		}
 	}
-	return false
+	return false, nil
 }
 
 // open opens the transcript without blocking or following a symlink and
@@ -109,19 +121,28 @@ func (t *SessionTailer) open(root *os.Root) (*os.File, os.FileInfo, error) {
 
 // Poll reads what the engine appended since the last call (all of it when
 // drain, within the poll's budget) and returns each new usage line in file
-// order.
-func (t *SessionTailer) Poll(drain bool) []UsageLine {
+// order. complete says the transcript was read to its end: no error, the
+// offset at its size, nothing left over for want of budget (no transcript
+// yet is complete). With drain, a last line without its '\n' at the end is
+// read too.
+func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err error) {
 	root, err := os.OpenRoot(t.configDir)
 	if err != nil {
-		return nil
+		if errors.Is(err, fs.ErrNotExist) && t.rel == "" {
+			return nil, true, nil
+		}
+		return nil, false, err
 	}
 	defer root.Close()
-	if t.rel == "" && !t.find(root) {
-		return nil
+	if t.rel == "" {
+		found, err := t.find(root)
+		if err != nil || !found {
+			return nil, err == nil, err
+		}
 	}
 	f, fi, err := t.open(root)
 	if err != nil {
-		return nil
+		return nil, false, err
 	}
 	defer f.Close()
 	if fi.Size() < t.offset {
@@ -130,15 +151,31 @@ func (t *SessionTailer) Poll(drain bool) []UsageLine {
 	deadline := time.Now().Add(MaxPollTime)
 	budget := int64(MaxPollBytes)
 	var out []UsageLine
+	add := func(rl []byte) {
+		l := strings.TrimSpace(string(rl))
+		if l == "" {
+			return
+		}
+		u, ok := ClaudeUsage(l)
+		if !ok {
+			return
+		}
+		k := t.key(u)
+		if t.seen[k] {
+			return
+		}
+		t.seen[k] = true
+		out = append(out, u)
+	}
 	buf := make([]byte, min(int64(MaxUsageLineBytes), max(fi.Size()-t.offset, 0)))
 	for budget > 0 && time.Now().Before(deadline) && fi.Size() > t.offset {
 		n := min(int64(len(buf)), budget, fi.Size()-t.offset)
 		got, err := f.ReadAt(buf[:n], t.offset)
-		if got == 0 && err != nil && !errors.Is(err, io.EOF) {
-			return out
+		if err != nil && !errors.Is(err, io.EOF) {
+			return out, false, err
 		}
 		if got == 0 {
-			return out
+			return out, false, io.ErrUnexpectedEOF // the file shrank under us
 		}
 		chunk := buf[:got]
 		budget -= int64(got)
@@ -155,32 +192,24 @@ func (t *SessionTailer) Poll(drain bool) []UsageLine {
 		lastNL := bytes.LastIndexByte(chunk, '\n')
 		if lastNL < 0 {
 			if int64(got) < MaxUsageLineBytes {
-				return out // a partial line: wait for its '\n'
+				if drain && t.offset+int64(got) == fi.Size() {
+					add(chunk) // the engine is gone: its last line ends at EOF
+					t.offset = fi.Size()
+					continue
+				}
+				return out, false, nil // a partial line: wait for its '\n'
 			}
 			t.offset += int64(got) // a line over the cap: dropped whole
 			t.skipping = true
 			continue
 		}
 		t.offset += int64(lastNL) + 1
-		for _, rl := range bytes.Split(chunk[:lastNL], []byte("\n")) {
-			l := strings.TrimSpace(string(rl))
-			if l == "" {
-				continue
-			}
-			u, ok := ClaudeUsage(l)
-			if !ok {
-				continue
-			}
-			k := t.key(u)
-			if t.seen[k] {
-				continue
-			}
-			t.seen[k] = true
-			out = append(out, u)
+		for rl := range bytes.SplitSeq(chunk[:lastNL], []byte("\n")) {
+			add(rl)
 		}
 		if !drain {
-			return out
+			return out, t.offset >= fi.Size(), nil
 		}
 	}
-	return out
+	return out, t.offset >= fi.Size(), nil
 }
