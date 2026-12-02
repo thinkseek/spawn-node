@@ -302,16 +302,16 @@ func TestVisibleMaskAliases(t *testing.T) {
 	if len(al) != 1 || al[0].path != "/etc/secret" {
 		t.Fatalf("aliases %+v", al)
 	}
-	if err := visibleMaskAlias(al, lookup(map[string]fileID{"/etc/secret": maskTmpfs})); err != nil {
+	if err := visibleMaskAlias(al, lookup(map[string]fileID{"/etc/secret": maskTmpfs}), nil); err != nil {
 		t.Fatalf("a covered mask: %v", err)
 	}
 	// 2. "/" holds ~/.ssh under the shield of ~: not there (hidden); the
 	// same, re-exposed (the shield binding it back): visible.
 	al = maskAliases(ms, []fileID{ssh})
-	if err := visibleMaskAlias(al, lookup(nil)); err != nil {
+	if err := visibleMaskAlias(al, lookup(nil), nil); err != nil {
 		t.Fatalf("a shielded mask: %v", err)
 	}
-	if err := visibleMaskAlias(al, lookup(map[string]fileID{"/home/u/.ssh": ssh})); err == nil {
+	if err := visibleMaskAlias(al, lookup(map[string]fileID{"/home/u/.ssh": ssh}), nil); err == nil {
 		t.Fatal("a re-exposed mask passed")
 	}
 	// 3. A bind of a masked filesystem's part at /var/alias, outside slot,
@@ -325,11 +325,11 @@ func TestVisibleMaskAliases(t *testing.T) {
 		t.Fatalf("/var/alias not an alias of the vault: %+v", al)
 	}
 	reach := map[string]fileID{"/etc/secret": maskTmpfs, "/var/alias": {Path: "/var/alias", SBDev: "0:70", SBPath: "/k"}}
-	if err := visibleMaskAlias(al, lookup(reach, "/etc/secret/vault")); err == nil || !strings.Contains(err.Error(), "/var/alias") {
+	if err := visibleMaskAlias(al, lookup(reach, "/etc/secret/vault"), nil); err == nil || !strings.Contains(err.Error(), "/var/alias") {
 		t.Fatalf("an external alias of a masked submount: %v", err)
 	}
 	delete(reach, "/var/alias")
-	if err := visibleMaskAlias(al, lookup(reach, "/etc/secret/vault")); err != nil {
+	if err := visibleMaskAlias(al, lookup(reach, "/etc/secret/vault"), nil); err != nil {
 		t.Fatalf("the alias hidden: %v", err)
 	}
 	// 4. A bind of /etc at /mnt/etc exposes the masked /etc/secret at
@@ -340,13 +340,13 @@ func TestVisibleMaskAliases(t *testing.T) {
 		t.Fatalf("/mnt/etc/secret not an alias: %+v", al)
 	}
 	reach = map[string]fileID{"/etc/secret": maskTmpfs, "/mnt/etc/secret": {Path: "/mnt/etc/secret", SBDev: "8:1", SBPath: "/etc/secret"}}
-	if err := visibleMaskAlias(al, lookup(reach)); err == nil {
+	if err := visibleMaskAlias(al, lookup(reach), nil); err == nil {
 		t.Fatal("a parent bind exposing the mask passed")
 	}
 	// The alias path reaching another directory of that filesystem (the
 	// directory there replaced): not the mask's files.
 	reach["/mnt/etc/secret"] = fileID{Path: "/mnt/etc/secret", SBDev: "8:1", SBPath: "/etc/other"}
-	if err := visibleMaskAlias(al, lookup(reach)); err != nil {
+	if err := visibleMaskAlias(al, lookup(reach), nil); err != nil {
 		t.Fatalf("another directory of the filesystem: %v", err)
 	}
 	// Another filesystem, or another part of this one: no alias.
@@ -355,7 +355,7 @@ func TestVisibleMaskAliases(t *testing.T) {
 		t.Fatalf("unrelated mounts taken for aliases: %+v", al)
 	}
 	// A lookup failing otherwise fails closed.
-	if err := visibleMaskAlias([]maskAlias{{path: "/x", mask: secret}}, func(string) (fileID, error) { return fileID{}, syscall.EIO }); err == nil {
+	if err := visibleMaskAlias([]maskAlias{{path: "/x", mask: secret}}, func(string) (fileID, error) { return fileID{}, syscall.EIO }, nil); err == nil {
 		t.Fatal("an EIO lookup passed")
 	}
 }
@@ -384,11 +384,43 @@ func TestDeletedBindPlace(t *testing.T) {
 		}
 		return fileID{}, &fs.PathError{Op: "open", Path: p, Err: syscall.ENOENT}
 	}
-	if err := visibleMaskAlias(al, lookup); err != nil {
+	if err := visibleMaskAlias(al, lookup, nil); err != nil {
 		t.Fatalf("the masked file: %v", err)
 	}
 	reach["/var/alias"] = fileID{Path: "/var/alias", SBDev: "0:45", SBPath: "/bus"}
-	if err := visibleMaskAlias(al, lookup); err == nil {
+	if err := visibleMaskAlias(al, lookup, nil); err == nil {
 		t.Fatal("an alias of the masked file passed")
+	}
+}
+
+// Review round 26 (P1-1): a shielded directory shown elsewhere is visible
+// unless a kept path placed in it puts that very part back (the slot, a
+// kept path of the home): covered by place, never by path alone.
+func TestShieldAliasCoveredOnlyByKeptPlace(t *testing.T) {
+	gate := fileID{Path: "/l1/spawn-node/gate", SBDev: "8:1", SBPath: "/l1/spawn-node/gate"}
+	slot := fileID{Path: "/l1/spawn-node/gate/g01", SBDev: "8:1", SBPath: "/l1/spawn-node/gate/g01"}
+	reach := map[string]fileID{
+		"/pub/slot":    {Path: "/pub/slot", SBDev: "8:1", SBPath: "/l1/spawn-node/gate/g01"},
+		"/pub/sibling": {Path: "/pub/sibling", SBDev: "8:1", SBPath: "/l1/spawn-node/gate/g02"},
+		"/pub/gate":    {Path: "/pub/gate", SBDev: "8:1", SBPath: "/l1/spawn-node/gate"},
+	}
+	lookup := func(p string) (fileID, error) { return reach[p], nil }
+	allowed := []fileID{slot}
+	covered := func(a maskAlias, id fileID) bool {
+		return slices.ContainsFunc(allowed, func(al fileID) bool { return al.placedIn(a.mask) && al.sbHolds(id) })
+	}
+	if err := visibleMaskAlias([]maskAlias{{path: "/pub/slot", mask: gate}}, lookup, covered); err != nil {
+		t.Fatalf("the slot shown again: %v", err)
+	}
+	for _, p := range []string{"/pub/sibling", "/pub/gate"} {
+		if err := visibleMaskAlias([]maskAlias{{path: p, mask: gate}}, lookup, covered); err == nil {
+			t.Errorf("%s passed", p)
+		}
+	}
+	// The slot's identity not placed in the shield (an alias kept): covers
+	// nothing.
+	allowed = []fileID{{Path: "/elsewhere/g01", SBDev: "8:1", SBPath: "/l1/spawn-node/gate/g01"}}
+	if err := visibleMaskAlias([]maskAlias{{path: "/pub/slot", mask: gate}}, lookup, covered); err == nil {
+		t.Error("an allowed path not placed in the shield covered it")
 	}
 }

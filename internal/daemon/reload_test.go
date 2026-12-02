@@ -491,7 +491,7 @@ func TestReloadKeepsRetiredEngineHomeMasked(t *testing.T) {
 		t.Fatal("Run left jailMasks unset")
 	}
 	d.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
-		m := d.jailMasks(c)
+		m := masksOf(d, c)
 		masks, forbid = m.Masks(), m.ForbidReadable
 		return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
 	}
@@ -547,7 +547,7 @@ func TestReloadKeepsRetiredSymlinkedEngineHomeMasked(t *testing.T) {
 	var forbid []string
 	d.reloadMu.Lock()
 	d.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
-		forbid = d.jailMasks(c).ForbidReadable
+		forbid = masksOf(d, c).ForbidReadable
 		return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
 	}
 	d.unattended = func(*spec.Spec, *Config) bool { return false }
@@ -633,7 +633,7 @@ func TestJailMasksSymlinkedHomeTargetParent(t *testing.T) {
 	_, d, _ := reloadNode(t, cfg)
 	d.reloadMu.Lock()
 	homes := d.AgentExecutor.EngineHomes()
-	roots := d.jailMasks(withHomes(d.cfg, homes)).EngineHomeRoots
+	roots := masksOf(d, withHomes(d.cfg, homes)).EngineHomeRoots
 	d.reloadMu.Unlock()
 	if homes["claude"] != realResolved || !slices.Contains(roots, filepath.Dir(realResolved)) {
 		t.Fatalf("home %q, engine home roots %v lack %s", homes["claude"], roots, filepath.Dir(realResolved))
@@ -652,7 +652,7 @@ func homesReloadNode(t *testing.T, cfg string) (*Node, string, func() (roots, fo
 	)
 	d.reloadMu.Lock()
 	d.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
-		m := d.jailMasks(c)
+		m := masksOf(d, c)
 		mu.Lock()
 		roots, forbid, builds = m.EngineHomeRoots, m.ForbidReadable, builds+1
 		mu.Unlock()
@@ -1038,7 +1038,7 @@ func TestReloadAliasRetargetedToRootAfterStagingRecordsNoRoot(t *testing.T) {
 	race := true
 	d.reloadMu.Lock()
 	d.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
-		forbid = append(forbid, d.jailMasks(c).ForbidReadable)
+		forbid = append(forbid, masksOf(d, c).ForbidReadable)
 		if race {
 			race = false
 			retarget("/")
@@ -1163,4 +1163,13 @@ func TestReloadPinsEngineHomes(t *testing.T) {
 	if _, ok := homes["claude"]; ok || homes["codex"] != ra || !pins["codex"].Pinned() {
 		t.Fatalf("pinHomes %v %v", homes, pins)
 	}
+}
+
+// masksOf is d.jailMasks(c), which must not fail here.
+func masksOf(d *Node, c *Config) agentexec.MaskSet {
+	m, err := d.jailMasks(c)
+	if err != nil {
+		panic(err)
+	}
+	return m
 }

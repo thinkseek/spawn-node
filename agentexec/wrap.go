@@ -125,7 +125,7 @@ func (o WrapOptions) gitIn(ctx context.Context, ws *workspace, args ...string) (
 }
 
 // runGit runs git with args in dir, or in the held workspace ws when
-// given (started by ws.start).
+// given (started by ws.start, its environment handBackGitEnv's).
 func (o WrapOptions) runGit(ctx context.Context, dir string, ws *workspace, args []string) ([]byte, error) {
 	bin := o.Git
 	if bin == "" {
@@ -138,6 +138,7 @@ func (o WrapOptions) runGit(ctx context.Context, dir string, ws *workspace, args
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	start := cmd.Start
 	if ws != nil {
+		cmd.Env = handBackGitEnv(os.Environ())
 		start = func() error { return ws.start(cmd) }
 	}
 	err := start()
@@ -260,6 +261,11 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int, err error) {
 // the one handed back, its commits with its report.
 func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace) error {
 	git := func(args ...string) ([]byte, error) { return o.gitIn(ctx, ws, args...) }
+	// Before any git: .git as checked out (its config, no attributes of
+	// its own), so nothing the engine configured runs.
+	if err := ws.restoreGit(); err != nil {
+		return fmt.Errorf("workspace: %w", err)
+	}
 	if err := ws.check(git, ""); err != nil {
 		return fmt.Errorf("workspace: %w", err)
 	}
@@ -272,7 +278,10 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 		return err
 	}
 	if _, err := o.gitIn(ctx, ws, "diff", "--cached", "--quiet"); err != nil {
-		if _, err := o.gitIn(ctx, ws, "commit", "--quiet", "--no-verify", "-m", "spawn agent: uncommitted work at exit"); err != nil {
+		// No global configuration: an identity of its own (the
+		// environment's GIT_AUTHOR_* and GIT_COMMITTER_* still win).
+		if _, err := o.gitIn(ctx, ws, "-c", "user.name=spawn-agent", "-c", "user.email=agent@spawn.local",
+			"commit", "--quiet", "--no-verify", "-m", "spawn agent: uncommitted work at exit"); err != nil {
 			return err
 		}
 	}

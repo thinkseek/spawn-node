@@ -133,3 +133,36 @@ func TestL1RootsNilSafeSorted(t *testing.T) {
 		t.Fatalf("roots after a reload: %v, want %v", got, want)
 	}
 }
+
+// Review round 26 (P1-3): with no L1 roots at all, a gate still masks the
+// agent jobs' directory off L1 (agent_work_root, or its fallback), made
+// before the gate starts.
+func TestPrepareMasksAgentWorkRootWithoutL1(t *testing.T) {
+	h := newHarness(t)
+	agentWork := filepath.Join(t.TempDir(), "agent-work")
+	h.exec.cfg.AgentWorkRoot = agentWork
+	lc := &planCapture{}
+	h.exec.cfg.Launcher = lc
+	ctl := h.controller(fakeGate{}, nil)
+	g := h.grant(1, ctl, 60, nil)
+	jj, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(jj.(*Job))
+	lc.mu.Lock()
+	plans := slices.Clone(lc.plans)
+	lc.mu.Unlock()
+	if len(plans) != 1 {
+		t.Fatalf("plans: %d\n%s", len(plans), h.logs.String())
+	}
+	if h.exec.cfg.Tiers.L1Roots() != nil {
+		t.Fatal("L1 roots configured")
+	}
+	if !slices.Contains(plans[0].Mask, agentWork) {
+		t.Fatalf("%s not masked: %v", agentWork, plans[0].Mask)
+	}
+	if fi, err := os.Stat(agentWork); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("%s: %v %v", agentWork, fi, err)
+	}
+}

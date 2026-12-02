@@ -479,3 +479,103 @@ func TestJailRefusesMaskAliases(t *testing.T) {
 		}
 	}
 }
+
+// Review round 26 (P2-1): in the real jail (bwrap --unshare-pid --proc
+// /proc), an engine that leaves a detached background process behind and
+// exits at once does not keep it running through the hand-back:
+// agent-wrap (pid 2 there) kills and waits for it first. The leftover
+// touches out/beat every 10 ms: its last touch is before handoff.json is
+// written, and the hand-back completes.
+func TestJailQuiescesLeftoverEngineChild(t *testing.T) {
+	bwrap := bwrapOrSkip(t)
+	base := os.Getenv("SPAWN_JAIL_TEST_ROOT") // outside /tmp, which the jail masks
+	if base == "" {
+		base, _ = os.UserHomeDir()
+	}
+	root, err := os.MkdirTemp(base, "spawn-jail-quiesce-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	mk := func(rel string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	state, homes := mk("state"), mk("homes")
+	home := mk("homes/claude")
+	dir := mk("l1/spawn-node/agent/job-0000000002.1")
+	mk("l1/spawn-node/agent/job-0000000002.1/l0")
+	out := mk("l1/spawn-node/agent/job-0000000002.1/out")
+	src := mk("src")
+	for _, a := range [][]string{{"init", "-q"}, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "b"}} {
+		if o, err := exec.Command("git", append([]string{"-C", src}, a...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", a, err, o)
+		}
+	}
+	mirror := filepath.Join(mk("repos"), "spawn.git")
+	if o, err := exec.Command("git", "clone", "-q", "--bare", src, mirror).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, o)
+	}
+	b, _ := exec.Command("git", "-C", mirror, "rev-parse", "HEAD").Output()
+	baseCommit := strings.TrimSpace(string(b))
+	empty, emptyDir := filepath.Join(state, "jail-empty"), filepath.Join(state, "jail-empty.d")
+	if err := EnsureEmptyFile(empty); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureEmptyDir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	exe, _ := os.Executable()
+	bin, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := filepath.Join(mk("bin"), "spawn-node")
+	if err := os.WriteFile(self, bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	engine := `o=$1
+nohup sh -c 'while :; do touch "$1/beat"; sleep 0.01; done' sh "$o" </dev/null >/dev/null 2>&1 &
+nohup sleep 60 </dev/null >/dev/null 2>&1 &
+while [ ! -e "$o/beat" ]; do sleep 0.01; done
+exit 0
+`
+	j := Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: []string{state, "/tmp", "/dev/shm", homes}}
+	argv, err := j.Argv(Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 4}, Dir: dir, Home: home, Self: self, Mirror: mirror, Base: baseCommit,
+		Engine: []string{"/bin/sh", "-c", engine, "sh", out},
+		Env: map[string]string{"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@a",
+			"GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
+	start := time.Now()
+	o, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("jailed agent-wrap: %v\n%s", err, o)
+	}
+	if time.Since(start) > 30*time.Second {
+		t.Fatalf("waited on the leftover sleep: %v", time.Since(start))
+	}
+	hi, err := os.Stat(filepath.Join(out, HandoffFile))
+	if err != nil {
+		t.Fatalf("no hand-back: %v\n%s", err, o)
+	}
+	bi, err := os.Stat(filepath.Join(out, "beat"))
+	if err != nil {
+		t.Fatalf("the leftover never ran: %v\n%s", err, o)
+	}
+	if !bi.ModTime().Before(hi.ModTime()) {
+		t.Fatalf("the leftover ran on through the hand-back: beat %v, handoff %v", bi.ModTime(), hi.ModTime())
+	}
+	time.Sleep(100 * time.Millisecond)
+	if bi2, err := os.Stat(filepath.Join(out, "beat")); err != nil || !bi2.ModTime().Equal(bi.ModTime()) {
+		t.Fatalf("the leftover outlived the jail: %v", err)
+	}
+}

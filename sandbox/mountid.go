@@ -182,8 +182,9 @@ func maskAliases(ms []mountEntry, masks []fileID) []maskAlias {
 // their filesystem). An alias that cannot be reached (not there under a
 // shield, below a mode-000 mask: ENOENT, ENOTDIR, EACCES, EPERM, ELOOP)
 // or reaches something else (the mask mounted over it) is hidden; any
-// other lookup failure fails closed.
-func visibleMaskAlias(aliases []maskAlias, lookup func(string) (fileID, error)) error {
+// other lookup failure fails closed. One covered (covered, when given:
+// a kept path that puts that part back there) is allowed.
+func visibleMaskAlias(aliases []maskAlias, lookup func(string) (fileID, error), covered func(maskAlias, fileID) bool) error {
 	for _, a := range aliases {
 		id, err := lookup(a.path)
 		switch {
@@ -192,7 +193,7 @@ func visibleMaskAlias(aliases []maskAlias, lookup func(string) (fileID, error)) 
 			continue
 		case err != nil:
 			return fmt.Errorf("mask alias %s: %w", a.path, err)
-		case a.mask.sbHolds(id):
+		case a.mask.sbHolds(id) && (covered == nil || !covered(a, id)):
 			return fmt.Errorf("%s shows the mask %s inside the sandbox", a.path, a.mask.Path)
 		}
 	}
