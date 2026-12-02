@@ -495,6 +495,12 @@ type preflighted struct {
 	// optionalIDs are the optional masks mounted, as they were after the
 	// shields (optionalMaskIDs): checked for aliases (maskAliasCheck) only.
 	optionalIDs []fileID
+	// shieldIDs are the directories actually shielded (never plan.Guarded
+	// alone: the home holding the slot is guarded, not shielded), each
+	// with the mounts below it not kept (guardedMounts): no mount may show
+	// their contents elsewhere but where a kept path puts them back
+	// (maskAliasCheck).
+	shieldIDs []fileID
 }
 
 // close closes every handle still held.
@@ -562,9 +568,14 @@ func preflight(plan *Plan, rawSlot string, shields []string, shm string) (pre pr
 	if err != nil {
 		return pre, ErrMount, err
 	}
+	shieldRoots, err := identifyAll("shield", shields, ms)
+	if err != nil {
+		return pre, ErrMount, err
+	}
 	pre.maskIDs = maskMounts(ms, maskRoots)
 	pre.allowed = append(slot, kept...)
 	pre.guarded = guardedMounts(ms, roots, pre.allowed)
+	pre.shieldIDs = guardedMounts(ms, shieldRoots, pre.allowed)
 	if err = checkAllowed(kept, pre.allowed, roots, pre.maskIDs); err != nil {
 		return pre, ErrForbidden, err
 	}
@@ -761,8 +772,17 @@ func maskAliasCheck(pre *preflighted) (string, error) {
 	}
 	lookup := func(p string) (fileID, error) { return reachable(p, ms) }
 	masks := append(slices.Clone(pre.maskIDs), pre.optionalIDs...)
-	if err := visibleMaskAlias(maskAliases(ms, masks), lookup); err != nil {
+	if err := visibleMaskAlias(maskAliases(ms, masks), lookup, nil); err != nil {
 		return ErrForbidden, err
+	}
+	// A shielded directory (another gate's slot, the L1 gates' roots, the
+	// home) shown elsewhere: only where a kept path (or the slot) placed
+	// in it puts that very part back.
+	kept := func(a maskAlias, id fileID) bool {
+		return slices.ContainsFunc(pre.allowed, func(al fileID) bool { return al.placedIn(a.mask) && al.sbHolds(id) })
+	}
+	if err := visibleMaskAlias(maskAliases(ms, pre.shieldIDs), lookup, kept); err != nil {
+		return ErrForbidden, fmt.Errorf("shield: %w", err)
 	}
 	return "", nil
 }

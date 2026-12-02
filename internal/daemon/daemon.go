@@ -152,7 +152,7 @@ type Node struct {
 	probeGate   func() []string // the gate executor's missing programs
 	reprobe     func(ctx context.Context, base *spec.Spec, c *Config, jailVersion string) (*spec.Spec, map[string]string)
 	buildJail   func(ctx context.Context, c *Config) (*agentexec.Jail, string)
-	jailMasks   func(c *Config) agentexec.MaskSet // what buildJail's jail hides for c
+	jailMasks   func(c *Config) (agentexec.MaskSet, error) // what buildJail's jail hides for c
 	// homesSeen is every engine home in force since boot, as configured
 	// (with the directories it resolved to at boot or when staged) and as
 	// resolved (homesMu): one a reload retired stays hidden (its logins,
@@ -407,9 +407,6 @@ func Run(ctx context.Context, o Options) error {
 		Home: home, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
 		HerdrSocket: c.HerdrSocket, Environ: os.Environ(),
 	}
-	for _, r := range c.L1Roots {
-		baseMasks.EngineHomeRoots = append(baseMasks.EngineHomeRoots, filepath.Join(r, "spawn-node"))
-	}
 	n.noteEngineHomes(c.AgentEngineHomes, canon)
 	n.activeHomes = engineHomeForms(canon)
 	n.canonHomes = canon
@@ -418,28 +415,14 @@ func Run(ctx context.Context, o Options) error {
 	// parents of its engine homes (each job's own home bound back), and
 	// every engine home a reload retired since boot (never readable again,
 	// even under a parent no longer masked).
-	n.jailMasks = func(c *Config) agentexec.MaskSet {
-		masks := baseMasks
-		masks.EngineHomeRoots = slices.Clone(baseMasks.EngineHomeRoots)
-		masks.ForbidReadable = slices.Clone(c.ForbidReadablePaths)
-		for _, h := range c.AgentEngineHomes {
-			masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Dir(h))
-		}
-		masks.ForbidReadable = append(masks.ForbidReadable, n.retiredEngineHomes(c)...)
-		// Every L1 gate's slot and agent job's directory, made now so the
-		// mask holds before any job is there (the job's own l.Dir is bound
-		// back).
-		gate, agent, err := tiers.JobDirs(c.L1Roots)
-		if err != nil {
-			logf("jail: L1 job directories: %v", err)
-		}
-		masks.L1JobDirs = append(gate, agent...)
-		return masks
-	}
+	n.jailMasks = func(c *Config) (agentexec.MaskSet, error) { return n.jailMaskSet(baseMasks, c) }
 	// buildJail builds and probes the jail for a configuration's engine
-	// homes (boot, and a reload that changes them).
+	// homes (boot, a restored job on a removed L1 root, and a reload that
+	// changes them).
 	n.buildJail = func(ctx context.Context, c *Config) (*agentexec.Jail, string) {
-		return jailSetup(ctx, c, nsSupported, o.Launcher == nil, st.Dir, scratch, n.jailMasks(c), o.ProbeJail, logf)
+		return n.jailFor(c, func(m agentexec.MaskSet) (*agentexec.Jail, string) {
+			return jailSetup(ctx, c, nsSupported, o.Launcher == nil, st.Dir, scratch, m, o.ProbeJail, logf)
+		}, logf)
 	}
 	n.unattended = func(base *spec.Spec, c *Config) bool {
 		return unattendedOffered(base, c, nsSupported, o.Launcher == nil)
@@ -464,6 +447,9 @@ func Run(ctx context.Context, o Options) error {
 		}
 		return nil
 	}
+	// Built before the tiers: over c's L1 roots alone (rejailHeldRoots
+	// adds the roots restored jobs still hold).
+	jailRoots := n.l1RootsFor(c)
 	jail, jailVersion := n.buildJail(ctx, withHomes(c, canon))
 	n.jailVersion = jailVersion
 
@@ -570,7 +556,7 @@ func Run(ctx context.Context, o Options) error {
 	host, _ := os.Hostname()
 	holds := n.Syncer.Holds()
 	n.Executor, err = executor.New(executor.Config{
-		Root: o.Root, WorkRoot: workRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
+		Root: o.Root, WorkRoot: workRoot, AgentWorkRoot: agentWorkRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
 		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, Watchdog: n.Watchdog, Git: c.Git,
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen, HerdrSocket: c.HerdrSocket,
 		Path: c.GatePath, Home: home, RustupHome: c.RustupHome, GatePGBin: c.GatePGBin,
@@ -758,6 +744,21 @@ func Run(ctx context.Context, o Options) error {
 		return slices.ContainsFunc(running, func(h leases.Held) bool { return h.JobEpoch == je })
 	}); err != nil {
 		logf("startup: reconcile agents left by the last run: %v", err)
+	}
+	// A job restored on an L1 root no longer configured still sits there:
+	// every jail from the first beat masks that root too.
+	if ok, j, v := n.rejailHeldRoots(ctx, withHomes(c, canon), jailRoots); ok {
+		n.jailVersion = v
+		n.AgentExecutor.UpdateRuntime(canon, bootPins, j)
+		n.baseMu.Lock()
+		effSpec, engines = prepareEffectiveSpec(ctx, n.base, withHomes(c, specHomes(c.AgentEngineHomes, canon)), nsSupported, o.Launcher == nil, v, probeHerdrFn, probeEngineFn,
+			func(what, detail string) { logf("agent probe: %s: %s", what, detail) })
+		n.base = effSpec
+		agentCaps = agentCapacitiesFromSpec(effSpec)
+		agentPoll = len(agentCaps) > 0 || len(c.AgentEngines) > 0 || o.HerdrClient != nil
+		n.baseMu.Unlock()
+		n.AgentExecutor.UpdateEngines(engines)
+		n.AgentExecutor.UpdateCapacities(agentCaps)
 	}
 	if rm := n.sweepJobDirs(); len(rm) > 0 {
 		logf("startup: removed %d job directories no lease holds", len(rm))

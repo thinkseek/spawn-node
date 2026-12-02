@@ -19,18 +19,21 @@ import (
 // workspace is the workspace as checked out, held (pinWorkspace): its
 // descriptor, and the same directory as an os.Root, read below by openat
 // (the standard library's), never by a path walked again. git is started
-// in the descriptor itself (start) and checked against it after (check).
-// gitID is its .git as pinned: a .git swapped since is refused.
+// in the held .git itself (start) and checked against it after (check).
+// gitDir is its .git, held open from the pin until Close (its inode never
+// recycled for another, whatever the engine removes); cleanConfig is
+// .git/config as checked out, put back before the hand-back's git
+// (restoreGit).
 type workspace struct {
-	dir   *os.File
-	root  *os.Root
-	gitID os.FileInfo
+	dir, gitDir *os.File
+	root        *os.Root
+	cleanConfig []byte
 }
 
 // pinWorkspace holds dir/ws (pinLast), opens it as an os.Root where the
-// held directory is, refused unless that is the same directory, and pins
-// its .git (a directory, never a symlink nor a .git file:
-// openDirNoFollow; validateGitDir).
+// held directory is, refused unless that is the same directory, holds its
+// .git (a directory, never a symlink nor a .git file: openDirNoFollow;
+// validateGitDir) and reads its config as checked out.
 func pinWorkspace(dir string) (*workspace, error) {
 	d, err := pinLast(filepath.Join(dir, "ws"))
 	if err != nil {
@@ -44,18 +47,14 @@ func pinWorkspace(dir string) (*workspace, error) {
 	if err == nil {
 		err = w.same(w.root.Stat("."))
 	}
-	var g *os.File
 	if err == nil {
-		g, err = openDirNoFollow(w.root, ".git")
+		w.gitDir, err = openDirNoFollow(w.root, ".git")
 	}
 	if err == nil {
-		err = validateGitDir(g)
+		err = validateGitDir(w.gitDir)
 	}
 	if err == nil {
-		w.gitID, err = g.Stat()
-	}
-	if g != nil {
-		g.Close()
+		w.cleanConfig, err = w.root.ReadFile(".git/config")
 	}
 	if err != nil {
 		w.Close()
@@ -64,26 +63,43 @@ func pinWorkspace(dir string) (*workspace, error) {
 	return w, nil
 }
 
-// openGit opens the held workspace's .git below the Root
-// (openDirNoFollow), refused unless it is the .git pinned and valid
-// (checkGitDir).
-func (w *workspace) openGit() (*os.File, error) {
-	g, err := openDirNoFollow(w.root, ".git")
-	if err != nil {
-		return nil, fmt.Errorf("workspace .git: %w", err)
-	}
-	if err := checkGitDir(g, w.gitID); err != nil {
-		g.Close()
-		return nil, fmt.Errorf("workspace .git: %w", err)
-	}
-	return g, nil
-}
-
 func (w *workspace) Close() error {
+	if w.gitDir != nil {
+		w.gitDir.Close()
+	}
 	if w.root != nil {
 		w.root.Close()
 	}
 	return w.dir.Close()
+}
+
+// checkGit fails unless the held workspace's .git, opened again below the
+// Root (openDirNoFollow: never followed), is still the .git held
+// (checkGitDir: valid).
+func (w *workspace) checkGit() error {
+	g, err := openDirNoFollow(w.root, ".git")
+	if err != nil {
+		return fmt.Errorf("workspace .git: %w", err)
+	}
+	defer g.Close()
+	if err := checkGitDir(g, w.gitDir); err != nil {
+		return fmt.Errorf("workspace .git: %w", err)
+	}
+	return nil
+}
+
+// gitRoot is the held workspace's .git as an os.Root below the Root
+// (openRootNoFollow), refused unless it is the .git held.
+func (w *workspace) gitRoot() (*os.Root, error) {
+	r, err := openRootNoFollow(w.root, ".git")
+	if err != nil {
+		return nil, err
+	}
+	if err := sameRoot(r, w.gitDir); err != nil {
+		r.Close()
+		return nil, err
+	}
+	return r, nil
 }
 
 // same is nil when fi (and err) is the held directory.
@@ -115,32 +131,21 @@ func (w *workspace) path() (string, error) {
 // one working directory is the held one only while a git starts.
 var cwdMu sync.Mutex
 
-// start starts git (cmd) in the held workspace's .git directory (openGit:
-// the one pinned, valid): this process enters that descriptor (fchdir),
-// checks that its parent is the held workspace, forks git and goes back,
-// so no path is walked to get there. GIT_DIR=., GIT_COMMON_DIR (that .git
-// by its path now) and GIT_WORK_TREE=.. keep git on that repository and
-// that work tree (no search for another), with gitSafety; check reads
-// them again after git ran.
+// start starts git (cmd) in the held .git (checked: checkGit): this
+// process enters that descriptor (fchdir), checks that its parent is the
+// held workspace, forks git and goes back, so no path is walked to get
+// there. GIT_DIR=. and GIT_WORK_TREE=.. (never GIT_COMMON_DIR: git takes
+// a relative one against whichever directory it is in by then; without
+// one it is the git directory, no commondir there: validateGitDir) keep
+// git on that repository and that work tree (no search for another), with
+// gitSafety; check reads them again after git ran.
 func (w *workspace) start(cmd *exec.Cmd) error {
-	gitDir, err := w.openGit()
-	if err != nil {
+	if err := w.checkGit(); err != nil {
 		return err
 	}
-	defer gitDir.Close()
-	// GIT_COMMON_DIR is the held .git where it is now (heldPath, that
-	// path checked to name it): a relative one git takes against
-	// whichever directory it is in by then (the work tree, once it
-	// entered it: objects looked up there), never this .git for sure.
-	common, err := heldPath(gitDir)
-	if err == nil {
-		err = sameAs(gitDir, common)
-	}
-	if err != nil {
-		return fmt.Errorf("workspace .git: %w", err)
-	}
 	cmd.Dir = ""
-	cmd.Env = append(cmd.Env, "GIT_DIR=.", "GIT_COMMON_DIR="+common, "GIT_WORK_TREE=..")
+	cmd.Env = append(slices.DeleteFunc(cmd.Env, func(kv string) bool { return strings.HasPrefix(kv, "GIT_COMMON_DIR=") }),
+		"GIT_DIR=.", "GIT_WORK_TREE=..")
 	cmd.Args = append(append([]string{cmd.Args[0]}, gitSafety...), slices.Clone(cmd.Args[1:])...)
 	cwdMu.Lock()
 	defer cwdMu.Unlock()
@@ -149,7 +154,7 @@ func (w *workspace) start(cmd *exec.Cmd) error {
 		return err
 	}
 	defer back.Close()
-	if err := syscall.Fchdir(int(gitDir.Fd())); err != nil {
+	if err := syscall.Fchdir(int(w.gitDir.Fd())); err != nil {
 		return err
 	}
 	defer func() {
@@ -252,17 +257,15 @@ func (w *workspace) report() ([]byte, error) {
 	return readRegular(f)
 }
 
-// check fails unless git (started in the held directory's .git) worked
-// there: its .git still the one pinned and valid (openGit); git's work
-// tree the held directory, its git directory and common directory (the
-// latter relative to the work tree when git prints it so) the held one's
-// .git; and, given head, HEAD as read below the Root head.
+// check fails unless git (started in the held .git) worked there: its
+// .git still the one held and valid (checkGit); git's work tree the held
+// directory, its git directory and common directory (the latter relative
+// to the work tree when git prints it so) the .git held; and, given head,
+// HEAD as read below the Root head.
 func (w *workspace) check(git func(...string) ([]byte, error), head string) error {
-	gitDir, err := w.openGit()
-	if err != nil {
+	if err := w.checkGit(); err != nil {
 		return err
 	}
-	defer gitDir.Close()
 	top, err := revPath(git, "--show-toplevel", "")
 	if err != nil {
 		return err
@@ -275,7 +278,7 @@ func (w *workspace) check(git func(...string) ([]byte, error), head string) erro
 		if err != nil {
 			return err
 		}
-		if err := sameAs(gitDir, p); err != nil {
+		if err := sameAs(w.gitDir, p); err != nil {
 			return fmt.Errorf("git ran in %s, not the workspace held: %w", p, err)
 		}
 	}

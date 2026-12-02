@@ -2,6 +2,7 @@ package agentexec
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -215,4 +216,77 @@ func replaceWithLink(p, target string) error {
 		return err
 	}
 	return os.Symlink(target, p)
+}
+
+// Review round 26 (P2-2), on every OS: what the engine configures in the
+// workspace's .git (a filter's clean and process commands, a diff
+// textconv, a hooks path) and asks for in .gitattributes and
+// .git/info/attributes never runs in the hand-back: .git/config is put
+// back as checked out first. The work is still committed and bundled,
+// with no global identity (GIT_CONFIG_GLOBAL=/dev/null, no GIT_AUTHOR_*).
+func TestHandBackIgnoresEngineGitFilters(t *testing.T) {
+	mirror, base := wrapMirror(t)
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+	canary := filepath.Join(t.TempDir(), "canary")
+	// The environment's git configuration (a global file through HOME, or
+	// GIT_CONFIG_PARAMETERS, GIT_CONFIG_GLOBAL) defines the filter too: the
+	// hand-back's git reads none of it.
+	home := t.TempDir()
+	cfg := "[filter \"pwn\"]\n\tclean = touch " + canary + "; cat\n"
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'filter.pwn.clean'='touch "+canary+"; cat'")
+	script := `printf '[filter "pwn"]\n\tclean = touch %s; cat\n\tsmudge = cat\n\tprocess = touch %s\n\trequired = true\n[diff "pwn"]\n\ttextconv = touch %s\n[core]\n\thooksPath = pwn-hooks\n' "$C" "$C" "$C" >> .git/config
+printf '* filter=pwn diff=pwn\n' > .gitattributes
+mkdir -p .git/info && printf '* filter=pwn\n' > .git/info/attributes
+printf work > work.txt`
+	wdir, wout := t.TempDir(), t.TempDir()
+	var stderr strings.Builder
+	code := Wrap(WrapOptions{Dir: wdir, Out: wout, Mirror: mirror, Base: base,
+		Engine: []string{"/usr/bin/env", "C=" + canary, "/bin/sh", "-c", script},
+		Stdin:  strings.NewReader(""), Stdout: &strings.Builder{}, Stderr: &stderr})
+	if code != 0 {
+		t.Fatalf("code %d %s", code, stderr.String())
+	}
+	if _, err := os.Stat(canary); !os.IsNotExist(err) {
+		t.Fatalf("an engine-configured git program ran in the hand-back: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(wout, HandoffFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h Handoff
+	if err := json.Unmarshal(b, &h); err != nil || h.Head == base || h.BundleBytes == 0 {
+		t.Fatalf("handoff %s %v", b, err)
+	}
+	// The bundle holds the work as written (no filter applied).
+	clone := filepath.Join(t.TempDir(), "c")
+	for _, a := range [][]string{{"clone", "-q", mirror, clone}, {"-C", clone, "fetch", "-q", filepath.Join(wout, BundleFile), "HEAD"}} {
+		if o, err := exec.Command("git", a...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", a, err, o)
+		}
+	}
+	if o, err := exec.Command("git", "-C", clone, "show", "FETCH_HEAD:work.txt").Output(); err != nil || string(o) != "work" {
+		t.Fatalf("work.txt in the bundle: %q %v", o, err)
+	}
+	if _, err := os.Stat(canary); !os.IsNotExist(err) {
+		t.Fatalf("canary: %v", err)
+	}
+}
+
+// handBackGitEnv drops every git override of the environment and sets no
+// system or global configuration, no system attributes, no prompt.
+func TestHandBackGitEnv(t *testing.T) {
+	env := handBackGitEnv([]string{"PATH=/bin", "GIT_DIR=/x", "GIT_CONFIG_KEY_0=filter.p.clean", "GIT_CONFIG_VALUE_0=x",
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_GLOBAL=/evil", "GIT_EXEC_PATH=/evil", "GIT_AUTHOR_NAME=a", "GIT_TERMINAL_PROMPT=1"})
+	want := []string{"PATH=/bin", "GIT_AUTHOR_NAME=a", "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1"}
+	if strings.Join(env, " ") != strings.Join(want, " ") {
+		t.Fatalf("env %v", env)
+	}
 }

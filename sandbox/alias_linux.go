@@ -49,7 +49,7 @@ func CheckJailMaskAliases(masks, exposed []string) error {
 		}
 		return id, err
 	}
-	if err := visibleMaskAlias(maskAliases(ms, ids), lookup); err != nil {
+	if err := visibleMaskAlias(maskAliases(ms, ids), lookup, nil); err != nil {
 		return fmt.Errorf("jail mask alias: %w", err)
 	}
 	return nil

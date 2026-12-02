@@ -22,6 +22,7 @@ import (
 	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/sandbox"
 	"github.com/thinkseek/spawn-node/spec"
+	"github.com/thinkseek/spawn-node/tiers"
 )
 
 // ExitRootWrite is the status of a node that would write "/" (§1.5): a
@@ -384,4 +385,66 @@ func SweepJobDirs(roots []string, held map[string]bool) []string {
 	claimed := ClaimJobDirs(roots, func(name string) bool { return held[name] })
 	RemoveClaimed(roots)
 	return claimed
+}
+
+// l1RootsFor is every L1 root a job may sit under for c: c's, and those
+// the tiers hold now (a restored or running job on a root since removed
+// included); sorted, once each.
+func (n *Node) l1RootsFor(c *Config) []string {
+	roots := append(slices.Clone(c.L1Roots), n.Tiers.L1Roots()...)
+	slices.Sort(roots)
+	return slices.Compact(roots)
+}
+
+// jailMaskSet is what the agent jail hides for a configuration c whose
+// engine homes are canonical (resolved once: never resolved again here),
+// over base: the parents of its engine homes (each job's own home bound
+// back); every engine home a reload retired since boot (never readable
+// again, even under a parent no longer masked); and, for every L1 root a
+// job may sit under (l1RootsFor), its spawn-node directory and its gates'
+// and agent jobs' directories, made now so the masks hold before any job
+// is there (the job's own directory bound back). An L1 job directory not
+// made is an error: never a jail without its mask.
+func (n *Node) jailMaskSet(base agentexec.MaskSet, c *Config) (agentexec.MaskSet, error) {
+	masks := base
+	masks.EngineHomeRoots = slices.Clone(base.EngineHomeRoots)
+	masks.ForbidReadable = slices.Clone(c.ForbidReadablePaths)
+	roots := n.l1RootsFor(c)
+	for _, r := range roots {
+		masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Join(r, "spawn-node"))
+	}
+	for _, h := range c.AgentEngineHomes {
+		masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Dir(h))
+	}
+	masks.ForbidReadable = append(masks.ForbidReadable, n.retiredEngineHomes(c)...)
+	gate, agent, err := tiers.JobDirs(roots)
+	if err != nil {
+		return agentexec.MaskSet{}, fmt.Errorf("L1 job directories: %w", err)
+	}
+	masks.L1JobDirs = append(gate, agent...)
+	return masks, nil
+}
+
+// jailFor is the jail setup builds and probes over c's masks
+// (n.jailMasks), or none when they cannot be known: fail closed, no
+// unattended agent offered.
+func (n *Node) jailFor(c *Config, setup func(agentexec.MaskSet) (*agentexec.Jail, string), logf func(string, ...any)) (*agentexec.Jail, string) {
+	m, err := n.jailMasks(c)
+	if err != nil {
+		logf("agent jail: %v: unattended agents are not offered", err)
+		return nil, ""
+	}
+	return setup(m)
+}
+
+// rejailHeldRoots rebuilds the agent jail (n.buildJail) when the L1 roots
+// a job may sit under now (l1RootsFor: the tiers' restored leases
+// included) are not built, those the jail in force was built over; ok
+// reports it did.
+func (n *Node) rejailHeldRoots(ctx context.Context, c *Config, built []string) (ok bool, jail *agentexec.Jail, version string) {
+	if slices.Equal(n.l1RootsFor(c), built) {
+		return false, nil, ""
+	}
+	jail, version = n.buildJail(ctx, c)
+	return true, jail, version
 }

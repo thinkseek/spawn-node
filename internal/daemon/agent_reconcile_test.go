@@ -3,9 +3,11 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync"
 	"syscall"
 	"testing"
@@ -148,5 +150,106 @@ func TestStartupReconcileDetachedAgent(t *testing.T) {
 				t.Fatalf("swept %v faults %v withheld %d records %s", rm, faults, withheld, b)
 			}
 		})
+	}
+}
+
+// Review round 26 (P1-2): an L1 root whose job directories cannot be made
+// leaves the agent jail unknown: no jail and no version (no unattended
+// agent offered), never a jail without the L1 masks.
+func TestJailFailsClosedWithoutL1JobDirs(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &Config{L1Roots: []string{file}}
+	n := &Node{Tiers: tiers.New(tiers.Config{L1Roots: []string{file}})}
+	n.jailMasks = func(c *Config) (agentexec.MaskSet, error) { return n.jailMaskSet(agentexec.MaskSet{}, c) }
+	if m, err := n.jailMasks(c); err == nil || len(m.L1JobDirs) != 0 || len(m.EngineHomeRoots) != 0 {
+		t.Fatalf("masks %+v %v", m, err)
+	}
+	var logged []string
+	built := false
+	jail, version := n.jailFor(c, func(agentexec.MaskSet) (*agentexec.Jail, string) {
+		built = true
+		return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
+	}, func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
+	if jail != nil || version != "" || built || len(logged) != 1 {
+		t.Fatalf("jail %v version %q built %v logged %v", jail, version, built, logged)
+	}
+}
+
+// Review round 26 (P1-2): after a restart, an unconfirmed agent launch
+// restored on an L1 root since removed from l1_roots still holds that
+// root: the jail is rebuilt (its version taken), masking that root's
+// spawn-node, gate and agent directories as well as the configured one's.
+func TestRestoredJobOnRemovedL1RootRejails(t *testing.T) {
+	kept, removed, state := t.TempDir(), t.TempDir(), t.TempDir()
+	statfs := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
+	}
+	c := &Config{L1Roots: []string{kept}}
+	n := &Node{Tiers: tiers.New(tiers.Config{L1CapMB: 1 << 20, L1Roots: c.L1Roots, Statfs: statfs,
+		FloorL1: func() uint64 { return 0 }})}
+	built := n.l1RootsFor(c) // what the boot jail was built over
+	var err error
+	if n.Leases, err = leases.Open(state, filepath.Join(state, "results"), leases.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { n.Leases.Close() })
+	dir := filepath.Join(removed, "spawn-node", "agent", "agent-0ld0000001.2")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(state, agentexec.LaunchesFile)
+	recs, _ := json.Marshal([]map[string]any{{
+		"job_id": "agent-0ld0000001", "lease_epoch": 2, "launch": "nonce-old", "herdr_addr": "a-old",
+		"charges": map[string]int64{"agent_claude": 1}, "job_dir": dir, "tainted": true,
+	}})
+	if err := os.WriteFile(path, recs, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api := &restartHerdr{ended: map[string]bool{}, panes: map[string]map[string]string{
+		"a-old": {"spawn_job_id": "agent-0ld0000001", "spawn_job_epoch": "2", "spawn_launch": "nonce-old"},
+	}}
+	n.AgentExecutor, err = agentexec.New(agentexec.Config{
+		WorkRoot: t.TempDir(), Capacities: map[string]int64{"agent_claude": 1}, Engines: map[string]string{"claude": "claude"},
+		Herdr: api, Tiers: n.Tiers, LaunchesPath: path, PollInterval: 10 * time.Millisecond,
+		ProcessAlive:     func(int) bool { return false },
+		ProcessStartID:   func(int) (string, bool) { return "", false },
+		KillProcessGroup: func(int, string, syscall.Signal) error { return nil },
+		ReapJobProcesses: func(agentexec.ReapQuery) (int, error) { return 0, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	if err := n.AgentExecutor.ReconcileDetached(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	var masks agentexec.MaskSet
+	n.jailMasks = func(c *Config) (agentexec.MaskSet, error) { return n.jailMaskSet(agentexec.MaskSet{}, c) }
+	n.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
+		return n.jailFor(c, func(m agentexec.MaskSet) (*agentexec.Jail, string) {
+			masks = m
+			return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
+		}, t.Logf)
+	}
+	ok, jail, version := n.rejailHeldRoots(ctx, c, built)
+	if !ok || jail == nil || version != "bwrap 0.11.0" {
+		t.Fatalf("not rebuilt: %v %v %q", ok, jail, version)
+	}
+	all := masks.Masks()
+	for _, r := range []string{kept, removed} {
+		for _, want := range []string{filepath.Join(r, "spawn-node"), filepath.Join(r, "spawn-node", "gate"), filepath.Join(r, "spawn-node", "agent")} {
+			if !slices.Contains(all, want) {
+				t.Errorf("%s not masked: %v", want, all)
+			}
+		}
+	}
+	// Nothing held beyond l1_roots: no rebuild.
+	n.Tiers.Release("agent-0ld0000001.2")
+	if ok, _, _ := n.rejailHeldRoots(ctx, c, built); ok {
+		t.Fatal("rebuilt with nothing held on a removed root")
 	}
 }

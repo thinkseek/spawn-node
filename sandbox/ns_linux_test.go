@@ -1748,3 +1748,48 @@ func TestPreflightUnreachableSensitiveMaskFailsClosed(t *testing.T) {
 		t.Fatalf("missing ones: %v %v %v", mount, check, err)
 	}
 }
+
+// Review round 26 (P1-1): a host bind outside the slot and kept paths
+// that shows a shielded directory (the L1 gates' root, a sibling gate's
+// slot, the home) is refused (ErrForbidden) before the gate runs, and
+// nothing of it is read; one showing a kept path of a shield (put back
+// there anyway), or nothing shielded, does not stop it.
+func TestNamespaceRefusesShieldBindAlias(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	gate := filepath.Join(root, "l1", "spawn-node", "gate")
+	slot, sibling := filepath.Join(gate, "g01"), filepath.Join(gate, "g02")
+	home := filepath.Join(root, "home")
+	tool, other, pub := filepath.Join(home, "tool"), filepath.Join(root, "other"), filepath.Join(root, "pub")
+	for _, d := range []string{slot, sibling, tool, other, pub} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(sibling, "token"), []byte("LEAK-sibling"), 0o600)
+	os.WriteFile(filepath.Join(gate, "token"), []byte("LEAK-gate"), 0o600)
+	os.WriteFile(filepath.Join(home, "token"), []byte("LEAK-home"), 0o600)
+	os.WriteFile(filepath.Join(tool, "token"), []byte("TOOL"), 0o600)
+	os.WriteFile(filepath.Join(other, "token"), []byte("OTHER"), 0o600)
+	for name, c := range map[string]struct {
+		src, want string
+		ok        bool
+	}{
+		"a sibling slot":          {sibling, "", false},
+		"the L1 gates' root":      {gate, "", false},
+		"the shielded home":       {home, "", false},
+		"a kept path of a shield": {tool, "TOOL", true},
+		"nothing shielded":        {other, "OTHER", true},
+	} {
+		plan := Plan{Slot: slot, TmpfsMB: 16, Shields: []string{gate, home}, Guarded: []string{gate, home}, Keep: []string{tool},
+			Argv: []string{"sh", "-c", `cat "$P/token"; echo; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "P=" + pub}, Verdict: "v"}
+		s, err := bindRun(t, c.src, pub, &plan)
+		if c.ok {
+			if err != nil || !strings.Contains(s, `"started":true`) || !strings.Contains(s, c.want) || !strings.Contains(s, "RAN") {
+				t.Fatalf("%s: %v %s", name, err, s)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %v %s", name, err, s)
+		}
+	}
+}

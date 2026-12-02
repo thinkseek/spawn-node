@@ -103,6 +103,9 @@ type Config struct {
 	IncludeTelemetryInMeta bool
 	// OnFinished is called when a job's result directory is complete.
 	OnFinished func(je proto.JobEpoch)
+	// AgentWorkRoot is the agent jobs' directory off L1 (agent_work_root,
+	// or its <work_root>/agent-work fallback): every gate masks it.
+	AgentWorkRoot string
 }
 
 // ExecutorTelemetry aggregates work-time and CAS dedup metrics across finished jobs.
@@ -1031,6 +1034,13 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	}
 	roots = append(roots, l1Gate...)
 	plan.Mask = append(plan.Mask, l1Agent...)
+	if a := e.cfg.AgentWorkRoot; a != "" {
+		// Made now, so the mask holds before any agent job is there.
+		if err := os.MkdirAll(a, 0o700); err != nil {
+			return nil, wrap(result.WrapSandboxFailed, err)
+		}
+		plan.Mask = append(plan.Mask, a)
+	}
 	plan.Keep = gateKeep(plan, e.cfg.Home, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git, roots)
 	plan.Shields = gateShields(roots, plan.Slot)
 	plan.Guarded = gateGuarded(e.cfg.Home, cargoHome, roots)
