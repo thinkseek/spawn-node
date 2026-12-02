@@ -359,3 +359,36 @@ func TestVisibleMaskAliases(t *testing.T) {
 		t.Fatal("an EIO lookup passed")
 	}
 }
+
+// Review round 23 (P1-1): a file mask is an empty stub bound over the file
+// and unlinked; a handle on it is "<mount point> (deleted)" to the kernel.
+// Its place is the stub mount's root: not the masked file (hidden), while
+// an alias still reaching the file is visible.
+func TestDeletedBindPlace(t *testing.T) {
+	m := mountEntry{ID: "90", Dev: "0:99", Root: "/.spawn-node-mask-empty//deleted", MountPoint: "/run/user/1/bus"}
+	if p, ok := deletedBindPlace(m, "/run/user/1/bus (deleted)"); !ok || p != "/.spawn-node-mask-empty/deleted" {
+		t.Fatalf("place %q %v", p, ok)
+	}
+	for _, k := range []string{"/run/user/1/bus", "/run/user/1/other (deleted)", "/run/user/1/bus (deleted) (deleted)"} {
+		if _, ok := deletedBindPlace(m, k); ok {
+			t.Errorf("%q placed on the stub mount", k)
+		}
+	}
+	bus := fileID{Path: "/run/user/1/bus", SBDev: "0:45", SBPath: "/bus"}
+	stub := fileID{Path: "/run/user/1/bus", SBDev: m.Dev, SBPath: "/.spawn-node-mask-empty/deleted"}
+	al := []maskAlias{{path: "/run/user/1/bus", mask: bus}, {path: "/var/alias", mask: bus}}
+	reach := map[string]fileID{"/run/user/1/bus": stub}
+	lookup := func(p string) (fileID, error) {
+		if id, ok := reach[p]; ok {
+			return id, nil
+		}
+		return fileID{}, &fs.PathError{Op: "open", Path: p, Err: syscall.ENOENT}
+	}
+	if err := visibleMaskAlias(al, lookup); err != nil {
+		t.Fatalf("the masked file: %v", err)
+	}
+	reach["/var/alias"] = fileID{Path: "/var/alias", SBDev: "0:45", SBPath: "/bus"}
+	if err := visibleMaskAlias(al, lookup); err == nil {
+		t.Fatal("an alias of the masked file passed")
+	}
+}

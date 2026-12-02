@@ -1,6 +1,7 @@
 package agentexec
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,16 +28,24 @@ func (w *workspace) Close() error { return w.dir.Close() }
 // report is readReport on the descriptor (openat).
 func (w *workspace) report() ([]byte, error) { return readReport(w.dir) }
 
-// start starts git (cmd) in the held directory: its descriptor handed to
-// git (cmd.ExtraFiles) and entered with -C through /proc/self/fd, so git
-// works in that very directory whatever has been renamed or put at its
-// path. GIT_DIR=.git and GIT_WORK_TREE=. keep git below it (no search
-// upward for another repository when .git is missing).
+// start starts git (cmd) in the held directory: its descriptor and its
+// .git directory's, opened from it (openDirAt: a directory, never a
+// symlink nor a .git file redirecting elsewhere), handed to git
+// (cmd.ExtraFiles) and entered through /proc/self/fd: -C the workspace,
+// GIT_DIR its .git, GIT_WORK_TREE=. So git works in that very directory
+// and repository, whatever has been renamed or put at their paths, and
+// never searches upward for another. The .git handle is closed once git
+// holds its own copy.
 func (w *workspace) start(cmd *exec.Cmd) error {
-	cmd.Env = append(cmd.Env, "GIT_DIR=.git", "GIT_WORK_TREE=.")
-	cmd.ExtraFiles = append(cmd.ExtraFiles, w.dir)
-	at := "/proc/self/fd/" + strconv.Itoa(2+len(cmd.ExtraFiles))
-	cmd.Args = append([]string{cmd.Args[0], "-C", at}, cmd.Args[1:]...)
+	gitDir, err := openDirAt(w.dir, ".git")
+	if err != nil {
+		return fmt.Errorf("workspace .git: %w", err)
+	}
+	defer gitDir.Close()
+	cmd.ExtraFiles = append(cmd.ExtraFiles, w.dir, gitDir)
+	n := 2 + len(cmd.ExtraFiles) // gitDir's descriptor in git; w.dir's is n-1
+	cmd.Env = append(cmd.Env, "GIT_DIR=/proc/self/fd/"+strconv.Itoa(n), "GIT_WORK_TREE=.")
+	cmd.Args = append([]string{cmd.Args[0], "-C", "/proc/self/fd/" + strconv.Itoa(n-1)}, cmd.Args[1:]...)
 	return cmd.Start()
 }
 

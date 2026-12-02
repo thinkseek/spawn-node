@@ -366,6 +366,7 @@ func TestReapAncestryRefusesReusedParents(t *testing.T) {
 		{"the parent a zombie", "20", 1, func(s procStatus) procStatus { s.state = "Z"; return s }},
 		{"a child's parent", "21", 2, func(s procStatus) procStatus { s.ppid = 77; return s }},
 		{"a child's start", "21", 2, func(s procStatus) procStatus { s.start++; return s }},
+		{"an intermediate parent a zombie", "21", 2, func(s procStatus) procStatus { s.state = "Z"; return s }},
 		{"the process's own parent", "22", 1, func(s procStatus) procStatus { s.ppid = 77; return s }},
 	} {
 		root := build(ids, 60_000)

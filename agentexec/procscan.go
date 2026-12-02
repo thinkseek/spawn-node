@@ -212,8 +212,9 @@ type ancestryHop struct {
 	childStart    uint64
 }
 
-// stableChain reports every hop of chain still as read (each child's
-// start and parent) and the deciding parent p still alive with its start.
+// stableChain reports every hop of chain still as read (each child alive,
+// with its start and parent) and the deciding parent p still alive with
+// its start.
 func stableChain(procDir string, chain []ancestryHop, p int, pStart uint64) bool {
 	again, err := readStat(procPath(procDir, p))
 	if err != nil || exited(again.state) || again.start != pStart {
@@ -221,7 +222,7 @@ func stableChain(procDir string, chain []ancestryHop, p int, pStart uint64) bool
 	}
 	for _, h := range chain {
 		c, err := readStat(procPath(procDir, h.child))
-		if err != nil || c.start != h.childStart || c.ppid != h.parent {
+		if err != nil || exited(c.state) || c.start != h.childStart || c.ppid != h.parent {
 			return false
 		}
 	}

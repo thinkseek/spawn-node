@@ -43,3 +43,52 @@ func TestWorkspaceGitNeverClimbs(t *testing.T) {
 		t.Fatalf("git without .git answered %q %v (outer %s)", out, err, outer)
 	}
 }
+
+// Review round 23 (P2-2), on every OS: a .git that is a file naming
+// another repository (gitdir:) never sends git there: git in the held
+// workspace fails, and a hand-back of a workspace whose engine put one
+// there fails, with no hand-back written.
+func TestWorkspaceGitFileRedirectRefused(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "scratch")
+	ws := filepath.Join(dir, "ws")
+	gitRepo(t, ws)
+	other := filepath.Join(root, "other")
+	otherHead := gitRepo(t, other)
+	held, err := pinWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := os.RemoveAll(filepath.Join(ws, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".git"), []byte("gitdir: "+filepath.Join(other, ".git")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := WrapOptions{}.gitIn(context.Background(), held, "rev-parse", "HEAD")
+	if err == nil || strings.TrimSpace(string(out)) == otherHead {
+		t.Fatalf("git through a .git file answered %q %v (other %s)", out, err, otherHead)
+	}
+	// The same, put there by the engine: the hand-back fails closed.
+	mirror, base := wrapMirror(t)
+	t.Setenv("GIT_AUTHOR_NAME", "a")
+	t.Setenv("GIT_AUTHOR_EMAIL", "a@a")
+	t.Setenv("GIT_COMMITTER_NAME", "a")
+	t.Setenv("GIT_COMMITTER_EMAIL", "a@a")
+	wdir, wout := t.TempDir(), t.TempDir()
+	script := `rm -rf .git && printf 'gitdir: %s/.git\n' "$O" > .git && printf work > work.txt`
+	var stderr strings.Builder
+	code := Wrap(WrapOptions{Dir: wdir, Out: wout, Mirror: mirror, Base: base,
+		Engine: []string{"/usr/bin/env", "O=" + other, "/bin/sh", "-c", script},
+		Stdin:  strings.NewReader(""), Stdout: &strings.Builder{}, Stderr: &stderr})
+	if code != WrapFailedExit {
+		t.Fatalf("hand-back through a .git file: code %d %s", code, stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(wout, HandoffFile)); !os.IsNotExist(err) {
+		t.Fatalf("a hand-back written: %v", err)
+	}
+	if h, _ := exec.Command("git", "-C", other, "rev-parse", "HEAD").Output(); strings.TrimSpace(string(h)) != otherHead {
+		t.Fatalf("the other repository changed: %s", h)
+	}
+}

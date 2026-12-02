@@ -1387,8 +1387,8 @@ func TestResolveMasksKeepsUnreachableSpelling(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(locked, 0o700) })
-	masks, check, err := resolveMasks([]string{mask})
-	if err != nil || len(masks) != 0 || !slices.Equal(check, []string{mask}) {
+	masks, check, unreachable, err := resolveMasks([]string{mask})
+	if err != nil || len(masks) != 0 || !slices.Equal(check, []string{mask}) || !slices.Equal(unreachable, []string{mask}) {
 		t.Fatalf("masks %v check %v %v", masks, check, err)
 	}
 	if p, err := assertMasked(check); err != nil {
@@ -1546,5 +1546,190 @@ func TestNamespaceExternalMaskSubmountAliasFailsClosed(t *testing.T) {
 				t.Fatalf("%s (%s mask): %v %s", c.name, kind, err, s)
 			}
 		}
+	}
+}
+
+// Review round 23 (P1-1): a sensitive mask that is a regular file is
+// hidden behind an unlinked empty stub: the sandbox runs, the file empty
+// to the gate; a bind of that file elsewhere fails it closed.
+func TestNamespaceSensitiveFileMaskAliasFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	creds := filepath.Join(root, "creds")
+	token, outside := filepath.Join(creds, "token"), filepath.Join(root, "outside-token")
+	os.MkdirAll(creds, 0o700)
+	os.WriteFile(token, []byte("LEAK-token"), 0o600)
+	slot := filepath.Join(root, "g31")
+	os.MkdirAll(slot, 0o700)
+	for _, c := range []struct {
+		name string
+		ops  []string
+		ok   bool
+	}{
+		{"masked, no alias", []string{"file", outside, "PLAIN"}, true},
+		{"the file bound elsewhere", []string{"file", outside, "", "bind", token, outside}, false},
+	} {
+		plan := &Plan{Slot: slot, TmpfsMB: 16, SensitiveMasks: []string{token},
+			Argv: []string{"sh", "-c", `cat "$T" "$O" 2>/dev/null; echo; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "T=" + token, "O=" + outside}, Verdict: "v"}
+		s, err := mountRun(t, plan, c.ops...)
+		if c.ok {
+			if err != nil || !strings.Contains(s, `"started":true`) || strings.Contains(s, "LEAK") || !strings.Contains(s, "PLAIN") || !strings.Contains(s, "RAN") {
+				t.Fatalf("%s: %v %s", c.name, err, s)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %v %s", c.name, err, s)
+		}
+	}
+}
+
+// Review round 23 (P1-2): an optional mask the sandbox mounts (one holding
+// no needed path) bound elsewhere, outside the slot, kept paths and
+// shields, fails the sandbox closed; one left unmasked because it holds
+// a kept path or the slot (needed) is not checked, and the sandbox runs.
+func TestNamespaceOptionalMaskAliasFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	opt, outside := filepath.Join(root, "opt"), filepath.Join(root, "outside")
+	for _, d := range []string{opt, outside} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(opt, "token"), []byte("OPT-TOKEN"), 0o600)
+	for i, c := range []struct {
+		name     string
+		keep     []string
+		slotIn   bool
+		ok       bool
+		readable bool
+	}{
+		{"masked, bound elsewhere", nil, false, false, false},
+		{"kept (left unmasked)", []string{opt}, false, true, true},
+		{"holding the slot (left unmasked)", nil, true, true, true},
+	} {
+		slot := filepath.Join(root, "g32-"+strconv.Itoa(i))
+		if c.slotIn {
+			slot = filepath.Join(opt, "g32")
+		}
+		os.MkdirAll(slot, 0o700)
+		plan := &Plan{Slot: slot, TmpfsMB: 16, OptionalMasks: []string{opt}, Keep: c.keep,
+			Argv: []string{"sh", "-c", `cat "$O/token"; echo; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "O=" + outside}, Verdict: "v"}
+		s, err := mountRun(t, plan, "bind", opt, outside)
+		if c.ok {
+			if err != nil || !strings.Contains(s, `"started":true`) || strings.Contains(s, "OPT-TOKEN") != c.readable || !strings.Contains(s, "RAN") {
+				t.Fatalf("%s: %v %s", c.name, err, s)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "OPT-TOKEN") || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %v %s", c.name, err, s)
+		}
+	}
+}
+
+// Review round 23 (P1-3): a mandatory mask behind a mode-0000 directory,
+// bound elsewhere, fails the sandbox closed; with no alias it runs. (Under
+// mount-run the helper is root in its user namespace and reaches the
+// directory, so the mask is mounted as usual; the place given to a mask
+// it cannot reach is TestUnreachableMaskIDsMatchRealPlace's.)
+func TestNamespaceUnreachableMaskAliasFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	locked, exposed := filepath.Join(root, "locked"), filepath.Join(root, "exposed")
+	inner := filepath.Join(locked, "inner")
+	for _, d := range []string{inner, exposed} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(inner, "token"), []byte("LEAK-locked"), 0o600)
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	slot := filepath.Join(root, "g33")
+	os.MkdirAll(slot, 0o700)
+	for _, c := range []struct {
+		name string
+		ops  []string
+		ok   bool
+	}{
+		{"no alias", nil, true},
+		{"bound elsewhere", []string{"bind", inner, exposed}, false},
+	} {
+		plan := &Plan{Slot: slot, TmpfsMB: 16, Mask: []string{inner},
+			Argv: []string{"sh", "-c", `cat "$E/token" "$I/token" 2>/dev/null; echo; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "E=" + exposed, "I=" + inner}, Verdict: "v"}
+		s, err := mountRun(t, plan, c.ops...)
+		if c.ok {
+			if err != nil || !strings.Contains(s, `"started":true`) || strings.Contains(s, "LEAK") || !strings.Contains(s, "RAN") {
+				t.Fatalf("%s: %v %s", c.name, err, s)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %v %s", c.name, err, s)
+		}
+	}
+}
+
+// Review round 23 (P1-2): the optional masks checked for aliases are the
+// ones maskOptional mounts: not one holding a needed path, not one not
+// there; each with the mounts below it.
+func TestOptionalMaskIDsHonorNeeded(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	for _, d := range []string{a, filepath.Join(b, "slot")} {
+		os.MkdirAll(d, 0o700)
+	}
+	ids, err := optionalMaskIDs([]string{a, b, filepath.Join(root, "missing")}, []string{filepath.Join(b, "slot")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids[0].Path != a || ids[0].SBDev == "" {
+		t.Fatalf("ids %+v", ids)
+	}
+}
+
+// Review round 23 (P1-3): a mandatory mask the helper cannot reach (behind
+// a mode-0000 directory, spelled through a symlink) is placed where it
+// really is in its filesystem: once reachable, the very place identify
+// reads, so any mount showing it there is an alias (maskAliases).
+func TestUnreachableMaskIDsMatchRealPlace(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("run as a normal user: as root nothing is unreachable")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	inner := filepath.Join(locked, "inner")
+	os.MkdirAll(inner, 0o700)
+	link := filepath.Join(root, "mlink")
+	if err := os.Symlink(inner, link); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := readMountinfo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, err := identify(inner, ms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	_, _, unreachable, err := resolveMasks([]string{link})
+	if err != nil || !slices.Equal(unreachable, []string{link}) {
+		t.Fatalf("unreachable %v %v", unreachable, err)
+	}
+	ids, err := unreachableIDs(unreachable, ms)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("ids %+v %v", ids, err)
+	}
+	if ids[0].SBDev != real.SBDev || ids[0].SBPath != real.SBPath || ids[0].Path != real.Path {
+		t.Fatalf("placed %+v, really %+v", ids[0], real)
+	}
+	// A mount of that place elsewhere is an alias of the mask.
+	alias := mountEntry{ID: "999", ParentID: "1", Dev: real.SBDev, Root: real.SBPath, MountPoint: "/var/alias"}
+	if al := maskAliases([]mountEntry{alias}, ids); len(al) != 1 || al[0].path != "/var/alias" {
+		t.Fatalf("aliases %+v", al)
 	}
 }
