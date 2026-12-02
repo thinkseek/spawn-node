@@ -4,19 +4,31 @@
 Checks Markdown documentation in a repository root:
 
   1. Every relative inline Markdown link in ``README*.md`` and
-     ``docs/**/*.md`` resolves to an existing file or directory.
-     Fenced code blocks (``` / ~~~) and inline code spans are skipped,
-     as are external targets (``http://``, ``https://``, ``mailto:`` and
-     any other ``scheme:`` target).
+     ``docs/**/*.md`` resolves to an existing file or directory *inside*
+     the repository root.  Targets that resolve outside the root (for
+     example ``../secret`` from a root README or an absolute
+     ``/etc/hostname``) fail even when the host path exists.
+     Fenced code blocks (``` / ~~~, including indented fences inside
+     list items) and inline code spans are skipped, as are external
+     targets (``http://``, ``https://``, ``mailto:`` and any other
+     ``scheme:`` target).  A fenced block that is never closed is an
+     explicit error instead of silently skipping the rest of the file.
   2. Every internal ``#anchor`` link resolves against GitHub-style
-     heading slugs (Unicode letters/CJK kept, punctuation removed,
-     whitespace folded to ``-``; duplicate headings get ``-1``/``-2``
-     suffixes like GitHub).
+     heading slugs (Unicode letters/CJK/marks kept, punctuation removed,
+     EACH surviving space turned into one ``-`` so ``Build & test``
+     slugifies to ``build--test``; duplicate generated slugs get
+     ``-1``/``-2`` suffixes against the set of already-generated anchors,
+     so ``Foo``, ``Foo``, ``Foo-1`` become ``foo``, ``foo-1``,
+     ``foo-1-1`` exactly like GitHub).  Anchors in local ``.md`` files
+     that are not part of the scanned set (e.g. ``CONTRIB.md`` or
+     ``sub/OTHER.md``) are parsed on demand.
   3. When both ``README.md`` and ``README.zh-CN.md`` exist, their ATX
      heading level sequences must be identical (same count and same
      ``#`` depth order).
-  4. ``docs/feature-map/registry.json`` is validated as JSON when it
-     exists; a missing registry is skipped gracefully.
+  4. ``docs/feature-map/registry.json`` is validated as strict JSON when
+     it exists: the top-level value must be an object, duplicate object
+     keys are rejected and non-standard constants (``NaN``/``Infinity``)
+     are rejected.  A missing registry is skipped gracefully.
 
 Usage:
     python3 -I scripts/check-docs.py [ROOT]
@@ -42,8 +54,11 @@ from urllib.parse import unquote
 # An ATX heading: 1-6 hashes, whitespace, then the title. Trailing hashes
 # (closing sequence) are stripped by the regex capture.
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(?P<title>.*?)[ \t]*#*[ \t]*$")
-# A fenced code block opening/closing line (up to 3 leading spaces).
-FENCE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+# A fenced code block opening/closing line. GitHub-flavoured Markdown allows
+# up to three leading spaces for a top-level fence; fences inside list
+# items can be indented further, so accept any leading spaces/tabs and let
+# the state machine pair opener/closer by fence character and length.
+FENCE_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
 # An inline Markdown link or image: [label](destination ...).
 LINK_RE = re.compile(r"\[(?P<label>[^\]\n]*)\]\((?P<dest>[^)\n]+)\)")
 # A scheme prefix such as http:, mailto:, spawn: (RFC 3986 scheme).
@@ -52,8 +67,6 @@ SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 # Markdown link/image syntax used inside a heading (keep the label).
 HEADING_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
-# Whitespace runs for slug folding.
-WHITESPACE_RE = re.compile(r"\s+")
 
 
 @dataclass
@@ -71,6 +84,8 @@ class DocFile:
     anchors: set[str] = field(default_factory=set)
     # (line number, raw destination) for every link outside code.
     links: list[tuple[int, str]] = field(default_factory=list)
+    # Set when the file ends while a fenced block is still open.
+    fence_error: str | None = None
 
 
 def github_slug(title: str) -> str:
@@ -79,8 +94,10 @@ def github_slug(title: str) -> str:
     Mirrors github-slugger closely enough for ASCII and CJK docs:
     Markdown link labels and HTML tags are unwrapped first, then Unicode
     letters/numbers/marks/connector punctuation (e.g. ``_``) and hyphens
-    are kept while other punctuation/symbols are dropped, and runs of
-    whitespace become single hyphens.
+    are kept while other punctuation/symbols are dropped.  Every
+    surviving space becomes its own hyphen (spaces that surrounded a
+    removed punctuation character therefore produce consecutive hyphens,
+    e.g. ``Build & test`` -> ``build--test``), matching GitHub.
     """
     text = HTML_TAG_RE.sub("", title)
     text = HEADING_LINK_RE.sub(r"\1", text)
@@ -95,8 +112,7 @@ def github_slug(title: str) -> str:
         elif cat[0] in ("L", "N", "M") or cat == "Pc":
             kept.append(ch)
         # everything else (punctuation like 、 & / . ( ) :, symbols) is dropped
-    slug = WHITESPACE_RE.sub("-", "".join(kept).strip())
-    return slug
+    return "".join(kept).strip().replace(" ", "-")
 
 
 def strip_inline_code(line: str) -> str:
@@ -151,7 +167,7 @@ def parse_markdown(path: Path, root: Path) -> DocFile:
 
     fence_char = ""
     fence_len = 0
-    slug_counts: dict[str, int] = {}
+    fence_open_line = 0
 
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         fence_match = FENCE_RE.match(raw_line)
@@ -162,12 +178,14 @@ def parse_markdown(path: Path, root: Path) -> DocFile:
                 if fence[0] == fence_char and len(fence) >= fence_len and info == "":
                     fence_char = ""
                     fence_len = 0
+                    fence_open_line = 0
             continue
 
         if fence_match:
             fence = fence_match.group("fence")
             fence_char = fence[0]
             fence_len = len(fence)
+            fence_open_line = lineno
             continue
 
         heading_match = HEADING_RE.match(raw_line)
@@ -175,9 +193,16 @@ def parse_markdown(path: Path, root: Path) -> DocFile:
             level = len(heading_match.group(1))
             title = heading_match.group("title")
             base = github_slug(title)
-            count = slug_counts.get(base, 0)
-            slug = base if count == 0 else f"{base}-{count}"
-            slug_counts[base] = count + 1
+            # Collision resolution against ALL generated slugs (not just
+            # the base heading counts), mirroring GitHub: a heading whose
+            # own base slug was already produced by an earlier duplicate
+            # (e.g. the third ``Foo-1`` after ``Foo``/``Foo``) gets the
+            # next free ``-N`` suffix appended to its own base.
+            slug = base
+            suffix = 1
+            while slug in doc.anchors:
+                slug = f"{base}-{suffix}"
+                suffix += 1
             doc.headings.append(Heading(level=level, slug=slug, text=title))
             doc.anchors.add(slug)
 
@@ -189,6 +214,15 @@ def parse_markdown(path: Path, root: Path) -> DocFile:
             if dest.startswith("<") and ">" in dest:
                 dest = dest[1 : dest.index(">")]
             doc.links.append((lineno, dest))
+
+    if fence_char:
+        opener = "`" * fence_len if fence_char == "`" else "~" * fence_len
+        doc.fence_error = (
+            f"line {fence_open_line}: unclosed fenced code block "
+            f"(opener {opener!r} at line {fence_open_line} has no matching "
+            f"closing fence before end of file); links/headings after the "
+            f"opener were not scanned"
+        )
 
     return doc
 
@@ -220,8 +254,17 @@ def split_target(target: str) -> tuple[str, str]:
     return unquote(path_part), unquote(anchor) if has_hash else ""
 
 
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
 def check_links(docs: list[DocFile], root: Path) -> list[str]:
     """Validate every relative link and anchor; return problem strings."""
+    root_resolved = root.resolve()
     by_resolved: dict[Path, DocFile] = {doc.path.resolve(): doc for doc in docs}
     problems: list[str] = []
     relative_count = 0
@@ -246,10 +289,20 @@ def check_links(docs: list[DocFile], root: Path) -> list[str]:
 
             relative_count += 1
             target_path = (doc.path.parent / path_part).resolve()
+
+            # Fail closed on repo-escaping targets regardless of whether
+            # the host path exists (e.g. ../secret or /etc/hostname).
+            if not _is_relative_to(target_path, root_resolved):
+                problems.append(
+                    f"{doc.rel}:{lineno}: link target escapes repository root "
+                    f"{root_resolved} via {target!r} -> {target_path}"
+                )
+                continue
+
             if not target_path.exists():
                 problems.append(
                     f"{doc.rel}:{lineno}: broken relative link {target!r} "
-                    f"-> {target_path.relative_to(root) if _is_relative_to(target_path, root) else target_path}"
+                    f"-> {target_path.relative_to(root_resolved)}"
                 )
                 continue
 
@@ -258,9 +311,16 @@ def check_links(docs: list[DocFile], root: Path) -> list[str]:
                 target_doc = by_resolved.get(target_path)
                 if target_doc is None:
                     # The destination is not one of the scanned Markdown
-                    # files (e.g. a directory or a non-md asset); anchors
-                    # there cannot be checked from Markdown headings.
-                    continue
+                    # files (e.g. a directory or a non-md asset).  A local
+                    # .md file outside README*/docs/** is parsed on demand
+                    # so its #anchor targets are still checked.
+                    if target_path.is_file() and target_path.suffix.lower() == ".md":
+                        target_doc = parse_markdown(target_path, root)
+                        by_resolved[target_path] = target_doc
+                        if target_doc.fence_error:
+                            problems.append(f"{target_doc.rel}: {target_doc.fence_error}")
+                    else:
+                        continue
                 if anchor not in target_doc.anchors:
                     problems.append(
                         f"{doc.rel}:{lineno}: broken anchor #{anchor} in "
@@ -272,14 +332,6 @@ def check_links(docs: list[DocFile], root: Path) -> list[str]:
         f"relative links checked={relative_count}; anchors checked={anchor_count}"
     )
     return problems
-
-
-def _is_relative_to(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-        return True
-    except ValueError:
-        return False
 
 
 def check_heading_parity(root: Path) -> list[str]:
@@ -322,15 +374,34 @@ def check_heading_parity(root: Path) -> list[str]:
     return problems
 
 
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """object_pairs_hook that rejects repeated object keys."""
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate object key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(value: str) -> None:
+    """parse_constant hook that rejects NaN/Infinity/-Infinity."""
+    raise ValueError(f"non-standard JSON constant {value!r} (NaN/Infinity are not valid JSON)")
+
+
 def check_registry(root: Path) -> list[str]:
-    """Validate docs/feature-map/registry.json as JSON when present."""
+    """Validate docs/feature-map/registry.json as strict JSON when present."""
     registry = root / "docs" / "feature-map" / "registry.json"
     if not registry.is_file():
         print("check-docs: docs/feature-map/registry.json absent; registry check skipped")
         return []
     try:
-        data = json.loads(registry.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+        data = json.loads(
+            registry.read_text(encoding="utf-8"),
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
         return [f"docs/feature-map/registry.json: invalid JSON: {exc}"]
     if not isinstance(data, dict):
         return ["docs/feature-map/registry.json: top-level JSON value must be an object"]
@@ -357,6 +428,9 @@ def main(argv: list[str]) -> int:
     docs = [parse_markdown(path, root) for path in markdown_files]
 
     problems: list[str] = []
+    for doc in docs:
+        if doc.fence_error:
+            problems.append(f"{doc.rel}: {doc.fence_error}")
     problems.extend(check_links(docs, root))
     problems.extend(check_heading_parity(root))
     problems.extend(check_registry(root))

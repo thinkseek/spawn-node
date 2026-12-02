@@ -3,8 +3,10 @@
 #
 # Builds small Markdown fixtures in a scratch directory and asserts that
 # the checker accepts a healthy tree and rejects broken links, broken
-# anchors, bilingual heading drift and invalid registry JSON. Every
-# fixture lives under a mktemp directory that is removed on exit.
+# anchors, bilingual heading drift, unclosed fences, repo-escaping
+# links, unscanned on-demand .md anchors, duplicate-slug collisions and
+# invalid/non-strict registry JSON. Every fixture lives under a mktemp
+# directory that is removed on exit.
 #
 # Run:  bash scripts/test-check-docs.sh
 # Override the interpreter with: PYTHON=python3.11 bash scripts/test-check-docs.sh
@@ -213,6 +215,222 @@ else
   TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 TESTS_RUN=$((TESTS_RUN + 1))
+
+# 9a. P1 GFM slugging: punctuation is removed but EACH space becomes '-',
+#     so "Build & test" -> "build--test" and the double-hyphen anchor works.
+CASE_DIR="$WORK/slug-double-dash-ok"
+mkdir -p "$CASE_DIR"
+cat > "$CASE_DIR/README.md" <<'EOF'
+# Slug Dash
+
+## Build & test
+
+See the [build section](#build--test).
+
+## Security & isolation
+
+See the [security section](#security--isolation).
+EOF
+run_check "$CASE_DIR"
+assert_case "punctuation-adjacent spaces -> double hyphen (#build--test ok)" 0 'check-docs: OK'
+
+# 9b. The collapsed single-hyphen slug must NOT match "Build & test".
+CASE_DIR="$WORK/slug-single-dash-bad"
+mkdir -p "$CASE_DIR"
+cat > "$CASE_DIR/README.md" <<'EOF'
+# Slug Dash
+
+## Build & test
+
+The single-hyphen anchor [build-test](#build-test) must be rejected.
+EOF
+run_check "$CASE_DIR"
+assert_case "single-hyphen #build-test rejected for 'Build & test'" 1 'broken anchor #build-test'
+
+# 10a. An unclosed fenced block at EOF must fail explicitly.
+CASE_DIR="$WORK/unclosed-fence"
+mkdir -p "$CASE_DIR"
+cat > "$CASE_DIR/README.md" <<'EOF'
+# Unclosed Fence
+
+Prose before the fence.
+
+```bash
+echo "this fence is never closed"
+[ghost-link](inside-unclosed.md)
+
+## Heading Inside Fence
+
+The rest of the file is fence content.
+EOF
+run_check "$CASE_DIR"
+assert_case "unclosed fenced code block fails closed" 1 'unclosed fenced code block'
+
+# 10b. An unclosed indented fence inside a list item is detected too.
+CASE_DIR="$WORK/unclosed-indented-fence"
+mkdir -p "$CASE_DIR"
+cat > "$CASE_DIR/README.md" <<'EOF'
+# Unclosed Indented Fence
+
+- List item introducing a fence:
+
+  ```python
+  print("indented fence never closes")
+  [ghost](indented-ghost.md)
+EOF
+run_check "$CASE_DIR"
+assert_case "unclosed indented list-item fence fails closed" 1 'unclosed fenced code block'
+
+# 10c. A balanced indented fence is accepted and its decoys are skipped.
+CASE_DIR="$WORK/closed-indented-fence"
+mkdir -p "$CASE_DIR"
+cat > "$CASE_DIR/README.md" <<'EOF'
+# Closed Indented Fence
+
+- List item with a balanced indented fence:
+
+  ```bash
+  [ghost-indented](inside-indented.md)
+  echo ok
+  ```
+
+[Self link](./README.md) is a real link.
+EOF
+run_check "$CASE_DIR"
+assert_case "balanced indented fence parsed and accepted" 0 'check-docs: OK'
+
+# 11a. A relative link escaping the repo root fails even when the target
+#      exists on disk outside the root.
+CASE_DIR="$WORK/escape-parent"
+mkdir -p "$CASE_DIR/root"
+printf 'outside secret\n' > "$CASE_DIR/secret.md"
+cat > "$CASE_DIR/root/README.md" <<'EOF'
+# Escape Parent
+
+[secret outside](../secret.md)
+EOF
+run_check "$CASE_DIR/root"
+assert_case "repo-escaping ../ link rejected despite existing target" 1 'escapes repository root.*\.\./secret\.md'
+
+# 11b. An absolute host path resolving outside the root is rejected.
+CASE_DIR="$WORK/escape-absolute"
+mkdir -p "$CASE_DIR"
+cat > "$CASE_DIR/README.md" <<'EOF'
+# Escape Absolute
+
+[hostname](/etc/hostname)
+EOF
+run_check "$CASE_DIR"
+assert_case "absolute /etc/hostname link rejected as repo escape" 1 'escapes repository root.*etc/hostname'
+
+# 12a. Anchors in unscanned local .md files (root CONTRIB.md and a
+#      subdirectory file) are parsed on demand and resolve.
+CASE_DIR="$WORK/unscanned-md-ok"
+mkdir -p "$CASE_DIR/sub"
+cat > "$CASE_DIR/README.md" <<'EOF'
+# Unscanned Targets
+
+[contrib](CONTRIB.md#contributing)
+[other](sub/OTHER.md#other-section)
+EOF
+cat > "$CASE_DIR/CONTRIB.md" <<'EOF'
+# Contributing Guide
+
+## Contributing
+
+How to contribute.
+EOF
+cat > "$CASE_DIR/sub/OTHER.md" <<'EOF'
+# Other Doc
+
+## Other Section
+
+Body.
+EOF
+run_check "$CASE_DIR"
+assert_case "anchors into unscanned CONTRIB.md/sub .md checked on demand (ok)" 0 'check-docs: OK'
+
+# 12b. Bad anchors into those same unscanned files are reported per target.
+CASE_DIR="$WORK/unscanned-md-bad"
+mkdir -p "$CASE_DIR/sub"
+cat > "$CASE_DIR/README.md" <<'EOF'
+# Unscanned Targets Bad
+
+[contrib bad](CONTRIB.md#no-such-slug)
+[other bad](sub/OTHER.md#nope)
+EOF
+cat > "$CASE_DIR/CONTRIB.md" <<'EOF'
+# Contributing Guide
+
+## Contributing
+
+Body.
+EOF
+cat > "$CASE_DIR/sub/OTHER.md" <<'EOF'
+# Other Doc
+
+## Other Section
+
+Body.
+EOF
+run_check "$CASE_DIR"
+if [ "$RC" -eq 1 ] && grep -q 'broken anchor #no-such-slug in CONTRIB\.md' "$LAST_OUTPUT" \
+   && grep -q 'broken anchor #nope in sub/OTHER\.md' "$LAST_OUTPUT"; then
+  echo "  PASS: bad anchors into unscanned .md files reported with target paths"
+else
+  echo "  FAIL: unscanned-md anchor checking behaved incorrectly (rc=$RC)"
+  sed -n '1,40p' "$LAST_OUTPUT" | sed 's/^/    | /'
+  TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+TESTS_RUN=$((TESTS_RUN + 1))
+
+# 13a. Duplicate-heading collision follows GitHub's generated-anchor set:
+#      Foo, Foo, Foo-1 -> foo, foo-1, foo-1-1 (all three links resolve).
+CASE_DIR="$WORK/dup-slugs"
+mkdir -p "$CASE_DIR"
+cat > "$CASE_DIR/README.md" <<'EOF'
+# Dup Slugs
+
+## Foo
+
+[one](#foo)
+
+## Foo
+
+[two](#foo-1)
+
+## Foo-1
+
+[three](#foo-1-1)
+EOF
+run_check "$CASE_DIR"
+assert_case "Foo/Foo/Foo-1 -> foo/foo-1/foo-1-1 collision slugs all resolve" 0 'check-docs: OK'
+
+# 13b. A suffix that no heading generates is still a broken anchor.
+printf '\n[four](#foo-1-2)\n' >> "$CASE_DIR/README.md"
+run_check "$CASE_DIR"
+assert_case "nonexistent collision suffix #foo-1-2 rejected" 1 'broken anchor #foo-1-2'
+
+# 14a. A non-object top-level registry value is rejected.
+CASE_DIR="$WORK/registry-nonobject"
+make_happy "$CASE_DIR"
+printf '[1, 2, 3]\n' > "$CASE_DIR/docs/feature-map/registry.json"
+run_check "$CASE_DIR"
+assert_case "non-object registry.json rejected" 1 'top-level JSON value must be an object'
+
+# 14b. Non-standard NaN constants are rejected by strict JSON parsing.
+CASE_DIR="$WORK/registry-nan"
+make_happy "$CASE_DIR"
+printf '{"version": NaN, "capabilities": []}\n' > "$CASE_DIR/docs/feature-map/registry.json"
+run_check "$CASE_DIR"
+assert_case "NaN registry.json constant rejected" 1 'registry\.json: invalid JSON.*NaN'
+
+# 14c. Duplicate object keys in registry.json are rejected.
+CASE_DIR="$WORK/registry-dup-keys"
+make_happy "$CASE_DIR"
+printf '{"version": "a", "version": "b"}\n' > "$CASE_DIR/docs/feature-map/registry.json"
+run_check "$CASE_DIR"
+assert_case "duplicate registry.json object keys rejected" 1 'duplicate object key .version.'
 
 echo "test-check-docs: $((TESTS_RUN - TESTS_FAILED))/$TESTS_RUN checks passed"
 if [ "$TESTS_FAILED" -ne 0 ]; then
