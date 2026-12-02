@@ -476,3 +476,51 @@ func TestSessionTailerPollLineBound(t *testing.T) {
 		}
 	}
 }
+
+// Review round 30 (P2-3): PollLimit returns at most its limit (clamped to
+// [1, MaxPollLines]) and resumes right after the last line returned: 600
+// usage lines read 7 at a time, 0 (as 1) at a time and 10,000 (as
+// MaxPollLines) at a time all come back once each, in order.
+func TestSessionTailerPollLimit(t *testing.T) {
+	for _, limit := range []int{7, 0, -5, 10_000} {
+		_, file, tl := tailerFixture(t)
+		var b strings.Builder
+		for i := range 600 {
+			b.WriteString(usageLine("msg_" + strconv.Itoa(i)))
+			if i%5 == 0 {
+				b.WriteString(`{"type":"user","message":{"content":"x"}}` + "\n")
+			}
+		}
+		if err := os.WriteFile(file, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		want := min(max(limit, 1), MaxPollLines)
+		var ids []string
+		for polls := 0; ; polls++ {
+			if polls > 700 {
+				t.Fatalf("limit %d: no end after %d polls", limit, polls)
+			}
+			got, complete, err := tl.PollLimit(false, limit)
+			if err != nil || len(got) > want {
+				t.Fatalf("limit %d: %d lines, %v", limit, len(got), err)
+			}
+			if !complete && len(got) != want {
+				t.Fatalf("limit %d: an incomplete poll of %d lines", limit, len(got))
+			}
+			for _, u := range got {
+				ids = append(ids, u.MessageID)
+			}
+			if complete {
+				break
+			}
+		}
+		if len(ids) != 600 {
+			t.Fatalf("limit %d: %d lines", limit, len(ids))
+		}
+		for i, id := range ids {
+			if id != "msg_"+strconv.Itoa(i) {
+				t.Fatalf("limit %d: line %d is %s", limit, i, id)
+			}
+		}
+	}
+}

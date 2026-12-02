@@ -1024,10 +1024,17 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	// Every other gate's slot is hidden: the slot's parent, the tmpfs slots
 	// (<WorkRoot>/w) and the L1 gates' directories are shielded (only this
 	// slot put back); the L1 agent jobs' directories are masked.
-	l1Gate, l1Agent, err := tiers.JobDirs(e.cfg.Tiers.L1Roots())
+	// The configured roots' directories are made now; another root's
+	// (held or retained: its disk perhaps not mounted) never: a mask or
+	// shield not there is skipped, and resolved again by every gate.
+	inForce := e.cfg.Tiers.Roots()
+	l1Gate, l1Agent, err := tiers.JobDirs(inForce)
 	if err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
+	others := slices.DeleteFunc(e.cfg.Tiers.L1Roots(), func(r string) bool { return slices.Contains(inForce, r) })
+	g2, a2 := tiers.JobDirPaths(others)
+	l1Gate, l1Agent = append(l1Gate, g2...), append(l1Agent, a2...)
 	roots = append(roots, filepath.Dir(slotDir))
 	if e.cfg.WorkRoot != "" {
 		roots = append(roots, filepath.Join(e.cfg.WorkRoot, "w"))

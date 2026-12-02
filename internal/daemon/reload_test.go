@@ -1193,3 +1193,28 @@ func TestRelativeAgentWorkRootMaskedAbsolute(t *testing.T) {
 		t.Fatalf("agent root %q, agent work %q, want %q", m.AgentRoot, work, want)
 	}
 }
+
+// Review round 29 (P2-1), (b): a reload moving an engine home inside a
+// retained former L1 root's job directories is refused.
+func TestReloadRefusesEngineHomeInRetainedRoot(t *testing.T) {
+	outside, former := t.TempDir(), t.TempDir()
+	h1, h2 := filepath.Join(outside, "claude"), filepath.Join(former, "spawn-node", "homes", "claude")
+	for _, h := range []string{h1, h2} {
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := func(h string) string {
+		return `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{"claude":"` + h + `"}}`
+	}
+	_, d, path := reloadNode(t, cfg(h1))
+	d.Tiers.RetainRoot(former)
+	writeConfig(t, path, cfg(h2))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonHomesOverlap {
+		t.Fatalf("reload into a retained root: %+v", res)
+	}
+	d.Tiers.ReleaseRetainedRoot(former)
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload once released: %+v", res)
+	}
+}

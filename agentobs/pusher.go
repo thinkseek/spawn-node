@@ -183,16 +183,36 @@ func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.
 	}
 	if maxQ := p.cfg.MaxQueuePerTerminal; maxQ > 0 && len(q.items) > maxQ {
 		excess := len(q.items) - maxQ
-		for _, it := range q.items[:excess] {
-			switch {
-			case it.fidelity != UsageFidelity:
-			case it.id <= q.inFlightLastID:
+		// Oldest non-usage events go first: usage is what a job's
+		// billing waits on, a screen line only what a viewer sees.
+		drop := make([]bool, len(q.items))
+		left := excess
+		for i := 0; i < len(q.items) && left > 0; i++ {
+			if q.items[i].fidelity != UsageFidelity {
+				drop[i] = true
+				left--
+			}
+		}
+		for i := 0; i < len(q.items) && left > 0; i++ {
+			if drop[i] {
+				continue
+			}
+			drop[i] = true
+			left--
+			if it := q.items[i]; it.id <= q.inFlightLastID {
 				q.inFlightEvicted = append(q.inFlightEvicted, it.id) // its fate is the batch's answer
-			default:
+			} else {
 				p.lostUsage[terminal]++
 			}
 		}
-		n := copy(q.items, q.items[excess:])
+		// Ids stay ascending, which trimUpToLocked relies on.
+		n := 0
+		for i, it := range q.items {
+			if !drop[i] {
+				q.items[n] = it
+				n++
+			}
+		}
 		for i := n; i < len(q.items); i++ {
 			q.items[i] = queuedItem{}
 		}

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -56,7 +57,8 @@ func TestPrepareShieldsL1GateRootsAndMasksAgentRoots(t *testing.T) {
 	h.exec.cfg.Tiers = tiers.New(tiers.Config{L0: watchdog.NewBudget(65536), NoRAMBound: true,
 		L1CapMB: 1 << 20, L1Roots: []string{l1b, l1a}, Statfs: statfs})
 	// An L0 agent restored after a restart, its job directory on an L1
-	// root since removed (round 27, P1-1): still shielded and masked.
+	// root since removed (round 27, P1-1): still shielded and masked,
+	// nothing made on it (round 30, P1-1).
 	removed := filepath.Join(base, "data09")
 	h.exec.cfg.Tiers.ForceHold("agent-0ld0000001.2", tiers.Ask{Tier: tiers.L0, MB: 1}, removed)
 	lc := &planCapture{}
@@ -85,6 +87,9 @@ func TestPrepareShieldsL1GateRootsAndMasksAgentRoots(t *testing.T) {
 		if !slices.Contains(plan.Guarded, d) {
 			t.Errorf("%s not guarded: %v", d, plan.Guarded)
 		}
+		if d == gate(removed) {
+			continue // not there: no shield to place (each gate resolves it afresh)
+		}
 		if !slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, resolved(d)) }) {
 			t.Errorf("%s not shielded: %v", d, plan.Shields)
 		}
@@ -92,6 +97,14 @@ func TestPrepareShieldsL1GateRootsAndMasksAgentRoots(t *testing.T) {
 	for _, r := range []string{l1a, l1b, removed} {
 		if !slices.Contains(plan.Mask, agent(r)) {
 			t.Errorf("%s not masked: %v", agent(r), plan.Mask)
+		}
+		if r == removed {
+			// Review round 30 (P1-1): a root no longer configured (its
+			// disk perhaps not mounted) gets nothing made on it.
+			if _, err := os.Lstat(r); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("made on the removed root: %v", err)
+			}
+			continue
 		}
 		for _, d := range []string{gate(r), agent(r)} {
 			if fi, err := os.Stat(d); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {

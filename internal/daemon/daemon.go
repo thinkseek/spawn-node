@@ -113,6 +113,11 @@ type Node struct {
 	base          *spec.Spec
 	results       string
 	stateDir      string
+	// l1Devs is each known L1 root's filesystem device (nil: never seen
+	// mounted), under l1Mu; rootDev replaces the device read (tests).
+	l1Mu    sync.Mutex
+	l1Devs  map[string]*uint64
+	rootDev func(root string) (uint64, error)
 
 	// Host storage, for the beat, readiness and the GC.
 	disks     hostdisk.Host
@@ -342,7 +347,11 @@ func Run(ctx context.Context, o Options) error {
 		wr, awr := c.WorkRoots(o.Root)
 		node := []string{st.Dir, filepath.Join(o.Root, "cas"), filepath.Join(o.Root, "results"), wr, awr, o.ConfigPath}
 		node = append(node, agentexec.HerdrMaskDirs(c.HerdrSocket, os.Environ())...)
-		for _, r := range c.L1Roots {
+		roots := slices.Clone(c.L1Roots)
+		if n != nil && n.Tiers != nil {
+			roots = append(roots, n.Tiers.L1Roots()...) // held and retained former roots
+		}
+		for _, r := range roots {
 			node = append(node, filepath.Join(r, "spawn-node"))
 		}
 		userHome, _ := os.UserHomeDir()
@@ -508,8 +517,18 @@ func Run(ctx context.Context, o Options) error {
 		OnTelemetry: n.MarkTelemetryDirty,
 	}
 	// Each launch's job directory as the launches file recorded it (a
-	// lease from before Entry.JobDir, or one recorded before its Add).
-	launchDirs := agentexec.LaunchJobDirs(filepath.Join(st.Dir, agentexec.LaunchesFile))
+	// lease from before Entry.JobDir, or one recorded before its Add), and
+	// the L1 roots known last: both read before the leases open (their
+	// recovery drops what it cannot recover), an unreadable one stopping
+	// startup with nothing changed.
+	launchDirs, err := agentexec.LaunchJobDirs(filepath.Join(st.Dir, agentexec.LaunchesFile))
+	if err != nil {
+		return fmt.Errorf("startup: %w", err)
+	}
+	persistedRoots, err := loadL1Roots(st.Dir)
+	if err != nil {
+		return fmt.Errorf("startup: %w", err)
+	}
 	n.Leases, err = leases.Open(st.Dir, n.results, leases.Options{
 		Edge: func(e string) {
 			if n.Loop != nil {
@@ -536,15 +555,13 @@ func Run(ctx context.Context, o Options) error {
 	// Former L1 roots still holding job directories (a lease's, a
 	// launch's, or left unswept) stay masked: by every gate and every
 	// agent jail (the jail is rebuilt over them after reconcile).
-	persistedRoots, err := loadL1Roots(st.Dir)
-	if err != nil {
-		return fmt.Errorf("startup: %w", err)
-	}
 	jobDirs := n.Leases.JobDirs()
 	for _, d := range launchDirs {
 		jobDirs = append(jobDirs, d)
 	}
-	n.retainFormerRoots(c.L1Roots, persistedRoots, jobDirs, logf)
+	if err := n.retainFormerRoots(c.L1Roots, persistedRoots, jobDirs, logf); err != nil {
+		return fmt.Errorf("startup: %w", err)
+	}
 	// Before the leases close (defers run last-first): agents still
 	// settling stop waiting at once (their charges withheld), so a lease
 	// kill waiting on a settling job's Done never holds up shutdown.
@@ -767,6 +784,14 @@ func Run(ctx context.Context, o Options) error {
 		// job admitted.
 		return fmt.Errorf("startup: reconcile agents left by the last run: %w", err)
 	}
+	// The engine homes never inside a retained former L1 root's job
+	// directories either (homeConflict reads the tiers' L1 roots now).
+	if err := homeConflict(c); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if err := homeConflict(withHomes(c, canon)); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
 	// A job restored on an L1 root no longer configured still sits there:
 	// every jail from the first beat masks that root too.
 	if eff, ok := n.rejailAfterReconcile(ctx, withHomes(c, canon), canon, bootPins, jailRoots, configuredBase,
@@ -778,7 +803,9 @@ func Run(ctx context.Context, o Options) error {
 		agentCaps = agentCapacitiesFromSpec(effSpec)
 		agentPoll = len(agentCaps) > 0 || len(c.AgentEngines) > 0 || o.HerdrClient != nil
 	}
-	n.persistL1Roots()
+	if err := n.persistL1Roots(); err != nil {
+		return fmt.Errorf("startup: save %s: %w", L1RootsFile, err)
+	}
 	if rm := n.sweepJobDirs(); len(rm) > 0 {
 		logf("startup: removed %d job directories no lease holds", len(rm))
 	}
@@ -1138,8 +1165,9 @@ func (n *Node) sweepJobDirs() []string {
 	}
 	// Every L1 root a job directory may be on: the configured ones, those
 	// of leases held and the retained former ones (swept once their
-	// leases are acknowledged, then released).
-	roots := n.Tiers.L1Roots()
+	// leases are acknowledged, then released), a former one only while on
+	// its own disk (never a mount point left empty, nor another disk).
+	roots := n.sweepableRoots()
 	if len(roots) == 0 {
 		return nil
 	}
@@ -1164,7 +1192,11 @@ func (n *Node) sweepJobDirs() []string {
 	})
 	RemoveClaimed(roots)
 	if n.releaseDrainedRoots() {
-		n.persistL1Roots()
+		if err := n.persistL1Roots(); err != nil && n.logf != nil {
+			// The released root left in the file: masked again after a
+			// restart until swept again (fail closed).
+			n.logf("l1 roots: save %s: %v", L1RootsFile, err)
+		}
 	}
 	return claimed
 }

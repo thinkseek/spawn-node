@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -199,5 +200,73 @@ func TestPusherCountsEvictedUsage(t *testing.T) {
 	}
 	if p.Pending("t1") != 1 || p.UsageLost("t1") != 2 || p.UsageLost("t2") != 0 {
 		t.Fatalf("pending %d, lost %d", p.Pending("t1"), p.UsageLost("t1"))
+	}
+}
+
+// Review round 30 (P2-3): an overflowing queue evicts its oldest
+// screen_only events before any usage: usage is what a job's result waits
+// on. Only when nothing else is left does usage go (and count as lost).
+// The kept items stay in id order (trimUpToLocked relies on it).
+func TestPusherEvictsScreenBeforeUsage(t *testing.T) {
+	p, err := NewPusher(PusherConfig{MaxQueuePerTerminal: 4, Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := func(id string) {
+		t.Helper()
+		ev, err := BuildUsageEvent("b00tb00t", "t1", "claude", "s",
+			UsageLine{proto.ModelUsage{MessageID: id, Model: "m", InputTokens: 1}, 1_793_771_172_345})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Enqueue("t1", UsageFidelity, ev.SourceEventID, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	screen := func(k string) {
+		t.Helper()
+		ev := proto.AgentEventEntry{SourceEventID: k}
+		if err := p.Enqueue("t1", "screen_only", k, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kinds := func() string {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		var b strings.Builder
+		last := uint64(0)
+		for _, it := range p.queues["t1"].items {
+			if it.id <= last {
+				t.Fatalf("ids out of order: %d after %d", it.id, last)
+			}
+			last = it.id
+			if it.fidelity == UsageFidelity {
+				b.WriteString("u")
+			} else {
+				b.WriteString(it.entry.SourceEventID)
+			}
+		}
+		return b.String()
+	}
+	usage("msg_1")
+	screen("a")
+	usage("msg_2")
+	screen("b")
+	screen("c") // over by one: "a" goes, not msg_1
+	if got := kinds(); got != "uubc" || p.UsageLost("t1") != 0 {
+		t.Fatalf("queue %q, lost %d", got, p.UsageLost("t1"))
+	}
+	usage("msg_3")
+	usage("msg_4") // over by two: "b" and "c"
+	if got := kinds(); got != "uuuu" || p.UsageLost("t1") != 0 {
+		t.Fatalf("queue %q, lost %d", got, p.UsageLost("t1"))
+	}
+	screen("d")
+	usage("msg_5") // no screen left but the newest: "d" goes, then msg_1
+	if got := kinds(); got != "uuuu" || p.UsageLost("t1") != 1 {
+		t.Fatalf("queue %q, lost %d", got, p.UsageLost("t1"))
+	}
+	if p.DroppedCount() != 5 {
+		t.Fatalf("dropped %d", p.DroppedCount())
 	}
 }

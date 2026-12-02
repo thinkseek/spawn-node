@@ -1155,42 +1155,62 @@ func TestOneshotNeedsWorkspaceAndJail(t *testing.T) {
 	}
 }
 
-// Review round 28 (P2-2): the final drain of a transcript longer than the
-// pusher's queue (60 usage lines, a queue of 16, a poll of up to
-// MaxPollLines) waits for the gateway's acknowledgement whenever the
-// queue is full: every line delivered, none evicted (UsageLost 0).
-func TestDrainUsageNeverOverrunsQueue(t *testing.T) {
+// usageRig is a job whose transcript holds n usage lines and a pusher
+// with queue cap queueCap, pushing to a gateway that answers each push
+// once gate (when not nil) is closed. delivered reports the events
+// acknowledged and the largest push.
+type usageRig struct {
+	j      *Job
+	pusher *agentobs.Pusher
+	mu     sync.Mutex
+	got    []string
+	batch  int
+}
+
+func (r *usageRig) delivered() (int, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.got), r.batch
+}
+
+func newUsageRig(t *testing.T, n, queueCap int, gate chan struct{}) *usageRig {
+	t.Helper()
 	cfgDir := t.TempDir()
 	session := "0b4c3e5a-6f1d-4a3b-9c7e-2d5f8a1b0c9d"
 	if err := os.MkdirAll(filepath.Join(cfgDir, "projects", "p"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	var b strings.Builder
-	for i := range 60 {
+	for i := range n {
 		b.WriteString(`{"type":"assistant","timestamp":"2026-11-04T05:46:12.345Z","message":{"id":"msg_` + strconv.Itoa(i) +
 			`","model":"m","usage":{"input_tokens":1}}}` + "\n")
 	}
 	if err := os.WriteFile(filepath.Join(cfgDir, "projects", "p", session+".jsonl"), []byte(b.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	r := &usageRig{}
 	_, primPriv, _ := ed25519.GenerateKey(rand.Reader)
 	_, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
 	signer := &r2Signer{priv: nodePriv, nodeID: proto.KeyID(nodePriv.Public().(ed25519.PublicKey)), bootID: strings.Repeat("a", 32)}
-	var mu sync.Mutex
-	var delivered, maxBatch int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if gate != nil {
+			<-gate
+		}
+		body, _ := io.ReadAll(req.Body)
 		var push proto.AgentEventsPush
 		_ = json.Unmarshal(body, &push)
-		mu.Lock()
-		delivered += len(push.Events)
-		maxBatch = max(maxBatch, len(push.Events))
-		mu.Unlock()
-		seq, _ := proto.ParseDecimal(r.Header.Get(proto.HeaderNodeSeq))
+		r.mu.Lock()
+		for _, ev := range push.Events {
+			r.got = append(r.got, ev.SourceEventID)
+		}
+		r.batch = max(r.batch, len(push.Events))
+		r.mu.Unlock()
+		seq, _ := proto.ParseDecimal(req.Header.Get(proto.HeaderNodeSeq))
 		env := proto.Envelope{NodeID: signer.nodeID, BootID: signer.bootID, Seq: seq}
-		ans, _ := json.Marshal(proto.AgentEventsAnswer{V: 1, ServerTimeMs: uint64(time.Now().UnixMilli()), TerminalAddress: "n1/" + push.Terminal,
+		now := uint64(time.Now().UnixMilli()) // one clock read: the signed time is the body's
+		ans, _ := json.Marshal(proto.AgentEventsAnswer{V: 1, ServerTimeMs: now, TerminalAddress: "n1/" + push.Terminal,
 			Received: uint64(len(push.Events)), Inserted: uint64(len(push.Events))})
-		hdr, _ := proto.SignResponse(primPriv, env, 200, uint64(time.Now().UnixMilli()), ans)
+		hdr, _ := proto.SignResponse(primPriv, env, 200, now, ans)
 		for k, v := range hdr {
 			w.Header()[k] = v
 		}
@@ -1203,30 +1223,136 @@ func TestDrainUsageNeverOverrunsQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pusher, err := agentobs.NewPusher(agentobs.PusherConfig{Gateway: tgw, Signer: signer, Primary: primPriv.Public().(ed25519.PublicKey), Cursors: cs,
-		FlushInterval: time.Hour, MaxQueuePerTerminal: 16})
+	r.pusher, err = agentobs.NewPusher(agentobs.PusherConfig{Gateway: tgw, Signer: signer, Primary: primPriv.Public().(ed25519.PublicKey), Cursors: cs,
+		FlushInterval: time.Hour, MaxQueuePerTerminal: queueCap})
 	if err != nil {
 		t.Fatal(err)
 	}
 	e, err := New(Config{WorkRoot: t.TempDir(), Node: "n1", BootID: signer.bootID, Capacities: map[string]int64{"agent_claude": 1},
-		Herdr: &procHerdr{}, Pusher: pusher, Cursors: cs, Logf: t.Logf})
+		Herdr: &procHerdr{}, Pusher: r.pusher, Cursors: cs, Logf: t.Logf})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	j := &Job{e: e, g: &proto.Grant{JobID: "agent-0123456789", LeaseEpoch: 2}, in: proto.AgentGrantInputs{Engine: "claude"},
+	t.Cleanup(cancel)
+	r.j = &Job{e: e, g: &proto.Grant{JobID: "agent-0123456789", LeaseEpoch: 2}, in: proto.AgentGrantInputs{Engine: "claude"},
 		localTerm: LocalTerminalName("agent-0123456789"), ctx: ctx,
 		r2: &r2{configDir: cfgDir, tailDir: cfgDir, session: session}}
-	if !j.drainUsage() {
-		t.Fatalf("drain failed: %s", j.logBuf.buf)
+	return r
+}
+
+// Review round 28 (P2-2): the final drain of a transcript longer than the
+// pusher's queue (60 usage lines, a queue of 16) waits for the gateway's
+// acknowledgement whenever the queue is full: every line delivered, none
+// evicted (UsageLost 0).
+func TestDrainUsageNeverOverrunsQueue(t *testing.T) {
+	r := newUsageRig(t, 60, 16, nil)
+	if !r.j.drainUsage() {
+		t.Fatalf("drain failed: %s", r.j.logBuf.buf)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if lost := pusher.UsageLost(j.localTerm); lost != 0 || delivered != 60 || j.usageFailed {
-		t.Fatalf("lost %d, delivered %d, failed %v", lost, delivered, j.usageFailed)
+	delivered, maxBatch := r.delivered()
+	if lost := r.pusher.UsageLost(r.j.localTerm); lost != 0 || delivered != 60 || r.j.usageFailed {
+		t.Fatalf("lost %d, delivered %d, failed %v", lost, delivered, r.j.usageFailed)
 	}
 	if maxBatch > 16 {
 		t.Fatalf("a push of %d events: the queue went over its cap", maxBatch)
+	}
+}
+
+// Review round 30 (P2-3): live ticks read no more than the queue has room
+// for. With a queue of 16 already holding 5 screen events and the gateway
+// stalled, the first tick reads 11 of 60 usage lines, the later ticks read
+// nothing, and nothing is evicted; once the gateway answers, the drain
+// delivers all 60, once each, in order.
+func TestLiveUsageTicksStopAtQueueRoom(t *testing.T) {
+	gate := make(chan struct{})
+	r := newUsageRig(t, 60, 16, gate)
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	term := r.j.localTerm
+	for i := range 5 {
+		ev, err := agentobs.BuildObservedEvent(agentobs.ObservationInput{BootID: strings.Repeat("a", 32), Terminal: term, Fidelity: "screen_only",
+			Origins: []string{"herdr_pty"}, EventKind: "output_delta", Summary: "screen", ObservedAtMs: 1_700_000_000_000 + int64(i), Seq: uint64(i + 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.pusher.Enqueue(term, "screen_only", ev.SourceEventID, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flushed := make(chan error, 1)
+	for tick := range 5 {
+		complete, err := r.j.tailUsage(false)
+		if err != nil || complete {
+			t.Fatalf("tick %d: complete %v, %v", tick, complete, err)
+		}
+		if got := r.pusher.Pending(term); got != 16 {
+			t.Fatalf("tick %d: %d queued, want 16", tick, got)
+		}
+		if tick == 0 {
+			go func() { flushed <- r.pusher.FlushTerminal(r.j.ctx, term) }() // stalls at the gateway
+		}
+	}
+	if lost := r.pusher.UsageLost(term); lost != 0 || r.pusher.DroppedCount() != 0 {
+		t.Fatalf("lost %d, dropped %d while stalled", lost, r.pusher.DroppedCount())
+	}
+	release()
+	if err := <-flushed; err != nil {
+		t.Fatal(err)
+	}
+	if !r.j.drainUsage() {
+		t.Fatalf("drain failed: %s", r.j.logBuf.buf)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var usage []string
+	for _, id := range r.got {
+		if strings.Contains(id, ":usage:") {
+			usage = append(usage, id)
+		}
+	}
+	if lost := r.pusher.UsageLost(term); lost != 0 || len(usage) != 60 || len(r.got) != 65 || r.batch > 16 {
+		t.Fatalf("lost %d, delivered %d usage of %d, largest push %d", lost, len(usage), len(r.got), r.batch)
+	}
+	for i, id := range usage {
+		if want := "msg_" + strconv.Itoa(i); !strings.Contains(id, ":usage:"+want+":") {
+			t.Fatalf("event %d is %s, want %s", i, id, want)
+		}
+	}
+}
+
+// Review round 30 (P2-3): a queue of one still makes progress. Each live
+// tick reads one line (or none while the queue is full) and the flushes
+// deliver them; the drain then starts with the queue full and waits for
+// its acknowledgement before each line: 30 lines, pushes of one, nothing
+// lost.
+func TestUsageQueueCapOneProgresses(t *testing.T) {
+	r := newUsageRig(t, 30, 1, nil)
+	term := r.j.localTerm
+	for tick := range 21 { // the last (20) leaves its line queued
+		before := r.pusher.Pending(term)
+		complete, err := r.j.tailUsage(false)
+		if err != nil || complete {
+			t.Fatalf("tick %d: complete %v, %v", tick, complete, err)
+		}
+		if got := r.pusher.Pending(term); got != 1 {
+			t.Fatalf("tick %d: %d queued (was %d)", tick, got, before)
+		}
+		if tick%3 != 2 { // some ticks find the queue full
+			if err := r.pusher.FlushTerminal(r.j.ctx, term); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if got := r.pusher.Pending(term); got != 1 {
+		t.Fatalf("%d queued before the drain, want a full queue", got)
+	}
+	if !r.j.drainUsage() {
+		t.Fatalf("drain failed: %s", r.j.logBuf.buf)
+	}
+	delivered, maxBatch := r.delivered()
+	if lost := r.pusher.UsageLost(term); lost != 0 || delivered != 30 || maxBatch != 1 || r.pusher.DroppedCount() != 0 {
+		t.Fatalf("lost %d, delivered %d, largest push %d, dropped %d", lost, delivered, maxBatch, r.pusher.DroppedCount())
 	}
 }

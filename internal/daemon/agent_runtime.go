@@ -417,11 +417,15 @@ func (n *Node) jailMaskSet(base agentexec.MaskSet, c *Config) (agentexec.MaskSet
 		masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Dir(h))
 	}
 	masks.ForbidReadable = append(masks.ForbidReadable, n.retiredEngineHomes(c)...)
-	gate, agent, err := tiers.JobDirs(roots)
+	// Made for the configured roots only; another (held or retained, its
+	// disk perhaps not mounted) is masked by path, never made: the jail
+	// skips a mask not there and resolves it again at every launch.
+	gate, agent, err := tiers.JobDirs(c.L1Roots)
 	if err != nil {
 		return agentexec.MaskSet{}, fmt.Errorf("L1 job directories: %w", err)
 	}
-	masks.L1JobDirs = append(gate, agent...)
+	g2, a2 := tiers.JobDirPaths(slices.DeleteFunc(slices.Clone(roots), func(r string) bool { return slices.Contains(c.L1Roots, r) }))
+	masks.L1JobDirs = append(append(gate, agent...), append(g2, a2...)...)
 	return masks, nil
 }
 
