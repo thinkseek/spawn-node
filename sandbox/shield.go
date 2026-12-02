@@ -13,12 +13,14 @@ import (
 )
 
 // shieldLink is a symlink met inside a shield on the way to a kept path:
-// recreated as it is on the shield's fresh tmpfs, never bound (a bind of
-// its target would be a second view of it, one the masks on the target do
-// not cover).
+// recreated on the shield's fresh tmpfs, never bound (a bind of its
+// target would be a second view of it, one the masks on the target do not
+// cover). It is made pointing at its target as resolved (planShields): a
+// relative target through a directory nothing else puts back
+// (hop/../real) would dangle on the tmpfs.
 type shieldLink struct {
 	Path   string // where it is (its parent resolved)
-	Target string // what it says, as read
+	Target string // what it says, as read (walkChain); as resolved (planShields)
 }
 
 // shieldSet is what of the shields is put back, found before any is
@@ -85,7 +87,8 @@ func inRoots(roots []string, p string) bool {
 
 // planShields walks each kept path (walkChain) and keeps, of what lies
 // strictly inside one of roots (the shields as they resolve), the
-// symlinks met and the real paths reached; a kept path that does not
+// symlinks met (each to its target as resolved) and the real paths
+// reached; a kept path that does not
 // exist is left out. Both sorted, deduplicated; a target inside another
 // target is left out (it comes with that one's bind), and so is a link
 // inside a target (it is there already).
@@ -106,7 +109,12 @@ func planShields(roots, keep []string) (shieldSet, error) {
 		for _, l := range links {
 			if inRoots(roots, l.Path) && !seenL[l.Path] {
 				seenL[l.Path] = true
-				set.Links = append(set.Links, l)
+				// The kept path resolved through it: so does it.
+				r, err := filepath.EvalSymlinks(l.Path)
+				if err != nil {
+					return shieldSet{}, fmt.Errorf("keep %s: link %s: %w", k, l.Path, err)
+				}
+				set.Links = append(set.Links, shieldLink{Path: l.Path, Target: r})
 			}
 		}
 		if inRoots(roots, real) && !slices.Contains(set.Targets, real) {

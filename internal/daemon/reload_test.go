@@ -1080,3 +1080,39 @@ func TestReloadAliasRetargetedToRootAfterStagingRecordsNoRoot(t *testing.T) {
 	}
 	check("later reload")
 }
+
+// Review round 16 (P2-1): a retired alias since repointed onto the home
+// in force (configured by its real path) does not block a reload: the
+// retired home is compared as recorded, never resolved again.
+func TestReloadRetiredAliasRepointedOntoActiveHomeDoesNotBlock(t *testing.T) {
+	dirA, dirB := filepath.Join(t.TempDir(), "claude-a"), filepath.Join(t.TempDir(), "claude-b")
+	for _, h := range []string{dirA, dirB} {
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rb, _ := filepath.EvalSymlinks(dirB)
+	alias := filepath.Join(t.TempDir(), "claude-home")
+	retarget := func(to string) {
+		_ = os.Remove(alias)
+		if err := os.Symlink(to, alias); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retarget(dirA)
+	d, path, _ := homesReloadNode(t, homesCfg(alias))
+	writeConfig(t, path, homesCfg(rb))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("move to %s: %+v", rb, res)
+	}
+	if seen := d.engineHomesSeen(); !slices.Contains(seen, alias) {
+		t.Fatalf("the alias was not recorded: %v", seen)
+	}
+	retarget(dirB) // the retired alias now names the home in force
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload with the retired alias repointed: %+v", res)
+	}
+	if got := d.AgentExecutor.EngineHomes()["claude"]; got != rb {
+		t.Fatalf("home in force %q, want %q", got, rb)
+	}
+}

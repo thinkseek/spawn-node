@@ -293,7 +293,7 @@ func TestEngineHomeConflict(t *testing.T) {
 		"the state dir":          {map[string]string{"claude": state}, false},
 		"below the state dir":    {map[string]string{"claude": state + "/h"}, false},
 		"above the state dir":    {map[string]string{"claude": root}, false},
-		"a symlink to state":     {map[string]string{"claude": link}, false},
+		"a symlink to state":     {canonicalHomes(map[string]string{"claude": link}), false}, // as the caller resolves it once
 		"containing credentials": {map[string]string{"claude": root + "/user"}, false},
 		"nested homes":           {map[string]string{"claude": root + "/h", "codex": root + "/h/codex"}, false},
 		"/":                      {map[string]string{"claude": "/"}, false},

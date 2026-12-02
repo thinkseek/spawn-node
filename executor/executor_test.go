@@ -202,6 +202,37 @@ exit 3
 	}
 }
 
+// Review round 16 (P2-4): a verdict of 64 KiB of control bytes (escaping
+// past the 256 KiB metadata limit) is dropped; the gate's exit status and
+// its log are still carried.
+func TestGateControlByteVerdictKeepsStatusAndLog(t *testing.T) {
+	h := newHarness(t)
+	script := `#!/bin/sh
+echo "gate-log-line"
+head -c 65536 /dev/zero | tr '\000' '\001' >"$SPAWN_GATE_VERDICT"
+exit 3
+`
+	ctl := h.controller(fakeGate{}, map[string]testrepo.File{"scripts/rsi/gate.sh": {Body: script, Exec: true}})
+	g := h.grant(1, ctl, 60, nil)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	meta, log := h.read(g)
+	var m struct {
+		ExitCode   *int    `json:"exit_code"`
+		VerdictRaw *string `json:"verdict_raw"`
+		LogBytes   int64   `json:"log_bytes"`
+	}
+	if err := json.Unmarshal([]byte(meta), &m); err != nil {
+		t.Fatalf("meta %.300s: %v", meta, err)
+	}
+	if m.ExitCode == nil || *m.ExitCode != 3 || m.VerdictRaw != nil || m.LogBytes == 0 || !strings.Contains(log, "gate-log-line\n") {
+		t.Errorf("meta %.300s log %q", meta, log)
+	}
+}
+
 // scripts/rsi/gate.sh refuses relative scenarios/scenario paths with
 // "scenario path is not absolute"; verify both scenario=null and a named
 // scenario receive absolute paths inside the slot directory, and malformed
@@ -806,5 +837,43 @@ func TestGateKeepCargoAndPGPrefix(t *testing.T) {
 	}
 	if !systemRoot("/private/var") || !systemRoot("/usr") || systemRoot("/usr/local") || systemRoot("/opt/pg16") {
 		t.Error("systemRoot")
+	}
+
+	// Review round 16 (P1-1): SPAWN_GATE_PG_BIN itself aliased to a shield
+	// root is not kept, in either form.
+	pgx := filepath.Join(base, "pgx")
+	mk(pgx)
+	link(fakeTmp, filepath.Join(pgx, "bin"))
+	k = gateKeep(plan, home, "", "", filepath.Join(pgx, "bin"), "", "", roots)
+	lacks(k, filepath.Join(pgx, "bin"), fakeTmp)
+	// A shield root not made yet under an aliased parent (/var/run ->
+	// /run, /var/run/user/<uid> absent): a prefix holding where it would
+	// be is not kept whole.
+	realRun := filepath.Join(base, "realvar", "run")
+	mk(filepath.Join(realRun, "bin"), filepath.Join(base, "var"))
+	link(realRun, filepath.Join(base, "var", "run"))
+	absent := filepath.Join(base, "var", "run", "user", "1000")
+	k = gateKeep(plan, home, "", "", filepath.Join(realRun, "bin"), "", "", append(roots, absent))
+	has(k, filepath.Join(realRun, "bin"))
+	lacks(k, realRun)
+	// Review round 16 (P1-2): PATH cannot undo the cargo restriction: a
+	// PATH entry ~/.cargo/bin aliased to the home, or naming ~/.cargo, is
+	// not kept.
+	os.RemoveAll(filepath.Join(cargo, "bin"))
+	link(home, filepath.Join(cargo, "bin"))
+	k = gateKeep(plan, home, "", cargo, "", filepath.Join(cargo, "bin")+string(os.PathListSeparator)+cargo+string(os.PathListSeparator)+pg, "", roots)
+	has(k, pg)
+	lacks(k, filepath.Join(cargo, "bin"), cargo, home)
+	// Review round 16 (P2-3): a cache on another volume (~/.cargo/registry
+	// -> elsewhere) holds neither ~/.cargo nor the home: kept.
+	cache := filepath.Join(base, "data01", "cargo-cache")
+	mk(cache)
+	os.Remove(filepath.Join(cargo, "registry"))
+	link(cache, filepath.Join(cargo, "registry"))
+	k = gateKeep(plan, home, "", cargo, "", "", "", roots)
+	has(k, filepath.Join(cargo, "registry"), cache)
+	lacks(k, cargo, home)
+	if r := resolvedOrDeepest(absent); r != filepath.Join(realRun, "user", "1000") {
+		t.Errorf("resolvedOrDeepest %s", r)
 	}
 }

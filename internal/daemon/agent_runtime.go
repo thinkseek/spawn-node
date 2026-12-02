@@ -101,8 +101,10 @@ func checkRootWrites(disks hostdisk.Host, paths []string) error {
 }
 
 // engineHomeConflict refuses engine homes that overlap what the node
-// protects (H2/H3). Paths are compared resolved (symlinks followed where
-// they exist). A home may be neither equal to, an ancestor of, nor below a
+// protects (H2/H3). The homes are compared as given (the caller checks
+// them as configured and as resolved once, at boot or when staged: never
+// resolved here); each protected path as given and as it resolves. A home
+// may be neither equal to, an ancestor of, nor below a
 // node path (state, store, results, work roots, config, the spawn-hc
 // socket directories, the L1 job directories), an explicitly forbidden
 // path (forbid_readable_paths: its writable bind would reopen what the
@@ -110,38 +112,59 @@ func checkRootWrites(disks hostdisk.Host, paths []string) error {
 // credential mask (the jail binds it back) but never contain one (its
 // writable bind would re-expose it).
 func engineHomeConflict(homes map[string]string, node, forbidden, credentials []string) error {
-	resolve := resolvePath
 	type named struct{ name, path string }
 	var hs []named
 	for _, eng := range slices.Sorted(maps.Keys(homes)) {
 		if homes[eng] == "" {
 			continue
 		}
-		hs = append(hs, named{eng, resolve(homes[eng])})
+		hs = append(hs, named{eng, filepath.Clean(homes[eng])})
 	}
-	overlap := func(a, b string) bool { return withinPath(a, b) || withinPath(b, a) }
+	// forms is a protected path as given and as it resolves.
+	forms := func(p string) []string { return []string{filepath.Clean(p), resolvePath(p)} }
+	overlap := func(a, b string) bool {
+		return slices.ContainsFunc(forms(b), func(f string) bool { return withinPath(a, f) || withinPath(f, a) })
+	}
 	for i, h := range hs {
 		if h.path == "/" {
 			return fmt.Errorf("agent_engine_homes[%s] is /", h.name)
 		}
 		for _, p := range node {
-			if p != "" && overlap(h.path, resolve(p)) {
+			if p != "" && overlap(h.path, p) {
 				return fmt.Errorf("agent_engine_homes[%s] overlaps node data", h.name)
 			}
 		}
 		for _, p := range forbidden {
-			if p != "" && overlap(h.path, resolve(p)) {
+			if p != "" && overlap(h.path, p) {
 				return fmt.Errorf("agent_engine_homes[%s] overlaps forbid_readable_paths", h.name)
 			}
 		}
 		for _, p := range credentials {
-			if p != "" && withinPath(h.path, resolve(p)) {
+			if p != "" && slices.ContainsFunc(forms(p), func(f string) bool { return withinPath(h.path, f) }) {
 				return fmt.Errorf("agent_engine_homes[%s] contains a masked path", h.name)
 			}
 		}
 		for _, o := range hs[i+1:] {
-			if overlap(h.path, o.path) {
+			if withinPath(h.path, o.path) || withinPath(o.path, h.path) {
 				return fmt.Errorf("agent_engine_homes[%s] and [%s] overlap", h.name, o.name)
+			}
+		}
+	}
+	return nil
+}
+
+// retiredHomeConflict refuses engine homes over or under a home retired
+// since boot, both compared as the strings recorded (never resolved: a
+// retired alias since pointed at a home in force is not that home).
+func retiredHomeConflict(homes map[string]string, retired []string) error {
+	for _, eng := range slices.Sorted(maps.Keys(homes)) {
+		if homes[eng] == "" {
+			continue
+		}
+		h := filepath.Clean(homes[eng])
+		for _, r := range retired {
+			if r = filepath.Clean(r); withinPath(h, r) || withinPath(r, h) {
+				return fmt.Errorf("agent_engine_homes[%s] overlaps a retired engine home", eng)
 			}
 		}
 	}

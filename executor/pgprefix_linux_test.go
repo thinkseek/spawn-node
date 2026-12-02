@@ -76,7 +76,9 @@ func TestGateCargoSubdirAliasedToCargoHomeHidesCredentials(t *testing.T) {
 	plan := &sandbox.Plan{Slot: slot, TmpfsMB: 16, Argv: []string{"sh", "-c", script},
 		Env: []string{"PATH=/usr/bin:/bin", "C=" + cargo}, Verdict: "v"}
 	roots := shieldRoots(home, nil)
-	plan.Keep = gateKeep(plan, home, "", cargo, "", "", "", roots)
+	// Review round 16 (P1-2): with ~/.cargo/bin and ~/.cargo in PATH too.
+	path := filepath.Join(cargo, "bin") + ":" + cargo + ":/usr/bin:/bin"
+	plan.Keep = gateKeep(plan, home, "", cargo, "", path, "", roots)
 	plan.Shields = gateShields(roots, plan.Slot, plan.Keep)
 	plan.OptionalMasks = gateOptionalMasks(home, nil, "", nil)
 	if slices.Contains(plan.Keep, filepath.Join(cargo, "registry")) || slices.Contains(plan.Keep, cargo) || !slices.Contains(plan.Keep, filepath.Join(cargo, "bin")) {
@@ -96,6 +98,107 @@ func TestGateCargoSubdirAliasedToCargoHomeHidesCredentials(t *testing.T) {
 	o, s = runGatePlan(t, plan)
 	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "CARGO-BIN") || !strings.Contains(s, "RAN") {
 		t.Fatalf("registry kept: %+v %q", o, s)
+	}
+}
+
+// gateFixture is a node home with ~/.netrc and ~/.cargo/credentials.toml
+// (both secrets) and a slot, both in fresh temporary directories.
+func gateFixture(t *testing.T) (home, cargo, slot string) {
+	t.Helper()
+	home = filepath.Join(resolved(t.TempDir()), "home")
+	cargo = filepath.Join(home, ".cargo")
+	slot = filepath.Join(resolved(t.TempDir()), "g14")
+	for _, d := range []string{cargo, slot} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.WriteFile(filepath.Join(home, ".netrc"), []byte("LEAK-netrc"), 0o600)
+	os.WriteFile(filepath.Join(cargo, "credentials.toml"), []byte("LEAK-cargo"), 0o600)
+	return home, cargo, slot
+}
+
+// gatePlan is a gate plan as prepare makes it (keep, shields, optional
+// masks) for script, with home, cargo, pgBin and PATH.
+func gatePlan(home, cargo, pgBin, path, slot, script string, env ...string) *sandbox.Plan {
+	plan := &sandbox.Plan{Slot: slot, TmpfsMB: 16, Argv: []string{"sh", "-c", script},
+		Env: append([]string{"PATH=/usr/bin:/bin", "H=" + home, "C=" + cargo}, env...), Verdict: "v"}
+	roots := shieldRoots(home, nil)
+	plan.Keep = gateKeep(plan, home, "", cargo, pgBin, path, "", roots)
+	plan.Shields = gateShields(roots, plan.Slot, plan.Keep)
+	plan.OptionalMasks = gateOptionalMasks(home, nil, "", nil)
+	return plan
+}
+
+// Review round 16 (P1-2): ~/.cargo/bin aliased to the home and named in
+// PATH is not kept: the home stays shielded, its secrets hidden.
+func TestGatePathCargoBinAliasedToHomeKeepsHomeShielded(t *testing.T) {
+	requireUserNS(t)
+	home, cargo, slot := gateFixture(t)
+	if err := os.Symlink(home, filepath.Join(cargo, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	script := `cat "$H/.netrc" "$C/bin/.netrc" "$C/credentials.toml" 2>/dev/null; echo RAN`
+	plan := gatePlan(home, cargo, "", filepath.Join(cargo, "bin")+":/usr/bin:/bin", slot, script)
+	if slices.Contains(plan.Keep, filepath.Join(cargo, "bin")) || slices.Contains(plan.Keep, home) ||
+		!slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, home) }) {
+		t.Fatalf("keep %v shields %v", plan.Keep, plan.Shields)
+	}
+	o, s := runGatePlan(t, plan)
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+}
+
+// Review round 16 (P2-3): ~/.cargo/registry on another volume (a link to
+// an external cache) stays readable in the gate; ~/.cargo's credentials
+// stay hidden.
+func TestGateCargoRegistryOnExternalCacheReadable(t *testing.T) {
+	requireUserNS(t)
+	home, cargo, slot := gateFixture(t)
+	cache := filepath.Join(resolved(t.TempDir()), "data01", "cargo-cache")
+	os.MkdirAll(filepath.Join(cache, "index"), 0o700)
+	os.WriteFile(filepath.Join(cache, "index", "crate"), []byte("CACHE-OK"), 0o600)
+	if err := os.Symlink(cache, filepath.Join(cargo, "registry")); err != nil {
+		t.Fatal(err)
+	}
+	script := `cat "$C/registry/index/crate"; echo; cat "$C/credentials.toml" "$H/.netrc" 2>/dev/null; echo RAN`
+	plan := gatePlan(home, cargo, "", "/usr/bin:/bin", slot, script)
+	if !slices.Contains(plan.Keep, filepath.Join(cargo, "registry")) || !slices.Contains(plan.Keep, cache) {
+		t.Fatalf("keep %v", plan.Keep)
+	}
+	o, s := runGatePlan(t, plan)
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "CACHE-OK") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+}
+
+// Review round 16 (P1-1): SPAWN_GATE_PG_BIN aliased to the shielded /tmp
+// (/tmp-like root here: the home) is not kept: the shield stays, a socket
+// made in it after the plan stays hidden.
+func TestGatePGBinAliasedToShieldRootKeepsShield(t *testing.T) {
+	requireUserNS(t)
+	home, cargo, slot := gateFixture(t)
+	pgx := filepath.Join(resolved(t.TempDir()), "pgx")
+	os.MkdirAll(pgx, 0o700)
+	if err := os.Symlink(home, filepath.Join(pgx, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	late := filepath.Join(home, "late-hc.sock")
+	script := `cat "$H/.netrc" 2>/dev/null; test -e "$LATE" && echo LATE-VISIBLE; echo RAN`
+	plan := gatePlan(home, cargo, filepath.Join(pgx, "bin"), "/usr/bin:/bin", slot, script, "LATE="+late)
+	if slices.Contains(plan.Keep, filepath.Join(pgx, "bin")) || slices.Contains(plan.Keep, home) ||
+		!slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, home) }) {
+		t.Fatalf("keep %v shields %v", plan.Keep, plan.Shields)
+	}
+	l, err := net.Listen("unix", late)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	o, s := runGatePlan(t, plan)
+	if !o.Started || strings.Contains(s, "LEAK") || strings.Contains(s, "LATE-VISIBLE") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
 	}
 }
 

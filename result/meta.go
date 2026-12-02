@@ -210,8 +210,9 @@ func ValidateRawMeta(b []byte) error {
 // report (at most 64 KiB raw, no NUL: see AgentReturn.Validate) can escape
 // to six times that (\u001f per other control byte): when it would push
 // the line over 256 KiB the report is
-// cut on a UTF-8 boundary and ends in ReportTruncated, so a finished
-// result always has its metadata.
+// cut on a UTF-8 boundary and ends in ReportTruncated; a gate's verdict
+// (64 KiB raw, escaping alike) that still pushes it over is dropped (no
+// verdict): a finished result always has its metadata.
 func (m Meta) Marshal() ([]byte, error) {
 	line, err := m.fit()
 	if err != nil {
@@ -251,22 +252,31 @@ func HasJSONNUL(raw []byte) bool {
 
 func (m Meta) fit() ([]byte, error) {
 	line, err := m.marshal()
-	if err == nil || m.AgentReturn == nil || m.AgentReturn.Report == "" || !errors.Is(err, errMetaTooBig) {
+	if !errors.Is(err, errMetaTooBig) {
 		return line, err
 	}
-	ret := *m.AgentReturn
-	m.AgentReturn = &ret
-	report := ret.Report
-	for over := len(line) - proto.MaxResultMeta; over > 0 && report != ""; over = len(line) - proto.MaxResultMeta {
-		keep := max(len(report)-over-len(ReportTruncated), 0)
-		for keep > 0 && !utf8.RuneStart(report[keep]) {
-			keep--
+	if m.AgentReturn != nil && m.AgentReturn.Report != "" {
+		ret := *m.AgentReturn
+		m.AgentReturn = &ret
+		report := ret.Report
+		for over := len(line) - proto.MaxResultMeta; over > 0 && report != ""; over = len(line) - proto.MaxResultMeta {
+			keep := max(len(report)-over-len(ReportTruncated), 0)
+			for keep > 0 && !utf8.RuneStart(report[keep]) {
+				keep--
+			}
+			report = report[:keep]
+			ret.Report = report + ReportTruncated
+			if line, err = m.marshal(); !errors.Is(err, errMetaTooBig) {
+				return line, err
+			}
 		}
-		report = report[:keep]
-		ret.Report = report + ReportTruncated
-		if line, err = m.marshal(); err == nil || !errors.Is(err, errMetaTooBig) {
-			return line, err
-		}
+	}
+	// A verdict of control bytes escapes to up to six times its 64 KiB:
+	// over the limit it is carried as none ("wrote no verdict"), never at
+	// the cost of the status and the log.
+	if m.VerdictRaw != nil {
+		m.VerdictRaw = nil
+		return m.marshal()
 	}
 	return line, err
 }
