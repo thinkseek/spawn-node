@@ -1010,7 +1010,6 @@ func TestNamespaceKeptBindAliasFailsClosed(t *testing.T) {
 	os.WriteFile(filepath.Join(engine, "token"), []byte("LEAK-engine"), 0o600)
 	slot := filepath.Join(root, "g19")
 	os.MkdirAll(slot, 0o700)
-	exe, _ := os.Executable()
 	for name, c := range map[string]struct {
 		src  string
 		plan Plan
@@ -1023,19 +1022,126 @@ func TestNamespaceKeptBindAliasFailsClosed(t *testing.T) {
 		plan := c.plan
 		plan.Slot, plan.TmpfsMB, plan.Keep = slot, 16, []string{keepDir}
 		plan.Argv, plan.Env, plan.Verdict = []string{"sh", "-c", `cat "$K/token"; echo RAN`}, []string{"PATH=/usr/bin:/bin", "K=" + keepDir}, "v"
-		b, _ := json.Marshal(plan)
-		pf := filepath.Join(t.TempDir(), "plan.json")
-		os.WriteFile(pf, b, 0o600)
-		cmd := exec.Command(exe, "bind-run", c.src, keepDir, pf)
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
-			UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
-			GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
-		}
-		out, err := cmd.CombinedOutput()
-		s := string(out)
+		s, err := bindRun(t, c.src, keepDir, &plan)
 		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
 			t.Fatalf("%s: %v %s", name, err, s)
 		}
+	}
+}
+
+// bindRun runs plan through bind-run: in a user and mount namespace of
+// its own, as root there (uid and gid 0 mapped to ours: with any other id
+// it has no capability in it, and the bind fails EPERM), src is bound at
+// dst, then the sandbox started; its output is returned.
+func bindRun(t *testing.T, src, dst string, plan *Plan) (string, error) {
+	t.Helper()
+	exe, _ := os.Executable()
+	b, _ := json.Marshal(plan)
+	pf := filepath.Join(t.TempDir(), "plan.json")
+	os.WriteFile(pf, b, 0o600)
+	cmd := exec.Command(exe, "bind-run", src, dst, pf)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// Review round 18 (P1-2): a kept directory is bound back with MS_REC, so
+// a mount inside it (here a bind of a masked or guarded directory at
+// keepdir/sub) would come along: the sandbox fails closed before any
+// mount, and nothing of it is read. A bind of an unrelated directory
+// there does not stop it.
+func TestNamespaceKeptNestedBindAliasFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home, engine, other := filepath.Join(root, "home"), filepath.Join(root, "engine"), filepath.Join(root, "other")
+	keepDir := filepath.Join(home, "keepdir")
+	sub := filepath.Join(keepDir, "sub")
+	for _, d := range []string{sub, engine, other} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(engine, "token"), []byte("LEAK-engine"), 0o600)
+	os.WriteFile(filepath.Join(home, "token"), []byte("LEAK-home"), 0o600)
+	os.WriteFile(filepath.Join(other, "token"), []byte("OTHER"), 0o600)
+	slot := filepath.Join(root, "g21")
+	os.MkdirAll(slot, 0o700)
+	for name, c := range map[string]struct {
+		src  string
+		plan Plan
+		ok   bool
+	}{
+		"nested bind of a sensitive mask": {engine, Plan{SensitiveMasks: []string{engine}}, false},
+		"nested bind of a mandatory mask": {engine, Plan{Mask: []string{engine}}, false},
+		"nested bind of the guarded home": {home, Plan{Guarded: []string{home}}, false},
+		"nested bind of the shield root":  {home, Plan{Shields: []string{home}}, false},
+		"nested bind of nothing guarded":  {other, Plan{Guarded: []string{engine}, Mask: []string{engine}}, true},
+	} {
+		plan := c.plan
+		plan.Slot, plan.TmpfsMB, plan.Keep = slot, 16, []string{keepDir}
+		plan.Argv, plan.Env, plan.Verdict = []string{"sh", "-c", `cat "$S/token"; echo; echo RAN`}, []string{"PATH=/usr/bin:/bin", "S=" + sub}, "v"
+		s, err := bindRun(t, c.src, sub, &plan)
+		if c.ok {
+			if err != nil || !strings.Contains(s, `"started":true`) || !strings.Contains(s, "OTHER") || !strings.Contains(s, "RAN") {
+				t.Fatalf("%s: %v %s", name, err, s)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %v %s", name, err, s)
+		}
+	}
+}
+
+// Review round 18 (P2-1): masks nested in one another, given parent
+// first: the child is masked before its parent's mode-000 tmpfs makes it
+// unreachable, the check passes over the child it cannot reach, and both
+// stay unreadable while the sandbox runs.
+func TestNamespaceNestedMasksParentFirst(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent")
+	child := filepath.Join(parent, "child")
+	os.MkdirAll(child, 0o700)
+	os.WriteFile(filepath.Join(parent, "p"), []byte("LEAK-parent"), 0o600)
+	os.WriteFile(filepath.Join(child, "c"), []byte("LEAK-child"), 0o600)
+	slot := filepath.Join(root, "g22")
+	os.MkdirAll(slot, 0o700)
+	script := `cat "$P/p" "$P/child/c" 2>/dev/null; ls "$P" "$P/child" 2>/dev/null; echo RAN`
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Mask: []string{parent, child},
+		Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin", "P=" + parent}, Verdict: "v"})
+	if !o.Started || o.WrapperError != "" || strings.Contains(s, "LEAK") || strings.Contains(s, "child") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+}
+
+// Review round 18 (P2-2): the whole pg prefix kept, pg/bin a relative link
+// through a symlink hop then hop2/.. (../hop1/hop2/../real-bin): pg/bin
+// works in the shield, the host's hop2/secret stays hidden.
+func TestNamespaceShieldCarriedLinkThroughSymlinkHop(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	pg, hopdir := filepath.Join(home, "pg"), filepath.Join(home, "hopdir")
+	for _, d := range []string{pg, filepath.Join(hopdir, "hop2"), filepath.Join(hopdir, "real-bin")} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(hopdir, "real-bin", "pg_ctl"), []byte("PG-CTL"), 0o600)
+	os.WriteFile(filepath.Join(hopdir, "hop2", "secret"), []byte("LEAK-hop2"), 0o600)
+	if err := os.Symlink("hopdir", filepath.Join(home, "hop1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../hop1/hop2/../real-bin", filepath.Join(pg, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(root, "g20")
+	os.MkdirAll(slot, 0o700)
+	script := `cat "$P/bin/pg_ctl"; echo; cat "$H/hopdir/hop2/secret" 2>/dev/null; echo RAN`
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home}, Keep: []string{pg, filepath.Join(pg, "bin")},
+		Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin", "P=" + pg, "H=" + home}, Verdict: "v"})
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "PG-CTL") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
 	}
 }

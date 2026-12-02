@@ -58,3 +58,59 @@ func TestMountIdentityParsing(t *testing.T) {
 		t.Error("a path off the mount placed")
 	}
 }
+
+// Review round 18 (P1-2): a kept directory is bound back with MS_REC, so
+// every mount at or below it comes along: one that is (a bind of) a
+// guarded directory, or is over or under a mask, fails the plan, read
+// from mountinfo by place in its filesystem as well as by path.
+func TestMountBelowKeptConflicts(t *testing.T) {
+	mi := "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n" +
+		"40 22 8:17 / /data00 rw - ext4 /dev/sdb1 rw\n" +
+		"50 40 8:17 /home/u /data00/work/keep/alias rw - ext4 /dev/sdb1 rw\n" +
+		"51 40 8:17 /secrets/a /data00/work/keep2/deep/m rw - ext4 /dev/sdb1 rw\n" +
+		"52 40 0:50 / /data00/work/keep3/scratch rw - tmpfs tmpfs rw\n" +
+		"53 40 8:17 /home/u/.cargo/registry /data00/work/keep4/reg rw - ext4 /dev/sdb1 rw\n" +
+		"54 40 8:17 /work/keep5 /data00/work/keep5 rw - ext4 /dev/sdb1 rw\n"
+	ms, err := parseMountinfo(strings.NewReader(mi))
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := fileID{Path: "/data00/home/u", SBDev: "8:17", SBPath: "/home/u"}
+	cargo := fileID{Path: "/data00/home/u/.cargo", SBDev: "8:17", SBPath: "/home/u/.cargo"}
+	secrets := fileID{Path: "/data00/secrets", SBDev: "8:17", SBPath: "/secrets"}
+	kept := func(p string) []fileID {
+		return []fileID{{Path: p, SBDev: "8:17", SBPath: strings.TrimPrefix(p, "/data00")}}
+	}
+	if got := mountsBelow(ms, "/data00/work/keep"); len(got) != 1 || got[0].Path != "/data00/work/keep/alias" || got[0].SBPath != "/home/u" {
+		t.Fatalf("below keep: %+v", got)
+	}
+	if got := mountsBelow(ms, "/data00/work/kee"); len(got) != 0 {
+		t.Fatalf("a sibling prefix counted: %+v", got)
+	}
+	if got := mountsBelow(ms, "/data00/work/keep5"); len(got) != 1 {
+		t.Fatalf("a mount at the kept path itself left out: %+v", got)
+	}
+	for _, c := range []struct {
+		keep string
+		bad  bool
+	}{
+		{"/data00/work/keep", true},   // a bind of the home below it
+		{"/data00/work/keep2", true},  // a bind from inside a mask, deep below it
+		{"/data00/work/keep3", false}, // another filesystem's scratch
+		{"/data00/work/keep4", true},  // under ~/.cargo, a mask here
+		{"/data00/work/keep5", false}, // itself, nothing guarded in it
+	} {
+		err := mountBelowConflict(ms, kept(c.keep), []fileID{home}, []fileID{secrets, cargo})
+		if (err != nil) != c.bad {
+			t.Errorf("%s: conflict %v, want %v", c.keep, err, c.bad)
+		}
+	}
+	// Each rule alone: the bind of the home below keep is guarded, and
+	// it holds the ~/.cargo mask (over a mask, not only under one).
+	if mountBelowConflict(ms, kept("/data00/work/keep"), []fileID{home}, nil) == nil {
+		t.Error("a bind of a guarded directory below a kept path passed")
+	}
+	if mountBelowConflict(ms, kept("/data00/work/keep"), nil, []fileID{cargo}) == nil {
+		t.Error("a mount over a mask below a kept path passed")
+	}
+}

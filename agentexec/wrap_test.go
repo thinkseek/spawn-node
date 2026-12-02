@@ -2,12 +2,15 @@ package agentexec
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // wrapMirror is a bare mirror with one commit, and that commit.
@@ -113,5 +116,85 @@ func TestWriteReportRefusesSymlinkedSpawnDir(t *testing.T) {
 	_ = os.MkdirAll(ws5, 0o700)
 	if got := read(ws5); got != "" { // no .spawn at all
 		t.Fatalf("no .spawn: %q", got)
+	}
+}
+
+// Review round 18 (P2-3): a FIFO as .spawn, or as the out directory the
+// node reads, fails at once: an empty report, a refused out file; never
+// a wait on the pipe.
+func TestReportAndOutFIFONeverBlock(t *testing.T) {
+	root := t.TempDir()
+	ws := filepath.Join(root, "ws")
+	_ = os.MkdirAll(ws, 0o700)
+	if err := syscall.Mkfifo(filepath.Join(ws, ".spawn"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(root, "report")
+	done := make(chan error, 1)
+	go func() { done <- writeReport(ws, dst) }()
+	select {
+	case err := <-done:
+		if b, _ := os.ReadFile(dst); err != nil || len(b) != 0 {
+			t.Fatalf("FIFO .spawn: %v %q", err, b)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked on a FIFO .spawn")
+	}
+	jobDir := filepath.Join(root, "job")
+	_ = os.MkdirAll(jobDir, 0o700)
+	if err := syscall.Mkfifo(filepath.Join(jobDir, "out"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, err := readOut(jobDir, HandoffFile, 1<<10); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrOutFile) {
+			t.Fatalf("FIFO out: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked on a FIFO out")
+	}
+}
+
+// Review round 18 (P2-4): the workspace is held from its checkout: moved
+// aside and replaced by a symlink to another directory with its own
+// .spawn/report.md while the engine runs, the report is still the one in
+// the workspace held.
+func TestReportReadFromPinnedWorkspace(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "scratch")
+	ws := filepath.Join(dir, "ws")
+	_ = os.MkdirAll(filepath.Join(ws, ".spawn"), 0o700)
+	_ = os.WriteFile(filepath.Join(ws, ".spawn", "report.md"), []byte("ORIGINAL"), 0o600)
+	other := filepath.Join(root, "other")
+	_ = os.MkdirAll(filepath.Join(other, ".spawn"), 0o700)
+	_ = os.WriteFile(filepath.Join(other, ".spawn", "report.md"), []byte("LEAK"), 0o600)
+	held, err := pinWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := os.Rename(ws, ws+"-aside"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, ws); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(root, "report")
+	if err := writeReportFromDir(held, dst); err != nil {
+		t.Fatal(err)
+	}
+	// Linux (openat on the held descriptor): the original report; where
+	// openat is missing the step is refused (an empty report). Never the
+	// replacement's.
+	want := "ORIGINAL"
+	if runtime.GOOS != "linux" {
+		want = ""
+	}
+	if b, _ := os.ReadFile(dst); string(b) != want {
+		t.Fatalf("report %q, want %q", b, want)
+	}
+	if _, err := pinWorkspace(dir); err == nil {
+		t.Fatal("a symlinked workspace pinned")
 	}
 }

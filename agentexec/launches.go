@@ -443,7 +443,9 @@ func (e *Executor) holdTainted(r launchRecord) launchRecord {
 		t.ForceHold(id, ask, root)
 	}
 	if e.cfg.Watchdog != nil && r.ShmemBytes > 0 {
-		e.cfg.Watchdog.Watch(id, r.ShmemBytes, func(string) {})
+		// Its tmpfs still counts in the host's Shmem; there is nothing to
+		// kill (no kill: the tier rules pass over it).
+		e.cfg.Watchdog.Watch(id, r.ShmemBytes, nil)
 	}
 	e.cfg.Logf("%s", f)
 	e.cfg.OnFault()

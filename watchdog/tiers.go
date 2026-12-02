@@ -25,7 +25,9 @@ type watched struct {
 
 // Watch registers kill for job id under the tier rules, with chargeBytes
 // of L0 tmpfs it may fill (0 for an L1 job): an agent's own tmpfs grows the
-// host's Shmem as a gate's does, and is allowed for. Unwatch forgets it.
+// host's Shmem as a gate's does, and is allowed for. A nil kill is a
+// charge with nothing to kill (the tier rules pass over it). Unwatch
+// forgets it.
 func (w *Watchdog) Watch(id string, chargeBytes int64, kill func(reason string)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -83,12 +85,12 @@ func (w *Watchdog) killTier(ids []string, reason, what string) string {
 		job  *entry
 	)
 	for _, c := range ids {
-		if k, ok := w.killers[c]; ok {
+		if k, ok := w.killers[c]; ok && k.kill != nil {
 			id, kill = c, k.kill
-		} else if e, ok := w.jobs[c]; ok {
+		} else if e, ok := w.jobs[c]; ok && e.Kill != nil {
 			id, kill, job = c, e.Kill, e
 		} else {
-			continue // no kill yet: not this one
+			continue // no kill (yet, or ever: a recovered charge): not this one
 		}
 		break
 	}

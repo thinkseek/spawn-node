@@ -165,13 +165,20 @@ func Wrap(o WrapOptions) int {
 	if _, err := o.git(ctx, ws, "checkout", "--quiet", "--detach", o.Base); err != nil {
 		return fail("%v", err)
 	}
+	// The workspace as checked out, held: the report is read from this
+	// very directory, whatever takes its name while the engine runs.
+	wsDir, err := pinWorkspace(o.Dir)
+	if err != nil {
+		return fail("workspace: %v", err)
+	}
+	defer wsDir.Close()
 	exit, sig, err := runEngine(o, ws)
 	if err != nil {
 		// The engine never ran (or was never waited for): no exit status
 		// to hand back, so no hand-back at all.
 		return fail("%v", err)
 	}
-	if err := o.handBack(ctx, exit, sig); err != nil {
+	if err := o.handBack(ctx, exit, sig, wsDir); err != nil {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: hand back: %v\n", err)
 		return WrapFailedExit
 	}
@@ -226,7 +233,7 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int, err error) {
 // handBack commits the engine's work, bundles base..HEAD, copies the
 // report and writes handoff.json (last: its presence means the rest is
 // complete).
-func (o WrapOptions) handBack(ctx context.Context, exit, sig *int) error {
+func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, wsDir *os.File) error {
 	ws := o.Workspace()
 	if _, err := o.git(ctx, ws, "add", "-A", "--", ".", ":(exclude).spawn"); err != nil {
 		return err
@@ -271,7 +278,7 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int) error {
 		}
 		h.BundleBytes, h.BundleSHA256 = n, hex.EncodeToString(sum.Sum(nil))
 	}
-	if err := writeReport(ws, filepath.Join(o.Out, ReportFile)); err != nil {
+	if err := writeReportFromDir(wsDir, filepath.Join(o.Out, ReportFile)); err != nil {
 		return err
 	}
 	b, err := json.Marshal(h)
@@ -285,15 +292,39 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int) error {
 	return os.Rename(tmp, filepath.Join(o.Out, HandoffFile))
 }
 
-// writeReport copies at most MaxAgentReport bytes of <ws>/.spawn/report.md
-// (cut back to a whole UTF-8 sequence, invalid bytes and NUL bytes
-// dropped: the ledger's jsonb refuses \u0000) to dst. The report is read
-// as openOut reads: .spawn opened relative to the workspace (one os.Root),
-// then report.md directly beneath it, never following a symlink at either
-// step, never blocking on a FIFO, the file checked on its descriptor. No
+// pinWorkspace opens dir/ws (pinLast).
+func pinWorkspace(dir string) (*os.File, error) { return pinLast(filepath.Join(dir, "ws")) }
+
+// pinLast opens the directory p: its parent as given (the node's own),
+// its last step never followed nor waited on (openDirAt).
+func pinLast(p string) (*os.File, error) {
+	d, err := os.Open(filepath.Dir(p))
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	return openDirAt(d, filepath.Base(p))
+}
+
+// writeReport is writeReportFromDir on the workspace ws (pinLast).
+func writeReport(ws, dst string) error {
+	f, err := pinLast(ws)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return writeReportFromDir(f, dst)
+}
+
+// writeReportFromDir copies at most MaxAgentReport bytes of
+// .spawn/report.md below the workspace ws (a held directory) to dst, cut
+// back to a whole UTF-8 sequence, invalid bytes and NUL bytes dropped
+// (the ledger's jsonb refuses \u0000). .spawn and report.md are opened
+// relative to ws (openat), never following a symlink at either step,
+// never blocking on a FIFO, the file checked on its descriptor. No
 // report, a symlinked .spawn or report.md, or anything not a regular file
 // is an empty report.
-func writeReport(ws, dst string) error {
+func writeReportFromDir(ws *os.File, dst string) error {
 	b, err := readReport(ws)
 	if err != nil {
 		return err
@@ -307,35 +338,19 @@ func writeReport(ws, dst string) error {
 }
 
 // readReport is the report's first MaxAgentReport bytes (nil when there
-// is none to read: see writeReport).
-func readReport(ws string) ([]byte, error) {
-	root, err := os.OpenRoot(ws)
+// is none to read: see writeReportFromDir).
+func readReport(ws *os.File) ([]byte, error) {
+	spawn, err := openDirAt(ws, ".spawn")
 	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	sfi, err := root.Lstat(".spawn")
-	if err != nil || !sfi.IsDir() {
-		return nil, nil // none, or a symlink or a file: no report
-	}
-	spawn, err := root.OpenRoot(".spawn")
-	if err != nil {
-		return nil, nil
+		return nil, nil // none, a symlink, a FIFO, a file: no report
 	}
 	defer spawn.Close()
-	if fi, err := spawn.Stat("."); err != nil || !os.SameFile(fi, sfi) {
-		return nil, nil // swapped while opened
-	}
-	lfi, err := spawn.Lstat("report.md")
-	if err != nil || !lfi.Mode().IsRegular() {
-		return nil, nil
-	}
-	f, err := spawn.OpenFile("report.md", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openFileAt(spawn, "report.md")
 	if err != nil {
 		return nil, nil
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() || !os.SameFile(fi, lfi) {
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
 		return nil, nil
 	}
 	return io.ReadAll(io.LimitReader(f, proto.MaxAgentReport))

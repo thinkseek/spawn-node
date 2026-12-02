@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/tiers"
@@ -195,5 +197,45 @@ func TestRuntime2LaunchChecksHomePin(t *testing.T) {
 	os.Mkdir(home, 0o700)
 	if _, err := j.r2Argv(nil); !errors.Is(err, ErrHomeMoved) {
 		t.Fatalf("swapped home: %v", err)
+	}
+}
+
+// within runs f and fails t unless it returns within d (a step that waits
+// on a FIFO would hang).
+func within(t *testing.T, d time.Duration, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { f(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(d):
+		t.Fatal("blocked")
+	}
+}
+
+// Review round 18 (P2-3): a component of an engine home's path replaced
+// by a FIFO fails at once (never waited on): ErrHomeMoved.
+func TestHomePinFIFONeverBlocks(t *testing.T) {
+	root := realDir(t)
+	home := filepath.Join(root, "homes", "claude")
+	os.MkdirAll(home, 0o700)
+	pin, err := PinHome(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	for _, p := range []string{home, filepath.Join(root, "homes")} {
+		os.RemoveAll(p)
+		if err := syscall.Mkfifo(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		within(t, 2*time.Second, func() {
+			if err := pin.Check(home); !errors.Is(err, ErrHomeMoved) {
+				t.Errorf("FIFO at %s: %v", p, err)
+			}
+			if _, err := PinHome(home); !errors.Is(err, ErrHomeMoved) {
+				t.Errorf("pinned through a FIFO at %s: %v", p, err)
+			}
+		})
 	}
 }

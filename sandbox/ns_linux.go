@@ -206,42 +206,34 @@ func RunInit() int {
 	// empty tmpfs, or shielded the same way with only the slot's path
 	// (the slot in it, or spelled through an alias in it) put back. Then
 	// the optional masks, as they are after them.
-	keep := append([]string{rawSlot, plan.Slot}, plan.Keep...)
 	shields, err := shieldRoots(plan.Shields)
 	if err != nil {
 		return fail(ErrMount, "%v", err)
 	}
-	// 1b'. Before anything is mounted: every mask resolved (a shield may
-	// hide its only spelling), and no slot or kept path over or under a
-	// mask, nor a kept path that is or holds a guarded path, by path, by
-	// inode or by place in its filesystem (a bind mount).
-	pre, code, err := preflight(&plan, rawSlot, shields)
+	// 1b'. Before anything is mounted (preflight): every mask resolved
+	// (a shield may hide its only spelling), the shields planned, each
+	// slot, kept and bound-back path opened once and read through that
+	// handle, and no slot or kept path over or under a mask, no kept path
+	// that is or holds a guarded path, and no mount at or below a path
+	// bound back that is or holds a guarded one or is over or under a
+	// mask: by path, by inode or by place in its filesystem (a bind
+	// mount). The shields bind those very handles, closed once they are.
+	pre, code, err := preflight(&plan, rawSlot, shields, shm)
 	if err != nil {
 		return fail(code, "%v", err)
 	}
-	set, err := planShields(shields, keep)
-	if err != nil {
-		return fail(ErrMount, "shield: %v", err)
-	}
-	var shmSet shieldSet
-	if shm != "" {
-		if shmSet, err = planShields([]string{shm}, []string{rawSlot, plan.Slot}); err != nil {
-			return fail(ErrMount, "/dev/shm: %v", err)
-		}
-	}
-	held, err := openTargets(append(slices.Clone(set.Targets), shmSet.Targets...))
-	if err != nil {
-		return fail(ErrMount, "shield: %v", err)
-	}
-	defer held.close()
 	for _, d := range shields {
-		if err := mountShield(d, set.within(d), held); err != nil {
+		if err := mountShield(d, pre.set.within(d), pre.held); err != nil {
+			pre.held.close()
 			return fail(ErrMount, "shield %s: %v", d, err)
 		}
 	}
-	if err := privateShm(shm, shmSet, held); err != nil {
+	err = privateShm(shm, pre.shmSet, pre.held)
+	pre.held.close() // every bind made: no handle from before the shields stays open
+	if err != nil {
 		return fail(ErrMount, "/dev/shm: %v", err)
 	}
+	shmSet := pre.shmSet
 	need := needed(&plan, rawSlot)
 	optional, optionalCheck := resolveOptional(plan.OptionalMasks)
 	// 2. The sized tmpfs on the slot (L0); a slot of tmpfs_mb 0 is the
@@ -256,10 +248,12 @@ func RunInit() int {
 	} else if err := syscall.Mount(plan.Slot, plan.Slot, "", syscall.MS_BIND, ""); err != nil {
 		return fail(ErrMount, "bind %s onto itself: %v", plan.Slot, err)
 	}
-	// 3. ro000 masks, each at its directory as resolved before the
-	// shields (one a shield hid is hidden already), then the assertion.
+	// 3. ro000 masks, deepest first (a mask below another is mounted
+	// before that one's mode-000 tmpfs hides it), each at its directory as
+	// resolved before the shields (one a shield hid, or a mask above
+	// made unreachable, is hidden already), then the assertion.
 	for _, m := range pre.masks {
-		if _, err := os.Lstat(m); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(m); errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 			continue
 		}
 		if err := syscall.Mount("tmpfs", m, "tmpfs", ro000Flags, ro000Data); err != nil {
@@ -461,22 +455,29 @@ func assertRootReadOnly() error {
 }
 
 // preflighted is what preflight found: the mandatory masks' directories
-// as resolved (masks: mounted; maskCheck: those and each spelling,
-// asserted) and the sensitive masks likewise (resolveOptional).
+// as resolved, deepest first (masks: mounted; maskCheck: those and each
+// spelling, asserted), the sensitive masks likewise (resolveOptional), the
+// shields' plans (set, shmSet), and the handles bound back (held).
 type preflighted struct {
 	masks, maskCheck          []string
 	sensitive, sensitiveCheck []string
+	set, shmSet               shieldSet
+	held                      heldTargets
 }
 
 // preflight runs before any mount of the plan. It resolves every mask
-// (plan.Mask: a directory, or the sandbox fails ErrMount; SensitiveMasks),
-// then reads, through a handle on each (identify), the slot, the kept
-// paths, the guarded ones (the shields and plan.Guarded) and the masks,
-// and fails ErrForbidden when a kept path is or holds a guarded path, or
-// the slot or a kept path is over or under a mask: by path, by inode, or
-// by place in its filesystem (a bind mount of one at the other).
-func preflight(plan *Plan, rawSlot string, shields []string) (preflighted, string, error) {
-	var pre preflighted
+// (plan.Mask: a directory, or the sandbox fails ErrMount; SensitiveMasks)
+// and plans the shields and /dev/shm (planShields). It then opens, once,
+// the slot, every kept path and every target the shields will bind back
+// (openHeld: what is checked is what is bound), and reads the guarded
+// paths (the shields and plan.Guarded) and the masks. It fails
+// ErrForbidden when a kept path is or holds a guarded path; when the slot
+// or a kept path is over or under a mask; or when a mount at or below a
+// path bound back (a recursive bind brings it along) is or holds a
+// guarded path or is over or under a mask: by path, by inode, or by place
+// in its filesystem (mountinfo: a bind mount). On an error nothing is
+// held.
+func preflight(plan *Plan, rawSlot string, shields []string, shm string) (pre preflighted, code string, err error) {
 	add := func(s *[]string, p string) {
 		if !slices.Contains(*s, p) {
 			*s = append(*s, p)
@@ -502,7 +503,18 @@ func preflight(plan *Plan, rawSlot string, shields []string) (preflighted, strin
 		add(&pre.maskCheck, m)
 		add(&pre.maskCheck, r)
 	}
+	sort.SliceStable(pre.masks, func(a, b int) bool {
+		return strings.Count(pre.masks[a], "/") > strings.Count(pre.masks[b], "/")
+	})
 	pre.sensitive, pre.sensitiveCheck = resolveOptional(plan.SensitiveMasks)
+	if pre.set, err = planShields(shields, append([]string{rawSlot, plan.Slot}, plan.Keep...)); err != nil {
+		return pre, ErrMount, fmt.Errorf("shield: %w", err)
+	}
+	if shm != "" {
+		if pre.shmSet, err = planShields([]string{shm}, []string{rawSlot, plan.Slot}); err != nil {
+			return pre, ErrMount, fmt.Errorf("/dev/shm: %w", err)
+		}
+	}
 	f, err := os.Open("/proc/self/mountinfo")
 	if err != nil {
 		return pre, ErrMount, err
@@ -511,6 +523,59 @@ func preflight(plan *Plan, rawSlot string, shields []string) (preflighted, strin
 	f.Close()
 	if err != nil {
 		return pre, ErrMount, err
+	}
+	pre.held = heldTargets{}
+	defer func() {
+		if err != nil {
+			pre.held.close()
+			pre.held = nil
+		}
+	}()
+	// hold opens p once; a missing kept path is left (a planned target
+	// must be there, as planned).
+	hold := func(what, p string, must bool) (fileID, bool, error) {
+		fd, dir, id, err := openHeld(p, ms)
+		if errors.Is(err, os.ErrNotExist) && !must {
+			return fileID{}, false, nil
+		}
+		if err != nil {
+			return fileID{}, false, fmt.Errorf("%s %s: %w", what, p, err)
+		}
+		if h, ok := pre.held[id.Path]; ok {
+			syscall.Close(fd) // that very path is held already
+			return h.id, true, nil
+		}
+		pre.held[id.Path] = heldTarget{fd: fd, dir: dir, id: id}
+		return id, true, nil
+	}
+	var slot, kept []fileID
+	for _, p := range []string{rawSlot, plan.Slot} {
+		id, ok, err := hold("slot", p, false)
+		if err != nil {
+			return pre, ErrMount, err
+		}
+		if ok {
+			slot = append(slot, id)
+		}
+	}
+	for _, p := range plan.Keep {
+		id, ok, err := hold("keep", p, false)
+		if err != nil {
+			return pre, ErrMount, err
+		}
+		if ok {
+			kept = append(kept, id)
+		}
+	}
+	for _, t := range append(slices.Clone(pre.set.Targets), pre.shmSet.Targets...) {
+		id, _, err := hold("bound back", t, true)
+		if err != nil {
+			return pre, ErrMount, err
+		}
+		if id.Path != t {
+			return pre, ErrForbidden, fmt.Errorf("bound back %s: the kernel names it %s", t, id.Path)
+		}
+		kept = append(kept, id)
 	}
 	ids := func(what string, ps []string) ([]fileID, error) {
 		var out []fileID
@@ -525,14 +590,6 @@ func preflight(plan *Plan, rawSlot string, shields []string) (preflighted, strin
 			out = append(out, id)
 		}
 		return out, nil
-	}
-	slot, err := ids("slot", []string{rawSlot, plan.Slot})
-	if err != nil {
-		return pre, ErrMount, err
-	}
-	kept, err := ids("keep", plan.Keep)
-	if err != nil {
-		return pre, ErrMount, err
 	}
 	guarded, err := ids("guarded", append(slices.Clone(shields), plan.Guarded...))
 	if err != nil {
@@ -549,12 +606,15 @@ func preflight(plan *Plan, rawSlot string, shields []string) (preflighted, strin
 			}
 		}
 	}
-	for _, n := range append(slot, kept...) {
+	for _, n := range append(slices.Clone(slot), kept...) {
 		for _, m := range masks {
 			if n.overlaps(m) {
 				return pre, ErrForbidden, fmt.Errorf("%s is over or under the mask %s", n.Path, m.Path)
 			}
 		}
+	}
+	if err := mountBelowConflict(ms, kept, guarded, masks); err != nil {
+		return pre, ErrForbidden, err
 	}
 	return pre, "", nil
 }
@@ -722,6 +782,7 @@ func shieldRoots(shields []string) ([]string, error) {
 type heldTarget struct {
 	fd  int
 	dir bool
+	id  fileID // what it is, read through fd (identifyFD)
 }
 
 type heldTargets map[string]heldTarget
@@ -730,30 +791,6 @@ func (h heldTargets) close() {
 	for _, t := range h {
 		syscall.Close(t.fd)
 	}
-}
-
-// openTargets opens each target (a real path: no symlink in it; the last
-// step not followed either) as an O_PATH handle.
-func openTargets(paths []string) (heldTargets, error) {
-	h := heldTargets{}
-	for _, p := range paths {
-		if _, ok := h[p]; ok {
-			continue
-		}
-		fd, err := syscall.Open(p, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		if err != nil {
-			h.close()
-			return nil, fmt.Errorf("keep %s: %w", p, err)
-		}
-		var st syscall.Stat_t
-		if err := syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT == syscall.S_IFLNK {
-			syscall.Close(fd)
-			h.close()
-			return nil, fmt.Errorf("keep %s: no longer what it resolved to (%v)", p, err)
-		}
-		h[p] = heldTarget{fd, st.Mode&syscall.S_IFMT == syscall.S_IFDIR}
-	}
-	return h, nil
 }
 
 // mountShield hides dir behind an empty tmpfs, read-only once set (what

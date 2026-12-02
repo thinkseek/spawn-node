@@ -158,20 +158,21 @@ func planShields(roots, keep []string) (shieldSet, error) {
 }
 
 // traversed is every directory a link at path with target t passes
-// through, read lexically from its parent (or / for an absolute t): each
-// component but the last, a ".." going back up. Each is a real directory
-// on the host now (walkChain resolved through it), or left out.
+// through, read as the kernel reads it from its parent (or / for an
+// absolute t): each component but the last entered, a ".." going back up,
+// a symlink met on the way followed (its target read and walked on, at
+// most maxLinks of them; the links themselves are on a kept path's chain,
+// so planShields recreates them). One not there now ends the walk.
 func traversed(path, t string) []string {
 	cur := filepath.Dir(path)
 	if filepath.IsAbs(t) {
 		cur = "/"
 	}
-	parts := strings.Split(t, "/")
+	rest := strings.Split(t, "/")
 	var out []string
-	for i, c := range parts {
-		if i == len(parts)-1 {
-			break
-		}
+	for hops := 0; len(rest) > 0; {
+		c := rest[0]
+		rest = rest[1:]
 		switch c {
 		case "", ".":
 			continue
@@ -179,11 +180,29 @@ func traversed(path, t string) []string {
 			cur = filepath.Dir(cur)
 			continue
 		}
-		cur = filepath.Join(cur, c)
-		if fi, err := os.Lstat(cur); err != nil || !fi.IsDir() {
-			return out // a link or nothing: the kernel goes elsewhere
+		next := filepath.Join(cur, c)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			return out
 		}
-		out = append(out, cur)
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			lt, err := os.Readlink(next)
+			if hops++; err != nil || hops > maxLinks {
+				return out
+			}
+			if filepath.IsAbs(lt) {
+				cur = "/"
+			}
+			rest = append(strings.Split(lt, "/"), rest...)
+			continue
+		}
+		if len(rest) == 0 || !fi.IsDir() {
+			return out // the last step: the end of the link, kept on its own
+		}
+		cur = next
+		if !slices.Contains(out, cur) {
+			out = append(out, cur)
+		}
 	}
 	return out
 }
