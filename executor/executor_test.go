@@ -672,30 +672,36 @@ func TestGatePlanMasksNodeCredentialsAndEngineHomes(t *testing.T) {
 			}
 		}
 	}
-	if got := gateShields(shieldRoots(home, nil), filepath.Join(home, "w", "g00"), nil); !covered(got, home) {
+	if got := gateShields(shieldRoots(home, nil), filepath.Join(home, "w", "g00")); !covered(got, home) {
 		t.Errorf("shields %v for a slot below the home", got)
 	}
-	if got := gateShields(shieldRoots(home, nil), "/data/w/g00", []string{home}); slices.ContainsFunc(got, func(sh string) bool { return sandbox.WithinDir(home, sh) }) {
-		t.Errorf("shields %v at or below a kept home", got)
+	if got := gateShields(shieldRoots(home, nil), home); slices.ContainsFunc(got, func(sh string) bool { return sandbox.WithinDir(home, sh) }) {
+		t.Errorf("shields %v at or below the slot", got)
 	}
-	if tmp := resolved(os.TempDir()); slices.Contains(gateShields(shieldRoots("", nil), "/data/w/g00", []string{tmp}), tmp) {
-		t.Errorf("a kept temporary directory %s is shielded", tmp)
-	}
-	if !slices.Contains(plan.OptionalMasks, h.exec.cfg.HerdrSocket) {
-		t.Errorf("the explicit socket is not masked: %v", plan.OptionalMasks)
-	}
+	// Review round 17 (P1-1): credentials, spawn-hc's socket and its
+	// directories and the engine homes are sensitive masks (no exception);
+	// the temporary and runtime directories optional ones.
 	for _, want := range []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".netrc"), filepath.Join(home, ".git-credentials"),
-		filepath.Join(home, ".claude"), claudeReal, filepath.Join(home, ".config", "gh") /* missing: masked if it appears */, filepath.Join(xdg, "herdr"),
-		filepath.Join(xdg, "gh"), filepath.Join(elsewhere, "hc"), filepath.Join(home, "run"), filepath.Join(home, "run", "herdr-core"),
-		"/run/user/" + strconv.Itoa(os.Getuid()), filepath.Clean(os.TempDir()), "/tmp", active, retired} {
-		if !slices.Contains(plan.OptionalMasks, want) {
-			t.Errorf("optional masks lack %s: %v", want, plan.OptionalMasks)
+		filepath.Join(home, ".claude"), claudeReal, filepath.Join(home, ".config", "gh"), filepath.Join(xdg, "herdr"),
+		filepath.Join(xdg, "gh"), h.exec.cfg.HerdrSocket, filepath.Join(elsewhere, "hc"), filepath.Join(home, "run", "herdr-core"), active, retired} {
+		if !slices.Contains(plan.SensitiveMasks, want) || slices.Contains(plan.OptionalMasks, want) {
+			t.Errorf("not a sensitive mask: %s (sensitive %v)", want, plan.SensitiveMasks)
+		}
+	}
+	for _, want := range []string{filepath.Join(home, "run"), "/run/user/" + strconv.Itoa(os.Getuid()), filepath.Clean(os.TempDir()), "/tmp"} {
+		if !slices.Contains(plan.OptionalMasks, want) || slices.Contains(plan.SensitiveMasks, want) {
+			t.Errorf("not an optional mask: %s (optional %v)", want, plan.OptionalMasks)
+		}
+	}
+	for _, g := range []string{home, filepath.Join(home, ".cargo")} {
+		if !slices.Contains(plan.Guarded, g) {
+			t.Errorf("not guarded: %s (%v)", g, plan.Guarded)
 		}
 	}
 	// Review round 14 (P1-3b): of ~/.cargo only bin, registry and git
 	// are kept, never ~/.cargo itself (its credentials).
 	for _, keep := range []string{filepath.Join(home, ".rustup"), filepath.Join(home, ".cargo", "bin"), filepath.Join(home, ".cargo", "registry"), filepath.Join(home, ".cargo", "git")} {
-		if slices.Contains(plan.OptionalMasks, keep) || !slices.Contains(plan.Keep, keep) {
+		if slices.Contains(plan.SensitiveMasks, keep) || slices.Contains(plan.OptionalMasks, keep) || !slices.Contains(plan.Keep, keep) {
 			t.Errorf("the toolchain %s: masked or not kept (keep %v)", keep, plan.Keep)
 		}
 	}
@@ -705,8 +711,8 @@ func TestGatePlanMasksNodeCredentialsAndEngineHomes(t *testing.T) {
 	// Review round 15 (P1-5): cargo's credentials are masked wherever they
 	// resolve, should a kept subdirectory reach them.
 	for _, c := range []string{filepath.Join(home, ".cargo", "credentials"), filepath.Join(home, ".cargo", "credentials.toml")} {
-		if !slices.Contains(plan.OptionalMasks, c) {
-			t.Errorf("optional masks lack %s: %v", c, plan.OptionalMasks)
+		if !slices.Contains(plan.SensitiveMasks, c) {
+			t.Errorf("sensitive masks lack %s: %v", c, plan.SensitiveMasks)
 		}
 	}
 	if plan.Clone == nil || !slices.Contains(plan.Keep, plan.Clone.Mirror) {
@@ -876,4 +882,22 @@ func TestGateKeepCargoAndPGPrefix(t *testing.T) {
 	if r := resolvedOrDeepest(absent); r != filepath.Join(realRun, "user", "1000") {
 		t.Errorf("resolvedOrDeepest %s", r)
 	}
+
+	// Review round 17 (P1-1): no kept path is over or under a mandatory or
+	// sensitive mask, in any form: ~/.cargo/registry aliased to an engine
+	// home or below one, PATH inside a credential directory, RUSTUP_HOME
+	// holding an engine home, git inside a forbidden path.
+	engine := filepath.Join(base, "engines", "claude")
+	forbid := filepath.Join(base, "forbid")
+	mk(filepath.Join(engine, "sub"), filepath.Join(home, ".ssh", "bin"), forbid)
+	mplan := &sandbox.Plan{Mask: []string{forbid}, SensitiveMasks: gateSensitiveMasks(home, nil, "", []string{engine})}
+	for _, to := range []string{engine, filepath.Join(engine, "sub")} {
+		os.Remove(filepath.Join(cargo, "registry"))
+		link(to, filepath.Join(cargo, "registry"))
+		k = gateKeep(mplan, home, "", cargo, "", "", "", roots)
+		lacks(k, filepath.Join(cargo, "registry"), to)
+	}
+	k = gateKeep(mplan, home, filepath.Join(base, "engines"), "", "", filepath.Join(home, ".ssh", "bin")+":"+pg, filepath.Join(forbid, "git"), roots)
+	has(k, pg)
+	lacks(k, filepath.Join(home, ".ssh", "bin"), filepath.Join(base, "engines"), filepath.Join(forbid, "git"))
 }

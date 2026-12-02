@@ -10,11 +10,14 @@ import (
 )
 
 // mountEntry is one line of /proc/self/mountinfo: the mount, its parent,
-// where it sits, whether it is writable (per mount and per superblock) and
-// its filesystem type.
+// its filesystem's device (major:minor) and the directory of that
+// filesystem it shows (Root), where it sits, whether it is writable (per
+// mount and per superblock) and its filesystem type.
 type mountEntry struct {
 	ID         string
 	ParentID   string
+	Dev        string
+	Root       string
 	MountPoint string
 	Writable   bool
 	FSType     string
@@ -51,7 +54,8 @@ func parseMountinfo(r io.Reader) ([]mountEntry, error) {
 		if sep+3 < len(f) && slices.Contains(strings.Split(f[sep+3], ","), "ro") {
 			writable = false
 		}
-		out = append(out, mountEntry{ID: f[0], ParentID: f[1], MountPoint: unescapeMountPath(f[4]), Writable: writable, FSType: f[sep+1]})
+		out = append(out, mountEntry{ID: f[0], ParentID: f[1], Dev: f[2], Root: unescapeMountPath(f[3]), MountPoint: unescapeMountPath(f[4]),
+			Writable: writable, FSType: f[sep+1]})
 	}
 	return out, sc.Err()
 }

@@ -78,9 +78,11 @@ func TestGateCargoSubdirAliasedToCargoHomeHidesCredentials(t *testing.T) {
 	roots := shieldRoots(home, nil)
 	// Review round 16 (P1-2): with ~/.cargo/bin and ~/.cargo in PATH too.
 	path := filepath.Join(cargo, "bin") + ":" + cargo + ":/usr/bin:/bin"
+	plan.SensitiveMasks = gateSensitiveMasks(home, nil, "", nil)
+	plan.OptionalMasks = gateOptionalMasks(nil)
 	plan.Keep = gateKeep(plan, home, "", cargo, "", path, "", roots)
-	plan.Shields = gateShields(roots, plan.Slot, plan.Keep)
-	plan.OptionalMasks = gateOptionalMasks(home, nil, "", nil)
+	plan.Shields = gateShields(roots, plan.Slot)
+	plan.Guarded = gateGuarded(home, cargo, roots)
 	if slices.Contains(plan.Keep, filepath.Join(cargo, "registry")) || slices.Contains(plan.Keep, cargo) || !slices.Contains(plan.Keep, filepath.Join(cargo, "bin")) {
 		t.Fatalf("keep %v", plan.Keep)
 	}
@@ -91,12 +93,12 @@ func TestGateCargoSubdirAliasedToCargoHomeHidesCredentials(t *testing.T) {
 	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "CARGO-BIN") || !strings.Contains(s, "RAN") {
 		t.Fatalf("%+v %q", o, s)
 	}
-	// Kept anyway (a plan from elsewhere): the alias is a link, its target
-	// bound whole, and the credentials masks still hide both files.
+	// Kept anyway (a plan from elsewhere): the alias resolves to the
+	// guarded ~/.cargo: the sandbox fails closed before mounting anything
+	// (review round 17, P1-3).
 	plan.Keep = append(plan.Keep, filepath.Join(cargo, "registry"))
-	plan.Shields = gateShields(roots, plan.Slot, plan.Keep)
 	o, s = runGatePlan(t, plan)
-	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "CARGO-BIN") || !strings.Contains(s, "RAN") {
+	if o.Started || o.WrapperError != sandbox.ErrForbidden || strings.Contains(s, "LEAK") {
 		t.Fatalf("registry kept: %+v %q", o, s)
 	}
 }
@@ -124,9 +126,11 @@ func gatePlan(home, cargo, pgBin, path, slot, script string, env ...string) *san
 	plan := &sandbox.Plan{Slot: slot, TmpfsMB: 16, Argv: []string{"sh", "-c", script},
 		Env: append([]string{"PATH=/usr/bin:/bin", "H=" + home, "C=" + cargo}, env...), Verdict: "v"}
 	roots := shieldRoots(home, nil)
+	plan.SensitiveMasks = gateSensitiveMasks(home, nil, "", nil)
+	plan.OptionalMasks = gateOptionalMasks(nil)
 	plan.Keep = gateKeep(plan, home, "", cargo, pgBin, path, "", roots)
-	plan.Shields = gateShields(roots, plan.Slot, plan.Keep)
-	plan.OptionalMasks = gateOptionalMasks(home, nil, "", nil)
+	plan.Shields = gateShields(roots, plan.Slot)
+	plan.Guarded = gateGuarded(home, cargo, roots)
 	return plan
 }
 
@@ -236,7 +240,7 @@ func TestGatePGBinInTmpKeepsTmpShielded(t *testing.T) {
 		Env: []string{"PATH=/usr/bin:/bin", "TAG=" + tag, "LATE=" + late}, Verdict: "v"}
 	roots := shieldRoots(home, nil)
 	plan.Keep = gateKeep(plan, home, "", "", "/tmp/bin", "", "", roots)
-	plan.Shields = gateShields(roots, plan.Slot, plan.Keep)
+	plan.Shields = gateShields(roots, plan.Slot)
 	for _, want := range []string{"/tmp/bin", "/tmp/lib", "/tmp/share"} {
 		if !slices.Contains(plan.Keep, want) {
 			t.Fatalf("keep lacks %s: %v", want, plan.Keep)

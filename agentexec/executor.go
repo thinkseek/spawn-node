@@ -90,6 +90,10 @@ type Config struct {
 	// machine, never copied. A runtime-2 grant for an engine without one
 	// is refused (executor_missing). Reloadable (UpdateEngineHomes).
 	EngineHomes map[string]string
+	// HomePins pins each engine home's directory as staged (PinHome): a
+	// grant is admitted, and its engine launched, only while the home is
+	// still that directory. One missing pins nothing (no check).
+	HomePins map[string]HomePin
 	// Tiers reserves a job's tmpfs_mb (L0) or scratch_mb (L1) and places
 	// its directory under <L1>/spawn-node/agent.
 	Tiers *tiers.Tiers
@@ -155,7 +159,8 @@ type Executor struct {
 	used       map[string]int64
 	engines    map[string]string
 	homes      map[string]string
-	jail       *Jail // the agent jail in force (nil: none); a reload swaps it with the homes
+	pins       map[string]HomePin // the homes' pins (the daemon owns the handles)
+	jail       *Jail              // the agent jail in force (nil: none); a reload swaps it with the homes
 
 	// live holds every job whose charges are not released: running,
 	// settling after its lease ended, or tainted (exit never confirmed:
@@ -233,20 +238,16 @@ func New(cfg Config) (*Executor, error) {
 		stop:       make(chan struct{}),
 	}
 	e.UpdateEngines(cfg.Engines)
-	e.UpdateEngineHomes(cfg.EngineHomes)
+	e.UpdateEngineHomes(cfg.EngineHomes, cfg.HomePins)
 	return e, nil
 }
 
 // UpdateRuntime replaces the engine homes and the jail built and probed
 // for them together (config reload): a new grant sees both or neither; a
 // running job keeps the home and the jail it started with.
-func (e *Executor) UpdateRuntime(homes map[string]string, jail *Jail) {
-	m := make(map[string]string, len(homes))
-	for k, v := range homes {
-		m[k] = v
-	}
+func (e *Executor) UpdateRuntime(homes map[string]string, pins map[string]HomePin, jail *Jail) {
 	e.mu.Lock()
-	e.homes, e.jail = m, jail
+	e.homes, e.pins, e.jail = maps.Clone(homes), maps.Clone(pins), jail
 	e.mu.Unlock()
 }
 
@@ -264,15 +265,11 @@ func (e *Executor) Jail() *Jail {
 	return e.jail
 }
 
-// UpdateEngineHomes replaces the engine homes (config reload); a running
-// job keeps the home it started with.
-func (e *Executor) UpdateEngineHomes(homes map[string]string) {
-	m := make(map[string]string, len(homes))
-	for k, v := range homes {
-		m[k] = v
-	}
+// UpdateEngineHomes replaces the engine homes and their pins (config
+// reload); a running job keeps the home it started with.
+func (e *Executor) UpdateEngineHomes(homes map[string]string, pins map[string]HomePin) {
 	e.mu.Lock()
-	e.homes = m
+	e.homes, e.pins = maps.Clone(homes), maps.Clone(pins)
 	e.mu.Unlock()
 }
 

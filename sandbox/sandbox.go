@@ -42,6 +42,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -105,6 +106,16 @@ type Plan struct {
 	// socket) behind an empty read-only file. One that holds the slot or a
 	// Keep path is not masked whole (a gate needs what is below it).
 	OptionalMasks []string `json:"optional_masks,omitempty"`
+	// SensitiveMasks are paths hidden as optional masks are, but without
+	// exception (credentials, spawn-hc's sockets, engine homes): each is
+	// resolved before any shield is mounted, masked and asserted however
+	// it lies, and a slot or Keep path over or under one fails the
+	// sandbox closed.
+	SensitiveMasks []string `json:"sensitive_masks,omitempty"`
+	// Guarded are paths no Keep path may be or hold (the node's home,
+	// CARGO_HOME in it, the shield roots): checked again by the sandbox,
+	// by path and by identity, when it starts.
+	Guarded []string `json:"guarded,omitempty"`
 	// Shields are directories (the node's home, the temporary and runtime
 	// directories) each hidden whole behind an empty read-only tmpfs: of
 	// it only the way to the slot and the Keep paths is put back, each
@@ -170,9 +181,14 @@ func (p *Plan) Validate() error {
 			return fmt.Errorf("plan: mask %q", m)
 		}
 	}
-	for _, m := range p.OptionalMasks {
+	for _, m := range append(slices.Clone(p.OptionalMasks), p.SensitiveMasks...) {
 		if !filepath.IsAbs(m) || filepath.Clean(m) != m || m == "/" {
 			return fmt.Errorf("plan: optional mask %q", m)
+		}
+	}
+	for _, g := range p.Guarded {
+		if !filepath.IsAbs(g) || filepath.Clean(g) != g {
+			return fmt.Errorf("plan: guarded %q", g)
 		}
 	}
 	for _, k := range p.Keep {

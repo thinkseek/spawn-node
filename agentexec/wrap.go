@@ -62,19 +62,23 @@ type Handoff struct {
 
 // WrapOptions is agent-wrap's command line.
 type WrapOptions struct {
-	Dir    string   // D: the job's scratch (L0 tmpfs or L1)
-	Out    string   // O: the job's out directory
-	Mirror string   // the bare mirror
-	Base   string   // the commit the workspace starts at
-	Git    string   // git ("": git on PATH)
-	Engine []string // the engine's argv
-	Stdin  io.Reader
-	Stdout io.Writer
-	Stderr io.Writer
+	Dir    string // D: the job's scratch (L0 tmpfs or L1)
+	Out    string // O: the job's out directory
+	Mirror string // the bare mirror
+	Base   string // the commit the workspace starts at
+	Git    string // git ("": git on PATH)
+	// Home, HomeDev, HomeIno: the engine home and its directory as staged;
+	// checked (CheckHome) before the workspace is touched ("": none).
+	Home             string
+	HomeDev, HomeIno uint64
+	Engine           []string // the engine's argv
+	Stdin            io.Reader
+	Stdout           io.Writer
+	Stderr           io.Writer
 }
 
 // ParseWrapArgs reads `agent-wrap --dir D --out O --mirror M --base B
-// [--git G] -- <engine argv>`.
+// [--git G] [--home H --home-dev N --home-ino N] -- <engine argv>`.
 func ParseWrapArgs(args []string) (WrapOptions, error) {
 	fs := flag.NewFlagSet("agent-wrap", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -84,8 +88,14 @@ func ParseWrapArgs(args []string) (WrapOptions, error) {
 	fs.StringVar(&o.Mirror, "mirror", "", "")
 	fs.StringVar(&o.Base, "base", "", "")
 	fs.StringVar(&o.Git, "git", "", "")
+	fs.StringVar(&o.Home, "home", "", "")
+	fs.Uint64Var(&o.HomeDev, "home-dev", 0, "")
+	fs.Uint64Var(&o.HomeIno, "home-ino", 0, "")
 	if err := fs.Parse(args); err != nil {
 		return o, err
+	}
+	if (o.Home != "") != (o.HomeDev != 0 || o.HomeIno != 0) || o.Home != "" && !filepath.IsAbs(o.Home) {
+		return o, errors.New("agent-wrap: --home (absolute) goes with --home-dev and --home-ino")
 	}
 	o.Engine = fs.Args()
 	for _, p := range []string{o.Dir, o.Out, o.Mirror} {
@@ -136,6 +146,13 @@ func Wrap(o WrapOptions) int {
 	fail := func(format string, a ...any) int {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: "+format+"\n", a...)
 		return WrapFailedExit
+	}
+	if o.Home != "" {
+		// The home bound in is still the directory staged: nothing
+		// swapped between the node's last check and the bind.
+		if err := CheckHome(o.Home, o.HomeDev, o.HomeIno); err != nil {
+			return fail("%v", err)
+		}
 	}
 	ctx := context.Background()
 	if err := os.MkdirAll(filepath.Join(o.Dir, "tmp"), 0o700); err != nil {
@@ -254,7 +271,7 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int) error {
 		}
 		h.BundleBytes, h.BundleSHA256 = n, hex.EncodeToString(sum.Sum(nil))
 	}
-	if err := writeReport(filepath.Join(ws, ".spawn", "report.md"), filepath.Join(o.Out, ReportFile)); err != nil {
+	if err := writeReport(ws, filepath.Join(o.Out, ReportFile)); err != nil {
 		return err
 	}
 	b, err := json.Marshal(h)
@@ -268,27 +285,58 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int) error {
 	return os.Rename(tmp, filepath.Join(o.Out, HandoffFile))
 }
 
-// writeReport copies at most MaxAgentReport bytes of src (cut back to a
-// whole UTF-8 sequence, invalid bytes and NUL bytes dropped: the ledger's
-// jsonb refuses \u0000) to dst; no src is an empty report. A symlink is
-// never followed out of the workspace: it is no report.
-func writeReport(src, dst string) error {
-	var b []byte
-	if fi, err := os.Lstat(src); err == nil && fi.Mode().IsRegular() {
-		f, err := os.Open(src)
-		if err != nil {
-			return err
-		}
-		b, err = io.ReadAll(io.LimitReader(f, proto.MaxAgentReport))
-		f.Close()
-		if err != nil {
-			return err
-		}
-		for i := 0; i < utf8.UTFMax-1 && len(b) > 0 && !utf8.Valid(b); i++ {
-			b = b[:len(b)-1] // a sequence the cut split
-		}
-		b = []byte(strings.ToValidUTF8(string(b), "")) // only ever shrinks
-		b = bytes.ReplaceAll(b, []byte{0}, nil)        // so does this
+// writeReport copies at most MaxAgentReport bytes of <ws>/.spawn/report.md
+// (cut back to a whole UTF-8 sequence, invalid bytes and NUL bytes
+// dropped: the ledger's jsonb refuses \u0000) to dst. The report is read
+// as openOut reads: .spawn opened relative to the workspace (one os.Root),
+// then report.md directly beneath it, never following a symlink at either
+// step, never blocking on a FIFO, the file checked on its descriptor. No
+// report, a symlinked .spawn or report.md, or anything not a regular file
+// is an empty report.
+func writeReport(ws, dst string) error {
+	b, err := readReport(ws)
+	if err != nil {
+		return err
 	}
+	for i := 0; i < utf8.UTFMax-1 && len(b) > 0 && !utf8.Valid(b); i++ {
+		b = b[:len(b)-1] // a sequence the cut split
+	}
+	b = []byte(strings.ToValidUTF8(string(b), "")) // only ever shrinks
+	b = bytes.ReplaceAll(b, []byte{0}, nil)        // so does this
 	return os.WriteFile(dst, b, 0o600)
+}
+
+// readReport is the report's first MaxAgentReport bytes (nil when there
+// is none to read: see writeReport).
+func readReport(ws string) ([]byte, error) {
+	root, err := os.OpenRoot(ws)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	sfi, err := root.Lstat(".spawn")
+	if err != nil || !sfi.IsDir() {
+		return nil, nil // none, or a symlink or a file: no report
+	}
+	spawn, err := root.OpenRoot(".spawn")
+	if err != nil {
+		return nil, nil
+	}
+	defer spawn.Close()
+	if fi, err := spawn.Stat("."); err != nil || !os.SameFile(fi, sfi) {
+		return nil, nil // swapped while opened
+	}
+	lfi, err := spawn.Lstat("report.md")
+	if err != nil || !lfi.Mode().IsRegular() {
+		return nil, nil
+	}
+	f, err := spawn.OpenFile("report.md", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() || !os.SameFile(fi, lfi) {
+		return nil, nil
+	}
+	return io.ReadAll(io.LimitReader(f, proto.MaxAgentReport))
 }

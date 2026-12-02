@@ -211,6 +211,14 @@ func RunInit() int {
 	if err != nil {
 		return fail(ErrMount, "%v", err)
 	}
+	// 1b'. Before anything is mounted: every mask resolved (a shield may
+	// hide its only spelling), and no slot or kept path over or under a
+	// mask, nor a kept path that is or holds a guarded path, by path, by
+	// inode or by place in its filesystem (a bind mount).
+	pre, code, err := preflight(&plan, rawSlot, shields)
+	if err != nil {
+		return fail(code, "%v", err)
+	}
 	set, err := planShields(shields, keep)
 	if err != nil {
 		return fail(ErrMount, "shield: %v", err)
@@ -248,33 +256,31 @@ func RunInit() int {
 	} else if err := syscall.Mount(plan.Slot, plan.Slot, "", syscall.MS_BIND, ""); err != nil {
 		return fail(ErrMount, "bind %s onto itself: %v", plan.Slot, err)
 	}
-	// 3. ro000 masks, then the assertion.
-	for _, m := range plan.Mask {
-		fi, err := os.Lstat(m)
-		if errors.Is(err, os.ErrNotExist) {
-			continue // a path that does not exist passes
-		}
-		if err != nil {
-			if errors.Is(err, os.ErrPermission) {
-				// Not even reachable: unreadable already; mask what we can.
-				continue
-			}
-			return fail(ErrMount, "mask %s: %v", m, err)
-		}
-		if !fi.IsDir() {
-			return fail(ErrMount, "mask %s: not a directory", m)
+	// 3. ro000 masks, each at its directory as resolved before the
+	// shields (one a shield hid is hidden already), then the assertion.
+	for _, m := range pre.masks {
+		if _, err := os.Lstat(m); errors.Is(err, os.ErrNotExist) {
+			continue
 		}
 		if err := syscall.Mount("tmpfs", m, "tmpfs", ro000Flags, ro000Data); err != nil {
 			return fail(ErrMount, "ro000 over %s: %v", m, err)
 		}
 	}
-	// 3b. The optional masks (credentials, spawn-hc's socket directories,
-	// engine homes). (/dev/shm went private in 1c: the host's POSIX
-	// shared memory is a filesystem a new IPC namespace does not hide.)
+	// 3b. The sensitive masks (credentials, spawn-hc's socket, engine
+	// homes), as resolved before the shields, without exception; then the
+	// optional ones (the temporary and runtime directories). (/dev/shm
+	// went private in 1c: the host's POSIX shared memory is a filesystem a
+	// new IPC namespace does not hide.)
+	if err := maskOptional(&plan, nil, pre.sensitive); err != nil {
+		return fail(ErrMount, "%v", err)
+	}
 	if err := maskOptional(&plan, need, optional); err != nil {
 		return fail(ErrMount, "%v", err)
 	}
-	if p, err := assertMasked(plan.Mask); err != nil {
+	if p, err := assertMasked(pre.maskCheck); err != nil {
+		return fail(ErrForbidden, "%s: %v", p, err)
+	}
+	if p, err := assertOptional(nil, pre.sensitiveCheck); err != nil {
 		return fail(ErrForbidden, "%s: %v", p, err)
 	}
 	if p, err := assertOptional(need, optionalCheck); err != nil {
@@ -312,7 +318,10 @@ func RunInit() int {
 	if err := verifyNoCaps(); err != nil {
 		return fail(ErrCapDrop, "%v", err)
 	}
-	if p, err := assertMasked(plan.Mask); err != nil {
+	if p, err := assertMasked(pre.maskCheck); err != nil {
+		return fail(ErrForbidden, "%s (without capabilities): %v", p, err)
+	}
+	if p, err := assertOptional(nil, pre.sensitiveCheck); err != nil {
 		return fail(ErrForbidden, "%s (without capabilities): %v", p, err)
 	}
 	if p, err := assertOptional(need, optionalCheck); err != nil {
@@ -449,6 +458,105 @@ func assertRootReadOnly() error {
 		return fmt.Errorf("/ after the read-only remount: %v, want EROFS", err)
 	}
 	return nil
+}
+
+// preflighted is what preflight found: the mandatory masks' directories
+// as resolved (masks: mounted; maskCheck: those and each spelling,
+// asserted) and the sensitive masks likewise (resolveOptional).
+type preflighted struct {
+	masks, maskCheck          []string
+	sensitive, sensitiveCheck []string
+}
+
+// preflight runs before any mount of the plan. It resolves every mask
+// (plan.Mask: a directory, or the sandbox fails ErrMount; SensitiveMasks),
+// then reads, through a handle on each (identify), the slot, the kept
+// paths, the guarded ones (the shields and plan.Guarded) and the masks,
+// and fails ErrForbidden when a kept path is or holds a guarded path, or
+// the slot or a kept path is over or under a mask: by path, by inode, or
+// by place in its filesystem (a bind mount of one at the other).
+func preflight(plan *Plan, rawSlot string, shields []string) (preflighted, string, error) {
+	var pre preflighted
+	add := func(s *[]string, p string) {
+		if !slices.Contains(*s, p) {
+			*s = append(*s, p)
+		}
+	}
+	for _, m := range plan.Mask {
+		if _, err := os.Lstat(m); errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			continue // not there, or unreachable: unreadable already
+		} else if err != nil {
+			return pre, ErrMount, fmt.Errorf("mask %s: %w", m, err)
+		}
+		r, err := filepath.EvalSymlinks(m)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // a dangling link: nothing to read
+		}
+		if err != nil {
+			return pre, ErrMount, fmt.Errorf("mask %s: %w", m, err)
+		}
+		if fi, err := os.Stat(r); err != nil || !fi.IsDir() {
+			return pre, ErrMount, fmt.Errorf("mask %s: not a directory", m)
+		}
+		add(&pre.masks, r)
+		add(&pre.maskCheck, m)
+		add(&pre.maskCheck, r)
+	}
+	pre.sensitive, pre.sensitiveCheck = resolveOptional(plan.SensitiveMasks)
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return pre, ErrMount, err
+	}
+	ms, err := parseMountinfo(f)
+	f.Close()
+	if err != nil {
+		return pre, ErrMount, err
+	}
+	ids := func(what string, ps []string) ([]fileID, error) {
+		var out []fileID
+		for _, p := range ps {
+			id, err := identify(p, ms)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%s %s: %w", what, p, err)
+			}
+			out = append(out, id)
+		}
+		return out, nil
+	}
+	slot, err := ids("slot", []string{rawSlot, plan.Slot})
+	if err != nil {
+		return pre, ErrMount, err
+	}
+	kept, err := ids("keep", plan.Keep)
+	if err != nil {
+		return pre, ErrMount, err
+	}
+	guarded, err := ids("guarded", append(slices.Clone(shields), plan.Guarded...))
+	if err != nil {
+		return pre, ErrMount, err
+	}
+	masks, err := ids("mask", append(slices.Clone(pre.masks), pre.sensitive...))
+	if err != nil {
+		return pre, ErrMount, err
+	}
+	for _, k := range kept {
+		for _, g := range guarded {
+			if k.holds(g) {
+				return pre, ErrForbidden, fmt.Errorf("kept %s is or holds %s (guarded)", k.Path, g.Path)
+			}
+		}
+	}
+	for _, n := range append(slot, kept...) {
+		for _, m := range masks {
+			if n.overlaps(m) {
+				return pre, ErrForbidden, fmt.Errorf("%s is over or under the mask %s", n.Path, m.Path)
+			}
+		}
+	}
+	return pre, "", nil
 }
 
 // needed is what no optional mask may hide: the slot (as spelled and as
@@ -666,7 +774,8 @@ func mountShield(dir string, set shieldSet, held heldTargets) error {
 	return remountReadOnly(dir, dir)
 }
 
-// restoreShield puts set back on a fresh tmpfs.
+// restoreShield puts set back on a fresh tmpfs: the targets bound, the
+// directories a carried link passes through made empty, the links made.
 func restoreShield(set shieldSet, held heldTargets) error {
 	for _, t := range set.Targets {
 		h, ok := held[t]
@@ -687,6 +796,11 @@ func restoreShield(set shieldSet, held heldTargets) error {
 		}
 		if err := syscall.Mount("/proc/self/fd/"+strconv.Itoa(h.fd), t, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
 			return fmt.Errorf("bind back %s: %w", t, err)
+		}
+	}
+	for _, d := range set.Dirs {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return fmt.Errorf("dir %s: %w", d, err)
 		}
 	}
 	for _, l := range set.Links {

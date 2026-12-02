@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -361,7 +362,7 @@ func TestReloadEngineHomesReprobesJail(t *testing.T) {
 		t.Fatal("Run left a reload hook unset (jail build, unattended check or root paths)")
 	}
 	old := &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}
-	d.AgentExecutor.UpdateRuntime(map[string]string{"claude": h1}, old)
+	d.AgentExecutor.UpdateRuntime(map[string]string{"claude": h1}, nil, old)
 	d.reloadMu.Lock()
 	var next *agentexec.Jail
 	built := 0
@@ -1114,5 +1115,52 @@ func TestReloadRetiredAliasRepointedOntoActiveHomeDoesNotBlock(t *testing.T) {
 	}
 	if got := d.AgentExecutor.EngineHomes()["claude"]; got != rb {
 		t.Fatalf("home in force %q, want %q", got, rb)
+	}
+}
+
+// Review round 17 (P1-4): engine homes are pinned at boot and when a
+// reload is staged (their inode, held for the generation); a home whose
+// path holds a symlink when pinned is left out (its engine has no home).
+func TestReloadPinsEngineHomes(t *testing.T) {
+	dirA, dirB := filepath.Join(t.TempDir(), "claude-a"), filepath.Join(t.TempDir(), "claude-b")
+	for _, h := range []string{dirA, dirB} {
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ra, _ := filepath.EvalSymlinks(dirA)
+	rb, _ := filepath.EvalSymlinks(dirB)
+	ino := func(p string) uint64 {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return uint64(fi.Sys().(*syscall.Stat_t).Ino)
+	}
+	d, path, _ := homesReloadNode(t, homesCfg(ra))
+	d.homesMu.Lock()
+	pin := d.homePins["claude"]
+	d.homesMu.Unlock()
+	if !pin.Pinned() || pin.Ino != ino(ra) {
+		t.Fatalf("boot pin %+v", pin)
+	}
+	writeConfig(t, path, homesCfg(rb))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload: %+v", res)
+	}
+	d.homesMu.Lock()
+	pin = d.homePins["claude"]
+	d.homesMu.Unlock()
+	if !pin.Pinned() || pin.Ino != ino(rb) || pin.Check(rb) != nil {
+		t.Fatalf("reload pin %+v", pin)
+	}
+	link := filepath.Join(t.TempDir(), "via-link")
+	if err := os.Symlink(filepath.Dir(rb), link); err != nil {
+		t.Fatal(err)
+	}
+	homes, pins := pinHomes(map[string]string{"claude": filepath.Join(link, "claude-b"), "codex": ra})
+	defer closePins(pins)
+	if _, ok := homes["claude"]; ok || homes["codex"] != ra || !pins["codex"].Pinned() {
+		t.Fatalf("pinHomes %v %v", homes, pins)
 	}
 }

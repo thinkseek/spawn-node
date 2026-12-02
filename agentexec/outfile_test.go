@@ -341,10 +341,11 @@ func TestPersistedResultChecksFiles(t *testing.T) {
 // meets the wire contract (no NUL).
 func TestReportNULDroppedNotFatal(t *testing.T) {
 	root := t.TempDir()
-	src := filepath.Join(root, "report.md")
-	_ = os.WriteFile(src, []byte("did\x00 it\x00\n"), 0o600)
+	ws := filepath.Join(root, "ws")
+	_ = os.MkdirAll(filepath.Join(ws, ".spawn"), 0o700)
+	_ = os.WriteFile(filepath.Join(ws, ".spawn", "report.md"), []byte("did\x00 it\x00\n"), 0o600)
 	dst := filepath.Join(root, "report")
-	if err := writeReport(src, dst); err != nil {
+	if err := writeReport(ws, dst); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(dst); string(got) != "did it\n" {

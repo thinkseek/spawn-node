@@ -5,6 +5,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -21,6 +22,32 @@ import (
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "sandbox-init" {
 		os.Exit(RunInit())
+	}
+	if len(os.Args) == 5 && os.Args[1] == "bind-run" {
+		// Review round 17 (P1-3): in a user and mount namespace of its
+		// own, bind src at dst, then run the plan (a JSON file) in the
+		// sandbox from there and print its outcome.
+		if err := syscall.Mount(os.Args[2], os.Args[3], "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			fmt.Println("BIND-FAILED", err)
+			os.Exit(2)
+		}
+		b, _ := os.ReadFile(os.Args[4])
+		var plan Plan
+		if err := json.Unmarshal(b, &plan); err != nil {
+			fmt.Println("PLAN", err)
+			os.Exit(2)
+		}
+		exe, _ := os.Executable()
+		var out bytes.Buffer
+		p, err := Namespace{Exe: exe}.Start(context.Background(), &plan, &out, &out)
+		if err != nil {
+			fmt.Println("START", err)
+			os.Exit(2)
+		}
+		<-p.Done()
+		o, _ := json.Marshal(p.Outcome())
+		fmt.Printf("OUTCOME %s\nOUTPUT %q\n", o, out.String())
+		os.Exit(0)
 	}
 	if len(os.Args) > 2 && os.Args[1] == "connect-probe" {
 		// Review rounds 13-14: inside a gate, try each Unix socket.
@@ -843,5 +870,172 @@ func TestNamespaceShmDotDotAliasSlot(t *testing.T) {
 	want := "SHM:" + filepath.Base(alias) + " " + filepath.Base(real) + " \n"
 	if !o.Started || !strings.Contains(s, "ALIAS-WRITABLE") || !strings.Contains(s, want) || !strings.Contains(s, "RAN") {
 		t.Fatalf("%+v %q (want %q)", o, s, want)
+	}
+}
+
+// Review round 17 (P2-1): the whole pg prefix kept, pg/bin a relative link
+// through hop (../hop/../real-bin): pg/bin works in the shield, while the
+// host's hop/secret stays hidden (hop is there, empty).
+func TestNamespaceShieldKeptPrefixCarriedDotDotLink(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	pg := filepath.Join(home, "pg")
+	for _, d := range []string{pg, filepath.Join(home, "hop"), filepath.Join(home, "real-bin")} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(home, "real-bin", "pg_ctl"), []byte("PG-CTL"), 0o600)
+	os.WriteFile(filepath.Join(home, "hop", "secret"), []byte("LEAK-hop"), 0o600)
+	if err := os.Symlink("../hop/../real-bin", filepath.Join(pg, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(root, "g15")
+	os.MkdirAll(slot, 0o700)
+	script := `cat "$P/bin/pg_ctl"; echo; cat "$H/hop/secret" 2>/dev/null; echo "HOP:$(ls -A "$H/hop" | tr '\n' ' ')"; echo RAN`
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home}, Keep: []string{pg, filepath.Join(pg, "bin")},
+		Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin", "P=" + pg, "H=" + home}, Verdict: "v"})
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "PG-CTL") || !strings.Contains(s, "HOP:\n") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+}
+
+// Review round 17 (P1-1): a kept path over or under a sensitive mask (an
+// alias of ~/.cargo/registry to an engine home, a PATH entry inside a
+// credential directory) fails the sandbox closed before it mounts
+// anything: the gate never runs.
+func TestNamespaceKeptPathOverSensitiveMaskFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	engine := filepath.Join(root, "engines", "claude")
+	os.MkdirAll(filepath.Join(home, ".cargo"), 0o700)
+	os.MkdirAll(filepath.Join(home, ".ssh", "bin"), 0o700)
+	os.MkdirAll(filepath.Join(engine, "sub"), 0o700)
+	os.WriteFile(filepath.Join(engine, "token"), []byte("LEAK-engine"), 0o600)
+	if err := os.Symlink(engine, filepath.Join(home, ".cargo", "registry")); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(root, "g16")
+	os.MkdirAll(slot, 0o700)
+	for name, keep := range map[string]string{
+		"registry aliased to the engine home": filepath.Join(home, ".cargo", "registry"),
+		"inside the engine home":              filepath.Join(engine, "sub"),
+		"PATH in a credential directory":      filepath.Join(home, ".ssh", "bin"),
+		"holding the engine home":             filepath.Join(root, "engines"),
+	} {
+		o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home}, Keep: []string{keep},
+			SensitiveMasks: []string{engine, filepath.Join(home, ".ssh")},
+			Argv:           []string{"sh", "-c", `cat "$E/token"; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "E=" + engine}, Verdict: "v"})
+		if o.Started || o.WrapperError != ErrForbidden || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %+v %q", name, o, s)
+		}
+	}
+	// Not kept: the engine home is masked however it lies.
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home}, SensitiveMasks: []string{engine},
+		Argv: []string{"sh", "-c", `cat "$E/token" 2>/dev/null; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "E=" + engine}, Verdict: "v"})
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "RAN") {
+		t.Fatalf("masked: %+v %q", o, s)
+	}
+}
+
+// Review round 17 (P1-2): a forbid_readable_paths entry spelled through a
+// link in the shielded home (home/ext_link -> an outside directory) is
+// masked at its target, though the shield hides its only spelling.
+func TestNamespaceMaskThroughShieldedLinkMasksTarget(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	secret := filepath.Join(root, "outside", "secret")
+	os.MkdirAll(home, 0o700)
+	os.MkdirAll(secret, 0o700)
+	os.WriteFile(filepath.Join(secret, "key"), []byte("LEAK-key"), 0o600)
+	if err := os.Symlink(secret, filepath.Join(home, "ext_link")); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(root, "g17")
+	os.MkdirAll(slot, 0o700)
+	script := `cat "$S/key" 2>/dev/null; echo "LS:$(ls -A "$S" 2>&1 | tr '\n' ' ')"; echo RAN`
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home}, Mask: []string{filepath.Join(home, "ext_link")},
+		Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin", "S=" + secret}, Verdict: "v"})
+	if !o.Started || strings.Contains(s, "LEAK") || strings.Contains(s, "LS:key") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+}
+
+// Review round 17 (P1-3): a kept link repointed at a shield root after the
+// plan was made (tools -> the shielded tmp) fails the sandbox closed: the
+// shield stays, nothing runs.
+func TestNamespaceKeptLinkRepointedToShieldFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	tmp, opt := filepath.Join(root, "tmp"), filepath.Join(root, "opt")
+	os.MkdirAll(tmp, 0o700)
+	os.MkdirAll(opt, 0o700)
+	os.WriteFile(filepath.Join(tmp, "late.sock"), []byte("LEAK-tmp"), 0o600)
+	link := filepath.Join(root, "tools")
+	if err := os.Symlink(opt, link); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(root, "g18")
+	os.MkdirAll(slot, 0o700)
+	plan := &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{tmp}, Keep: []string{link},
+		Argv: []string{"sh", "-c", `cat "$L/late.sock"; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "L=" + link}, Verdict: "v"}
+	os.Remove(link)
+	if err := os.Symlink(tmp, link); err != nil { // after the plan
+		t.Fatal(err)
+	}
+	o, s := runPlan(t, plan)
+	if o.Started || o.WrapperError != ErrForbidden || strings.Contains(s, "LEAK") {
+		t.Fatalf("%+v %q", o, s)
+	}
+	// The same through plan.Guarded (the home, not a shield here).
+	os.Remove(link)
+	os.Symlink(opt, link)
+	plan.Shields, plan.Guarded = nil, []string{opt}
+	if o, s := runPlan(t, plan); o.Started || o.WrapperError != ErrForbidden {
+		t.Fatalf("guarded: %+v %q", o, s)
+	}
+}
+
+// Review round 17 (P1-3): a kept path that is a bind mount of a masked
+// directory or of a guarded one (the same files at another path, made in
+// a user and mount namespace the sandbox starts from) fails it closed.
+func TestNamespaceKeptBindAliasFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home, engine, keepDir := filepath.Join(root, "home"), filepath.Join(root, "engine"), filepath.Join(root, "keepdir")
+	for _, d := range []string{filepath.Join(home, "sub"), engine, keepDir} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(engine, "token"), []byte("LEAK-engine"), 0o600)
+	slot := filepath.Join(root, "g19")
+	os.MkdirAll(slot, 0o700)
+	exe, _ := os.Executable()
+	for name, c := range map[string]struct {
+		src  string
+		plan Plan
+	}{
+		"bind of a sensitive mask": {engine, Plan{SensitiveMasks: []string{engine}}},
+		"bind of a mandatory mask": {engine, Plan{Mask: []string{engine}}},
+		"bind of the guarded home": {home, Plan{Guarded: []string{home}}},
+		"bind above the home":      {root, Plan{Guarded: []string{home}}},
+	} {
+		plan := c.plan
+		plan.Slot, plan.TmpfsMB, plan.Keep = slot, 16, []string{keepDir}
+		plan.Argv, plan.Env, plan.Verdict = []string{"sh", "-c", `cat "$K/token"; echo RAN`}, []string{"PATH=/usr/bin:/bin", "K=" + keepDir}, "v"
+		b, _ := json.Marshal(plan)
+		pf := filepath.Join(t.TempDir(), "plan.json")
+		os.WriteFile(pf, b, 0o600)
+		cmd := exec.Command(exe, "bind-run", c.src, keepDir, pf)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+			UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
+			GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
+		}
+		out, err := cmd.CombinedOutput()
+		s := string(out)
+		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %v %s", name, err, s)
+		}
 	}
 }

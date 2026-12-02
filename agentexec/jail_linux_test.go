@@ -273,3 +273,102 @@ func TestJailProbeRun(t *testing.T) {
 		t.Fatalf("mutation: an unmasked spawn-hc socket passed the probe: %v", err)
 	}
 }
+
+// Review round 17 (P1-4): in the real jail, an engine home swapped for
+// another directory after the node's last check (bwrap binds the new
+// one) is caught by agent-wrap inside, before the workspace or the
+// engine: exit WrapFailedExit, no handoff, the engine never ran.
+func TestRealJailRefusesSwappedEngineHome(t *testing.T) {
+	bwrap := bwrapOrSkip(t)
+	base := os.Getenv("SPAWN_JAIL_TEST_ROOT")
+	if base == "" {
+		base, _ = os.UserHomeDir()
+	}
+	root, err := os.MkdirTemp(base, "spawn-jail-pin-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	root, _ = filepath.EvalSymlinks(root)
+	mk := func(rel string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	state := mk("state")
+	home := mk("homes/claude")
+	dir := mk("l1/spawn-node/agent/job-0000000002.1")
+	mk("l1/spawn-node/agent/job-0000000002.1/l1/tmp")
+	out := mk("l1/spawn-node/agent/job-0000000002.1/out")
+	src := mk("src")
+	for _, a := range [][]string{{"init", "-q"}, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "b"}} {
+		if o, err := exec.Command("git", append([]string{"-C", src}, a...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", a, err, o)
+		}
+	}
+	mirror := filepath.Join(mk("repos"), "spawn.git")
+	if o, err := exec.Command("git", "clone", "-q", "--bare", src, mirror).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, o)
+	}
+	b, _ := exec.Command("git", "-C", mirror, "rev-parse", "HEAD").Output()
+	empty, emptyDir := filepath.Join(state, "jail-empty"), filepath.Join(state, "jail-empty.d")
+	if err := EnsureEmptyFile(empty); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureEmptyDir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	exe, _ := os.Executable()
+	bin, _ := os.ReadFile(exe)
+	self := filepath.Join(mk("bin"), "spawn-node")
+	if err := os.WriteFile(self, bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := PinHome(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	marker := filepath.Join(out, "engine-ran")
+	launch := func() (int, string) {
+		j := Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: []string{"/tmp", "/dev/shm", filepath.Join(root, "homes")}}
+		argv, err := j.Argv(Launch{Ask: tiers.Ask{Tier: tiers.L1}, Dir: dir, Home: home, HomeDev: pin.Dev, HomeIno: pin.Ino, Self: self,
+			Mirror: mirror, Base: strings.TrimSpace(string(b)), Engine: []string{"/bin/sh", "-c", "touch " + marker},
+			Env: map[string]string{"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "GIT_CONFIG_NOSYSTEM": "1",
+				"GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@a", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@a"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
+		o, _ := cmd.CombinedOutput()
+		return cmd.ProcessState.ExitCode(), string(o)
+	}
+	if code, o := launch(); code != 0 {
+		t.Fatalf("the staged home: exit %d %s", code, o)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("the engine did not run with the staged home: %v", err)
+	}
+	os.Remove(marker)
+	os.Remove(filepath.Join(out, HandoffFile))
+	os.RemoveAll(filepath.Join(dir, "l1", "ws"))
+	if err := os.Rename(home, home+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	mk("homes/claude") // another directory in its place
+	code, o := launch()
+	if code != WrapFailedExit || !strings.Contains(o, "engine home moved") {
+		t.Fatalf("swapped home: exit %d %s", code, o)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("the engine ran with a swapped home")
+	}
+	if _, err := os.Stat(filepath.Join(out, HandoffFile)); !os.IsNotExist(err) {
+		t.Fatal("a handoff from a swapped home")
+	}
+}

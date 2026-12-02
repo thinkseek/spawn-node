@@ -7,12 +7,12 @@ const ReasonScratch = "scratch_budget_exceeded"
 
 // Tiers is what the storage-tier rules read (tiers.Tiers through
 // tiers.Watch): whether W3 holds, which L1 roots D2 holds on, and the
-// newest job on L0 or on given L1 roots.
+// jobs on L0 or on given L1 roots, newest first.
 type Tiers interface {
 	PreOOM() bool          // W3: available memory under max(2 GiB, T/32)
 	L1Pressured() []string // D2: the L1 roots jobs hold that are under F_L1/2
-	NewestL0() (id string, ok bool)
-	NewestL1On(roots []string) (id string, ok bool) // the newest job on one of roots
+	L0ByAge() []string
+	L1ByAgeOn(roots []string) []string // the jobs on one of roots
 }
 
 // watched is a job the tier rules see that the Shmem rule does not
@@ -50,50 +50,58 @@ func (w *Watchdog) Unwatch(id string) {
 }
 
 // tierTick applies W3 then D2: the newest job of the tier (for D2, on a
-// pressured root only) is killed, one victim at a time per rule (none while
-// an earlier victim still runs).
+// pressured root only) that can be killed is, one victim at a time per
+// rule (none while that job, an earlier victim, still dies). A reservation
+// with no kill registered yet is passed over, never waited on.
 func (w *Watchdog) tierTick() string {
 	if w.Tiers == nil {
 		return ""
 	}
 	if w.Tiers.PreOOM() {
-		if id, ok := w.Tiers.NewestL0(); ok {
-			if w.killTier(id, Reason, "W3 pre-OOM: available memory under max(2 GiB, T/32)") {
-				return id
-			}
+		if id := w.killTier(w.Tiers.L0ByAge(), Reason, "W3 pre-OOM: available memory under max(2 GiB, T/32)"); id != "" {
+			return id
 		}
 	}
 	if roots := w.Tiers.L1Pressured(); len(roots) > 0 {
-		if id, ok := w.Tiers.NewestL1On(roots); ok {
-			if w.killTier(id, ReasonScratch, "D2: its L1 data mount is under half its floor") {
-				return id
-			}
+		if id := w.killTier(w.Tiers.L1ByAgeOn(roots), ReasonScratch, "D2: its L1 data mount is under half its floor"); id != "" {
+			return id
 		}
 	}
 	return ""
 }
 
-func (w *Watchdog) killTier(id, reason, what string) bool {
+// killTier kills the first of ids (newest first) with a kill registered,
+// unless it is dying already; it returns the job killed.
+func (w *Watchdog) killTier(ids []string, reason, what string) string {
 	w.mu.Lock()
 	if w.victims == nil {
 		w.victims = map[string]bool{}
 	}
-	var kill func(string)
-	if k, ok := w.killers[id]; ok {
-		kill = k.kill
-	} else if e, ok := w.jobs[id]; ok {
-		kill = e.Kill
-		e.killed = true
+	var (
+		id   string
+		kill func(string)
+		job  *entry
+	)
+	for _, c := range ids {
+		if k, ok := w.killers[c]; ok {
+			id, kill = c, k.kill
+		} else if e, ok := w.jobs[c]; ok {
+			id, kill, job = c, e.Kill, e
+		} else {
+			continue // no kill yet: not this one
+		}
+		break
 	}
-	dying := w.victims[id]
-	if kill != nil && !dying {
-		w.victims[id] = true
+	if kill == nil || w.victims[id] {
+		w.mu.Unlock()
+		return ""
+	}
+	w.victims[id] = true
+	if job != nil {
+		job.killed = true
 	}
 	w.mu.Unlock()
-	if kill == nil || dying {
-		return false
-	}
 	w.Logf("watchdog: %s: killing the newest job of the tier, %s", what, id)
 	kill(reason)
-	return true
+	return id
 }

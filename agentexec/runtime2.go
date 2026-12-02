@@ -124,13 +124,14 @@ func newSessionID() (string, error) {
 // r2 is a runtime-2 job's own state.
 type r2 struct {
 	ask       tiers.Ask
-	reserved  bool   // the tier lease is held
-	root      string // the L1 root the job directory is under ("": none)
-	dir       string // the job directory
-	home      string // the engine home
-	jail      *Jail  // the jail in force at admission (nil: none)
-	configDir string // Claude's config directory ("": not a Claude engine)
-	setConfig bool   // CLAUDE_CONFIG_DIR = configDir
+	reserved  bool    // the tier lease is held
+	root      string  // the L1 root the job directory is under ("": none)
+	dir       string  // the job directory
+	home      string  // the engine home
+	pin       HomePin // its directory as staged (zero: no check)
+	jail      *Jail   // the jail in force at admission (nil: none)
+	configDir string  // Claude's config directory ("": not a Claude engine)
+	setConfig bool    // CLAUDE_CONFIG_DIR = configDir
 	// tailDir is configDir under the home as it resolves (an operator's
 	// symlinked home): the tailer follows no symlink of its own below
 	// the home's parent.
@@ -184,12 +185,18 @@ func (e *Executor) agentDirRoot(root string) (string, error) {
 // unattended, the tier, the slots; the job directory is made now.
 func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resultDir string) (*Job, error) {
 	e.mu.Lock()
-	home, jail := e.homes[in.Engine], e.jail // one generation
+	home, pin, jail := e.homes[in.Engine], e.pins[in.Engine], e.jail // one generation
 	e.mu.Unlock()
 	if home == "" {
 		return nil, refuse("%s: no engine home for %s", proto.UnreadyExecutorMissing, in.Engine)
 	}
-	if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
+	if pin.Pinned() {
+		// Still the directory staged: no component of its path swapped
+		// for a symlink, no other directory in its place.
+		if err := pin.Check(home); err != nil {
+			return nil, refuse("%s: engine home of %s: %v", proto.UnreadyExecutorMissing, in.Engine, err)
+		}
+	} else if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
 		return nil, refuse("%s: engine home of %s is not a directory", proto.UnreadyExecutorMissing, in.Engine)
 	}
 	unattended := in.PromptMode == "oneshot"
@@ -220,7 +227,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		return nil, err
 	}
 	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
-	st := &r2{ask: ask, home: home, jail: jail, unattended: unattended}
+	st := &r2{ask: ask, home: home, pin: pin, jail: jail, unattended: unattended}
 	undo := func() {
 		e.release(charges)
 		if st.reserved {
@@ -370,6 +377,13 @@ func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 	if j.e.cfg.Mirrors == nil {
 		return nil, errors.New("no mirror on this node")
 	}
+	if st.pin.Pinned() {
+		// Right before the launch: the home bound (and agent-wrap,
+		// inside, checks it again) is still the directory staged.
+		if err := st.pin.Check(st.home); err != nil {
+			return nil, err
+		}
+	}
 	mirror, release, err := j.e.cfg.Mirrors.HoldBase(j.ctx, "agent-"+j.g.JobID+"."+strconv.FormatUint(j.g.LeaseEpoch, 10),
 		in.Workspace.Repo, in.Workspace.Base, j.g.ArtifactURLs)
 	if err != nil {
@@ -382,7 +396,8 @@ func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 			return nil, err
 		}
 	}
-	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, Self: self, Mirror: mirror, Base: in.Workspace.Base, Engine: j.r2EngineArgv(), Env: env}
+	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, HomeDev: st.pin.Dev, HomeIno: st.pin.Ino, Self: self, Mirror: mirror,
+		Base: in.Workspace.Base, Engine: j.r2EngineArgv(), Env: env}
 	if st.jail == nil {
 		return WrapArgv(l), nil
 	}

@@ -184,3 +184,42 @@ func TestPlanShieldsLinkThroughDotDotRecreatedResolved(t *testing.T) {
 		t.Fatal("hop bound back")
 	}
 }
+
+// Review round 17 (P2-1): a link carried by a kept target's bind as read
+// (pg/bin -> ../hop/../real-bin, the whole pg kept) passes through hop:
+// hop is made again empty (Dirs), never bound; assertOnlyChain allows it
+// empty only.
+func TestPlanShieldsCarriedLinkTraversalDirs(t *testing.T) {
+	base := realTemp(t)
+	home := filepath.Join(base, "home")
+	pg, hop, realBin := filepath.Join(home, "pg"), filepath.Join(home, "hop"), filepath.Join(home, "real-bin")
+	mustMkdir(t, pg, hop, realBin)
+	mustLink(t, "../hop/../real-bin", filepath.Join(pg, "bin"))
+	set, err := planShields([]string{home}, []string{pg, filepath.Join(pg, "bin")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(set.Targets, []string{pg, realBin}) || len(set.Links) != 0 || !slices.Equal(set.Dirs, []string{hop}) {
+		t.Fatalf("set %+v", set)
+	}
+	if in := set.within(home); !slices.Equal(in.Dirs, []string{hop}) {
+		t.Fatalf("within: %+v", in)
+	}
+	// On a copy of the shield as it is made: hop empty passes, hop with a
+	// host file in it does not.
+	shield := realTemp(t)
+	copySet := shieldSet{Targets: []string{filepath.Join(shield, "pg")}, Dirs: []string{filepath.Join(shield, "hop")}}
+	mustMkdir(t, filepath.Join(shield, "pg"), filepath.Join(shield, "hop"))
+	if err := assertOnlyChain(shield, copySet); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shield, "hop", "secret"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := assertOnlyChain(shield, copySet); err == nil {
+		t.Fatal("a file in a traversal dir passed")
+	}
+	if got := traversed(filepath.Join(pg, "bin"), "/nonexistent/x/../y"); len(got) != 0 {
+		t.Fatalf("traversed through nothing: %v", got)
+	}
+}

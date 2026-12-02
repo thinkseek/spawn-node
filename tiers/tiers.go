@@ -21,6 +21,7 @@
 package tiers
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -388,15 +389,44 @@ func (t *Tiers) Exclusive(fn func(held func(id string) bool)) {
 // Newest is the most recently reserved job on tier (the watchdog's
 // victim: W3 for L0, D2 for L1).
 func (t *Tiers) Newest(tier Tier) (id string, ok bool) {
+	ids := t.ByAge(tier)
+	if len(ids) == 0 {
+		return "", false
+	}
+	return ids[0], true
+}
+
+// ByAge is the jobs holding a reservation on tier, newest first.
+func (t *Tiers) ByAge(tier Tier) []string {
+	return t.byAge(func(l Lease) bool { return l.Tier == tier })
+}
+
+// L1ByAgeOn is the L1 jobs on one of roots, newest first.
+func (t *Tiers) L1ByAgeOn(roots []string) []string {
+	return t.byAge(func(l Lease) bool { return l.Tier == L1 && slices.Contains(roots, l.Root) })
+}
+
+// byAge is the jobs whose reservation (of some MB) match accepts, the most
+// recently reserved first.
+func (t *Tiers) byAge(match func(Lease) bool) []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	var seq uint64
+	type aged struct {
+		id  string
+		seq uint64
+	}
+	var as []aged
 	for k, l := range t.held {
-		if l.Tier == tier && l.MB > 0 && l.seq > seq {
-			id, seq, ok = k, l.seq, true
+		if l.MB > 0 && match(l) {
+			as = append(as, aged{k, l.seq})
 		}
 	}
-	return id, ok
+	slices.SortFunc(as, func(a, b aged) int { return cmp.Compare(b.seq, a.seq) })
+	out := make([]string, len(as))
+	for i, a := range as {
+		out[i] = a.id
+	}
+	return out
 }
 
 // PreOOM reports W3 now: available memory under max(2 GiB, T/32).
@@ -435,15 +465,11 @@ func (t *Tiers) L1Pressured() []string {
 
 // NewestL1On is the most recently reserved L1 job on one of roots.
 func (t *Tiers) NewestL1On(roots []string) (id string, ok bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	var seq uint64
-	for k, l := range t.held {
-		if l.Tier == L1 && l.MB > 0 && slices.Contains(roots, l.Root) && l.seq > seq {
-			id, seq, ok = k, l.seq, true
-		}
+	ids := t.L1ByAgeOn(roots)
+	if len(ids) == 0 {
+		return "", false
 	}
-	return id, ok
+	return ids[0], true
 }
 
 // Watch adapts t to the watchdog's tier rules.
@@ -451,10 +477,10 @@ func Watch(t *Tiers) watchdog.Tiers { return watch{t} }
 
 type watch struct{ t *Tiers }
 
-func (w watch) PreOOM() bool                                   { return w.t.PreOOM() }
-func (w watch) L1Pressured() []string                          { return w.t.L1Pressured() }
-func (w watch) NewestL0() (id string, ok bool)                 { return w.t.Newest(L0) }
-func (w watch) NewestL1On(roots []string) (id string, ok bool) { return w.t.NewestL1On(roots) }
+func (w watch) PreOOM() bool                      { return w.t.PreOOM() }
+func (w watch) L1Pressured() []string             { return w.t.L1Pressured() }
+func (w watch) L0ByAge() []string                 { return w.t.ByAge(L0) }
+func (w watch) L1ByAgeOn(roots []string) []string { return w.t.L1ByAgeOn(roots) }
 
 // Best is the L1 root with the most room above F_L1 now.
 func (t *Tiers) Best() (string, bool) {

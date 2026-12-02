@@ -1,0 +1,60 @@
+package sandbox
+
+import (
+	"strings"
+	"testing"
+)
+
+// Review round 17 (P1-3): mountinfo gives each mount its filesystem's
+// device and the directory of it shown (root), fdinfo the mount of a
+// handle; with them a path's place in its filesystem is found, so a bind
+// mount of a directory (or of one above it) at another path is seen as
+// what it is.
+func TestMountIdentityParsing(t *testing.T) {
+	mi := "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n" +
+		"40 22 8:17 / /data00 rw,relatime shared:2 - ext4 /dev/sdb1 rw\n" +
+		"41 22 8:17 /home/u /bindhome rw,relatime shared:2 - ext4 /dev/sdb1 rw\n" +
+		"42 22 8:17 /home/u/.cargo /keep\\040dir rw - ext4 /dev/sdb1 rw\n" +
+		"43 22 0:45 / /tmp rw,nosuid - tmpfs tmpfs rw\n"
+	ms, err := parseMountinfo(strings.NewReader(mi))
+	if err != nil || len(ms) != 5 || ms[2].Dev != "8:17" || ms[2].Root != "/home/u" || ms[3].MountPoint != "/keep dir" || ms[3].Root != "/home/u/.cargo" {
+		t.Fatalf("%+v %v", ms, err)
+	}
+	if id, err := fdinfoMntID([]byte("pos:\t0\nflags:\t012100000\nmnt_id:\t41\nino:\t123\n")); err != nil || id != "41" {
+		t.Fatalf("mnt_id %q %v", id, err)
+	}
+	if _, err := fdinfoMntID([]byte("pos:\t0\n")); err == nil {
+		t.Fatal("no mnt_id passed")
+	}
+	sb := func(m mountEntry, p string) string {
+		t.Helper()
+		s, ok := superblockPath(m, p)
+		if !ok {
+			t.Fatalf("%s not on %s", p, m.MountPoint)
+		}
+		return s
+	}
+	home := fileID{Path: "/data00/home/u", Dev: 1, Ino: 10, SBDev: "8:17", SBPath: sb(ms[1], "/data00/home/u")}
+	bindHome := fileID{Path: "/bindhome", Dev: 1, Ino: 10, SBDev: "8:17", SBPath: sb(ms[2], "/bindhome")}
+	bindCargo := fileID{Path: "/keep dir/registry", Dev: 1, Ino: 30, SBDev: "8:17", SBPath: sb(ms[3], "/keep dir/registry")}
+	cargo := fileID{Path: "/data00/home/u/.cargo", Dev: 1, Ino: 20, SBDev: "8:17", SBPath: "/home/u/.cargo"}
+	other := fileID{Path: "/tmp/x", Dev: 2, Ino: 10, SBDev: "0:45", SBPath: sb(ms[4], "/tmp/x")}
+	if home.SBPath != "/home/u" || bindHome.SBPath != "/home/u" || bindCargo.SBPath != "/home/u/.cargo/registry" || other.SBPath != "/x" {
+		t.Fatalf("superblock paths %q %q %q %q", home.SBPath, bindHome.SBPath, bindCargo.SBPath, other.SBPath)
+	}
+	if !bindHome.holds(home) || !home.holds(bindHome) {
+		t.Error("a bind of the home is the home")
+	}
+	if !cargo.overlaps(bindCargo) || bindCargo.holds(cargo) || !cargo.holds(bindCargo) {
+		t.Error("a bind below ~/.cargo is under it")
+	}
+	if home.overlaps(other) || other.overlaps(home) {
+		t.Error("another filesystem with an equal inode number overlapped")
+	}
+	if (fileID{Path: "/a", Dev: 3, Ino: 1}).holds(fileID{Path: "/b", Dev: 3, Ino: 1}) != true {
+		t.Error("one inode at two paths is one file")
+	}
+	if _, ok := superblockPath(ms[1], "/elsewhere"); ok {
+		t.Error("a path off the mount placed")
+	}
+}
