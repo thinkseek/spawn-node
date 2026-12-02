@@ -75,6 +75,23 @@ func mountsBelow(ms []mountEntry, path string) []fileID {
 	return out
 }
 
+// guardedMounts is roots and, below each, every mount (mountsBelow) no
+// allowed path is or holds: another filesystem below a guarded directory
+// is guarded as a whole on its own (its place in its filesystem is not
+// below the root's), unless kept whole.
+func guardedMounts(ms []mountEntry, roots, allowed []fileID) []fileID {
+	out := slices.Clone(roots)
+	for _, g := range roots {
+		for _, gm := range mountsBelow(ms, g.Path) {
+			kept := slices.ContainsFunc(allowed, func(a fileID) bool { return WithinDir(a.Path, gm.Path) })
+			if gm.Path != g.Path && !kept {
+				out = append(out, gm)
+			}
+		}
+	}
+	return out
+}
+
 // mountBelowConflict is an error naming the first mount at or below an
 // allowed path (the slot and the kept paths: a recursive bind of one
 // brings each mount below it along) that is or holds a guarded path; that

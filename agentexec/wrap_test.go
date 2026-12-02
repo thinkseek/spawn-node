@@ -181,7 +181,11 @@ func TestReportReadFromPinnedWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := filepath.Join(root, "report")
-	if err := writeReportFromDir(held, dst); err != nil {
+	report, err := held.report()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveReport(report, dst); err != nil {
 		t.Fatal(err)
 	}
 	// The held directory's report (openat on Linux; elsewhere by where

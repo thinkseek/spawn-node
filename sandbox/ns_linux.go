@@ -222,14 +222,15 @@ func RunInit() int {
 	if err != nil {
 		return fail(code, "%v", err)
 	}
+	defer pre.close() // on any way out; each set is closed once bound, below
 	for _, d := range shields {
 		if err := mountShield(d, pre.set.within(d), pre.held); err != nil {
-			pre.held.close()
 			return fail(ErrMount, "shield %s: %v", d, err)
 		}
 	}
 	err = privateShm(shm, pre.shmSet, pre.held)
 	pre.held.close() // every bind made: no handle from before the shields stays open
+	pre.held = nil
 	if err != nil {
 		return fail(ErrMount, "/dev/shm: %v", err)
 	}
@@ -299,10 +300,16 @@ func RunInit() int {
 	if err := populate(ctx, &plan); err != nil {
 		return fail(ErrPopulate, "%v", err)
 	}
-	for _, b := range plan.Binds {
-		if err := bindReadOnly(b.Src, plan.at(b.Dst)); err != nil {
+	for i, b := range plan.Binds {
+		if err := bindReadOnly(pre.binds[i], plan.at(b.Dst)); err != nil {
 			return fail(ErrMount, "bind %s: %v", b.Dst, err)
 		}
+	}
+	pre.closeBinds() // every source bound from the handle preflight read
+	// 4a. The bind sources' trees as copied, checked as in 1d before
+	// anything runs.
+	if code, err := postBindCheck(&pre); err != nil {
+		return fail(code, "%v", err)
 	}
 	// 4b. Read-only (§1.5): "/" and every other writable mount but the
 	// slot's own (and the masks): the gate writes only its slot, never the
@@ -401,12 +408,7 @@ func confineWrites(plan *Plan) error {
 	if err != nil {
 		return fmt.Errorf("slot: %w", err)
 	}
-	f, err := os.Open("/proc/self/mountinfo")
-	if err != nil {
-		return err
-	}
-	ms, err := parseMountinfo(f)
-	f.Close()
+	ms, err := readMountinfo()
 	if err != nil {
 		return err
 	}
@@ -465,63 +467,55 @@ func assertRootReadOnly() error {
 // preflighted is what preflight found: the mandatory masks' directories
 // as resolved, deepest first (masks: mounted; maskCheck: those and each
 // spelling, asserted), the sensitive masks likewise (resolveOptional), the
-// shields' plans (set, shmSet), and the handles bound back (held).
+// shields' plans (set, shmSet), and the handles bound later: the slot,
+// kept and bound-back paths (held, closed once the shields are bound) and
+// plan.Binds' sources, in order (binds, closed once bound).
 type preflighted struct {
 	masks, maskCheck          []string
 	sensitive, sensitiveCheck []string
 	set, shmSet               shieldSet
 	held                      heldTargets
-	// What the slot and kept paths (allowed), the guarded paths and the
-	// masks were before any mount: the tree bound back is checked against
-	// them once bound (postBindCheck).
+	binds                     []heldTarget
+	// What the slot, kept paths and bind sources (allowed), the guarded
+	// paths with the mounts below them not kept (guarded: guardedMounts)
+	// and the masks were before any mount: each tree bound is checked
+	// against them once bound (postBindCheck).
 	allowed, guarded, maskIDs []fileID
 }
 
+// close closes every handle still held.
+func (pre *preflighted) close() {
+	pre.held.close()
+	pre.held = nil
+	pre.closeBinds()
+}
+
+// closeBinds closes the bind sources' handles.
+func (pre *preflighted) closeBinds() {
+	for _, b := range pre.binds {
+		syscall.Close(b.fd)
+	}
+	pre.binds = nil
+}
+
 // preflight runs before any mount of the plan. It resolves every mask
-// (plan.Mask: a directory, or the sandbox fails ErrMount; SensitiveMasks)
-// and plans the shields and /dev/shm (planShields). It then opens, once,
-// the slot, every kept path and every target the shields will bind back
-// (openHeld: what is checked is what is bound), and reads the guarded
-// paths (the shields and plan.Guarded) and the masks. It fails
-// ErrForbidden when a kept path is or holds a guarded path; when the slot
-// or a kept path is over or under a mask; or when a mount at or below the
-// slot or a kept path (a recursive bind brings it along) is or holds a
-// guarded path, shows a part of one not kept, or is over or under a mask
+// (resolveMasks; SensitiveMasks: resolveOptional) and plans the shields
+// and /dev/shm (planShields). It then opens, once, the slot, every kept
+// path, every target the shields will bind back and every bind source
+// (hold: what is checked is what is bound), and reads the guarded paths
+// (the shields and plan.Guarded) and the masks. It fails ErrForbidden
+// when a kept path or bind source is or holds a guarded path, when one of
+// those or the slot is over or under a mask (checkAllowed), or when a
+// mount at or below one of them (a recursive bind brings it along) is or
+// holds a guarded path or a mount below one not kept (guardedMounts),
+// shows a part of one not kept, or is over or under a mask
 // (mountBelowConflict): by path, by inode, or by place in its filesystem
-// (mountinfo: a bind mount). A mask through a directory it may not enter
-// is unreadable already, and left. On an error nothing is held; what it
-// read is kept for the check after the binds (postBindCheck).
+// (mountinfo: a bind mount). On an error nothing is held; what it read is
+// kept for the checks after each bind (postBindCheck).
 func preflight(plan *Plan, rawSlot string, shields []string, shm string) (pre preflighted, code string, err error) {
-	add := func(s *[]string, p string) {
-		if !slices.Contains(*s, p) {
-			*s = append(*s, p)
-		}
+	if pre.masks, pre.maskCheck, err = resolveMasks(plan.Mask); err != nil {
+		return pre, ErrMount, err
 	}
-	for _, m := range plan.Mask {
-		if _, err := os.Lstat(m); errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-			continue // not there, or unreachable: unreadable already
-		} else if err != nil {
-			return pre, ErrMount, fmt.Errorf("mask %s: %w", m, err)
-		}
-		r, err := filepath.EvalSymlinks(m)
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-			continue // a dangling link, or one through a directory not entered: nothing to read
-		}
-		if err != nil {
-			return pre, ErrMount, fmt.Errorf("mask %s: %w", m, err)
-		}
-		if fi, err := os.Stat(r); errors.Is(err, os.ErrPermission) {
-			continue
-		} else if err != nil || !fi.IsDir() {
-			return pre, ErrMount, fmt.Errorf("mask %s: not a directory", m)
-		}
-		add(&pre.masks, r)
-		add(&pre.maskCheck, m)
-		add(&pre.maskCheck, r)
-	}
-	sort.SliceStable(pre.masks, func(a, b int) bool {
-		return strings.Count(pre.masks[a], "/") > strings.Count(pre.masks[b], "/")
-	})
 	pre.sensitive, pre.sensitiveCheck = resolveOptional(plan.SensitiveMasks)
 	if pre.set, err = planShields(shields, append([]string{rawSlot, plan.Slot}, plan.Keep...)); err != nil {
 		return pre, ErrMount, fmt.Errorf("shield: %w", err)
@@ -531,128 +525,210 @@ func preflight(plan *Plan, rawSlot string, shields []string, shm string) (pre pr
 			return pre, ErrMount, fmt.Errorf("/dev/shm: %w", err)
 		}
 	}
-	f, err := os.Open("/proc/self/mountinfo")
+	ms, err := readMountinfo()
 	if err != nil {
 		return pre, ErrMount, err
 	}
-	ms, err := parseMountinfo(f)
-	f.Close()
-	if err != nil {
-		return pre, ErrMount, err
-	}
-	pre.held = heldTargets{}
 	defer func() {
 		if err != nil {
-			pre.held.close()
-			pre.held = nil
+			pre.close()
 		}
 	}()
-	// hold opens p once; a missing kept path is left (a planned target
-	// must be there, as planned).
-	hold := func(what, p string, must bool) (fileID, bool, error) {
+	slot, kept, code, err := pre.hold(plan, rawSlot, ms)
+	if err != nil {
+		return pre, code, err
+	}
+	roots, err := identifyAll("guarded", append(slices.Clone(shields), plan.Guarded...), ms)
+	if err != nil {
+		return pre, ErrMount, err
+	}
+	if pre.maskIDs, err = identifyAll("mask", append(slices.Clone(pre.masks), pre.sensitive...), ms); err != nil {
+		return pre, ErrMount, err
+	}
+	pre.allowed = append(slot, kept...)
+	pre.guarded = guardedMounts(ms, roots, pre.allowed)
+	if err = checkAllowed(kept, pre.allowed, roots, pre.maskIDs); err != nil {
+		return pre, ErrForbidden, err
+	}
+	if err = mountBelowConflict(ms, pre.allowed, pre.guarded, pre.maskIDs); err != nil {
+		return pre, ErrForbidden, err
+	}
+	return pre, "", nil
+}
+
+// resolveMasks resolves the mandatory masks: each a directory (else
+// ErrMount) mounted at its real path, deepest first (one below another is
+// mounted before that one's mode-000 tmpfs hides it), checked as given
+// and as resolved. One not there, or a dangling link, is left; one not
+// reachable (EACCES on the way) is unreadable already: not mounted, but
+// still checked as given, so one made readable since fails the sandbox.
+func resolveMasks(paths []string) (masks, check []string, err error) {
+	add := func(s *[]string, p string) {
+		if !slices.Contains(*s, p) {
+			*s = append(*s, p)
+		}
+	}
+	for _, m := range paths {
+		_, err := os.Lstat(m)
+		var r string
+		if err == nil {
+			r, err = filepath.EvalSymlinks(m)
+		}
+		var fi os.FileInfo
+		if err == nil {
+			fi, err = os.Stat(r)
+		}
+		switch {
+		case errors.Is(err, os.ErrPermission):
+			add(&check, m)
+			continue
+		case errors.Is(err, os.ErrNotExist):
+			continue
+		case err != nil:
+			return nil, nil, fmt.Errorf("mask %s: %w", m, err)
+		case !fi.IsDir():
+			return nil, nil, fmt.Errorf("mask %s: not a directory", m)
+		}
+		add(&masks, r)
+		add(&check, m)
+		add(&check, r)
+	}
+	sort.SliceStable(masks, func(a, b int) bool {
+		return strings.Count(masks[a], "/") > strings.Count(masks[b], "/")
+	})
+	return masks, check, nil
+}
+
+// readMountinfo is this namespace's mounts, as they are now.
+func readMountinfo() ([]mountEntry, error) {
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return parseMountinfo(f)
+}
+
+// hold opens, once each (openHeld), the slot as spelled and as resolved,
+// each kept path and each target the shields bind back (into pre.held,
+// keyed by real path) and each bind source (into pre.binds, in order).
+// A slot or kept path not there is left; a target or bind source must be
+// there, and a target must be what the kernel names its path. kept is
+// the kept paths, targets and bind sources as read through their
+// handles.
+func (pre *preflighted) hold(plan *Plan, rawSlot string, ms []mountEntry) (slot, kept []fileID, code string, err error) {
+	pre.held = heldTargets{}
+	open := func(what, p string, must bool) (heldTarget, bool, error) {
 		fd, dir, id, err := openHeld(p, ms)
 		if errors.Is(err, os.ErrNotExist) && !must {
-			return fileID{}, false, nil
+			return heldTarget{}, false, nil
 		}
 		if err != nil {
-			return fileID{}, false, fmt.Errorf("%s %s: %w", what, p, err)
+			return heldTarget{}, false, fmt.Errorf("%s %s: %w", what, p, err)
 		}
-		if h, ok := pre.held[id.Path]; ok {
-			syscall.Close(fd) // that very path is held already
-			return h.id, true, nil
-		}
-		pre.held[id.Path] = heldTarget{fd: fd, dir: dir, id: id}
-		return id, true, nil
+		return heldTarget{fd: fd, dir: dir, id: id}, true, nil
 	}
-	var slot, kept []fileID
+	// held keeps one handle per real path.
+	held := func(what, p string, must bool) (fileID, bool, error) {
+		h, ok, err := open(what, p, must)
+		if err != nil || !ok {
+			return fileID{}, ok, err
+		}
+		if old, dup := pre.held[h.id.Path]; dup {
+			syscall.Close(h.fd)
+			return old.id, true, nil
+		}
+		pre.held[h.id.Path] = h
+		return h.id, true, nil
+	}
 	for _, p := range []string{rawSlot, plan.Slot} {
-		id, ok, err := hold("slot", p, false)
+		id, ok, err := held("slot", p, false)
 		if err != nil {
-			return pre, ErrMount, err
+			return nil, nil, ErrMount, err
 		}
 		if ok {
 			slot = append(slot, id)
 		}
 	}
 	for _, p := range plan.Keep {
-		id, ok, err := hold("keep", p, false)
+		id, ok, err := held("keep", p, false)
 		if err != nil {
-			return pre, ErrMount, err
+			return nil, nil, ErrMount, err
 		}
 		if ok {
 			kept = append(kept, id)
 		}
 	}
 	for _, t := range append(slices.Clone(pre.set.Targets), pre.shmSet.Targets...) {
-		id, _, err := hold("bound back", t, true)
+		id, _, err := held("bound back", t, true)
 		if err != nil {
-			return pre, ErrMount, err
+			return nil, nil, ErrMount, err
 		}
 		if id.Path != t {
-			return pre, ErrForbidden, fmt.Errorf("bound back %s: the kernel names it %s", t, id.Path)
+			return nil, nil, ErrForbidden, fmt.Errorf("bound back %s: the kernel names it %s", t, id.Path)
 		}
 		kept = append(kept, id)
 	}
-	ids := func(what string, ps []string) ([]fileID, error) {
-		var out []fileID
-		for _, p := range ps {
-			id, err := identify(p, ms)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return nil, fmt.Errorf("%s %s: %w", what, p, err)
-			}
-			out = append(out, id)
+	for _, b := range plan.Binds {
+		h, _, err := open("bind", b.Src, true)
+		if err != nil {
+			return nil, nil, ErrMount, err
 		}
-		return out, nil
+		pre.binds = append(pre.binds, h)
+		kept = append(kept, h.id)
 	}
-	guarded, err := ids("guarded", append(slices.Clone(shields), plan.Guarded...))
-	if err != nil {
-		return pre, ErrMount, err
+	return slot, kept, "", nil
+}
+
+// identifyAll is what each of ps is now (identify); one not there is
+// left.
+func identifyAll(what string, ps []string, ms []mountEntry) ([]fileID, error) {
+	var out []fileID
+	for _, p := range ps {
+		id, err := identify(p, ms)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s %s: %w", what, p, err)
+		}
+		out = append(out, id)
 	}
-	masks, err := ids("mask", append(slices.Clone(pre.masks), pre.sensitive...))
-	if err != nil {
-		return pre, ErrMount, err
-	}
-	allowed := append(slices.Clone(slot), kept...)
-	pre.allowed, pre.guarded, pre.maskIDs = allowed, guarded, masks
+	return out, nil
+}
+
+// checkAllowed fails when a kept path (or bind source) is or holds a
+// guarded root, or an allowed path is over or under a mask.
+func checkAllowed(kept, allowed, roots, masks []fileID) error {
 	for _, k := range kept {
-		for _, g := range guarded {
+		for _, g := range roots {
 			if k.holds(g) {
-				return pre, ErrForbidden, fmt.Errorf("kept %s is or holds %s (guarded)", k.Path, g.Path)
+				return fmt.Errorf("kept %s is or holds %s (guarded)", k.Path, g.Path)
 			}
 		}
 	}
 	for _, n := range allowed {
 		for _, m := range masks {
 			if n.overlaps(m) {
-				return pre, ErrForbidden, fmt.Errorf("%s is over or under the mask %s", n.Path, m.Path)
+				return fmt.Errorf("%s is over or under the mask %s", n.Path, m.Path)
 			}
 		}
 	}
-	if err := mountBelowConflict(ms, allowed, guarded, masks); err != nil {
-		return pre, ErrForbidden, err
-	}
-	return pre, "", nil
+	return nil
 }
 
-// postBindCheck re-reads this namespace's mounts once the shields are
-// bound and runs mountBelowConflict on them against what preflight found
-// before any mount: every mount now at or below the slot or a kept path,
-// the copies the recursive binds made included.
+// postBindCheck re-reads this namespace's mounts once a set of binds is
+// made (the shields, then plan.Binds) and runs mountBelowConflict on them
+// against what preflight found before any mount: every mount now at or
+// below the slot, a kept path or a bind source, the copies the recursive
+// binds made included (the bind destinations are in the slot).
 func postBindCheck(pre *preflighted) (string, error) {
-	f, err := os.Open("/proc/self/mountinfo")
-	if err != nil {
-		return ErrMount, err
-	}
-	ms, err := parseMountinfo(f)
-	f.Close()
+	ms, err := readMountinfo()
 	if err != nil {
 		return ErrMount, err
 	}
 	if err := mountBelowConflict(ms, pre.allowed, pre.guarded, pre.maskIDs); err != nil {
-		return ErrForbidden, fmt.Errorf("bound back: %w", err)
+		return ErrForbidden, fmt.Errorf("bound: %w", err)
 	}
 	return "", nil
 }
@@ -857,19 +933,7 @@ func restoreShield(set shieldSet, held heldTargets) error {
 		if !ok {
 			return fmt.Errorf("keep %s: not held", t)
 		}
-		if h.dir {
-			if err := os.MkdirAll(t, 0o755); err != nil {
-				return err
-			}
-		} else {
-			if err := os.MkdirAll(filepath.Dir(t), 0o755); err != nil {
-				return err
-			}
-			if err := createStub(t); err != nil {
-				return err
-			}
-		}
-		if err := syscall.Mount("/proc/self/fd/"+strconv.Itoa(h.fd), t, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		if err := bindHeld(h, t); err != nil {
 			return fmt.Errorf("bind back %s: %w", t, err)
 		}
 	}
@@ -999,17 +1063,31 @@ func verifyNoCaps() error {
 	return CheckStatus(b)
 }
 
-// bindReadOnly binds src onto dst (created) and remounts it read-only,
-// keeping the flags the kernel locks on a mount from a less privileged
-// namespace.
-func bindReadOnly(src, dst string) error {
-	if err := os.MkdirAll(dst, 0o700); err != nil {
+// bindReadOnly binds the held h onto dst (bindHeld) and remounts it
+// read-only.
+func bindReadOnly(h heldTarget, dst string) error {
+	if err := bindHeld(h, dst); err != nil {
 		return err
 	}
-	if err := syscall.Mount(src, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
-		return err
+	return remountReadOnly(dst, dst)
+}
+
+// bindHeld binds the held h, recursively, at dst: made first, a
+// directory for a directory, an empty file for a file.
+func bindHeld(h heldTarget, dst string) error {
+	if h.dir {
+		if err := os.MkdirAll(dst, 0o755); err != nil {
+			return err
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := createStub(dst); err != nil {
+			return err
+		}
 	}
-	return remountReadOnly(dst, src)
+	return syscall.Mount("/proc/self/fd/"+strconv.Itoa(h.fd), dst, "", syscall.MS_BIND|syscall.MS_REC, "")
 }
 
 // remountReadOnly makes the mount at dst read-only (nosuid, nodev), keeping
