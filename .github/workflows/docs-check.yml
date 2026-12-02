@@ -1,0 +1,34 @@
+name: CI Docs Check
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-check-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  docs-consistency:
+    name: Markdown links, anchors and README parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Check documentation links and structure
+        run: python3 -I scripts/check-docs.py
+
+      - name: Run docs checker self-tests
+        run: bash scripts/test-check-docs.sh

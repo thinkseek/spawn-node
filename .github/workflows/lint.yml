@@ -1,0 +1,89 @@
+name: CI Lint
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  go-lint-test:
+    name: Go fmt / vet / test
+    # Pin to the ubuntu-22.04 image (Azure kernel 6.8). The ubuntu-latest
+    # label switched to ubuntu-26.04 (kernel 7.0) in November 2026; that
+    # image's AppArmor confines unprivileged user-namespace creators to the
+    # shipped "unprivileged_userns" profile, which denies the sandbox
+    # launcher's first mount - syscall.Mount("none", "/", "",
+    # MS_REC|MS_PRIVATE, "") inside the CLONE_NEWUSER|CLONE_NEWNS helper
+    # (sandbox/ns_linux.go RunInit) - with
+    #   apparmor="DENIED" operation="mount" profile="unprivileged_userns"
+    #   name="/" flags="rw, rprivate"
+    # so the pre-existing sandbox/m2 namespace tests fail with
+    # wrapper_error=mount_failed ("make / private: permission denied").
+    # Relaxing kernel.apparmor_restrict_unprivileged_userns gets the
+    # namespace tests green, but the image's enforced /usr/bin/bwrap
+    # AppArmor profile then breaks TestM2RealBwrapControllerTreeEndToEnd's
+    # nested-bwrap leg. On ubuntu-22.04 the exact mandated
+    # gofmt/vet/`go test -p 2 ./...` gates are fully green (all packages
+    # ok, including ./sandbox and ./executor).
+    # TODO(sandbox): make the namespace/bwrap launcher compatible with the
+    # kernel-7/AppArmor ubuntu-26.04 runner, then move this job back to
+    # ubuntu-latest (ubuntu-22.04 image support ends April 2027).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check gofmt formatting
+        run: test -z "$(gofmt -l .)"
+
+      - name: Run go vet
+        run: CGO_ENABLED=0 go vet ./...
+
+      - name: Run Go tests
+        run: CGO_ENABLED=0 go test -p 2 ./...
+
+  scripts-lint:
+    name: Shell / Python / whitespace lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whitespace errors
+        run: |
+          set -euo pipefail
+          # Working tree (no-op on a clean CI checkout, kept for parity with
+          # local `git diff --check` usage).
+          git diff --check
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+          else
+            base="${{ github.event.before }}"
+            head="${{ github.sha }}"
+          fi
+          echo "Whitespace check across ${base}..${head}"
+          git diff --check "${base}" "${head}"
+
+      - name: Compile Python scripts
+        run: python3 -m py_compile scripts/check-docs.py
+
+      - name: ShellCheck
+        run: shellcheck scripts/test-check-docs.sh scripts/*.sh
