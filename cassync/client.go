@@ -9,12 +9,47 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/proto"
 )
+
+// maxHTTPErrorBody bounds the response body retained on an HTTPError so a
+// verbose or hostile gateway cannot inflate error values and log lines.
+const maxHTTPErrorBody = 2048
+
+// HTTPError is a non-2xx answer from the gateway. Callers use errors.As to
+// inspect StatusCode and distinguish lease fencing (409), staging limits
+// (413), authentication failures (401/403) and transient failures (5xx).
+// Body holds at most maxHTTPErrorBody bytes of the gateway's error payload.
+type HTTPError struct {
+	Method     string
+	Target     string
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	body := strings.TrimSpace(e.Body)
+	if body == "" {
+		return fmt.Sprintf("%s %s: HTTP %d", e.Method, e.Target, e.StatusCode)
+	}
+	if len(body) > maxHTTPErrorBody {
+		body = body[:maxHTTPErrorBody]
+	}
+	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Method, e.Target, e.StatusCode, body)
+}
+
+func newHTTPError(method, target string, res *transport.Result) *HTTPError {
+	body := string(res.Body)
+	if len(body) > maxHTTPErrorBody {
+		body = body[:maxHTTPErrorBody]
+	}
+	return &HTTPError{Method: method, Target: target, StatusCode: res.Status, Body: body}
+}
 
 // Signer supplies signed requests from the node's shared boot sequence.
 // The heartbeat loop implements this interface.
@@ -67,7 +102,7 @@ func (c *Client) do(ctx context.Context, method, target string, body []byte, lim
 		return nil, fmt.Errorf("%s %s: %w", method, target, err)
 	}
 	if res.Status != http.StatusOK && (method == http.MethodGet || (res.Status != http.StatusCreated && res.Status != http.StatusNoContent)) {
-		return nil, fmt.Errorf("%s %s: HTTP %d", method, target, res.Status)
+		return nil, newHTTPError(method, target, res)
 	}
 	if res.Truncated {
 		return nil, fmt.Errorf("%s %s: response exceeds %d bytes", method, target, limit)

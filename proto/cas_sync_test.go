@@ -122,3 +122,187 @@ func TestCASRequestSignatures(t *testing.T) {
 		t.Fatal("accepted a CAS GET body")
 	}
 }
+
+func testCheckpointRequest() CheckpointRequest {
+	return CheckpointRequest{
+		LeaseEpoch:     7,
+		TurnSeq:        1,
+		Snapshot:       "sha256:" + strings.Repeat("a", 64),
+		SourceEventID:  "event-1",
+		IdempotencyKey: "checkpoint-1",
+	}
+}
+
+func TestCheckpointRequestValidationContract(t *testing.T) {
+	good := testCheckpointRequest()
+	if err := good.ValidateIdentity(); err != nil {
+		t.Fatalf("valid identity rejected: %v", err)
+	}
+	if err := good.Validate(); err != nil {
+		t.Fatalf("valid request rejected: %v", err)
+	}
+
+	// spawn#399 validate_for_job requires turn_seq >= 1 and a sane lease.
+	for name, mutate := range map[string]func(*CheckpointRequest){
+		"turn_seq_zero":         func(r *CheckpointRequest) { r.TurnSeq = 0 },
+		"turn_seq_too_large":    func(r *CheckpointRequest) { r.TurnSeq = maxSafeInteger },
+		"lease_epoch_zero":      func(r *CheckpointRequest) { r.LeaseEpoch = 0 },
+		"lease_epoch_too_large": func(r *CheckpointRequest) { r.LeaseEpoch = maxSafeInteger },
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := good
+			mutate(&req)
+			if err := req.ValidateIdentity(); err == nil {
+				t.Fatal("ValidateIdentity accepted invalid identity")
+			}
+			if err := req.Validate(); err == nil {
+				t.Fatal("Validate accepted invalid request")
+			}
+		})
+	}
+
+	// Event keys must be trimmed tokens, matching the gateway check_token.
+	for _, key := range []string{" event-1", "event-1 ", "event-1\n", "event-1\t", "event-1　", "\tevent-1\t"} {
+		req := good
+		req.SourceEventID = key
+		if err := req.ValidateIdentity(); err == nil {
+			t.Fatalf("ValidateIdentity accepted untrimmed source_event_id %q", key)
+		}
+		req = good
+		req.IdempotencyKey = key
+		if err := req.Validate(); err == nil {
+			t.Fatalf("Validate accepted untrimmed idempotency_key %q", key)
+		}
+		if ValidEventKey(key) {
+			t.Fatalf("ValidEventKey accepted whitespace-padded key %q", key)
+		}
+	}
+
+	// Digest fields are still checked by the full Validate once known.
+	req := good
+	req.Snapshot = "sha256:" + strings.Repeat("A", 64)
+	if err := req.Validate(); err == nil {
+		t.Fatal("accepted uppercase snapshot digest")
+	}
+	req = good
+	req.Snapshot = "sha256:short"
+	if err := req.Validate(); err == nil {
+		t.Fatal("accepted malformed snapshot digest")
+	}
+	req = good
+	req.ParentSnapshot = "sha256:" + strings.Repeat("z", 63)
+	if err := req.Validate(); err == nil {
+		t.Fatal("accepted malformed parent snapshot digest")
+	}
+	// ValidateIdentity alone does not require the snapshot digest yet.
+	req = good
+	req.Snapshot = ""
+	if err := req.ValidateIdentity(); err != nil {
+		t.Fatalf("ValidateIdentity should precede snapshot capture: %v", err)
+	}
+}
+
+func TestValidEventKeyContract(t *testing.T) {
+	valid := []string{
+		"event-1",
+		"a_b.c-d",
+		"0123456789",
+		strings.Repeat("e", MaxEventKeyBytes),
+	}
+	for _, s := range valid {
+		if !ValidEventKey(s) {
+			t.Errorf("ValidEventKey(%q) = false, want true", truncateForLog(s))
+		}
+	}
+	invalid := []string{
+		"",
+		strings.Repeat("e", MaxEventKeyBytes+1),
+		"event\n1",
+		"event\x001",
+		" event-1",
+		"event-1 ",
+		"event-1\r\n",
+		string([]byte{0xff, 0xfe}),
+	}
+	for _, s := range invalid {
+		if ValidEventKey(s) {
+			t.Errorf("ValidEventKey(%q) = true, want false", truncateForLog(s))
+		}
+	}
+}
+
+func truncateForLog(s string) string {
+	if len(s) <= 32 {
+		return s
+	}
+	return s[:16] + "..." + s[len(s)-16:]
+}
+
+func TestCASSyncResponseValidation(t *testing.T) {
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+	digestC := "sha256:" + strings.Repeat("c", 64)
+
+	t.Run("put_ack", func(t *testing.T) {
+		good := CASObjectPutResponse{V: CASProtocolVersion, Digest: digestA, Stored: true, Bytes: 123, ServerTimeMs: 9}
+		if err := good.ValidateAck(digestA, 123); err != nil {
+			t.Fatalf("good ack rejected: %v", err)
+		}
+		for name, mutate := range map[string]func(*CASObjectPutResponse){
+			"wrong_version":    func(a *CASObjectPutResponse) { a.V = 0 },
+			"future_version":   func(a *CASObjectPutResponse) { a.V = CASProtocolVersion + 1 },
+			"digest_mismatch":  func(a *CASObjectPutResponse) { a.Digest = digestB },
+			"digest_malformed": func(a *CASObjectPutResponse) { a.Digest = "sha256:zzz" },
+			"bytes_mismatch":   func(a *CASObjectPutResponse) { a.Bytes = 124 },
+		} {
+			t.Run(name, func(t *testing.T) {
+				ack := good
+				mutate(&ack)
+				if err := ack.ValidateAck(digestA, 123); err == nil {
+					t.Fatal("mutated PUT ack accepted")
+				}
+			})
+		}
+		// Stored=false is a legitimate dedup ack and must still validate.
+		dedup := good
+		dedup.Stored = false
+		if err := dedup.ValidateAck(digestA, 123); err != nil {
+			t.Fatalf("dedup ack rejected: %v", err)
+		}
+	})
+
+	t.Run("checkpoint_ack", func(t *testing.T) {
+		req := testCheckpointRequest()
+		req.TurnSeq = 3
+		jobID := "job-cas-0001"
+		good := CheckpointResponse{
+			V: CASProtocolVersion, JobID: jobID, LeaseEpoch: req.LeaseEpoch,
+			TurnSeq: req.TurnSeq, Snapshot: req.Snapshot, TreeDigest: digestC,
+			RecordedAtMs: 4567, ServerTimeMs: 4567,
+		}
+		if err := good.ValidateFor(req, jobID); err != nil {
+			t.Fatalf("good checkpoint ack rejected: %v", err)
+		}
+		for name, mutate := range map[string]func(*CheckpointResponse){
+			"wrong_version":      func(a *CheckpointResponse) { a.V = 2 },
+			"job_mismatch":       func(a *CheckpointResponse) { a.JobID = "job-cas-0002" },
+			"job_malformed":      func(a *CheckpointResponse) { a.JobID = "bad job" },
+			"lease_mismatch":     func(a *CheckpointResponse) { a.LeaseEpoch = req.LeaseEpoch + 1 },
+			"turn_mismatch":      func(a *CheckpointResponse) { a.TurnSeq = req.TurnSeq + 1 },
+			"snapshot_mismatch":  func(a *CheckpointResponse) { a.Snapshot = digestB },
+			"snapshot_malformed": func(a *CheckpointResponse) { a.Snapshot = "sha256:short" },
+			"tree_malformed":     func(a *CheckpointResponse) { a.TreeDigest = "nope" },
+		} {
+			t.Run(name, func(t *testing.T) {
+				ack := good
+				mutate(&ack)
+				if err := ack.ValidateFor(req, jobID); err == nil {
+					t.Fatal("mutated checkpoint ack accepted")
+				}
+			})
+		}
+		if err := good.ValidateFor(req, "job-cas-9999"); err == nil {
+			t.Fatal("ack accepted for a different target job id")
+		}
+	})
+}

@@ -38,6 +38,11 @@ func (c *Client) CaptureAndPushDelta(ctx context.Context, jobID string, leaseEpo
 		LeaseEpoch: leaseEpoch, TurnSeq: meta.TurnSeq,
 		SourceEventID: meta.SourceEventID, IdempotencyKey: meta.IdempotencyKey,
 	}
+	// Reject an invalid turn sequence or event key before scanning the
+	// workspace or writing any CAS object.
+	if err := req.ValidateIdentity(); err != nil {
+		return cas.Digest{}, err
+	}
 	snap := cas.Snapshot{CommitBody: meta.CommitBody}
 	if snap.CommitBody == nil {
 		snap.CommitBody = []byte("author Spawn <spawn@localhost> 0 +0000\ncommitter Spawn <spawn@localhost> 0 +0000\n\nSpawn checkpoint\n")
@@ -48,9 +53,16 @@ func (c *Client) CaptureAndPushDelta(ctx context.Context, jobID string, leaseEpo
 	}
 
 	plan := uploadPlan{seen: make(map[cas.Digest]bool)}
-	snap.Tree, err = c.captureWorkspace(ctx, workDir, &plan)
+	var symlinks []cas.SymlinkTarget
+	snap.Tree, err = c.captureWorkspace(ctx, workDir, &plan, &symlinks)
 	if err != nil {
 		return cas.Digest{}, err
+	}
+	// Enforce the exact restore-side symlink containment and chain rules
+	// before the snapshot is persisted or anything is uploaded, so a
+	// checkpoint that takeover could not restore is never saved.
+	if err := cas.ValidateSymlinkChains(symlinks); err != nil {
+		return cas.Digest{}, fmt.Errorf("cassync: workspace symlink chain: %w", err)
 	}
 	snapshot, err := c.store.PutSnapshot(&snap)
 	if err != nil {
@@ -84,8 +96,21 @@ func (c *Client) CaptureAndPushDelta(ctx context.Context, jobID string, leaseEpo
 	if err != nil {
 		return snapshot, err
 	}
-	_, err = c.do(ctx, http.MethodPost, target, body, proto.MaxResponseBody, true)
-	return snapshot, err
+	raw, err := c.do(ctx, http.MethodPost, target, body, proto.MaxResponseBody, true)
+	if err != nil {
+		return snapshot, err
+	}
+	var ack proto.CheckpointResponse
+	if err := proto.ValidateJSON(raw); err != nil {
+		return snapshot, fmt.Errorf("cassync: checkpoint response: %w", err)
+	}
+	if err := json.Unmarshal(raw, &ack); err != nil {
+		return snapshot, fmt.Errorf("cassync: checkpoint response: %w", err)
+	}
+	if err := ack.ValidateFor(req, jobID); err != nil {
+		return snapshot, fmt.Errorf("cassync: checkpoint response: %w", err)
+	}
+	return snapshot, nil
 }
 
 type uploadObject struct {
@@ -139,11 +164,24 @@ func (c *Client) put(ctx context.Context, lease proto.JobEpoch, obj uploadObject
 	if err != nil {
 		return err
 	}
-	_, err = c.do(ctx, http.MethodPut, target, raw, proto.MaxResponseBody, false)
-	return err
+	ackRaw, err := c.do(ctx, http.MethodPut, target, raw, proto.MaxResponseBody, false)
+	if err != nil {
+		return err
+	}
+	var ack proto.CASObjectPutResponse
+	if err := proto.ValidateJSON(ackRaw); err != nil {
+		return fmt.Errorf("cas object put %s ack: %w", obj.id, err)
+	}
+	if err := json.Unmarshal(ackRaw, &ack); err != nil {
+		return fmt.Errorf("cas object put %s ack: %w", obj.id, err)
+	}
+	if err := ack.ValidateAck(obj.id.String(), uint64(len(raw))); err != nil {
+		return err
+	}
+	return nil
 }
 
-func (c *Client) captureWorkspace(ctx context.Context, workDir string, plan *uploadPlan) (cas.Digest, error) {
+func (c *Client) captureWorkspace(ctx context.Context, workDir string, plan *uploadPlan, links *[]cas.SymlinkTarget) (cas.Digest, error) {
 	fi, err := os.Lstat(workDir)
 	if err != nil {
 		return cas.Digest{}, err
@@ -163,12 +201,16 @@ func (c *Client) captureWorkspace(ctx context.Context, workDir string, plan *upl
 	if !os.SameFile(fi, opened) {
 		return cas.Digest{}, fmt.Errorf("cassync: workspace %q changed during capture", workDir)
 	}
-	return c.captureTree(ctx, root, ".", plan)
+	return c.captureTree(ctx, root, ".", nil, 0, plan, links)
 }
 
-func (c *Client) captureTree(ctx context.Context, root *os.Root, dir string, plan *uploadPlan) (cas.Digest, error) {
+func (c *Client) captureTree(ctx context.Context, root *os.Root, dir string, relParts []string, depth int, plan *uploadPlan, links *[]cas.SymlinkTarget) (cas.Digest, error) {
 	if err := ctx.Err(); err != nil {
 		return cas.Digest{}, err
+	}
+	// Same bound as internal/cas materialization (root tree is depth 0).
+	if depth > cas.MaxMaterializeDepth {
+		return cas.Digest{}, fmt.Errorf("cassync: workspace tree depth exceeds %d", cas.MaxMaterializeDepth)
 	}
 	children, err := fs.ReadDir(root.FS(), dir)
 	if err != nil {
@@ -186,8 +228,12 @@ func (c *Client) captureTree(ctx context.Context, root *os.Root, dir string, pla
 		if !cas.IsValidEntryName([]byte(name)) {
 			return cas.Digest{}, fmt.Errorf("cassync: invalid workspace name %q", name)
 		}
+		childRelParts := make([]string, 0, len(relParts)+1)
+		childRelParts = append(childRelParts, relParts...)
+		childRelParts = append(childRelParts, name)
+		childRelSlash := strings.Join(childRelParts, "/")
 		path := filepath.Join(dir, name)
-		entry, err := c.captureEntry(ctx, root, path, child, plan)
+		entry, err := c.captureEntry(ctx, root, path, child, relParts, childRelParts, childRelSlash, depth, plan, links)
 		if err != nil {
 			return cas.Digest{}, fmt.Errorf("cassync: capture %s: %w", path, err)
 		}
@@ -206,11 +252,11 @@ func (c *Client) captureTree(ctx context.Context, root *os.Root, dir string, pla
 	return id, err
 }
 
-func (c *Client) captureEntry(ctx context.Context, root *os.Root, path string, child fs.DirEntry, plan *uploadPlan) (cas.TreeEntry, error) {
+func (c *Client) captureEntry(ctx context.Context, root *os.Root, path string, child fs.DirEntry, dirParts, childRelParts []string, childRelSlash string, depth int, plan *uploadPlan, links *[]cas.SymlinkTarget) (cas.TreeEntry, error) {
 	name := []byte(child.Name())
 	switch mode := child.Type(); {
 	case mode.IsDir():
-		id, err := c.captureTree(ctx, root, path, plan)
+		id, err := c.captureTree(ctx, root, path, childRelParts, depth+1, plan, links)
 		if err != nil || id == cas.EmptyTreeDigest() {
 			return cas.TreeEntry{}, err
 		}
@@ -220,11 +266,22 @@ func (c *Client) captureEntry(ctx context.Context, root *os.Root, path string, c
 		if err != nil {
 			return cas.TreeEntry{}, err
 		}
+		// Fail closed with the exact restore-side rule before the target
+		// bytes are even stored: absolute or escaping links would produce a
+		// checkpoint that MaterializeTree rejects on takeover.
+		if err := cas.ValidateSymlinkTarget(dirParts, []byte(target)); err != nil {
+			return cas.TreeEntry{}, fmt.Errorf("symlink %s -> %q: %w", childRelSlash, target, err)
+		}
 		id, err := c.store.PutBytes(cas.NSBlob, []byte(target))
 		if err != nil {
 			return cas.TreeEntry{}, err
 		}
 		plan.add(id, proto.CASChunk)
+		*links = append(*links, cas.SymlinkTarget{
+			RelPath: childRelSlash,
+			Dir:     slices.Clone(dirParts),
+			Target:  filepath.ToSlash(target),
+		})
 		return cas.NewSymlinkEntry(name, id, uint64(len(target))), nil
 	case mode.IsRegular():
 		blob, mode, err := c.captureFile(ctx, root, path, child, plan)
