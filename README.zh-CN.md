@@ -153,6 +153,8 @@ CGO_ENABLED=0 go build -trimpath \
 
 授权与子进程环境变量名——`AGENT_GRANT_ENV` 允许列表与八个 `NODE_OWNED_ENV` 名称（`PATH`、`HOME`、`TMPDIR`、`CARGO_HOME`、`RUSTUP_HOME`、`SPAWN_TEST_DATABASE_URL`、`SPAWN_GATE_PG_IMAGE`、`SPAWN_GATE_PG_BIN`）——是由 Rust 核心强制的线协议/契约变量，而非运维 unit 设置；见 `thinkseek/spawn` 中的[节点协议 v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md)与 [AR-5B 远程 agent 契约](https://github.com/thinkseek/spawn/blob/main/docs/ar-5b-remote-agent-contract.md)。
 
+带 agent 的节点启动时会记一行 `herdr cgroup:`，说明 herdr-core 是否运行在 `spawn-node.service` 的 cgroup 之外。若在之外（例如在临时的 `hc-*` 用户 unit 里），停止或升级节点不会杀掉其 agent。这一行仅供参考：需 Linux 与 cgroup v2，通过 socket 的 `SO_PEERCRED` 读取。
+
 ## 构建与测试
 
 ```bash

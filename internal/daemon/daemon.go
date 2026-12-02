@@ -828,6 +828,9 @@ func Run(ctx context.Context, o Options) error {
 	if agentPoll {
 		n.Router.Agent = n.AgentExecutor
 		n.agentRouted = true
+		if o.HerdrClient == nil {
+			logf("herdr cgroup: %s", agentexec.HerdrCgroup(c.HerdrSocket))
+		}
 	}
 	if err := n.refreshSpec(); err != nil {
 		return err

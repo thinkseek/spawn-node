@@ -153,6 +153,8 @@ The user units in [`deploy/systemd/`](./deploy/systemd/) wire the operator-facin
 
 Grant and child-process environment names — the `AGENT_GRANT_ENV` allowlist and the eight `NODE_OWNED_ENV` names (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`) — are wire/contract variables enforced by the Rust core rather than operator unit settings; see [Node protocol v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md) and the [AR-5B remote agent contract](https://github.com/thinkseek/spawn/blob/main/docs/ar-5b-remote-agent-contract.md) in `thinkseek/spawn`.
 
+At startup, a node with agents logs one `herdr cgroup:` line saying whether herdr-core runs outside `spawn-node.service`'s cgroup. Outside, for example in a transient `hc-*` user unit, stopping or upgrading the node spares its agents. This is informational only: Linux and cgroup v2, read via the socket's `SO_PEERCRED`.
+
 ## Build & test
 
 ```bash
