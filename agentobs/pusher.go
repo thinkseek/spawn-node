@@ -282,6 +282,9 @@ func (p *Pusher) flushUntil(ctx context.Context, terminal string, doneLocked fun
 		if err == nil {
 			continue
 		}
+		if done() {
+			return nil
+		}
 		wait := 50 * time.Millisecond // transient: swiftly, as FlushTerminal
 		if !more {
 			wait = refusalRetry
