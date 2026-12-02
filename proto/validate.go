@@ -232,9 +232,15 @@ func checkInteger(s string) error {
 // CapFor is the request body cap of the verb a target names, and whether
 // the target names a known verb at all.
 func CapFor(method, target string) (int, bool) {
-	path := target
-	if i := strings.IndexByte(path, '?'); i >= 0 {
-		path = path[:i]
+	path, query, _ := strings.Cut(target, "?")
+	if digest, ok := strings.CutPrefix(path, CASObjectsPath); ok &&
+		validCASDigest(digest) && ValidateTarget(target) == nil && validCASObjectQuery(method, query) {
+		switch method {
+		case "GET":
+			return 0, true
+		case "PUT":
+			return MaxCASObjectBytes, true
+		}
 	}
 	switch {
 	case method == "POST" && path == "/node/v1/heartbeat":
@@ -245,6 +251,10 @@ func CapFor(method, target string) (int, bool) {
 		return MaxEnrollBody, true
 	case method == "POST" && path == AgentEventsPath:
 		return MaxAgentEventsBody, true
+	case method == "POST" && path == CASHavePath:
+		return MaxCASHaveBody, true
+	case method == "POST" && isCheckpointPath(path):
+		return MaxCheckpointBody, true
 	case method == "POST" && strings.HasPrefix(path, "/node/v1/jobs/") && strings.HasSuffix(path, "/result"):
 		return MaxResultMeta, true // the signed metadata line
 	case method == "GET" && (strings.HasPrefix(path, "/node/v1/artifacts/") || path == "/node/v1/registry-manifest"):
@@ -277,9 +287,13 @@ func ValidNodeLocalTerminal(raw string) bool {
 }
 
 // ValidEventKey validates `source_event_id` and `latest_key` bounds:
-// 1..=256 UTF-8 bytes with zero control characters.
+// 1..=256 UTF-8 bytes with zero control characters and no leading or
+// trailing Unicode whitespace (matching the gateway's trimmed token rule).
 func ValidEventKey(s string) bool {
 	if len(s) == 0 || len(s) > MaxEventKeyBytes || !utf8.ValidString(s) {
+		return false
+	}
+	if strings.TrimSpace(s) != s {
 		return false
 	}
 	for _, r := range s {

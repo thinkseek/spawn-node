@@ -12,7 +12,11 @@ import (
 )
 
 const (
-	maxMaterializeDepth       = 128
+	// MaxMaterializeDepth is the maximum allowed directory nesting depth.
+	// The root tree is walked at depth 0; a directory tree at depth
+	// MaxMaterializeDepth+1 is rejected. Capture and materialization enforce
+	// the identical bound so every captured checkpoint is restorable.
+	MaxMaterializeDepth       = 128
 	maxMaterializeSymlinkHops = 40
 )
 
@@ -36,10 +40,15 @@ type MaterializeReport struct {
 	Bytes    uint64                `json:"bytes"`
 }
 
-type recordedSymlink struct {
-	relPath string
-	dir     []string
-	target  string
+// SymlinkTarget records one symlink entry in a tree: its slash-separated
+// root-relative path, the slash-separated path parts of its containing
+// directory (empty for a root-level link), and its raw target normalized to
+// slashes. Capture and materialization feed the same records to
+// ValidateSymlinkTarget and ValidateSymlinkChains.
+type SymlinkTarget struct {
+	RelPath string
+	Dir     []string
+	Target  string
 }
 
 // MaterializeTree strictly verifies and materializes treeDigest into dest
@@ -50,6 +59,29 @@ type recordedSymlink struct {
 // corruption, invalid name, or symlink escape error cleans up all partially
 // created entries before returning the error.
 func (s *Store) MaterializeTree(treeDigest Digest, dest string) (MaterializeReport, error) {
+	return s.MaterializeTreeWithFiles(treeDigest, dest, s.copyMaterializeFile)
+}
+
+// MaterializeTreeWithFiles shares the verified tree walk and symlink checks
+// with callers that install regular files differently. install must verify
+// the file's digest and size and set its final permissions. Directories are
+// created with the historical 0o755 mode (explicit Chmod, umask-independent).
+func (s *Store) MaterializeTreeWithFiles(treeDigest Digest, dest string, install func(string, Digest, uint64, os.FileMode) error) (MaterializeReport, error) {
+	return s.materializeTreeWithFiles(treeDigest, dest, install, 0o755)
+}
+
+// MaterializeTreeWithFilesAndDirMode is MaterializeTreeWithFiles but creates
+// the destination root and every directory (including gitlink placeholders)
+// with dirMode, applied via Chmod so the process umask cannot widen it.
+// Callers restoring a private workspace pass 0o700.
+func (s *Store) MaterializeTreeWithFilesAndDirMode(treeDigest Digest, dest string, install func(string, Digest, uint64, os.FileMode) error, dirMode os.FileMode) (MaterializeReport, error) {
+	if dirMode == 0 {
+		dirMode = 0o755
+	}
+	return s.materializeTreeWithFiles(treeDigest, dest, install, dirMode)
+}
+
+func (s *Store) materializeTreeWithFiles(treeDigest Digest, dest string, install func(string, Digest, uint64, os.FileMode) error, dirMode os.FileMode) (MaterializeReport, error) {
 	if strings.TrimSpace(dest) == "" {
 		return MaterializeReport{}, fmt.Errorf("%w: empty destination path", ErrBadName)
 	}
@@ -58,7 +90,7 @@ func (s *Store) MaterializeTree(treeDigest Digest, dest string) (MaterializeRepo
 		return MaterializeReport{}, err
 	}
 
-	createdDest, err := prepareEmptyMaterializeDest(absDest)
+	createdDest, err := prepareEmptyMaterializeDest(absDest, dirMode)
 	if err != nil {
 		return MaterializeReport{}, err
 	}
@@ -77,13 +109,12 @@ func (s *Store) MaterializeTree(treeDigest Digest, dest string) (MaterializeRepo
 	}
 
 	inStack := make(map[Digest]bool)
-	symMap := make(map[string]string)
-	var symlinks []recordedSymlink
+	var symlinks []SymlinkTarget
 
-	if err := s.materializeDir(treeDigest, absDest, nil, 0, inStack, symMap, &symlinks, &rep); err != nil {
+	if err := s.materializeDir(treeDigest, absDest, nil, 0, dirMode, inStack, &symlinks, &rep, install); err != nil {
 		return MaterializeReport{}, err
 	}
-	if err := verifySymlinkChainsContained(symMap, symlinks); err != nil {
+	if err := ValidateSymlinkChains(symlinks); err != nil {
 		return MaterializeReport{}, err
 	}
 
@@ -91,7 +122,7 @@ func (s *Store) MaterializeTree(treeDigest Digest, dest string) (MaterializeRepo
 	return rep, nil
 }
 
-func prepareEmptyMaterializeDest(absDest string) (bool, error) {
+func prepareEmptyMaterializeDest(absDest string, dirMode os.FileMode) (bool, error) {
 	fi, err := os.Lstat(absDest)
 	switch {
 	case err == nil:
@@ -116,10 +147,10 @@ func prepareEmptyMaterializeDest(absDest string) (bool, error) {
 		} else if !os.IsNotExist(perr) {
 			return false, perr
 		}
-		if err := os.MkdirAll(absDest, 0o755); err != nil {
+		if err := os.MkdirAll(absDest, dirMode); err != nil {
 			return false, err
 		}
-		if err := os.Chmod(absDest, 0o755); err != nil {
+		if err := os.Chmod(absDest, dirMode); err != nil {
 			_ = os.RemoveAll(absDest)
 			return false, err
 		}
@@ -157,13 +188,14 @@ func (s *Store) materializeDir(
 	curDir string,
 	relParts []string,
 	depth int,
+	dirMode os.FileMode,
 	inStack map[Digest]bool,
-	symMap map[string]string,
-	symlinks *[]recordedSymlink,
+	symlinks *[]SymlinkTarget,
 	rep *MaterializeReport,
+	install func(string, Digest, uint64, os.FileMode) error,
 ) error {
-	if depth > maxMaterializeDepth {
-		return fmt.Errorf("%w: tree depth exceeds %d", ErrBadFormat, maxMaterializeDepth)
+	if depth > MaxMaterializeDepth {
+		return fmt.Errorf("%w: tree depth exceeds %d", ErrBadFormat, MaxMaterializeDepth)
 	}
 	if inStack[treeDigest] {
 		return fmt.Errorf("%w: cycle in tree %s", ErrBadFormat, treeDigest)
@@ -177,10 +209,10 @@ func (s *Store) materializeDir(
 	}
 
 	for _, entry := range tree.Entries {
-		if !IsValidEntryName(entry.Name) {
+		nameStr := string(entry.Name)
+		if !IsValidEntryName(entry.Name) || !filepath.IsLocal(nameStr) || filepath.Base(nameStr) != nameStr {
 			return fmt.Errorf("%w: invalid entry name %q", ErrBadFormat, entry.Name)
 		}
-		nameStr := string(entry.Name)
 		childPath := filepath.Join(curDir, nameStr)
 		childRelParts := append(slices.Clone(relParts), nameStr)
 		childRelSlash := strings.Join(childRelParts, "/")
@@ -197,38 +229,21 @@ func (s *Store) materializeDir(
 			if entry.Kind == TreeEntryExecutable {
 				perm = 0o755
 			}
-			f, err := createExclusiveNoFollow(childPath, perm)
-			if err != nil {
-				return err
-			}
-			n, serr := s.StreamBlob(FromRawSHA256(entry.ID), f)
-			if serr != nil {
-				_ = f.Close()
-				return serr
-			}
-			if n != entry.Size {
-				_ = f.Close()
-				return fmt.Errorf("%w: blob %s byte size %d != entry size %d", ErrCorruptIndex, childRelSlash, n, entry.Size)
-			}
-			if err := f.Chmod(perm); err != nil {
-				_ = f.Close()
-				return err
-			}
-			if err := f.Close(); err != nil {
+			if err := install(childPath, FromRawSHA256(entry.ID), entry.Size, perm); err != nil {
 				return err
 			}
 			rep.Files++
-			rep.Bytes += n
+			rep.Bytes += entry.Size
 
 		case TreeEntryDir:
-			if err := os.Mkdir(childPath, 0o755); err != nil {
+			if err := os.Mkdir(childPath, dirMode); err != nil {
 				return err
 			}
-			if err := os.Chmod(childPath, 0o755); err != nil {
+			if err := os.Chmod(childPath, dirMode); err != nil {
 				return err
 			}
 			rep.Dirs++
-			if err := s.materializeDir(FromRawSHA256(entry.ID), childPath, childRelParts, depth+1, inStack, symMap, symlinks, rep); err != nil {
+			if err := s.materializeDir(FromRawSHA256(entry.ID), childPath, childRelParts, depth+1, dirMode, inStack, symlinks, rep, install); err != nil {
 				return err
 			}
 
@@ -240,18 +255,17 @@ func (s *Store) materializeDir(
 			if uint64(len(targetBytes)) != entry.Size {
 				return fmt.Errorf("%w: symlink %s byte size %d != entry size %d", ErrCorruptIndex, childRelSlash, len(targetBytes), entry.Size)
 			}
-			if err := validateSymlinkTarget(relParts, targetBytes); err != nil {
+			if err := ValidateSymlinkTarget(relParts, targetBytes); err != nil {
 				return fmt.Errorf("%w: %s -> %q", err, childRelSlash, string(targetBytes))
 			}
 			targetStr := string(targetBytes)
 			if err := os.Symlink(targetStr, childPath); err != nil {
 				return err
 			}
-			symMap[childRelSlash] = targetStr
-			*symlinks = append(*symlinks, recordedSymlink{
-				relPath: childRelSlash,
-				dir:     slices.Clone(relParts),
-				target:  targetStr,
+			*symlinks = append(*symlinks, SymlinkTarget{
+				RelPath: childRelSlash,
+				Dir:     slices.Clone(relParts),
+				Target:  filepath.ToSlash(targetStr),
 			})
 			rep.Symlinks++
 
@@ -260,10 +274,10 @@ func (s *Store) materializeDir(
 			if !ok {
 				return fmt.Errorf("%w: invalid gitlink entry %s", ErrBadFormat, childRelSlash)
 			}
-			if err := os.Mkdir(childPath, 0o755); err != nil {
+			if err := os.Mkdir(childPath, dirMode); err != nil {
 				return err
 			}
-			if err := os.Chmod(childPath, 0o755); err != nil {
+			if err := os.Chmod(childPath, dirMode); err != nil {
 				return err
 			}
 			rep.Gitlinks = append(rep.Gitlinks, MaterializedGitlink{
@@ -278,15 +292,40 @@ func (s *Store) materializeDir(
 	return nil
 }
 
-func validateSymlinkTarget(dirParts []string, target []byte) error {
+func (s *Store) copyMaterializeFile(path string, digest Digest, size uint64, perm os.FileMode) error {
+	f, err := createExclusiveNoFollow(path, perm)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	n, err := s.StreamBlob(digest, f)
+	if err != nil {
+		return err
+	}
+	if n != size {
+		return fmt.Errorf("%w: blob %s byte size %d != entry size %d", ErrCorruptIndex, path, n, size)
+	}
+	if err := f.Chmod(perm); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// ValidateSymlinkTarget applies the fail-closed containment rule shared by
+// capture and materialization. dirParts are the slash-separated path parts
+// of the directory containing the link (nil for a root-level link). It
+// rejects empty/NUL targets, absolute or volume-qualified targets, and any
+// ".." segment that would climb above the containing root.
+func ValidateSymlinkTarget(dirParts []string, target []byte) error {
 	if len(target) == 0 || bytes.IndexByte(target, 0) >= 0 {
 		return ErrSymlinkEscape
 	}
-	if target[0] == '/' || filepath.IsAbs(string(target)) {
+	path := string(target)
+	if filepath.VolumeName(path) != "" || strings.HasPrefix(filepath.ToSlash(path), "/") {
 		return ErrSymlinkEscape
 	}
 	depth := len(dirParts)
-	for _, seg := range strings.Split(string(target), "/") {
+	for _, seg := range strings.Split(filepath.ToSlash(path), "/") {
 		switch seg {
 		case "", ".":
 		case "..":
@@ -301,10 +340,19 @@ func validateSymlinkTarget(dirParts []string, target []byte) error {
 	return nil
 }
 
-func verifySymlinkChainsContained(symMap map[string]string, symlinks []recordedSymlink) error {
+// ValidateSymlinkChains walks every recorded symlink target, expanding chains
+// through in-tree symlinks, and rejects targets that escape the tree root or
+// hop in a loop beyond maxMaterializeSymlinkHops. MaterializeTree runs this
+// after creating all links; capture runs it before PutSnapshot so a
+// checkpoint that restore would reject is never saved or uploaded.
+func ValidateSymlinkChains(symlinks []SymlinkTarget) error {
+	symMap := make(map[string]string, len(symlinks))
 	for _, sym := range symlinks {
-		cur := slices.Clone(sym.dir)
-		rem := strings.Split(sym.target, "/")
+		symMap[sym.RelPath] = sym.Target
+	}
+	for _, sym := range symlinks {
+		cur := slices.Clone(sym.Dir)
+		rem := strings.Split(sym.Target, "/")
 		hops := 0
 		for i := 0; i < len(rem); i++ {
 			seg := rem[i]
@@ -313,7 +361,7 @@ func verifySymlinkChainsContained(symMap map[string]string, symlinks []recordedS
 				continue
 			case "..":
 				if len(cur) == 0 {
-					return fmt.Errorf("%w: symlink chain at %s", ErrSymlinkEscape, sym.relPath)
+					return fmt.Errorf("%w: symlink chain at %s", ErrSymlinkEscape, sym.RelPath)
 				}
 				cur = cur[:len(cur)-1]
 			default:
@@ -322,7 +370,7 @@ func verifySymlinkChainsContained(symMap map[string]string, symlinks []recordedS
 				if target, isSym := symMap[candKey]; isSym {
 					hops++
 					if hops > maxMaterializeSymlinkHops {
-						return fmt.Errorf("%w: symlink loop at %s", ErrSymlinkEscape, sym.relPath)
+						return fmt.Errorf("%w: symlink loop at %s", ErrSymlinkEscape, sym.RelPath)
 					}
 					if len(target) == 0 || target[0] == '/' || filepath.IsAbs(target) {
 						return fmt.Errorf("%w: chained symlink %s", ErrSymlinkEscape, candKey)
