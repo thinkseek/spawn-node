@@ -431,7 +431,7 @@ func Run(ctx context.Context, o Options) error {
 				return err
 			}
 			if len(retired) > 0 {
-				if err := engineHomeConflict(homes, nil, retired, nil); err != nil {
+				if err := retiredHomeConflict(homes, retired); err != nil {
 					return err
 				}
 			}

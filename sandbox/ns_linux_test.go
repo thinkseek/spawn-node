@@ -792,3 +792,56 @@ func TestNamespaceShieldKeepsAliasedSlotAndPGPrefix(t *testing.T) {
 		t.Fatalf("the slot's write is not on the host: %q", b)
 	}
 }
+
+// Review round 16 (P2-2): a kept relative alias through a directory
+// nothing else puts back (tools -> hop/../real-tools) still reaches its
+// target in the shield; hop itself is not there.
+func TestNamespaceShieldKeptDotDotAliasResolves(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	tmp := filepath.Join(root, "tmp")
+	os.MkdirAll(filepath.Join(tmp, "hop"), 0o700)
+	os.MkdirAll(filepath.Join(tmp, "real-tools"), 0o700)
+	os.WriteFile(filepath.Join(tmp, "real-tools", "ok"), []byte("TOOL-OK"), 0o600)
+	os.WriteFile(filepath.Join(tmp, "hop", "x"), []byte("LEAK-hop"), 0o600)
+	if err := os.Symlink("hop/../real-tools", filepath.Join(tmp, "tools")); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(root, "g13")
+	os.MkdirAll(slot, 0o700)
+	script := `test -L "$T/tools" && echo IS-LINK; cat "$T/tools/ok"; cat "$T/hop/x" 2>/dev/null; echo; echo "TMP:$(ls -A "$T" | tr '\n' ' ')"; echo RAN`
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{tmp}, Keep: []string{filepath.Join(tmp, "tools")},
+		Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin", "T=" + tmp}, Verdict: "v"})
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "IS-LINK") || !strings.Contains(s, "TOOL-OK") ||
+		!strings.Contains(s, "TMP:real-tools tools \n") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+}
+
+// Review round 16 (P2-2): a slot spelled through a relative alias in
+// /dev/shm going through a directory there (alias -> hop/../real) is
+// writable through the alias; /dev/shm lists only the alias and the real
+// slot, never hop.
+func TestNamespaceShmDotDotAliasSlot(t *testing.T) {
+	userNamespacesWork(t)
+	tag := strconv.Itoa(os.Getpid())
+	hop, real := "/dev/shm/spawn-node-hop-"+tag, "/dev/shm/spawn-node-real-"+tag
+	alias := "/dev/shm/spawn-node-dd-" + tag
+	for _, d := range []string{hop, real} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("host /dev/shm: %v", err)
+		}
+		t.Cleanup(func() { os.RemoveAll(d) })
+	}
+	if err := os.Symlink(filepath.Base(hop)+"/../"+filepath.Base(real), alias); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(alias) })
+	script := `echo ok > "$S/o/w" && echo ALIAS-WRITABLE; echo "SHM:$(ls -A /dev/shm | sort | tr '\n' ' ')"; echo RAN`
+	o, s := runPlan(t, &Plan{Slot: alias, TmpfsMB: 16, Mkdirs: []string{"o"}, Argv: []string{"sh", "-c", script},
+		Env: []string{"PATH=/usr/bin:/bin", "S=" + alias}, Verdict: "o/verdict"})
+	want := "SHM:" + filepath.Base(alias) + " " + filepath.Base(real) + " \n"
+	if !o.Started || !strings.Contains(s, "ALIAS-WRITABLE") || !strings.Contains(s, want) || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q (want %q)", o, s, want)
+	}
+}

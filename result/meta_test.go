@@ -91,3 +91,29 @@ func TestReadMetaRefusesEmptyWrapperError(t *testing.T) {
 		}
 	}
 }
+
+// Review round 16 (P2-4): 64 KiB of control bytes in the verdict escape
+// to about 384 KiB: the metadata drops the verdict (none) and keeps the
+// exit status and the log's facts under 256 KiB; a verdict that fits is
+// kept.
+func TestMarshalDropsVerdictOverMetaLimit(t *testing.T) {
+	code := 3
+	v := VerdictString([]byte(strings.Repeat("\x01", MaxVerdict)), true)
+	if v == nil {
+		t.Fatal("a control-byte verdict is a verdict")
+	}
+	m := Meta{V: 1, JobID: "gate-0123456789", ExitCode: &code, StdoutBytes: 2, LogBytes: 5, LogSHA256: strings.Repeat("d", 64), VerdictRaw: v}
+	line, err := m.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(line) > proto.MaxResultMeta || strings.Contains(string(line), "verdict_raw\":\"") || !strings.Contains(string(line), `"exit_code":3`) ||
+		!strings.Contains(string(line), `"log_sha256":"`+strings.Repeat("d", 64)+`"`) {
+		t.Fatalf("meta %d bytes: %.200s", len(line), line)
+	}
+	fits := VerdictString([]byte(strings.Repeat("\x01", 1000)), true)
+	m.VerdictRaw = fits
+	if line, err := m.Marshal(); err != nil || !strings.Contains(string(line), `"verdict_raw":"\u0001`) {
+		t.Fatalf("a verdict that fits: %v %.200s", err, line)
+	}
+}

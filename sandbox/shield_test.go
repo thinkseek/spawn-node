@@ -157,3 +157,30 @@ func TestAssertOnlyChain(t *testing.T) {
 		t.Fatalf("unlistable: %v", err)
 	}
 }
+
+// Review round 16 (P2-2): a relative link through a directory nothing
+// else puts back (tools -> hop/../real-tools) is recreated pointing at its
+// target as resolved, so it never dangles on the shield's tmpfs; walkChain
+// itself still reports the link as read.
+func TestPlanShieldsLinkThroughDotDotRecreatedResolved(t *testing.T) {
+	base := realTemp(t)
+	tmp, outside := filepath.Join(base, "tmp"), filepath.Join(base, "opt", "real")
+	mustMkdir(t, filepath.Join(tmp, "hop"), filepath.Join(tmp, "real-tools"), filepath.Join(base, "opt", "hop2"), outside)
+	mustLink(t, "hop/../real-tools", filepath.Join(tmp, "tools"))
+	mustLink(t, "../opt/hop2/../real", filepath.Join(tmp, "ext"))
+	links, real, err := walkChain(filepath.Join(tmp, "tools"))
+	if err != nil || real != filepath.Join(tmp, "real-tools") || len(links) != 1 || links[0].Target != "hop/../real-tools" {
+		t.Fatalf("walk: %v %q %v", links, real, err)
+	}
+	set, err := planShields([]string{tmp}, []string{filepath.Join(tmp, "tools"), filepath.Join(tmp, "ext")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []shieldLink{{filepath.Join(tmp, "ext"), outside}, {filepath.Join(tmp, "tools"), filepath.Join(tmp, "real-tools")}}
+	if !slices.Equal(set.Links, want) || !slices.Equal(set.Targets, []string{filepath.Join(tmp, "real-tools")}) {
+		t.Fatalf("set %+v, want links %v", set, want)
+	}
+	if slices.Contains(set.Targets, filepath.Join(tmp, "hop")) {
+		t.Fatal("hop bound back")
+	}
+}
