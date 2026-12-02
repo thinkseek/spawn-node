@@ -147,20 +147,62 @@ func (p *Pusher) Notify() {
 
 // Enqueue buffers redacted events for node-local terminal and schedules flush.
 func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.AgentEventEntry) error {
+	_, err := p.enqueue(terminal, fidelity, latestKey, false, entries)
+	return err
+}
+
+// TryEnqueueUsage queues one usage event for terminal unless its queue
+// already holds QueueCap usage events: then it queues nothing, evicts
+// nothing and reports false (the caller keeps the line and tries again
+// once the gateway has acknowledged some). Queued, it evicts only
+// non-usage events to stay within the cap. Atomic: jobs sharing a
+// terminal never evict each other's usage.
+func (p *Pusher) TryEnqueueUsage(terminal, latestKey string, ev proto.AgentEventEntry) (bool, error) {
+	return p.enqueue(terminal, UsageFidelity, latestKey, true, []proto.AgentEventEntry{ev})
+}
+
+// PendingUsage is how many usage events are queued for terminal (unsent,
+// or in a batch not acknowledged yet).
+func (p *Pusher) PendingUsage(terminal string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return usageQueued(p.queues[terminal])
+}
+
+func usageQueued(q *termQueue) int {
+	if q == nil {
+		return 0
+	}
+	n := 0
+	for _, it := range q.items {
+		if it.fidelity == UsageFidelity {
+			n++
+		}
+	}
+	return n
+}
+
+// enqueue is Enqueue; with usageRoom, nothing is queued (false) while the
+// terminal's queue holds QueueCap usage events.
+func (p *Pusher) enqueue(terminal, fidelity, latestKey string, usageRoom bool, entries []proto.AgentEventEntry) (bool, error) {
 	if !proto.ValidNodeLocalTerminal(terminal) {
-		return fmt.Errorf("agentobs: invalid node-local terminal %q", terminal)
+		return false, fmt.Errorf("agentobs: invalid node-local terminal %q", terminal)
 	}
 	if fidelity != "" && !proto.ValidFidelity(fidelity) {
-		return fmt.Errorf("agentobs: invalid fidelity %q", fidelity)
+		return false, fmt.Errorf("agentobs: invalid fidelity %q", fidelity)
 	}
 	if latestKey != "" && !proto.ValidEventKey(latestKey) {
-		return errors.New("agentobs: invalid latest_key")
+		return false, errors.New("agentobs: invalid latest_key")
 	}
 	if len(entries) == 0 {
-		return nil
+		return true, nil
 	}
 
 	p.mu.Lock()
+	if maxQ := p.cfg.MaxQueuePerTerminal; usageRoom && maxQ > 0 && usageQueued(p.queues[terminal])+len(entries) > maxQ {
+		p.mu.Unlock()
+		return false, nil
+	}
 	q := p.queues[terminal]
 	if q == nil {
 		q = &termQueue{}
@@ -222,7 +264,7 @@ func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.
 	}
 	p.mu.Unlock()
 	p.Notify()
-	return nil
+	return true, nil
 }
 
 // UsageLost is how many usage entries of terminal ever left the queue

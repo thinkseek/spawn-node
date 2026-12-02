@@ -590,9 +590,13 @@ func TestLaunchJobDirs(t *testing.T) {
 	if got, err := agentexec.LaunchJobDirs(filepath.Join(t.TempDir(), "none.json")); err != nil || len(got) != 0 {
 		t.Fatalf("no file: %v %v", got, err)
 	}
-	// Review round 29 (P2-2): one that cannot be decoded, or null (never
-	// written: none is []), is an error, never none.
-	for _, body := range []string{"{not json", "null", " null\n", `{"job_id":"x"}`} {
+	// Review rounds 29 and 31 (P2-2): one that cannot be decoded, null
+	// (never written: none is []), holding a null or non-object record, a
+	// record without its job or launch, or a job epoch twice, is an
+	// error, never none.
+	rec := `{"job_id":"agent-old01","lease_epoch":2,"launch":"n"}`
+	for _, body := range []string{"{not json", "null", " null\n", `{"job_id":"x"}`, "[null]", "[" + rec + ",null]", `["x"]`, "[[]]",
+		"[" + rec + "," + rec + "]", `[{"job_id":"agent-old01","lease_epoch":2}]`, `[{"lease_epoch":2,"launch":"n"}]`} {
 		bad := filepath.Join(t.TempDir(), agentexec.LaunchesFile)
 		if err := os.WriteFile(bad, []byte(body), 0o600); err != nil {
 			t.Fatal(err)

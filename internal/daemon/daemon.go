@@ -113,11 +113,13 @@ type Node struct {
 	base          *spec.Spec
 	results       string
 	stateDir      string
-	// l1Devs is each known L1 root's filesystem device (nil: never seen
-	// mounted), under l1Mu; rootDev replaces the device read (tests).
+	// l1IDs is each known L1 root's id (RootIDFile; "": not known yet),
+	// under l1Mu; l1Dirty: one learnt since L1RootsFile was saved. devOf
+	// replaces the device read (tests).
 	l1Mu    sync.Mutex
-	l1Devs  map[string]*uint64
-	rootDev func(root string) (uint64, error)
+	l1IDs   map[string]string
+	l1Dirty bool
+	devOf   devFunc
 
 	// Host storage, for the beat, readiness and the GC.
 	disks     hostdisk.Host
@@ -1165,12 +1167,21 @@ func (n *Node) sweepJobDirs() []string {
 	}
 	// Every L1 root a job directory may be on: the configured ones, those
 	// of leases held and the retained former ones (swept once their
-	// leases are acknowledged, then released), a former one only while on
-	// its own disk (never a mount point left empty, nor another disk).
-	roots := n.sweepableRoots()
-	if len(roots) == 0 {
-		return nil
+	// leases are acknowledged, then released), each only as its own disk
+	// (openRoot: its id), held open from the claim through the removal.
+	var handles []*l1Handle
+	for _, r := range n.Tiers.L1Roots() {
+		if h, err := n.openRoot(r); err == nil {
+			handles = append(handles, h)
+		} else if !errors.Is(err, os.ErrNotExist) && n.logf != nil {
+			n.logf("l1 roots: %s not swept: %v", r, err)
+		}
 	}
+	defer func() {
+		for _, h := range handles {
+			h.close()
+		}
+	}()
 	var claimed []string
 	n.Tiers.Exclusive(func(reserved func(string) bool) {
 		leased := map[string]bool{}
@@ -1188,10 +1199,14 @@ func (n *Node) sweepJobDirs() []string {
 		if n.AgentExecutor != nil {
 			agents = n.AgentExecutor.HeldJobDirs()
 		}
-		claimed = ClaimJobDirs(roots, func(name string) bool { return leased[name] || reserved(name) || agents[name] })
+		for _, h := range handles {
+			claimed = append(claimed, h.claim(func(name string) bool { return leased[name] || reserved(name) || agents[name] })...)
+		}
 	})
-	RemoveClaimed(roots)
-	if n.releaseDrainedRoots() {
+	for _, h := range handles {
+		h.removeClaimed()
+	}
+	if n.releaseDrainedRoots() || n.takeL1Dirty() {
 		if err := n.persistL1Roots(); err != nil && n.logf != nil {
 			// The released root left in the file: masked again after a
 			// restart until swept again (fail closed).

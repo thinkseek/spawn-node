@@ -88,7 +88,12 @@ func TestPrepareShieldsL1GateRootsAndMasksAgentRoots(t *testing.T) {
 			t.Errorf("%s not guarded: %v", d, plan.Guarded)
 		}
 		if d == gate(removed) {
-			continue // not there: no shield to place (each gate resolves it afresh)
+			// Review round 31 (P1-2): not there, still shielded where it
+			// would be (a disk mounted before the namespace is made).
+			if !slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, d) }) {
+				t.Errorf("%s (not there) not shielded: %v", d, plan.Shields)
+			}
+			continue
 		}
 		if !slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, resolved(d)) }) {
 			t.Errorf("%s not shielded: %v", d, plan.Shields)
@@ -211,5 +216,33 @@ func TestPrepareMasksRelativeAgentWorkRootAbsolute(t *testing.T) {
 	}
 	if fi, err := os.Stat(want); err != nil || !fi.IsDir() {
 		t.Fatalf("%s: %v", want, err)
+	}
+}
+
+// Review round 31 (P1-2): a shield root not there now (a former L1 root's
+// gate directory, its disk not mounted) is kept where it would be: its
+// deepest existing ancestor as resolved, the rest joined below. One that
+// would be below the slot is still left out.
+func TestGateShieldsKeepAbsentRoot(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(base, "real"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "real"), filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(base, "slots", "s1")
+	if err := os.MkdirAll(slot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	absent := filepath.Join(base, "data09", "spawn-node", "gate")
+	viaLink := filepath.Join(base, "link", "data08", "spawn-node", "gate")
+	got := gateShields([]string{absent, viaLink, filepath.Join(slot, "x", "y")}, slot)
+	want := []string{absent, filepath.Join(base, "real", "data08", "spawn-node", "gate")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("gateShields = %v, want %v", got, want)
 	}
 }

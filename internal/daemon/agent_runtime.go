@@ -238,7 +238,7 @@ func jailSetup(ctx context.Context, c *Config, nsSupported, defaultLauncher bool
 		probe = func(ctx context.Context, p agentexec.JailProbe) (string, error) { return p.Run(ctx) }
 	}
 	ms := masks.Masks()
-	version, err := probe(ctx, agentexec.JailProbe{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: ms,
+	version, err := probe(ctx, agentexec.JailProbe{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: ms, FormerRoots: masks.FormerRoots,
 		NodeKey: filepath.Join(stateDir, identity.KeyFile), Unreachable: herdrSockets(c.HerdrSocket, masks.Environ),
 		Homes: slices.Sorted(maps.Values(c.AgentEngineHomes)), Scratch: scratch})
 	if err != nil {
@@ -246,7 +246,7 @@ func jailSetup(ctx context.Context, c *Config, nsSupported, defaultLauncher bool
 		return nil, ""
 	}
 	logf("agent jail: %s, %s", bwrap, version)
-	return &agentexec.Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: ms, Logf: logf}, version
+	return &agentexec.Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: ms, FormerRoots: masks.FormerRoots, Logf: logf}, version
 }
 
 // herdrSockets are the spawn-hc endpoints the probe proves unreachable
@@ -332,58 +332,20 @@ func recoverAgentResult(e leases.Entry, resultDir string, primary ed25519.Public
 	return 0, false
 }
 
-// sweepPrefix names a job directory claimed by the sweep, awaiting removal
-// (jobDirRE never matches it: no admission reuses it).
-const sweepPrefix = ".swept-"
-
-// ClaimJobDirs renames every <root>/spawn-node/{gate,agent}/<job>.<epoch>
-// whose job held does not report to <dir>/.swept-<name>: quick, so it runs
-// under the admission lock (Tiers.Exclusive). RemoveClaimed deletes them
-// after, outside it. It returns the directories claimed (by their names).
-func ClaimJobDirs(roots []string, held func(name string) bool) []string {
+// SweepJobDirs claims then removes, through each root's held directories
+// (openL1), the job directories held does not report (one caller at a
+// time holding no admission lock: tests, tools).
+func SweepJobDirs(roots []string, held map[string]bool) []string {
 	var claimed []string
 	for _, r := range roots {
-		for _, kind := range []string{"gate", "agent"} {
-			dir := filepath.Join(r, "spawn-node", kind)
-			ents, err := os.ReadDir(dir)
-			if err != nil {
-				continue
-			}
-			for _, e := range ents {
-				if !e.IsDir() || !jobDirRE.MatchString(e.Name()) || held(e.Name()) {
-					continue
-				}
-				p := filepath.Join(dir, e.Name())
-				if os.Rename(p, filepath.Join(dir, sweepPrefix+e.Name())) == nil {
-					claimed = append(claimed, p)
-				}
-			}
+		h, err := openL1(r, nil)
+		if err != nil {
+			continue
 		}
+		claimed = append(claimed, h.claim(func(name string) bool { return held[name] })...)
+		h.removeClaimed()
+		h.close()
 	}
-	return claimed
-}
-
-// RemoveClaimed removes every claimed job directory (this pass's, or one a
-// crash left mid-removal).
-func RemoveClaimed(roots []string) {
-	for _, r := range roots {
-		for _, kind := range []string{"gate", "agent"} {
-			dir := filepath.Join(r, "spawn-node", kind)
-			ents, _ := os.ReadDir(dir)
-			for _, e := range ents {
-				if strings.HasPrefix(e.Name(), sweepPrefix) {
-					_ = os.RemoveAll(filepath.Join(dir, e.Name()))
-				}
-			}
-		}
-	}
-}
-
-// SweepJobDirs claims then removes the job directories held does not
-// report (one caller at a time holding no admission lock: tests, tools).
-func SweepJobDirs(roots []string, held map[string]bool) []string {
-	claimed := ClaimJobDirs(roots, func(name string) bool { return held[name] })
-	RemoveClaimed(roots)
 	return claimed
 }
 
@@ -424,8 +386,12 @@ func (n *Node) jailMaskSet(base agentexec.MaskSet, c *Config) (agentexec.MaskSet
 	if err != nil {
 		return agentexec.MaskSet{}, fmt.Errorf("L1 job directories: %w", err)
 	}
-	g2, a2 := tiers.JobDirPaths(slices.DeleteFunc(slices.Clone(roots), func(r string) bool { return slices.Contains(c.L1Roots, r) }))
+	// Each other one is also a FormerRoot: hidden at every launch as it is
+	// then (its spawn-node, or the empty mount point it is), never skipped.
+	former := slices.DeleteFunc(slices.Clone(roots), func(r string) bool { return slices.Contains(c.L1Roots, r) })
+	g2, a2 := tiers.JobDirPaths(former)
 	masks.L1JobDirs = append(append(gate, agent...), append(g2, a2...)...)
+	masks.FormerRoots = former
 	return masks, nil
 }
 

@@ -245,3 +245,74 @@ func TestJailUnreachableMaskFailsClosed(t *testing.T) {
 }
 
 func itoa64(n int64) string { return strconv.FormatInt(n, 10) }
+
+// Review round 31 (P1-2): every former L1 root is hidden at each launch as
+// it is then, never skipped: its spawn-node directory when there; else
+// the root itself when it is a directory holding nothing the launch needs
+// (an empty mount point: the empty directory bound over it, nothing made
+// on it); else the launch is refused (ErrFormerRootUnmasked).
+func TestJailFormerRoots(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(rel string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	dir := mk("data01/spawn-node/agent/job-12345678.3")
+	home := mk("homes/claude")
+	mirror := mk("repos/spawn.git")
+	self := filepath.Join(root, "bin", "spawn-node")
+	_ = os.MkdirAll(filepath.Dir(self), 0o700)
+	if err := os.WriteFile(self, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	empty, emptyDir := filepath.Join(root, "empty"), filepath.Join(root, "empty.d")
+	if err := EnsureEmptyFile(empty); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureEmptyDir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	mounted := mk("data07")
+	mk("data07/spawn-node/agent/agent-0ld0000001.2")
+	mountPoint := mk("data08") // the disk not mounted: an empty directory
+	l := Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 64}, Dir: dir, Home: home, Self: self, Mirror: mirror,
+		Base: strings.Repeat("a", 40), Engine: []string{"claude"}, Env: map[string]string{"PATH": "/usr/bin:/bin"}}
+	j := Jail{Bwrap: "/usr/bin/bwrap", Empty: empty, EmptyDir: emptyDir, FormerRoots: []string{mounted, mountPoint}}
+	argv, err := j.Argv(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(argv, " ")
+	for _, want := range []string{"--ro-bind " + emptyDir + " " + filepath.Join(mounted, "spawn-node"), "--ro-bind " + emptyDir + " " + mountPoint} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("no %q in %s", want, joined)
+		}
+	}
+	if ents, err := os.ReadDir(mountPoint); err != nil || len(ents) != 0 {
+		t.Fatalf("made on the mount point: %v %v", ents, err)
+	}
+	file := filepath.Join(root, "data09")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, r := range map[string]string{
+		"absent":        filepath.Join(root, "data10"),
+		"a file":        file,
+		"holds mirror":  filepath.Join(root, "repos"),
+		"holds the job": filepath.Join(root, "data01", "spawn-node", "agent"),
+		"holds home":    filepath.Join(root, "homes"),
+		"below home":    mk("homes/claude/mnt"),
+		"relative":      ".",
+	} {
+		j := Jail{Bwrap: "/usr/bin/bwrap", Empty: empty, EmptyDir: emptyDir, FormerRoots: []string{mountPoint, r}}
+		if _, err := j.Argv(l); !errors.Is(err, ErrFormerRootUnmasked) {
+			t.Errorf("%s: %v, want ErrFormerRootUnmasked", name, err)
+		}
+	}
+}

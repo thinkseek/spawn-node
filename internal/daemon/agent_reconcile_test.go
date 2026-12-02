@@ -319,13 +319,28 @@ func TestRejailReprobesFromConfiguredSpec(t *testing.T) {
 	}
 }
 
-// Review rounds 28 (P2-1) and 29 (P2-2): an agent-launches.json that
-// cannot be decoded, or is null, stops startup before the leases open:
-// the lease table and its result directory are left as they are, no job
-// directory is swept, no beat sent. Repaired, the next boot starts.
+// Review rounds 28 (P2-1), 29 (P2-2) and 31 (P2-2): an
+// agent-launches.json or l1-roots.json that cannot be decoded, is null,
+// holds a null or non-object entry, the same job epoch or path twice, or
+// a launch without its nonce stops startup before the leases open (a
+// lease left running would be dropped): the lease table and its result
+// directories are left as they are, no job directory is swept, no beat
+// sent. Repaired, the next boot starts.
 func TestStartupFailsOnCorruptLaunches(t *testing.T) {
-	for _, body := range []string{"{not json", "null"} {
-		t.Run(body, func(t *testing.T) {
+	rec := `{"job_id":"agent-0123456789","lease_epoch":1,"launch":"n1"}`
+	for _, tc := range []struct{ file, body string }{
+		{agentexec.LaunchesFile, "{not json"},
+		{agentexec.LaunchesFile, "null"},
+		{agentexec.LaunchesFile, "[null]"},
+		{agentexec.LaunchesFile, "[" + rec + ",7]"},
+		{agentexec.LaunchesFile, "[" + rec + "," + rec + "]"},
+		{agentexec.LaunchesFile, `[{"job_id":"agent-0123456789","lease_epoch":1}]`},
+		{L1RootsFile, "null"},
+		{L1RootsFile, "[null]"},
+		{L1RootsFile, `[{"path":"/x"},{"path":"/x"}]`},
+	} {
+		file, body := tc.file, tc.body
+		t.Run(file+" "+body, func(t *testing.T) {
 			n := newNode(t)
 			l1 := t.TempDir()
 			n.cfg.L1Roots, n.cfg.L1CapMB = []string{l1}, 1024
@@ -360,11 +375,11 @@ func TestStartupFailsOnCorruptLaunches(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(state, agentexec.LaunchesFile), []byte(body), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(state, file), []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			err, beats := startupFails(t, n)
-			if err == nil || !strings.Contains(err.Error(), agentexec.LaunchesFile) {
+			if err == nil || !strings.Contains(err.Error(), file) {
 				t.Fatalf("Run: %v", err)
 			}
 			if after, _ := os.ReadFile(filepath.Join(state, leases.FileName)); string(after) != string(table) {
@@ -379,7 +394,7 @@ func TestStartupFailsOnCorruptLaunches(t *testing.T) {
 				t.Fatalf("swept %v, %d beats", err, beats)
 			}
 			// Repaired: the next boot starts, the result still pending.
-			if err := os.WriteFile(filepath.Join(state, agentexec.LaunchesFile), []byte("[]\n"), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(state, file), []byte("[]\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			n.gw.OnBeat = nil
@@ -455,11 +470,7 @@ func TestBootRefusesEngineHomeInRetainedRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dev, err := (&Node{}).statRootDev(former)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := saveL1Roots(filepath.Join(n.root, "state"), []persistedL1Root{{Path: former, Dev: &dev}}); err != nil {
+	if err := saveL1Roots(filepath.Join(n.root, "state"), []persistedL1Root{{Path: former}}); err != nil {
 		t.Fatal(err)
 	}
 	n.cfg.AgentEngineHomes = map[string]string{"claude": home}
