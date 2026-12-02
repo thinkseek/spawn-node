@@ -31,9 +31,18 @@ import (
 	"github.com/thinkseek/spawn-node/watchdog"
 )
 
+// testHelpers are the test binary's other roles (os.Args[1]), each
+// registered by the test that re-executes it.
+var testHelpers = map[string]func(args []string) int{}
+
 // TestMain lets the test binary stand in for spawn-node: the executor runs
 // `<self> agent-wrap ...`.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 {
+		if h, ok := testHelpers[os.Args[1]]; ok {
+			os.Exit(h(os.Args[2:]))
+		}
+	}
 	if len(os.Args) > 1 && os.Args[1] == "agent-wrap" {
 		o, err := ParseWrapArgs(os.Args[2:])
 		if err != nil {

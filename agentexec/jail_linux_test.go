@@ -4,12 +4,14 @@ package agentexec
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -370,5 +372,110 @@ func TestRealJailRefusesSwappedEngineHome(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, HandoffFile)); !os.IsNotExist(err) {
 		t.Fatal("a handoff from a swapped home")
+	}
+}
+
+func init() { testHelpers["jail-alias-run"] = jailAliasRun }
+
+// jailAliasRun (in a user and mount namespace of its own: TestJailRefuses
+// MaskAliases) builds a jail masking <root>/state and <root>/homes (the
+// engine home <root>/homes/claude bound back), checks Argv passes, then
+// binds a masked directory where the jail would show it, case by case,
+// and prints whether Argv and JailProbe.Run refuse each.
+func jailAliasRun(args []string) int {
+	bwrap, root := args[0], args[1]
+	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
+		fmt.Println("MOUNT-FAILED", err)
+		return 2
+	}
+	state, homes := filepath.Join(root, "state"), filepath.Join(root, "homes")
+	home, job := filepath.Join(homes, "claude"), filepath.Join(root, "job")
+	j := Jail{Bwrap: bwrap, Empty: filepath.Join(root, "empty"), EmptyDir: filepath.Join(root, "empty.d"), Masks: []string{state, homes}}
+	l := Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 1}, Dir: job, Home: home, Self: "/bin/sh", Mirror: job,
+		Env: map[string]string{"PATH": "/usr/bin:/bin", "HOME": home}}
+	if _, err := j.Argv(l); err != nil {
+		fmt.Println("PRE-FAIL", err)
+		return 2
+	}
+	fmt.Println("PRE-OK")
+	probe := JailProbe{Bwrap: bwrap, Empty: j.Empty, EmptyDir: j.EmptyDir, Masks: j.Masks,
+		NodeKey: filepath.Join(state, "node.key"), Homes: []string{home}, Scratch: root}
+	for _, c := range []struct{ name, src, dst string }{
+		{"state-at-pub", state, filepath.Join(root, "pub")},
+		{"homes-at-pub", homes, filepath.Join(root, "pub")},
+		{"state-in-home", state, filepath.Join(home, "sub")},
+	} {
+		if err := syscall.Mount(c.src, c.dst, "", syscall.MS_BIND, ""); err != nil {
+			fmt.Println("MOUNT-FAILED", c.name, err)
+			return 2
+		}
+		_, aerr := j.Argv(l)
+		_, perr := probe.Run(context.Background())
+		for _, r := range []struct {
+			what string
+			err  error
+		}{{"ARGV", aerr}, {"PROBE", perr}} {
+			if r.err != nil && strings.Contains(r.err.Error(), "shows the mask") {
+				fmt.Println(r.what+"-REFUSED", c.name)
+			} else {
+				fmt.Println(r.what+"-PASSED", c.name, r.err)
+			}
+		}
+		if err := syscall.Unmount(c.dst, 0); err != nil {
+			fmt.Println("UNMOUNT-FAILED", c.name, err)
+			return 2
+		}
+	}
+	return 0
+}
+
+// Review round 25 (P1-3): a mount that shows a masked directory (the
+// node's state, the engine homes' parent) at a path the jail shows,
+// outside every mask or in the engine's writable home, makes both Argv
+// and JailProbe.Run fail closed; without one, Argv passes.
+func TestJailRefusesMaskAliases(t *testing.T) {
+	bwrap := bwrapOrSkip(t)
+	root := t.TempDir()
+	for _, d := range []string{"state", "homes/claude/sub", "homes/codex", "job/l0", "job/out", "pub"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for f, b := range map[string]string{"state/node.key": "SECRET", "homes/codex/auth.json": "TOKEN"} {
+		if err := os.WriteFile(filepath.Join(root, f), []byte(b), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := EnsureEmptyFile(filepath.Join(root, "empty")); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureEmptyDir(filepath.Join(root, "empty.d")); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe, "jail-alias-run", bwrap, root)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil && len(out) == 0 {
+		t.Skipf("user and mount namespaces unavailable here: %v", err)
+	}
+	s := string(out)
+	t.Logf("helper:\n%s", s)
+	if err != nil || !strings.Contains(s, "PRE-OK") {
+		t.Fatalf("helper: %v", err)
+	}
+	for _, c := range []string{"state-at-pub", "homes-at-pub", "state-in-home"} {
+		for _, w := range []string{"ARGV", "PROBE"} {
+			if !strings.Contains(s, w+"-REFUSED "+c+"\n") {
+				t.Errorf("%s did not refuse %s", w, c)
+			}
+		}
 	}
 }

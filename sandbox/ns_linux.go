@@ -530,7 +530,9 @@ func preflight(plan *Plan, rawSlot string, shields []string, shm string) (pre pr
 	if pre.masks, pre.maskCheck, err = resolveMasks(plan.Mask); err != nil {
 		return pre, ErrMount, err
 	}
-	pre.sensitive, pre.sensitiveCheck = resolveOptional(plan.SensitiveMasks)
+	if pre.sensitive, pre.sensitiveCheck, err = resolveSensitive(plan.SensitiveMasks); err != nil {
+		return pre, ErrMount, err
+	}
 	if pre.set, err = planShields(shields, append([]string{rawSlot, plan.Slot}, plan.Keep...)); err != nil {
 		return pre, ErrMount, fmt.Errorf("shield: %w", err)
 	}
@@ -818,7 +820,7 @@ func needed(plan *Plan, rawSlot string) []string {
 }
 
 // resolveOptional takes the optional masks as they are now (after the
-// shields): mount is each one's resolved target (what is masked), check
+// shields; resolveSensitive the sensitive ones before): mount is each one's resolved target (what is masked), check
 // is those and every raw spelling still there (what is asserted), both
 // deduped, deepest first. A missing or unreachable one is left out.
 func resolveOptional(paths []string) (mount, check []string) {
@@ -847,6 +849,51 @@ func resolveOptional(paths []string) (mount, check []string) {
 	deepest(mount)
 	deepest(check)
 	return mount, check
+}
+
+// resolveSensitive takes the sensitive masks (credentials, sockets: a
+// directory, a file or a socket) as resolveOptional takes the optional
+// ones, but fails closed: only one not there (ENOENT, ENOTDIR, a dangling
+// link) or resolving to / is left; any other error (EACCES on the way
+// included) fails it, since what it shows and where cannot be known.
+func resolveSensitive(paths []string) (mount, check []string, err error) {
+	missing := func(err error) bool {
+		return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+	}
+	seenM, seenC := map[string]bool{}, map[string]bool{}
+	add := func(s *[]string, seen map[string]bool, p string) {
+		if !seen[p] {
+			seen[p] = true
+			*s = append(*s, p)
+		}
+	}
+	for _, p := range paths {
+		_, err := os.Lstat(p)
+		var r string
+		if err == nil {
+			add(&check, seenC, p)
+			r, err = filepath.EvalSymlinks(p)
+		}
+		if err == nil {
+			_, err = os.Lstat(r)
+		}
+		switch {
+		case missing(err):
+			continue
+		case err != nil:
+			return nil, nil, fmt.Errorf("sensitive mask %s: %w", p, err)
+		case r == "/":
+			continue
+		}
+		add(&mount, seenM, r)
+		add(&check, seenC, r)
+	}
+	deepest := func(s []string) {
+		sort.SliceStable(s, func(a, b int) bool { return strings.Count(s[a], "/") > strings.Count(s[b], "/") })
+	}
+	deepest(mount)
+	deepest(check)
+	return mount, check, nil
 }
 
 // holdsNeeded reports p holds (is or is above) a needed path.

@@ -368,15 +368,23 @@ func TestNamespaceL1SlotConfinesWritesToSlot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(sibling, "secret"), []byte("sibling-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	script := strings.Join([]string{
 		`echo kept > "$SLOT/kept" && echo SLOT-OK`,
 		`echo x > "$SIBLING/leak" 2>/dev/null && echo LEAK-sibling`,
+		`cat "$SIBLING/secret" 2>/dev/null && echo LEAK-read`,
+		`ls "$SIBLING" 2>/dev/null | grep -q secret && echo LEAK-list`,
 		`echo x > "$ROOTDIR/leak" 2>/dev/null && echo LEAK-parent`,
 		`[ -w /dev/shm ] && echo x > /dev/shm/spawn-leak-$$ 2>/dev/null && echo LEAK-shm && rm -f /dev/shm/spawn-leak-$$`,
 		`printf '{"v":1,"verdict":"accepted"}\n' > o/verdict`,
 	}, "\n")
 	plan := &Plan{
 		Slot: slot, TmpfsMB: 0, Mkdirs: []string{"o"}, Argv: []string{"sh", "-c", script},
+		// The slots' directory is shielded (as the executor does): only
+		// this slot is put back, never a sibling's.
+		Shields: []string{filepath.Dir(slot)},
 		Env:     []string{"PATH=/usr/bin:/bin", "SLOT=" + slot, "SIBLING=" + sibling, "ROOTDIR=" + root},
 		Verdict: "o/verdict",
 	}
@@ -397,8 +405,8 @@ func TestNamespaceL1SlotConfinesWritesToSlot(t *testing.T) {
 		t.Fatalf("outcome %+v", o)
 	}
 	s := out.String()
-	if !strings.Contains(s, "SLOT-OK") || strings.Contains(s, "LEAK") {
-		t.Fatalf("writes: %q", s)
+	if !strings.Contains(s, "SLOT-OK") || strings.Contains(s, "LEAK") || strings.Contains(s, "sibling-secret") {
+		t.Fatalf("writes and reads: %q", s)
 	}
 	if b, err := os.ReadFile(filepath.Join(slot, "kept")); err != nil || string(b) != "kept\n" {
 		t.Fatalf("the slot's write is not on the host: %q %v", b, err)
@@ -1689,5 +1697,54 @@ func TestPreflightUnreachableMandatoryMaskFailsClosed(t *testing.T) {
 		if code != ErrMount || !errors.Is(err, os.ErrPermission) || pre.held != nil {
 			t.Fatalf("preflight %s: %q %v (held %v)", mask, code, err, pre.held)
 		}
+	}
+}
+
+// TestPreflightUnreachableSensitiveMaskFailsClosed: a sensitive mask (a
+// credential file, a socket) not reachable (EACCES on the way), named
+// directly or through a link into a mode-0000 directory, fails preflight
+// (ErrMount) holding nothing; one not there, a dangling link, or one below
+// a regular file (ENOTDIR) is left.
+func TestPreflightUnreachableSensitiveMaskFailsClosed(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("run as a normal user: as root nothing is unreachable")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	os.MkdirAll(locked, 0o700)
+	secret := filepath.Join(locked, "token")
+	if err := os.WriteFile(secret, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "slink")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(root, "plain")
+	if err := os.WriteFile(plain, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(root, "dangling")
+	if err := os.Symlink(filepath.Join(root, "nowhere"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	slot := filepath.Join(root, "slot")
+	os.MkdirAll(slot, 0o700)
+	for _, m := range []string{secret, link} {
+		if _, _, err := resolveSensitive([]string{m}); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("resolveSensitive %s: %v, want a permission error", m, err)
+		}
+		pre, code, err := preflight(&Plan{Slot: slot, SensitiveMasks: []string{m}}, slot, nil, "")
+		if code != ErrMount || !errors.Is(err, os.ErrPermission) || pre.held != nil {
+			t.Fatalf("preflight %s: %q %v (held %v)", m, code, err, pre.held)
+		}
+	}
+	mount, check, err := resolveSensitive([]string{filepath.Join(root, "absent"), dangling, filepath.Join(plain, "below"), plain})
+	if err != nil || !slices.Equal(mount, []string{plain}) || !slices.Contains(check, dangling) {
+		t.Fatalf("missing ones: %v %v %v", mount, check, err)
 	}
 }

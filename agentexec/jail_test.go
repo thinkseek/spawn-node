@@ -1,6 +1,7 @@
 package agentexec
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -171,8 +172,10 @@ func TestJailArgv(t *testing.T) {
 func TestMaskSet(t *testing.T) {
 	m := MaskSet{StateDir: "/d/state", CAS: "/d/cas", Results: "/d/results", AgentRoot: "/data01/spawn-node/agent",
 		EngineHomeRoots: []string{"/data01/engine-homes"}, GateJobs: "/data01/work/w", ConfigFile: "/etc/spawn-node/config.json",
+		L1JobDirs:      []string{"/data02/spawn-node/gate", "/data02/spawn-node/agent"},
 		ForbidReadable: []string{"/data00/spawn-postgres"}, Home: "/home/tiger", XDGRuntimeDir: "/run/user/1000"}.Masks()
 	for _, want := range []string{"/d/state", "/d/cas", "/d/results", "/data01/spawn-node/agent", "/data01/engine-homes", "/data01/work/w",
+		"/data02/spawn-node/gate", "/data02/spawn-node/agent",
 		"/etc/spawn-node/config.json", "/data00/spawn-postgres", "/tmp", "/dev/shm", "/run/user/1000", "/home/tiger/.config/herdr",
 		"/home/tiger/.ssh", "/home/tiger/.gnupg", "/home/tiger/.netrc", "/home/tiger/.git-credentials", "/home/tiger/.config/gh",
 		"/home/tiger/.aws", "/home/tiger/.docker", "/home/tiger/.kube", "/home/tiger/.claude", "/home/tiger/.claude.json"} {
@@ -182,6 +185,62 @@ func TestMaskSet(t *testing.T) {
 	}
 	if slices.Contains(m, "/home/tiger") || slices.Contains(m, "/") {
 		t.Errorf("mask set hides a whole home or /: %v", m)
+	}
+}
+
+// Review round 25 (P1-3): a jail mask not reachable (EACCES on the way:
+// named directly or through a link into a mode-0000 directory) fails the
+// launch closed; one not there, a dangling link or one below a file
+// (ENOTDIR) is left.
+func TestJailUnreachableMaskFailsClosed(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("run as a normal user: as root nothing is unreachable")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	inner := filepath.Join(locked, "state")
+	if err := os.MkdirAll(inner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "state-link")
+	if err := os.Symlink(inner, link); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(root, "plain")
+	if err := os.WriteFile(plain, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(root, "dangling")
+	if err := os.Symlink(filepath.Join(root, "nowhere"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	for _, m := range []string{inner, link} {
+		if _, err := (Jail{Masks: []string{m}}).resolve(); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("resolve %s: %v, want a permission error", m, err)
+		}
+	}
+	got, err := Jail{Masks: []string{filepath.Join(root, "absent"), dangling, filepath.Join(plain, "below"), plain}}.resolve()
+	if err != nil || len(got) != 1 {
+		t.Fatalf("missing masks: %v %v", got, err)
+	}
+	dir := filepath.Join(root, "job")
+	home := filepath.Join(root, "home")
+	for _, d := range []string{dir, home, filepath.Join(root, "empty.d")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := EnsureEmptyFile(filepath.Join(root, "empty")); err != nil {
+		t.Fatal(err)
+	}
+	j := Jail{Bwrap: "/usr/bin/bwrap", Empty: filepath.Join(root, "empty"), EmptyDir: filepath.Join(root, "empty.d"), Masks: []string{link}}
+	l := Launch{Ask: tiers.Ask{Tier: tiers.L1}, Dir: dir, Home: home, Self: "/bin/sh", Mirror: dir}
+	if _, err := j.Argv(l); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Argv over an unreachable mask: %v", err)
 	}
 }
 

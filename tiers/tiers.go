@@ -24,6 +24,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -160,6 +161,45 @@ func (t *Tiers) Roots() []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return slices.Clone(t.roots)
+}
+
+// L1Roots are every L1 root a job may sit under, sorted: the roots in
+// force and the roots of leases still held (a reload keeps their root). A
+// nil Tiers has none.
+func (t *Tiers) L1Roots() []string {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	out := slices.Clone(t.roots)
+	for _, l := range t.held {
+		if l.Root != "" {
+			out = append(out, l.Root)
+		}
+	}
+	t.mu.Unlock()
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// JobDirs are where L1 jobs live under each root, made now (0o700) so a
+// sandbox can hide them whole before any job is there: gate holds the
+// gates' slots (<r>/spawn-node/gate), agent the agent jobs'
+// (<r>/spawn-node/agent).
+func JobDirs(roots []string) (gate, agent []string, err error) {
+	for _, r := range roots {
+		g, a := filepath.Join(r, "spawn-node", "gate"), filepath.Join(r, "spawn-node", "agent")
+		for _, d := range []string{g, a} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				return nil, nil, err
+			}
+		}
+		gate, agent = append(gate, g), append(agent, a)
+	}
+	return gate, agent, nil
 }
 
 // l0Room is what B lets L0 hold, in MiB.

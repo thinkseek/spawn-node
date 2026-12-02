@@ -426,6 +426,14 @@ func Run(ctx context.Context, o Options) error {
 			masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Dir(h))
 		}
 		masks.ForbidReadable = append(masks.ForbidReadable, n.retiredEngineHomes(c)...)
+		// Every L1 gate's slot and agent job's directory, made now so the
+		// mask holds before any job is there (the job's own l.Dir is bound
+		// back).
+		gate, agent, err := tiers.JobDirs(c.L1Roots)
+		if err != nil {
+			logf("jail: L1 job directories: %v", err)
+		}
+		masks.L1JobDirs = append(gate, agent...)
 		return masks
 	}
 	// buildJail builds and probes the jail for a configuration's engine
