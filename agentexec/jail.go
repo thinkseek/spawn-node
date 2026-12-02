@@ -76,6 +76,7 @@ type Launch struct {
 	Self             string   // the spawn-node binary (agent-wrap)
 	Mirror           string   // the bare mirror the workspace is cloned from
 	Base             string   // the commit the workspace starts at
+	Git              string   // agent-wrap's git ("": git on PATH)
 	Engine           []string // the engine's argv
 	Extra            []string // paths bound read-write besides (absolute)
 	Visible          []string // paths the launch needs to read: refused if a mask hides one
@@ -102,6 +103,9 @@ func WrapArgv(l Launch) []string {
 	a := []string{l.Self, "agent-wrap", "--dir", scratch, "--out", OutDir(l.Dir), "--mirror", l.Mirror, "--base", l.Base}
 	if l.HomeDev != 0 || l.HomeIno != 0 {
 		a = append(a, "--home", l.Home, "--home-dev", strconv.FormatUint(l.HomeDev, 10), "--home-ino", strconv.FormatUint(l.HomeIno, 10))
+	}
+	if l.Git != "" {
+		a = append(a, "--git", l.Git)
 	}
 	return append(append(a, "--"), l.Engine...)
 }

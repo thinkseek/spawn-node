@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -697,6 +698,23 @@ func (m *Manager) Snapshot() (running []Held, pending []proto.JobEpoch) {
 	sort.Slice(running, func(i, j int) bool { return less(running[i].JobEpoch, running[j].JobEpoch) })
 	sort.Slice(pending, func(i, j int) bool { return less(pending[i], pending[j]) })
 	return running, pending
+}
+
+// JobDirs is the job directory of every lease held, running or finished
+// and not yet acknowledged (non-empty ones), sorted, once each: a job's
+// directory (its out/, for a result recovered after a restart) stays
+// until its lease is acknowledged.
+func (m *Manager) JobDirs() []string {
+	m.mu.Lock()
+	var out []string
+	for _, l := range m.leases {
+		if l.JobDir != "" {
+			out = append(out, l.JobDir)
+		}
+	}
+	m.mu.Unlock()
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // GCList is the result directories waiting for GC.

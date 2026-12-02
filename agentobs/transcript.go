@@ -26,6 +26,10 @@ const (
 	MaxPollTime  = 2 * time.Second
 )
 
+// MaxPollLines bounds the usage lines one Poll returns: the next goes on
+// from the byte after the last line it read (none lost, none twice).
+const MaxPollLines = 256
+
 // sessionRE is a session id safe as a file name.
 var sessionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
@@ -226,9 +230,9 @@ func (t *SessionTailer) open(cfg *os.File) (*os.File, os.FileInfo, error) {
 
 // Poll reads what the engine appended since the last call (all of it when
 // drain, within the poll's budget) and returns each new usage line in file
-// order. complete says the transcript was read to its end: no error, the
-// offset at its size, nothing left over for want of budget (no transcript
-// yet is complete). With drain, a last line without its '\n' at the end is
+// order, at most MaxPollLines. complete says the transcript was read to
+// its end: no error, the offset at its size, nothing left over for want of
+// budget or lines (no transcript yet is complete). With drain, a last line without its '\n' at the end is
 // read too.
 func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err error) {
 	cfg, err := t.openConfigDir()
@@ -314,10 +318,17 @@ func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err 
 			t.skipping = true
 			continue
 		}
-		t.offset += int64(lastNL) + 1
-		for rl := range bytes.SplitSeq(chunk[:lastNL], []byte("\n")) {
-			add(rl)
+		base := t.offset
+		for pos := 0; pos <= lastNL; {
+			i := bytes.IndexByte(chunk[pos:lastNL+1], '\n')
+			add(chunk[pos : pos+i])
+			pos += i + 1
+			if len(out) >= MaxPollLines {
+				t.offset = base + int64(pos) // up to this line's '\n'
+				return out, false, nil
+			}
 		}
+		t.offset = base + int64(lastNL) + 1
 		if !drain {
 			return out, t.offset >= fi.Size(), nil
 		}
