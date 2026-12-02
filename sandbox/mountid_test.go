@@ -226,3 +226,39 @@ func TestGuardedMountsAcrossFilesystems(t *testing.T) {
 		t.Fatalf("the root's own mount counted below it: %+v", g)
 	}
 }
+
+// Review round 21 (P1): another filesystem mounted below a mask (a vault
+// below ~/.creds) is masked on its own: a mount of a part of it below an
+// allowed path is over a mask, though not on the mask root's filesystem;
+// nothing below a mask is left out, even below an allowed path.
+func TestMaskMountsBelowMasks(t *testing.T) {
+	mi := "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n" +
+		"40 22 8:17 / /home rw - ext4 /dev/sdb1 rw\n" +
+		"43 22 0:45 / /tmp rw - tmpfs tmpfs rw\n" +
+		"70 40 0:70 / /home/u/.creds/vault rw - tmpfs tmpfs rw\n" +
+		"71 43 0:70 /k /tmp/slot/x rw - tmpfs tmpfs rw\n"
+	ms, err := parseMountinfo(strings.NewReader(mi))
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds := fileID{Path: "/home/u/.creds", SBDev: "8:17", SBPath: "/u/.creds"}
+	slot := fileID{Path: "/tmp/slot", SBDev: "0:45", SBPath: "/slot"}
+	masks := maskMounts(ms, []fileID{creds})
+	if len(masks) != 2 || masks[1].Path != "/home/u/.creds/vault" || masks[1].SBDev != "0:70" || masks[1].SBPath != "/" {
+		t.Fatalf("mask mounts %+v", masks)
+	}
+	if err := mountBelowConflict(ms, []fileID{slot}, nil, []fileID{creds}); err != nil {
+		t.Fatalf("the mask root alone conflicts: %v", err)
+	}
+	if err := mountBelowConflict(ms, []fileID{slot}, nil, masks); err == nil {
+		t.Fatal("a part of the vault below the slot passed")
+	}
+	// Below an allowed path, still masked (guardedMounts would leave it).
+	keep := fileID{Path: "/home/u/.creds/vault", SBDev: "0:70", SBPath: "/"}
+	if got := maskMounts(ms, []fileID{creds}); len(got) != 2 {
+		t.Fatalf("mask mounts with %v kept: %+v", keep, got)
+	}
+	if got := guardedMounts(ms, []fileID{creds}, []fileID{keep}); len(got) != 1 {
+		t.Fatalf("guarded mounts: a kept mount still guarded: %+v", got)
+	}
+}

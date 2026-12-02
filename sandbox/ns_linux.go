@@ -301,7 +301,7 @@ func RunInit() int {
 		return fail(ErrPopulate, "%v", err)
 	}
 	for i, b := range plan.Binds {
-		if err := bindReadOnly(pre.binds[i], plan.at(b.Dst)); err != nil {
+		if err := bindIntoSlot(plan.Slot, b.Dst, pre.binds[i]); err != nil {
 			return fail(ErrMount, "bind %s: %v", b.Dst, err)
 		}
 	}
@@ -478,8 +478,9 @@ type preflighted struct {
 	binds                     []heldTarget
 	// What the slot, kept paths and bind sources (allowed), the guarded
 	// paths with the mounts below them not kept (guarded: guardedMounts)
-	// and the masks were before any mount: each tree bound is checked
-	// against them once bound (postBindCheck).
+	// and the masks with every mount below them (maskIDs: maskMounts)
+	// were before any mount: each tree bound is checked against them once
+	// bound (postBindCheck).
 	allowed, guarded, maskIDs []fileID
 }
 
@@ -542,9 +543,11 @@ func preflight(plan *Plan, rawSlot string, shields []string, shm string) (pre pr
 	if err != nil {
 		return pre, ErrMount, err
 	}
-	if pre.maskIDs, err = identifyAll("mask", append(slices.Clone(pre.masks), pre.sensitive...), ms); err != nil {
+	maskRoots, err := identifyAll("mask", append(slices.Clone(pre.masks), pre.sensitive...), ms)
+	if err != nil {
 		return pre, ErrMount, err
 	}
+	pre.maskIDs = maskMounts(ms, maskRoots)
 	pre.allowed = append(slot, kept...)
 	pre.guarded = guardedMounts(ms, roots, pre.allowed)
 	if err = checkAllowed(kept, pre.allowed, roots, pre.maskIDs); err != nil {
@@ -988,20 +991,48 @@ func assertShm(shm string, set shieldSet) error {
 	return assertOnlyChain(shm, set)
 }
 
-// assertMasked: each path must fail to open or list nothing.
+// assertMasked: each path must be unreachable (maskedOK) or an empty
+// directory.
 func assertMasked(paths []string) (string, error) {
 	for _, p := range paths {
-		f, err := os.Open(p)
-		if err != nil {
-			continue
-		}
-		names, _ := f.Readdirnames(1)
-		f.Close()
-		if len(names) > 0 {
-			return p, errors.New("readable inside the sandbox")
+		if err := maskedOK(p); err != nil {
+			return p, err
 		}
 	}
 	return "", nil
+}
+
+// maskedOK is nil when p cannot be opened (not there, or not reachable:
+// ENOENT, ENOTDIR, EACCES, EPERM, ELOOP) or is a directory that lists
+// nothing; a file, a FIFO or a device it opens (without blocking) or a
+// directory with anything in it is readable, and any other failure fails
+// closed.
+func maskedOK(p string) error {
+	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	switch err {
+	case nil:
+	case syscall.ENOENT, syscall.ENOTDIR, syscall.EACCES, syscall.EPERM, syscall.ELOOP:
+		return nil
+	default:
+		return fmt.Errorf("open: %w", err)
+	}
+	f := os.NewFile(uintptr(fd), p)
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return errors.New("readable inside the sandbox (not a masked directory)")
+	}
+	names, err := f.Readdirnames(1)
+	if len(names) > 0 {
+		return errors.New("readable inside the sandbox")
+	}
+	if err != nil && err != io.EOF {
+		return fmt.Errorf("list: %w", err)
+	}
+	return nil
 }
 
 func allThreads(trap, a1, a2, a3 uintptr) error {
@@ -1063,13 +1094,98 @@ func verifyNoCaps() error {
 	return CheckStatus(b)
 }
 
-// bindReadOnly binds the held h onto dst (bindHeld) and remounts it
-// read-only.
-func bindReadOnly(h heldTarget, dst string) error {
-	if err := bindHeld(h, dst); err != nil {
+// bindIntoSlot binds the held source h, recursively and read-only, at
+// rel below the slot. The destination is made and opened one component
+// at a time from the slot's own handle, never through a symlink
+// (slotParent, makeAt), checked to be below the slot, and the bind and
+// the read-only remount go through handles: nothing the gate's files put
+// in the slot (a symlink out of it) redirects it.
+func bindIntoSlot(slot, rel string, h heldTarget) error {
+	parent, name, err := slotParent(slot, rel)
+	if err != nil {
 		return err
 	}
-	return remountReadOnly(dst, dst)
+	defer syscall.Close(parent)
+	dst, err := makeAt(parent, name, h.dir)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(dst)
+	if p, err := os.Readlink(fdPath(dst)); err != nil || p == slot || !WithinDir(slot, p) {
+		return fmt.Errorf("%s: %q not below the slot (%v)", rel, p, err)
+	}
+	if err := syscall.Mount(fdPath(h.fd), fdPath(dst), "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return err
+	}
+	// Looked up again from its parent, the name is the bind's root now.
+	top, err := syscall.Openat(parent, name, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "openat", Path: rel, Err: err}
+	}
+	defer syscall.Close(top)
+	return remountReadOnly(fdPath(top), fdPath(top))
+}
+
+// fdPath is the /proc path of this process's descriptor fd.
+func fdPath(fd int) string { return "/proc/self/fd/" + strconv.Itoa(fd) }
+
+// slotParent opens, from the slot, each directory on the way to rel (a
+// clean relative path: Plan.Validate) but its last component, making one
+// missing, never following a symlink (stepDir): a handle on rel's parent
+// and rel's last component.
+func slotParent(slot, rel string) (int, string, error) {
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	fd, err := syscall.Open(slot, oPath|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, "", &os.PathError{Op: "open", Path: slot, Err: err}
+	}
+	for _, c := range parts[:len(parts)-1] {
+		next, err := stepDir(fd, c)
+		syscall.Close(fd)
+		if err != nil {
+			return -1, "", fmt.Errorf("%s: %w", rel, err)
+		}
+		fd = next
+	}
+	return fd, parts[len(parts)-1], nil
+}
+
+// stepDir makes the directory c below fd when missing and opens it: a
+// directory, never a symlink (O_NOFOLLOW with O_DIRECTORY fails on one).
+func stepDir(fd int, c string) (int, error) {
+	if c == "" || c == "." || c == ".." {
+		return -1, fmt.Errorf("%q: not a path component", c)
+	}
+	if err := syscall.Mkdirat(fd, c, 0o755); err != nil && err != syscall.EEXIST {
+		return -1, &os.PathError{Op: "mkdirat", Path: c, Err: err}
+	}
+	nfd, err := syscall.Openat(fd, c, oPath|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, &os.PathError{Op: "openat", Path: c, Err: err}
+	}
+	return nfd, nil
+}
+
+// makeAt makes and opens the bind point name below fd: a directory for a
+// directory (stepDir), else an empty file, opened without following a
+// symlink or blocking and checked to be a regular file.
+func makeAt(fd int, name string, dir bool) (int, error) {
+	if dir {
+		return stepDir(fd, name)
+	}
+	if name == "" || name == "." || name == ".." {
+		return -1, fmt.Errorf("%q: not a path component", name)
+	}
+	nfd, err := syscall.Openat(fd, name, syscall.O_RDONLY|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0o444)
+	if err != nil {
+		return -1, &os.PathError{Op: "openat", Path: name, Err: err}
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(nfd, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		syscall.Close(nfd)
+		return -1, fmt.Errorf("%s: not a regular file", name)
+	}
+	return nfd, nil
 }
 
 // bindHeld binds the held h, recursively, at dst: made first, a

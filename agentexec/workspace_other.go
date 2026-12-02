@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -16,10 +17,8 @@ import (
 
 // workspace is the workspace as checked out, held (pinWorkspace): its
 // descriptor, and the same directory as an os.Root, read below by openat
-// (the standard library's), never by a path walked again. git, which can
-// only be given a path here, is run where the descriptor is now
-// (heldPath) and checked against the held directory before and after
-// (check).
+// (the standard library's), never by a path walked again. git is started
+// in the descriptor itself (start) and checked against it after (check).
 type workspace struct {
 	dir  *os.File
 	root *os.Root
@@ -79,33 +78,106 @@ func (w *workspace) path() (string, error) {
 	return p, w.same(os.Lstat(p))
 }
 
-// gitDir is the directory git is run in (-C): where the held directory is
-// now (path).
-func (w *workspace) gitDir(*exec.Cmd) (string, error) { return w.path() }
+// cwdMu serializes the working-directory switch of start: the process's
+// one working directory is the held one only while a git starts.
+var cwdMu sync.Mutex
+
+// start starts git (cmd) with the held directory as its working
+// directory: this process enters the descriptor (fchdir), forks git, and
+// goes back, so no path is walked to get there. GIT_DIR=.git and
+// GIT_WORK_TREE=. keep git below it (no search upward for another
+// repository when .git is missing).
+func (w *workspace) start(cmd *exec.Cmd) error {
+	cmd.Dir = ""
+	cmd.Env = append(cmd.Env, "GIT_DIR=.git", "GIT_WORK_TREE=.")
+	cwdMu.Lock()
+	defer cwdMu.Unlock()
+	back, err := os.Open(".")
+	if err != nil {
+		return err
+	}
+	defer back.Close()
+	if err := syscall.Fchdir(int(w.dir.Fd())); err != nil {
+		return err
+	}
+	defer func() {
+		if err := syscall.Fchdir(int(back.Fd())); err != nil {
+			panic(fmt.Sprintf("agent-wrap: working directory not restored: %v", err))
+		}
+	}()
+	return cmd.Start()
+}
+
+// openRootNoFollow opens name (one component) below r as an os.Root,
+// refused unless name itself, not followed (Lstat after the open), is
+// that very directory: never a symlink, whatever is swapped in between
+// (os.Root follows a link that stays below r, O_NOFOLLOW or not).
+func openRootNoFollow(r *os.Root, name string) (*os.Root, error) {
+	sub, err := r.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := sub.Stat(".")
+	if err == nil {
+		err = sameEntry(r, name, fi)
+	}
+	if err != nil {
+		sub.Close()
+		return nil, err
+	}
+	return sub, nil
+}
+
+// openFileNoFollow opens name (one component) below r read-only without
+// blocking, refused as openRootNoFollow is.
+func openFileNoFollow(r *os.Root, name string) (*os.File, error) {
+	f, err := r.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil {
+		err = sameEntry(r, name, fi)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// sameEntry is nil when name below r, not followed, is fi's file.
+func sameEntry(r *os.Root, name string, fi os.FileInfo) error {
+	li, err := r.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if li.Mode()&os.ModeSymlink != 0 || !os.SameFile(li, fi) {
+		return fmt.Errorf("%s: a symlink, or swapped", name)
+	}
+	return nil
+}
 
 // report is the report's first MaxAgentReport bytes, read below the Root:
-// .spawn a directory (not a symlink), report.md a regular file opened
-// without following a symlink or blocking (nil when there is none).
+// .spawn a directory and report.md a regular file, neither a symlink
+// (openRootNoFollow, openFileNoFollow), never blocking (nil when there is
+// none).
 func (w *workspace) report() ([]byte, error) {
-	if fi, err := w.root.Lstat(".spawn"); err != nil || !fi.IsDir() {
-		return nil, nil
-	}
-	spawn, err := w.root.OpenRoot(".spawn")
+	spawn, err := openRootNoFollow(w.root, ".spawn")
 	if err != nil {
 		return nil, nil
 	}
 	defer spawn.Close()
-	f, err := spawn.OpenFile("report.md", os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openFileNoFollow(spawn, "report.md")
 	if err != nil {
 		return nil, nil
 	}
 	return readRegular(f)
 }
 
-// check fails unless git (run in the workspace: gitDir, which refuses a
-// path no longer naming the held directory) works in the held one: git's
-// directory the held one's .git and, given head, HEAD as read below the
-// Root head.
+// check fails unless git (started in the held directory) worked in it:
+// git's directory the held one's .git and, given head, HEAD as read below
+// the Root head.
 func (w *workspace) check(git func(...string) ([]byte, error), head string) error {
 	out, err := git("rev-parse", "--absolute-git-dir")
 	if err != nil {

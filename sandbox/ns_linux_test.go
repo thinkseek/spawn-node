@@ -1399,3 +1399,106 @@ func TestResolveMasksKeepsUnreachableSpelling(t *testing.T) {
 		t.Fatalf("made readable, still passed: %q %v", p, err)
 	}
 }
+
+// Review round 21 (P1): another filesystem below a mask (a tmpfs vault
+// below a masked directory) is masked on its own: a part of it bound
+// below a kept directory, or a kept alias of it, fails closed, for a
+// mandatory and for a sensitive mask.
+func TestNamespaceMaskSubmountAliasFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	engine, keepIn, alias := filepath.Join(root, "engine"), filepath.Join(root, "keepdir"), filepath.Join(root, "alias")
+	vault := filepath.Join(engine, "vault")
+	for _, d := range []string{vault, filepath.Join(keepIn, "sub"), alias} {
+		os.MkdirAll(d, 0o700)
+	}
+	slot := filepath.Join(root, "g28")
+	os.MkdirAll(slot, 0o700)
+	vaultOps := []string{"tmpfs", vault, "file", filepath.Join(vault, "k", "token"), "LEAK-vault"}
+	for _, c := range []struct {
+		name, dst string
+		keep      []string
+	}{
+		{"a part of the vault bound below a kept dir", filepath.Join(keepIn, "sub"), []string{keepIn}},
+		{"a kept alias of a part of the vault", alias, []string{alias}},
+	} {
+		for kind, masks := range map[string]Plan{"mandatory": {Mask: []string{engine}}, "sensitive": {SensitiveMasks: []string{engine}}} {
+			plan := masks
+			plan.Slot, plan.TmpfsMB, plan.Keep = slot, 16, c.keep
+			plan.Argv, plan.Env, plan.Verdict = []string{"sh", "-c", `cat "$D/token"; echo; echo RAN`}, []string{"PATH=/usr/bin:/bin", "D=" + c.dst}, "v"
+			s, err := mountRun(t, &plan, append(slices.Clone(vaultOps), "bind", filepath.Join(vault, "k"), c.dst)...)
+			if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+				t.Fatalf("%s (%s mask): %v %s", c.name, kind, err, s)
+			}
+		}
+	}
+}
+
+// Review round 21 (P2-1): a Plan.Binds destination is made and opened
+// from the slot one component at a time, never through a symlink: a
+// symlink in the slot (an L1 slot, where the job's files stay) pointing
+// out of it, as the destination or on the way to it, fails the sandbox
+// closed, and nothing is made or bound outside the slot.
+func TestNamespaceBindDestinationSymlinkFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	src, outside := filepath.Join(root, "src"), filepath.Join(root, "outside")
+	for _, d := range []string{src, outside} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(src, "token"), []byte("SRC"), 0o600)
+	for i, dst := range []string{"nm", "nm/x"} {
+		slot := filepath.Join(root, "g29-"+strconv.Itoa(i))
+		os.MkdirAll(slot, 0o700)
+		if err := os.Symlink(outside, filepath.Join(slot, "nm")); err != nil {
+			t.Fatal(err)
+		}
+		o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 0, Binds: []Bind{{Src: src, Dst: dst}},
+			Argv: []string{"sh", "-c", `echo RAN`}, Env: []string{"PATH=/usr/bin:/bin"}, Verdict: "v"})
+		if o.Started || o.WrapperError == "" || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %+v %q", dst, o, s)
+		}
+		if ents, _ := os.ReadDir(outside); len(ents) != 0 {
+			t.Fatalf("%s: made outside the slot: %v", dst, ents)
+		}
+	}
+}
+
+// Review round 21 (P2-2): a mask path is masked only when it cannot be
+// opened or is an empty directory: a readable file or a FIFO fails at
+// once (never blocking), as does a directory with anything in it.
+func TestAssertMaskedRefusesFilesAndFIFOs(t *testing.T) {
+	root := t.TempDir()
+	file, fifo, empty, full := filepath.Join(root, "file"), filepath.Join(root, "fifo"), filepath.Join(root, "empty"), filepath.Join(root, "full")
+	os.WriteFile(file, []byte("x"), 0o600)
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(empty, 0o700)
+	os.MkdirAll(full, 0o700)
+	os.WriteFile(filepath.Join(full, "x"), nil, 0o600)
+	for _, c := range []struct {
+		p  string
+		ok bool
+	}{
+		{file, false}, {fifo, false}, {full, false}, {empty, true}, {filepath.Join(root, "missing"), true}, {filepath.Join(file, "below"), true},
+	} {
+		done := make(chan error, 1)
+		go func() { _, err := assertMasked([]string{c.p}); done <- err }()
+		select {
+		case err := <-done:
+			if (err == nil) != c.ok {
+				t.Errorf("%s: %v, want masked %v", c.p, err, c.ok)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: blocked", c.p)
+		}
+	}
+	if os.Getuid() != 0 {
+		os.Chmod(full, 0)
+		defer os.Chmod(full, 0o700)
+		if p, err := assertMasked([]string{full}); err != nil {
+			t.Fatalf("an unreadable directory: %s %v", p, err)
+		}
+	}
+}

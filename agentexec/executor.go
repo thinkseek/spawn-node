@@ -1426,9 +1426,34 @@ const settleRetryMax = 2 * time.Second
 
 // ReapQuery is one scan for a launch's processes: its identity, and the
 // process-start watermark below which an unreadable process predates it.
+// A jailed launch (bwrap --unshare-pid --die-with-parent) has no process
+// of its own in the host's PID namespace but bwrap itself (JailComm, its
+// command name; "" is "bwrap"): an unreadable one there under another
+// name is not the launch's (reapJobProcessesAt).
 type ReapQuery struct {
 	Markers      []string
 	MinStartTick uint64
+	Jailed       bool
+	JailComm     string
+}
+
+// jailComm is the kernel's command name for the bwrap binary: its base
+// name, cut to the 15 bytes the kernel keeps (TASK_COMM_LEN).
+func jailComm(bwrap string) string {
+	c := filepath.Base(bwrap)
+	if len(c) > 15 {
+		c = c[:15]
+	}
+	return c
+}
+
+// reapQuery is the scan for this job's launch.
+func (j *Job) reapQuery() ReapQuery {
+	q := ReapQuery{Markers: j.markers(), MinStartTick: j.minStartTick}
+	if st := j.r2; st != nil && st.jail != nil {
+		q.Jailed, q.JailComm = true, jailComm(st.jail.Bwrap)
+	}
+	return q
 }
 
 // ErrNoProcessScan: the host has no process table to scan for a launch.
@@ -1706,7 +1731,7 @@ func preSpawnRefusal(r *HerdrRefusedError) bool {
 //   - no address after an ambiguous failure: never (taint at the bound),
 //     unless the pane shows up in a listing and is adopted.
 func (j *Job) gone(ctx context.Context) bool {
-	found, err := j.e.cfg.ReapJobProcesses(ReapQuery{Markers: j.markers(), MinStartTick: j.minStartTick})
+	found, err := j.e.cfg.ReapJobProcesses(j.reapQuery())
 	scanned := err == nil
 	if err != nil && !errors.Is(err, ErrNoProcessScan) {
 		j.logf("scan for the agent's processes: %v", err)
