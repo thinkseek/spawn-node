@@ -266,3 +266,34 @@ func TestReadVerdictRejectsSymlinkAndFIFO(t *testing.T) {
 		t.Fatalf("FIFO verdict should be rejected without blocking, got (%q, %v)", b, ok)
 	}
 }
+
+// Review rounds 12-13 (P1-3): optional masks and keeps are absolute and
+// clean; a shield is absolute, clean, not "/", and never the slot or a
+// keep or above one.
+func TestPlanOptionalMasksAndShieldValidated(t *testing.T) {
+	base := func(mod func(*Plan)) Plan {
+		p := Plan{Slot: "/home/u/w/g00", Argv: []string{"sh"}, Verdict: "o/verdict"}
+		mod(&p)
+		return p
+	}
+	for name, p := range map[string]Plan{
+		"relative mask":     base(func(p *Plan) { p.OptionalMasks = []string{"rel/.netrc"} }),
+		"unclean mask":      base(func(p *Plan) { p.OptionalMasks = []string{"/a/../.netrc"} }),
+		"root mask":         base(func(p *Plan) { p.OptionalMasks = []string{"/"} }),
+		"relative keep":     base(func(p *Plan) { p.Keep = []string{"bin"} }),
+		"root shield":       base(func(p *Plan) { p.Shields = []string{"/"} }),
+		"shield the slot":   base(func(p *Plan) { p.Shields = []string{"/home/u/w/g00"} }),
+		"shield below slot": base(func(p *Plan) { p.Shields = []string{"/tmp", "/home/u/w/g00/c"} }),
+		"shield below keep": base(func(p *Plan) { p.Shields, p.Keep = []string{"/home/u/.cargo/x"}, []string{"/home/u/.cargo"} }),
+	} {
+		if err := p.Validate(); err == nil {
+			t.Errorf("%s validated", name)
+		}
+	}
+	ok := base(func(p *Plan) {
+		p.OptionalMasks, p.Shields, p.Keep = []string{"/home/u/.netrc"}, []string{"/home/u", "/tmp"}, []string{"/home/u/.cargo", "/usr/bin"}
+	})
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}

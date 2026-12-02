@@ -78,7 +78,8 @@ func (p *probe) takePressure() []readiness.Pressure {
 func reasons(rs ...proto.UnreadyReason) []proto.UnreadyReason { return rs }
 
 // Each resource drains the node under its floor and makes it ready again
-// only at 5/4 of it (hysteresis), with one log line each way: "/", the
+// only at 5/4 of it for a disk, twice it for memory (W2; hysteresis), with
+// one log line each way: "/", the
 // fullest filesystem holding node data, and available memory (mem_low,
 // before the OOM killer would pick a running job).
 func TestSelfDrainAndRecovery(t *testing.T) {
@@ -86,11 +87,12 @@ func TestSelfDrainAndRecovery(t *testing.T) {
 		name   string
 		reason proto.UnreadyReason
 		floor  uint64
+		clear  uint64
 		set    func(h *fakehost.Host, avail uint64)
 	}{
-		{"root", proto.UnreadyDiskLowRoot, 4 * gib, func(h *fakehost.Host, a uint64) { h.SetAvail("/", a) }},
-		{"workdir", proto.UnreadyDiskLowWorkdir, 16 * gib, func(h *fakehost.Host, a uint64) { h.SetAvail("/data2", a) }},
-		{"memory", proto.UnreadyMemLow, memTotal / 16, func(h *fakehost.Host, a uint64) {
+		{"root", proto.UnreadyDiskLowRoot, 4 * gib, readiness.Recovery(4 * gib), func(h *fakehost.Host, a uint64) { h.SetAvail("/", a) }},
+		{"workdir", proto.UnreadyDiskLowWorkdir, 16 * gib, readiness.Recovery(16 * gib), func(h *fakehost.Host, a uint64) { h.SetAvail("/data2", a) }},
+		{"memory", proto.UnreadyMemLow, memTotal / 16, memTotal / 8, func(h *fakehost.Host, a uint64) {
 			h.SetMemory(hostmem.Sample{TotalBytes: memTotal, AvailBytes: a}, nil)
 		}},
 	} {
@@ -101,11 +103,11 @@ func TestSelfDrainAndRecovery(t *testing.T) {
 				avail uint64
 				want  []proto.UnreadyReason
 			}{
-				{c.floor, nil},                                       // at the floor: ready
-				{c.floor - 1, reasons(c.reason)},                     // under it: unready
-				{readiness.Recovery(c.floor) - 1, reasons(c.reason)}, // back over it, under 5/4: still unready
-				{readiness.Recovery(c.floor), nil},                   // at 5/4: ready
-				{c.floor, nil},                                       // down to the floor again: still ready
+				{c.floor, nil},                   // at the floor: ready
+				{c.floor - 1, reasons(c.reason)}, // under it: unready
+				{c.clear - 1, reasons(c.reason)}, // back over it, under where it clears: still unready
+				{c.clear, nil},                   // where it clears: ready
+				{c.floor, nil},                   // down to the floor again: still ready
 			} {
 				c.set(h, s.avail)
 				if got := p.Check(); !reflect.DeepEqual(got, s.want) {
@@ -119,7 +121,7 @@ func TestSelfDrainAndRecovery(t *testing.T) {
 	}
 }
 
-// The default memory floor is RAM/16, at least 2 GiB; configured floors
+// The default memory floor is W2, RAM/16, at least 4 GiB; configured floors
 // replace the defaults.
 func TestMemFloor(t *testing.T) {
 	for _, c := range []struct {
@@ -130,8 +132,8 @@ func TestMemFloor(t *testing.T) {
 	}{
 		{"N252, 2 TiB: 1.8 TiB available", 2048 * gib, 1843 * gib, 0, false},
 		{"N252, 2 TiB: 100 GiB available (floor 128 GiB)", 2048 * gib, 100 * gib, 0, true},
-		{"Mac24, 24 GiB: 3 GiB available (floor 2 GiB)", 24 * gib, 3 * gib, 0, false},
-		{"Mac24, 24 GiB: 1 GiB available", 24 * gib, gib, 0, true},
+		{"Mac24, 24 GiB: 5 GiB available (floor 4 GiB)", 24 * gib, 5 * gib, 0, false},
+		{"Mac24, 24 GiB: 3 GiB available", 24 * gib, 3 * gib, 0, true},
 		{"configured 64 GiB on N252", 2048 * gib, 100 * gib, 64 * gib, false},
 		{"configured 8 GiB on a 64 GiB host", 64 * gib, 6 * gib, 8 * gib, true},
 	} {
@@ -144,7 +146,7 @@ func TestMemFloor(t *testing.T) {
 		})
 	}
 	if readiness.DefaultMemFloor(2048*gib) != 128*gib || readiness.DefaultMemFloor(24*gib) != readiness.MinMemFloor {
-		t.Fatal("DefaultMemFloor is not max(2 GiB, RAM/16)")
+		t.Fatal("DefaultMemFloor is not max(4 GiB, RAM/16)")
 	}
 }
 

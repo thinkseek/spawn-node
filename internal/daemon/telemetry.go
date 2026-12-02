@@ -28,6 +28,9 @@ type NodeTelemetry struct {
 	UpdatedAtUnixMs int64 `json:"updated_at_unix_ms"`
 	JobsCompleted   int64 `json:"jobs_completed"`
 	TotalWallMs     int64 `json:"total_wall_ms"`
+	// AgentFaults lists agents whose exit was never confirmed: their
+	// charges are withheld until the node restarts (doctor: unhealthy).
+	AgentFaults []string `json:"agent_faults,omitempty"`
 	transport.Counters
 }
 
@@ -44,6 +47,9 @@ func (n *Node) TelemetrySnapshot() NodeTelemetry {
 		et := n.Executor.TelemetrySnapshot()
 		t.JobsCompleted = et.JobsCompleted
 		t.TotalWallMs = et.TotalWallMs
+	}
+	if n.AgentExecutor != nil {
+		t.AgentFaults = n.AgentExecutor.Faults()
 	}
 	if n.Fetcher != nil {
 		t.Counters.Add(n.Fetcher.TelemetrySnapshot())

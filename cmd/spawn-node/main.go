@@ -33,7 +33,7 @@ func main() {
 
 func usage(w io.Writer) {
 	fmt.Fprint(w, `usage:
-  spawn-node enroll --gateway <url> --token-file <path|-> [--name <name>] [--cell <cell>] [--spec-file <path>] [--root <dir>]
+  spawn-node enroll --gateway <url> --token-file <path|-> [--name <name>] [--cell <cell>] [--spec-file <path>] [--root <dir>] [--replace]
   spawn-node version
 
 The enrollment token is read from a file or stdin ("-"), never from an argument.
@@ -100,6 +100,7 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	cell := fs.String("cell", "c0", "cell id")
 	specFile := fs.String("spec-file", "", "spec JSON to register (default: a minimal spec)")
 	root := fs.String("root", "", "state root (default $HOME/.spawn-node)")
+	replace := fs.Bool("replace", false, "re-enroll a node already enrolled: a new node key, spec and primary key replace the old ones only once the gateway accepts")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -140,13 +141,18 @@ func cmdEnroll(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	defer st.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	res, err := enroll.Enroll(ctx, enroll.Config{Gateway: g, Token: tok, State: st, Spec: spec})
+	res, err := enroll.Enroll(ctx, enroll.Config{Gateway: g, Token: tok, State: st, Spec: spec, Replace: *replace})
 	if err != nil {
 		fmt.Fprintln(stderr, "spawn-node enroll:", err)
 		if errors.Is(err, enroll.ErrAlreadyEnrolled) {
+			fmt.Fprintln(stderr, "spawn-node enroll: pass --replace to re-enroll this node (the old identity is kept unless the gateway accepts)")
 			return exitUsage
 		}
 		return exitFailure
+	}
+	if res.Recovered {
+		fmt.Fprintf(stdout, "re-enrollment recovered: an earlier attempt was taken; node_id %s, primary key %s pinned\n", res.NodeID, res.PrimaryKeyID)
+		return exitOK
 	}
 	fmt.Fprintf(stdout, "enrolled %s: node_id %s, primary key %s pinned\n", res.Name, res.NodeID, res.PrimaryKeyID)
 	return exitOK

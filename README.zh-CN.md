@@ -49,6 +49,8 @@ CGO_ENABLED=0 go build -trimpath \
 # Worker：在主节点上，`spawn node enroll-token <name>` 输出一次性 token。
 ./spawn-node enroll --gateway https://gw.example --token-file - --name worker-1 < token.txt
 ./spawn-node run --gateway https://gw.example --config node.json
+# 重新注册 worker（守护进程已停止，且没有遗留的租约或未确认的结果）：
+./spawn-node enroll --replace --gateway https://gw.example --token-file - --name worker-1 < token.txt
 
 # 主节点：先启动 `spawn serve --ipc`，再启动前端。
 ./spawn-node front --serve edge,node,outbound \
@@ -66,9 +68,13 @@ CGO_ENABLED=0 go build -trimpath \
  "tmpfs_budget_mb": 65536}
 ```
 
+省略 `tmpfs_budget_mb` 时沿用注册时 spec 中的预算；给出任何值（包括 `0`）都会替换它（0 到 2^43-1 MB，使其字节数能放进有符号 64 位整数）。`0` 表示关闭 tmpfs 预留：任何依赖 tmpfs 的 gate 都无法运行，`gate_sandbox` 开放时 `doctor` 会报告这一点。
+
+`enroll --replace` 为已固定 `primary.pub` 的节点重新注册。只要 `leases.json` 中还有租约或未确认的结果，它就拒绝执行（先启动守护进程，等这些租约被隔离或确认后再排空）。新的节点密钥和 spec 会在发送 token 之前暂存到 `state/replace-pending/`；只有在验证了网关的签名应答之后，`node.key`、`spec.json` 和 `primary.pub` 才会一起被替换（此后若崩溃，下次启动时会完成替换）。在此之前，旧身份逐字节保持不变。如果应答丢失，再次运行同一命令会用暂存的密钥询问网关上一次尝试是否已被接受。若无法验证（该尝试指向的不是当前固定的主控，且其公钥未被记录），命令会给出候选的 `node_id`：在目标主控上确认该候选是否已被接受之前，不要删除 `state/replace-pending/`。主控一旦接受了候选，重试会在不联系网关的情况下完成替换；完成的替换会留下 `state/replace-receipt.json`（token 只以其 SHA-256 记录，另有节点、启动和主控密钥的 ID），因此用同一 token 再次运行该命令会报告已恢复，而新的 token 会开始一次新的重新注册。
+
 `root_min_free_gb`、`work_min_free_gb` 与 `mem_min_free_gb` 分别设定 "/"、每个存放节点数据的文件系统和可用内存的就绪下限，单位 GiB（默认 4、16 与 max(2, RAM/16)）。低于下限时节点心跳为 `draining` 并附带 `unready_reasons`，不接受授权；回到下限的 5/4 时重新就绪。低于两倍下限时，GC 先清扫遗弃的 agent 工作目录（`agent_work_root` 下的 `<job_id>.<epoch>`）、TMPDIR 残留（`spawn-*`、`pr<数字>*`）以及 Spawn 自有的 Tier-0 tmpfs 目录（`spawn-*`）。GC 以 Fail-Closed 方式运行：凡是租约指名、活进程使用（包括内存映射的文件）或被锁持有的条目都会保留；内含挂载点、其他文件系统或其他用户文件的条目也会保留；无法证明未被使用（无 `/proc`）的条目同样保留。删除时从不跟随符号链接，也不会越出条目所在的文件系统。空闲时 GC 每十分钟清扫一次超过一天未改动的条目。
 
-`gc_quotas` 覆盖存储按命名空间的字节配额（`artifacts`、`base-cache`）。SIGHUP（`systemctl --user reload spawn-node`）把 `--config` 作为一个事务重新读取，并在两次心跳之间应用：`labels`、`resources_total`、`capacities_total`、`versions`、`agent_engines`、`gate_cap_mb`、`min_free_gb`、就绪下限与 `gc_quotas` 就地生效（`config.reloaded`）。其他任何键被改动，或文件含有未知的顶层键，整个重载被拒绝（`config.reload_refused`）。以下情况重载失败（`config.reload_failed`）：文件不是恰好一个合法 JSON 对象；某个值类型错误或超出范围；`resources_total` 这类有类型的嵌套对象含有未知字段；`min_free_gb` 超过 `gate_cap_mb`；新配置（新的容量，或新下限会带来的未就绪原因）会让下一次心跳超出 4 KiB 预算。两种情况都保留运行中的配置。这些事件只记录键名，从不记录值。
+`gc_quotas` 覆盖存储按命名空间的字节配额（`artifacts`、`base-cache`）。SIGHUP（`systemctl --user reload spawn-node`）把 `--config` 作为一个事务重新读取，并在两次心跳之间应用：`labels`、`resources_total`、`capacities_total`、`tmpfs_budget_mb`、`versions`、`agent_engines`、`gate_cap_mb`、`min_free_gb`、就绪下限与 `gc_quotas` 就地生效（`config.reloaded`）；调低 `tmpfs_budget_mb` 时，运行中作业的预留保持不变，新的授权要等到足够的预留释放后才能放入。其他任何键被改动，或文件含有未知的顶层键，整个重载被拒绝（`config.reload_refused`）。以下情况重载失败（`config.reload_failed`）：文件不是恰好一个合法 JSON 对象；某个值类型错误或超出范围；`resources_total` 这类有类型的嵌套对象含有未知字段；`min_free_gb` 超过 `gate_cap_mb`；新配置（新的容量，或新下限会带来的未就绪原因）会让下一次心跳超出 4 KiB 预算。两种情况都保留运行中的配置。这些事件只记录键名，从不记录值。
 
 `sandbox` 取 `namespace`（默认）或 `direct-unsafe`（无隔离，仅用于测试）。可通过 `./scripts/build-release.sh` 一键编译带完整 `SHA256SUMS` 校验文件的 `linux/amd64` + `linux/arm64` 静态二进制；已发布的构建通过 `thinkseek/spawn` 中的 `scripts/fleet-build-manifest.sh` 与 `scripts/fleet-sync-node.sh` 分发到节点。
 
@@ -109,14 +115,52 @@ CGO_ENABLED=0 go build -trimpath \
 | `spawn-node-out.service` | `front --serve outbound`，监听 `%t/spawn/out.sock`；API key 经 `LoadCredential` 提供 | `GOMEMLIMIT=128MiB`、`MemoryMax=256M` |
 | `spawn-node.service` | `run`（工作守护进程）；`KillMode=mixed`、`TimeoutStopSec=360`、SIGHUP 重载配置 | `GOMEMLIMIT=512MiB`、`MemoryMax=infinity`（gate 由节点自行分配预算） |
 
-每个 unit 从 `~/.config/spawn/node-{edge,gw,out}.env` 读取可选覆盖配置。核心一侧随 `thinkseek/spawn` 发布。
+三个前端 unit 从 `~/.config/spawn/node-{edge,gw,out}.env`（即 `node-edge.env`、`node-gw.env`、`node-out.env`）读取可选覆盖；worker unit `spawn-node.service` 读取 `~/.config/spawn/node.env`。这四个文件均为可选（unit 使用 `EnvironmentFile=-...`）。核心一侧 `thinkseek/spawn` 发布的 Rust `spawn-node-gateway.service` 读取 `~/.config/spawn/node-gateway.env`（在该 unit 中为非可选的 `EnvironmentFile=` 指令）。
+
+## 环境变量
+
+[`deploy/systemd/`](./deploy/systemd/) 中的用户 unit 接线了下面这些面向运维的变量；也可以在可选的 `~/.config/spawn/node.env` 与 `node-{edge,gw,out}.env` 文件中设置同名变量（unit 注释称其为可选的非密覆盖）。它们全部是非密配置：凭据经 `LoadCredential` 或凭据文件投递，绝不经过这些变量。时长与 flag 的解析顺序为：显式 CLI flag → 环境变量 → `node.json` / 内建默认值。
+
+**网关与 worker 守护进程。**
+
+| 变量 | 默认值 / 随 unit 发布的值 | 语义与消费方 |
+| --- | --- | --- |
+| `SPAWN_NODE_GATEWAY` | `http://127.0.0.1:18096`（`spawn-node.service`） | `run` worker 心跳与拨号的节点网关基址；作为 `run --gateway` 消费（必填；生产使用签名 HTTPS）。 |
+| `SPAWN_NODE_ROOT` | `%h/.spawn-node`（`spawn-node.service`） | Worker 状态根目录（身份、租约、spec）；`run --root`；代码默认 `$HOME/.spawn-node`。 |
+| `SPAWN_NODE_CONFIG` | `%h/.config/spawn/node.json`（`spawn-node.service`） | 可选 JSON 节点配置文件路径；`run --config`；SIGHUP 在两次心跳之间将其作为一个事务重新读取。 |
+| `SPAWN_NODE_DRAIN_TIMEOUT` | `5m`（unit 与内建默认） | SIGTERM/SIGUSR1 时 gate 的排空预算；`run --drain-timeout`；`TimeoutStopSec=360` 必须至少为该值加 60 秒。 |
+| `SPAWN_NODE_SHUTDOWN_TIMEOUT` | `30s`（内建默认） | `front` 与 `coord` 中 HTTP/UDS 连接排空的宽限；`--shutdown-timeout`。 |
+| `SPAWN_NODE_GATEWAY_KEY_FILE` | `%h/.config/spawn/node-gateway.pk8`（`spawn-node-gw.service`） | `front --serve node` 的主 Ed25519 PKCS#8 密钥（权限 `0600`，缺失时首次启动生成）；`--node-key-file`；node 角色必填。 |
+| `SPAWN_NODE_GATEWAY_CELLS` | `c0`（`spawn-node-gw.service`；代码默认 `c0`） | 节点网关服务的逗号分隔 cell ID 列表；`--cells`；与 enroll 的 `--cell` 不同。 |
+| `SPAWN_HERDR_SOCKET` | 自动发现于 `$XDG_RUNTIME_DIR/herdr-core` 及同类路径 | 终端 RPC（`agentexec`）使用的显式 herdr-core UDS 端点；优先级高于 `HERDR_SOCKET` 与文件系统扫描；也可通过 `node.json` 的 `herdr_socket` 键设置。 |
+
+**存储与制品。**
+
+| 变量 | 默认值 / 随 unit 发布的值 | 语义与消费方 |
+| --- | --- | --- |
+| `SPAWN_CAS_DIR` | `%h/.local/share/spawn-rsi/cas`（`spawn-node-gw.service`） | 共享的 `d6-cas-v1` 内容寻址存储目录；`front --serve node --cas`。 |
+| `SPAWN_NODE_ARTIFACTS` | `%h/.local/share/spawn-rsi/node-artifacts`（`spawn-node-gw.service`） | 节点制品 / registry-manifest 目录；`--artifacts`。 |
+| `SPAWN_NODE_RESULTS` | `%h/.local/share/spawn-rsi/node-results`（`spawn-node-gw.service`） | 节点作业结果目录；`--results`。 |
+
+**Edge 与 outbound socket。**
+
+| 变量 | 默认值 / 随 unit 发布的值 | 语义与消费方 |
+| --- | --- | --- |
+| `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787`（`spawn-node-edge.service`；代码默认） | HTTP/SSE edge 前端的监听地址；`front --serve edge --listen`；默认仅回环。 |
+| `SPAWN_WEB_DIR` | `%h/.local/share/spawn-rsi/web`（`spawn-node-edge.service`） | edge 提供的可选静态 web 发行目录；`--web`。 |
+| `SPAWN_OUT_SOCK` | `$XDG_RUNTIME_DIR/spawn/out.sock`（out unit 传入 `%t/spawn/out.sock`） | 私有出站一元 RPC 中继的 UDS 路径；`front --serve outbound --out-sock`。 |
+| `SPAWN_OUT_ALLOWLIST` | `https://api.typesafe.ai/v1/systemone`（`spawn-node-out.service`） | `/out/v1/jev/call` 的逗号分隔严格出站 HTTPS URL 白名单；`--jev-allowlist`。 |
+
+授权与子进程环境变量名——`AGENT_GRANT_ENV` 允许列表与八个 `NODE_OWNED_ENV` 名称（`PATH`、`HOME`、`TMPDIR`、`CARGO_HOME`、`RUSTUP_HOME`、`SPAWN_TEST_DATABASE_URL`、`SPAWN_GATE_PG_IMAGE`、`SPAWN_GATE_PG_BIN`）——是由 Rust 核心强制的线协议/契约变量，而非运维 unit 设置；见 `thinkseek/spawn` 中的[节点协议 v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md)与 [AR-5B 远程 agent 契约](https://github.com/thinkseek/spawn/blob/main/docs/ar-5b-remote-agent-contract.md)。
 
 ## 构建与测试
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # 全部 33 个含测试的包（共 36 个）
+CGO_ENABLED=0 go test -count=1 ./...     # 34 个含测试的包（共 37 个），pin 4e11212b
 ```
+
+普查说明（2026-12-02，Stage 3 仲裁工单 `node-doc-1`）：计数依据受版本控制的 `.go` 文件用 `git ls-tree -r` 重新统计（排除 `testdata/` 与点/下划线路径段；目录内含 `_test.go` 即计为含测试包）：在 pin `4e11212b9ea8ce39b27e97212259d3008273749e` 上，树共有 **37 个 Go 包，其中 34 个含测试**（没有 `_test.go` 的三个是测试辅助包 `internal/fakegw`、`internal/fakehost` 与 `internal/testrepo`）。尚未合并的 `feat/ar5c-agent-runtime` PR [#35](https://github.com/thinkseek/spawn-node/pull/35)（`fb11f61dad45938102508772181388789decbb88`）达到 **38 个包 / 35 个含测试**；该 PR 合并后将再次刷新 README 计数（跟踪为延期项 D4）。
 
 竞态检测：macOS 上运行 `go test -race -count=1 ./...`。Linux 上 `-race` 需要 cgo，而沙箱拒绝 cgo，因此排除 `sandbox` 及导入它的包：
 

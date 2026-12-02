@@ -57,6 +57,9 @@ func TestEngineBinarySnapshotAtReservation(t *testing.T) {
 	// Registered after the result dirs, so it runs before they go.
 	t.Cleanup(func() {
 		close(release)
+		// The failed terminal.run is ambiguous and this spawn-hc cannot
+		// list panes by label: stop waiting for a confirmation.
+		exec.Close()
 		for _, j := range jobs {
 			<-j.Done()
 		}

@@ -17,9 +17,10 @@ Environment=SPAWN_NODE_GATEWAY=http://127.0.0.1:18096
 Environment=SPAWN_NODE_ROOT=%h/.spawn-node
 # Must exist (it may be `{}`). SIGHUP (systemctl --user reload spawn-node)
 # re-reads it as one transaction, applied between two beats: labels,
-# resources_total, capacities_total,
+# resources_total, capacities_total, tmpfs_budget_mb,
 # versions, agent_engines, gate_cap_mb, min_free_gb, root/work/mem_min_free_gb
-# and gc_quotas apply in place (config.reloaded); a change to any other key
+# and gc_quotas apply in place (config.reloaded; a lower tmpfs_budget_mb keeps
+# running jobs' reservations whole); a change to any other key
 # (name, cell_id, holds, work_root, agent_work_root, sandbox, herdr_socket,
 # drain_timeout, ...) or an unknown top-level key refuses the whole reload
 # (config.reload_refused); a bad file (including an unknown field nested in

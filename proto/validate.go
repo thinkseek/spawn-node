@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"strings"
 	"unicode"
@@ -15,12 +16,16 @@ import (
 
 // Size caps (sections 3 and 3.5).
 const (
-	MaxHeartbeatBody          = 4 * 1024
-	MaxSpecBody               = 64 * 1024
-	MaxEnrollBody             = MaxSpecBody + 1024 // the spec plus token, key and framing
-	MaxGrantBytes             = 8 * 1024
-	MaxResultMeta             = 256 * 1024
-	MaxResultLog              = 32 * 1024 * 1024
+	MaxHeartbeatBody = 4 * 1024
+	MaxSpecBody      = 64 * 1024
+	MaxEnrollBody    = MaxSpecBody + 1024 // the spec plus token, key and framing
+	MaxGrantBytes    = 8 * 1024
+	MaxResultMeta    = 256 * 1024
+	MaxResultLog     = 32 * 1024 * 1024
+	// MaxResultBundle bounds an agent result's git bundle (Limit::ResultBundle).
+	MaxResultBundle = 64 * 1024 * 1024
+	// MaxAgentReport bounds an agent result's report (.spawn/report.md).
+	MaxAgentReport            = 64 * 1024
 	MaxResponseBody           = 256 * 1024 // what the node reads of any signed answer
 	MaxAgentEventsBody        = 256 * 1024
 	MaxAgentEventsBatch       = 200
@@ -323,6 +328,10 @@ func ValidatePower(p *PowerTelemetry) error {
 	return nil
 }
 
+// MaxTmpfsBudgetMB bounds a tmpfs budget or charge in MB so that its size
+// in bytes (mb << 20) fits int64: 2^43-1 MB, under MaxWireSize.
+const MaxTmpfsBudgetMB = math.MaxInt64 >> 20
+
 // ValidateHeartbeat validates required fields, digests, job IDs, power
 // bounds, the optional build_sha/node_version, and the optional readiness
 // and storage telemetry.
@@ -377,8 +386,11 @@ func ValidateHeartbeat(hb Heartbeat) error {
 	if hb.Load1Milli != nil && (*hb.Load1Milli < 0 || *hb.Load1Milli > MaxWireSize) {
 		return fmt.Errorf("heartbeat: load1_milli %d out of bounds", *hb.Load1Milli)
 	}
-	if hb.MemAvailableMB != nil && (*hb.MemAvailableMB < 0 || *hb.MemAvailableMB > MaxWireSize) {
-		return fmt.Errorf("heartbeat: mem_available_mb %d out of bounds", *hb.MemAvailableMB)
+	if t := hb.ScratchBudgetMB; t != nil && (t.Free < 0 || t.Free > t.Total || t.Total > MaxTmpfsBudgetMB) {
+		return fmt.Errorf("heartbeat: scratch_budget_mb free %d / total %d out of bounds", t.Free, t.Total)
+	}
+	if t := hb.TmpfsBudgetMB; t.Free < 0 || t.Free > t.Total || t.Total > MaxTmpfsBudgetMB {
+		return fmt.Errorf("heartbeat: tmpfs_budget_mb free %d / total %d out of bounds (want 0 <= free <= total <= %d)", t.Free, t.Total, int64(MaxTmpfsBudgetMB))
 	}
 	return ValidatePower(hb.Power)
 }

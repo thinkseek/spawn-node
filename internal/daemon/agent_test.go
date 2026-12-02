@@ -87,8 +87,10 @@ func (s *mockDaemonHerdr) serveConn(c net.Conn) {
 		s.calls = append(s.calls, req.Method)
 		var res any
 		switch req.Method {
+		case "hello":
+			res = map[string]any{"generation": 1, "version": "0.1.22", "core": map[string]any{"id": "herdr-core", "name": "herdr-core"}}
 		case "server.status":
-			res = map[string]any{"generation": 1, "session": "spawn", "version": "herdr-0.9.0"}
+			res = map[string]any{"session": "spawn", "version": "herdr-0.9.0"}
 		case "terminal.list":
 			res = []string{}
 		case "terminal.run":

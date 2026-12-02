@@ -259,10 +259,15 @@ func TestDoctorConfigM2ReadinessHealthyAndUnhealthy(t *testing.T) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range []string{"node.key", "primary.pub", "spec.json"} {
+	for _, f := range []string{"node.key", "primary.pub"} {
 		if err := os.WriteFile(filepath.Join(stateDir, f), []byte("ok"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// A spec the daemon can merge (doctor checks it as daemon.Run does).
+	enrolledSpec := `{"v":1,"name":"n252","cell_id":"c0","labels":["linux"],"resources_total":{"cores":8,"mem_mb":16000,"disk_mb":100000},"capacities_total":{"gate_sandbox":2},"tmpfs_budget_mb":65536,"holds":{"pg":"16"}}`
+	if err := os.WriteFile(filepath.Join(stateDir, "spec.json"), []byte(enrolledSpec), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	pgBin := filepath.Join(root, "pgbin")
 	if err := os.MkdirAll(pgBin, 0o755); err != nil {

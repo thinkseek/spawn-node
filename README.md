@@ -49,6 +49,8 @@ CGO_ENABLED=0 go build -trimpath \
 # Worker: on the primary, `spawn node enroll-token <name>` prints a one-time token.
 ./spawn-node enroll --gateway https://gw.example --token-file - --name worker-1 < token.txt
 ./spawn-node run --gateway https://gw.example --config node.json
+# Re-enroll a worker (daemon stopped, no lease or unacknowledged result left):
+./spawn-node enroll --replace --gateway https://gw.example --token-file - --name worker-1 < token.txt
 
 # Primary host: start `spawn serve --ipc` first, then the fronts.
 ./spawn-node front --serve edge,node,outbound \
@@ -66,9 +68,13 @@ Without `-ldflags`, `version` falls back to the VCS revision Go embeds, if any. 
  "tmpfs_budget_mb": 65536}
 ```
 
+`tmpfs_budget_mb` omitted keeps the enrolled spec's budget; any value, `0` included, replaces it (0 to 2^43-1 MB, so its size in bytes fits a signed 64-bit integer). `0` disables tmpfs reservations: no tmpfs-backed gate can run, and `doctor` reports it while `gate_sandbox` is offered.
+
+`enroll --replace` re-enrolls a node whose `primary.pub` is already pinned. It refuses while `leases.json` holds any lease or unacknowledged result (start the daemon until they are fenced or acknowledged, then drain it). The new node key and spec are staged in `state/replace-pending/` before the token is sent, and `node.key`, `spec.json` and `primary.pub` are replaced together only after the gateway's signed answer is verified (a crash after that point is finished by the next start). Until then the old identity stays byte for byte. If an answer is lost, running the same command again asks the gateway, with the staged key, whether that attempt was taken. When that cannot be verified (the attempt targeted a primary other than the pinned one, and its key was never recorded), the command names the candidate `node_id`: do not remove `state/replace-pending/` until you have confirmed on that primary whether the candidate was accepted. Once the primary has accepted the candidate, a retry finishes the replacement without contacting the gateway; a finished one leaves `state/replace-receipt.json` (the token only as its SHA-256, plus the node, boot and primary key ids), so running the command again with the same token reports it recovered, while a fresh token starts a new re-enrollment.
+
 `root_min_free_gb`, `work_min_free_gb` and `mem_min_free_gb` set the readiness floors in GiB for "/", each filesystem holding node data, and available memory (defaults 4, 16 and max(2, RAM/16)). Under a floor the node beats `draining` with `unready_reasons` and takes no grant; at 5/4 of it the node is ready again. Under twice a floor the GC first sweeps abandoned agent scratch (`<job_id>.<epoch>` under `agent_work_root`), TMPDIR leftovers (`spawn-*`, `pr<digit>*`) and Spawn-owned Tier-0 tmpfs directories (`spawn-*`). It fails closed: it keeps anything a lease names, a live process uses (including mapped files) or a lock holds, anything holding a mount point, another filesystem or another user's file, and anything not provably unused (no `/proc`). Removal never follows a symlink or leaves the entry's filesystem. Every ten idle minutes the GC sweeps what has stood untouched for a day.
 
-`gc_quotas` overrides the store's per-namespace byte quotas (`artifacts`, `base-cache`). SIGHUP (`systemctl --user reload spawn-node`) re-reads `--config` as one transaction, applied between two beats: `labels`, `resources_total`, `capacities_total`, `versions`, `agent_engines`, `gate_cap_mb`, `min_free_gb`, the readiness floors and `gc_quotas` apply in place (`config.reloaded`). Any other key changed, or an unknown top-level key, refuses the whole reload (`config.reload_refused`). The reload fails instead (`config.reload_failed`) when the file is not exactly one valid JSON object, when a value has the wrong type or is out of range, when a typed nested object such as `resources_total` has an unknown field, when `min_free_gb` is over `gate_cap_mb`, or when the next heartbeat would pass its 4 KiB budget with the new configuration (new capacities, or the unready reasons new floors would bring). In both cases the running configuration is kept. These events name keys only, never values.
+`gc_quotas` overrides the store's per-namespace byte quotas (`artifacts`, `base-cache`). SIGHUP (`systemctl --user reload spawn-node`) re-reads `--config` as one transaction, applied between two beats: `labels`, `resources_total`, `capacities_total`, `tmpfs_budget_mb`, `versions`, `agent_engines`, `gate_cap_mb`, `min_free_gb`, the readiness floors and `gc_quotas` apply in place (`config.reloaded`); a lower `tmpfs_budget_mb` keeps the reservations of running jobs whole, and new grants fit once enough are released. Any other key changed, or an unknown top-level key, refuses the whole reload (`config.reload_refused`). The reload fails instead (`config.reload_failed`) when the file is not exactly one valid JSON object, when a value has the wrong type or is out of range, when a typed nested object such as `resources_total` has an unknown field, when `min_free_gb` is over `gate_cap_mb`, or when the next heartbeat would pass its 4 KiB budget with the new configuration (new capacities, or the unready reasons new floors would bring). In both cases the running configuration is kept. These events name keys only, never values.
 
 `sandbox` is `namespace` (default) or `direct-unsafe` (no isolation; tests only). Static `linux/amd64` + `linux/arm64` release binaries with verified `SHA256SUMS` can be built via `./scripts/build-release.sh`; published builds are rolled out to nodes with `scripts/fleet-build-manifest.sh` and `scripts/fleet-sync-node.sh` in `thinkseek/spawn`.
 
@@ -109,14 +115,52 @@ User units in [`deploy/systemd/`](./deploy/systemd/), all free of database crede
 | `spawn-node-out.service` | `front --serve outbound` on `%t/spawn/out.sock`; API key via `LoadCredential` | `GOMEMLIMIT=128MiB`, `MemoryMax=256M` |
 | `spawn-node.service` | `run` (the worker daemon); `KillMode=mixed`, `TimeoutStopSec=360`, SIGHUP reload | `GOMEMLIMIT=512MiB`, `MemoryMax=infinity` (gates budgeted by the node) |
 
-Each reads optional overrides from `~/.config/spawn/node-{edge,gw,out}.env`. The core side ships in `thinkseek/spawn`.
+The three front units read optional overrides from `~/.config/spawn/node-{edge,gw,out}.env` (`node-edge.env`, `node-gw.env`, `node-out.env`); the worker unit `spawn-node.service` reads `~/.config/spawn/node.env`. All four files are optional (the units use `EnvironmentFile=-...`). The Rust `spawn-node-gateway.service` shipped by the core side in `thinkseek/spawn` reads `~/.config/spawn/node-gateway.env` (a non-optional `EnvironmentFile=` directive there).
+
+## Environment variables
+
+The user units in [`deploy/systemd/`](./deploy/systemd/) wire the operator-facing variables below; the same names may be supplied through the optional `~/.config/spawn/node.env` and `node-{edge,gw,out}.env` files (the units call them optional non-secret overrides). Every value is non-secret configuration: credentials are delivered via `LoadCredential` or the credential file, never through these variables. For durations and flag values the resolution order is explicit CLI flag, then environment variable, then `node.json` / built-in default.
+
+**Gateway and worker daemon.**
+
+| Variable | Default / shipped value | Semantics and consumer |
+| --- | --- | --- |
+| `SPAWN_NODE_GATEWAY` | `http://127.0.0.1:18096` (`spawn-node.service`) | Base URL of the node gateway the `run` worker beats to and dials; consumed as `run --gateway` (required; production uses signed HTTPS). |
+| `SPAWN_NODE_ROOT` | `%h/.spawn-node` (`spawn-node.service`) | Worker state root (identity, leases, spec); `run --root`; code default `$HOME/.spawn-node`. |
+| `SPAWN_NODE_CONFIG` | `%h/.config/spawn/node.json` (`spawn-node.service`) | Path to the optional JSON node config; `run --config`; SIGHUP reloads it as one transaction between beats. |
+| `SPAWN_NODE_DRAIN_TIMEOUT` | `5m` (unit and built-in default) | Drain budget for gates on SIGTERM/SIGUSR1; `run --drain-timeout`; `TimeoutStopSec=360` must stay at least this plus 60 s. |
+| `SPAWN_NODE_SHUTDOWN_TIMEOUT` | `30s` (built-in) | Grace for HTTP/UDS connection drain in `front` and `coord`; `--shutdown-timeout`. |
+| `SPAWN_NODE_GATEWAY_KEY_FILE` | `%h/.config/spawn/node-gateway.pk8` (`spawn-node-gw.service`) | Primary Ed25519 PKCS#8 key (mode `0600`, generated on first start if absent) for `front --serve node`; `--node-key-file`; required by the node role. |
+| `SPAWN_NODE_GATEWAY_CELLS` | `c0` (`spawn-node-gw.service`; code default `c0`) | Comma-separated cell IDs served by the node gateway; `--cells`; distinct from the enroll `--cell`. |
+| `SPAWN_HERDR_SOCKET` | Auto-discovered under `$XDG_RUNTIME_DIR/herdr-core` and sibling paths | Explicit herdr-core UDS endpoint for terminal RPC (`agentexec`); takes precedence over `HERDR_SOCKET` and the filesystem scan; also settable via the `herdr_socket` key in `node.json`. |
+
+**Storage and artifacts.**
+
+| Variable | Default / shipped value | Semantics and consumer |
+| --- | --- | --- |
+| `SPAWN_CAS_DIR` | `%h/.local/share/spawn-rsi/cas` (`spawn-node-gw.service`) | Shared `d6-cas-v1` content-addressed store directory; `front --serve node --cas`. |
+| `SPAWN_NODE_ARTIFACTS` | `%h/.local/share/spawn-rsi/node-artifacts` (`spawn-node-gw.service`) | Node artifacts / registry-manifest directory; `--artifacts`. |
+| `SPAWN_NODE_RESULTS` | `%h/.local/share/spawn-rsi/node-results` (`spawn-node-gw.service`) | Node job-result directory; `--results`. |
+
+**Edge and outbound socket.**
+
+| Variable | Default / shipped value | Semantics and consumer |
+| --- | --- | --- |
+| `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` (`spawn-node-edge.service`; code default) | Listen address of the HTTP/SSE edge front; `front --serve edge --listen`; loopback by default. |
+| `SPAWN_WEB_DIR` | `%h/.local/share/spawn-rsi/web` (`spawn-node-edge.service`) | Directory of the optional static web distribution served by the edge; `--web`. |
+| `SPAWN_OUT_SOCK` | `$XDG_RUNTIME_DIR/spawn/out.sock` (the out unit passes `%t/spawn/out.sock`) | UDS path of the private outbound unary-RPC relay; `front --serve outbound --out-sock`. |
+| `SPAWN_OUT_ALLOWLIST` | `https://api.typesafe.ai/v1/systemone` (`spawn-node-out.service`) | Comma-separated strict allowlist of outbound HTTPS URLs for `/out/v1/jev/call`; `--jev-allowlist`. |
+
+Grant and child-process environment names — the `AGENT_GRANT_ENV` allowlist and the eight `NODE_OWNED_ENV` names (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`) — are wire/contract variables enforced by the Rust core rather than operator unit settings; see [Node protocol v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md) and the [AR-5B remote agent contract](https://github.com/thinkseek/spawn/blob/main/docs/ar-5b-remote-agent-contract.md) in `thinkseek/spawn`.
 
 ## Build & test
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # all 33 packages with tests (36 in all)
+CGO_ENABLED=0 go test -count=1 ./...     # 34 packages with tests (37 in all) at pin 4e11212b
 ```
+
+Census note (2026-12-02, Stage 3 arbitration ticket `node-doc-1`): the count is recomputed from tracked `.go` files with `git ls-tree -r` (excluding `testdata/` and dot/underscore path parts; a package counts as tested when its directory contains a `_test.go`): at pin `4e11212b9ea8ce39b27e97212259d3008273749e` the tree has **37 Go packages total, 34 with tests** (the three without `_test.go` are the test-helper packages `internal/fakegw`, `internal/fakehost` and `internal/testrepo`). The unmerged `feat/ar5c-agent-runtime` PR [#35](https://github.com/thinkseek/spawn-node/pull/35) at `fb11f61dad45938102508772181388789decbb88` reaches **38 packages / 35 with tests**; the README count will be refreshed again after that merge (tracked as deferred item D4).
 
 Race detector: `go test -race -count=1 ./...` on macOS. On Linux `-race` needs cgo, which the sandbox refuses, so leave out `sandbox` and the packages that import it:
 

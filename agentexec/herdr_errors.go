@@ -78,6 +78,26 @@ func (e *HerdrRefusedError) Error() string {
 	return fmt.Sprintf("herdr %s refused (%s): %s", e.Method, e.Kind, e.Message)
 }
 
+// IsNotFound reports spawn-hc's definite answer that it has no such
+// terminal (error.data.kind "not_found").
+func IsNotFound(err error) bool {
+	var r *HerdrRefusedError
+	return errors.As(err, &r) && r.Kind == "not_found"
+}
+
+// ErrRequestNotSent marks a call that failed before any byte of its
+// request reached spawn-hc (socket check, dial, encoding, a write that
+// wrote nothing): spawn-hc cannot have acted on it.
+var ErrRequestNotSent = errors.New("spawn-hc request not sent")
+
+type notSentError struct{ err error }
+
+func (e *notSentError) Error() string   { return e.err.Error() }
+func (e *notSentError) Unwrap() []error { return []error{ErrRequestNotSent, e.err} }
+
+// notSent marks err as ErrRequestNotSent, keeping its classification.
+func notSent(err error) error { return &notSentError{err: err} }
+
 // errNoPID is a terminal.get answer claiming a live terminal without its
 // pid: a protocol violation, so definite.
 var errNoPID = errors.New("terminal.get: a live terminal without a pid")

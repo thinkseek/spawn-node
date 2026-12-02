@@ -69,7 +69,14 @@ func Open(dir string) (*State, error) {
 		}
 		return nil, fmt.Errorf("flock: %w", err)
 	}
-	return &State{Dir: dir, lock: f}, nil
+	s := &State{Dir: dir, lock: f}
+	// A re-enrollment committed before a crash is finished before anything
+	// reads the identity (see ReplaceDir).
+	if err := s.rollForward(); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("finishing a committed re-enrollment: %w", err)
+	}
+	return s, nil
 }
 
 // Close releases the lock.
@@ -101,20 +108,36 @@ func (s *State) LoadOrCreateKey() (ed25519.PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	der, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return nil, err
-	}
-	data := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-	if err := WriteFileDurable(s.path(KeyFile), data, 0o600); err != nil {
+	if err := s.WriteKey(priv); err != nil {
 		return nil, err
 	}
 	return priv, nil
 }
 
+// WriteKey replaces node.key with priv (PKCS#8 PEM, 0600, written
+// atomically and fsynced), whatever was there.
+func (s *State) WriteKey(priv ed25519.PrivateKey) error {
+	return writeKeyFile(s.path(KeyFile), priv)
+}
+
+func writeKeyFile(path string, priv ed25519.PrivateKey) error {
+	if len(priv) != ed25519.PrivateKeySize {
+		return errors.New("node key: want an Ed25519 private key")
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return err
+	}
+	data := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	return WriteFileDurable(path, data, 0o600)
+}
+
 // LoadKey reads node.key.
 func (s *State) LoadKey() (ed25519.PrivateKey, error) {
-	p := s.path(KeyFile)
+	return loadKeyFile(s.path(KeyFile))
+}
+
+func loadKeyFile(p string) (ed25519.PrivateKey, error) {
 	if err := checkPrivate(p, false); err != nil {
 		return nil, err
 	}
@@ -201,7 +224,11 @@ func (s *State) PinPrimary(pub ed25519.PublicKey) error {
 
 // PrimaryPub reads the pinned primary key.
 func (s *State) PrimaryPub() (ed25519.PublicKey, error) {
-	b, err := os.ReadFile(s.path(PrimaryPubFile))
+	return readPrimaryPub(s.path(PrimaryPubFile))
+}
+
+func readPrimaryPub(p string) (ed25519.PublicKey, error) {
+	b, err := os.ReadFile(p)
 	if err != nil {
 		return nil, err
 	}
@@ -247,12 +274,17 @@ func WriteFileDurable(path string, data []byte, perm os.FileMode) error {
 	return d.Sync()
 }
 
+// checkPrivate checks path itself (never what a symlink points at): a
+// directory (dir) or a regular file, private to the owner.
 func checkPrivate(path string, dir bool) error {
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if err != nil {
 		return err
 	}
-	if dir != fi.IsDir() {
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s: is a symlink", path)
+	}
+	if dir != fi.IsDir() || (!dir && !fi.Mode().IsRegular()) {
 		return fmt.Errorf("%s: unexpected file type", path)
 	}
 	if fi.Mode().Perm()&0o077 != 0 {

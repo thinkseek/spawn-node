@@ -16,6 +16,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,10 +25,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/artifacts"
 	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/heartbeat"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/mirror"
@@ -34,6 +38,7 @@ import (
 	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/sandbox"
 	nodesync "github.com/thinkseek/spawn-node/sync"
+	"github.com/thinkseek/spawn-node/tiers"
 	"github.com/thinkseek/spawn-node/watchdog"
 )
 
@@ -65,9 +70,29 @@ type Config struct {
 	Budget   *watchdog.Budget
 	Watchdog *watchdog.Watchdog // nil: none
 	Git      string
+	// Tiers, when set, reserves a gate's tmpfs_mb on L0 (W1: within the
+	// ephemeral RAM budget too) and its scratch_mb on L1, where the gate's
+	// slot is a directory <L1>/spawn-node/gate/<job>.<epoch> (Backing Dir).
+	// Its L0 ledger must be Budget.
+	Tiers *tiers.Tiers
+	// EnsureL1JobDirs makes the gate and agent job directories of the L1
+	// roots in force before a gate is planned (nil: tiers.JobDirs); the
+	// daemon makes them only on each root's own disk (its id checked).
+	EnsureL1JobDirs func(roots []string) (gate, agent []string, err error)
+	// fsOf is the filesystem and mount of a held directory (tests;
+	// nil: safedir.OpenedFS).
+	fsOf safedir.FSIDFunc
+	// Cores sizes the gate's build jobs (0: runtime.NumCPU()).
+	Cores int
 
 	ForbidReadable []string // masked ro000 and asserted unreadable
 	StateDir       string   // masked too (the node key)
+	// ExtraMasks, when set, names more directories each gate masks (the
+	// node's engine homes, active and retired), asked at each start.
+	ExtraMasks func() []string
+	// HerdrSocket is spawn-hc's configured socket: its directory (and
+	// every one spawn-hc may listen in) is masked in each gate.
+	HerdrSocket string
 
 	// The gate's environment (the node sets these itself; a grant may not).
 	Path       string
@@ -86,6 +111,9 @@ type Config struct {
 	IncludeTelemetryInMeta bool
 	// OnFinished is called when a job's result directory is complete.
 	OnFinished func(je proto.JobEpoch)
+	// AgentWorkRoot is the agent jobs' directory off L1 (agent_work_root,
+	// or its <work_root>/agent-work fallback): every gate masks it.
+	AgentWorkRoot string
 }
 
 // ExecutorTelemetry aggregates work-time and CAS dedup metrics across finished jobs.
@@ -108,6 +136,7 @@ type Executor struct {
 	// The gate's limits (config reload): new grants snapshot them at Start.
 	gateCapMB int64
 	minFreeGB int64
+	gateSlots int64 // gate_sandbox total (SetGateSlots)
 
 	// beforeRelease (tests) runs just before a job's budget and slot
 	// return.
@@ -266,6 +295,14 @@ func (e *Executor) takeSlot() (string, bool) {
 	return "", false
 }
 
+// InFlight is how many gates hold a slot: started and not yet released
+// (each runs with the masks its plan was made with).
+func (e *Executor) InFlight() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.slots)
+}
+
 func (e *Executor) freeSlot(s string) {
 	e.mu.Lock()
 	delete(e.slots, s)
@@ -293,10 +330,10 @@ func (e *Executor) use(r, w string, delta int) {
 // plus 4 GiB of headroom when the grant names none.
 func (e *Executor) Charge(g *proto.Grant) int64 {
 	capMB, _ := e.Limits()
-	return charge(g, capMB)
+	return chargeOf(g, capMB)
 }
 
-func charge(g *proto.Grant, capMB int64) int64 {
+func chargeOf(g *proto.Grant, capMB int64) int64 {
 	if v, ok := g.Cost["tmpfs_mb"]; ok && v > 0 {
 		return v
 	}
@@ -317,6 +354,44 @@ func (e *Executor) SetLimits(gateCapMB, minFreeGB int64) {
 	e.gateCapMB, e.minFreeGB = gateCapMB, minFreeGB
 	e.mu.Unlock()
 }
+
+// SetGateSlots sets gate_sandbox's total, which sizes each gate's build
+// jobs (SPAWN_GATE_JOBS = cores / slots).
+func (e *Executor) SetGateSlots(n int64) {
+	e.mu.Lock()
+	e.gateSlots = n
+	e.mu.Unlock()
+}
+
+// SizedEnv is what the node sets for a gate's parallelism (§4.6), before
+// the grant's env: SPAWN_GATE_BUILD_JOBS = SPAWN_GATE_JOBS =
+// max(1, cores / gate_sandbox total), SPAWN_GATE_HOST_JOBS = cores.
+func SizedEnv(cores int, slots int64) map[string]string {
+	cores = max(cores, 1)
+	per := int64(cores)
+	if slots > 0 {
+		per = max(int64(cores)/slots, 1)
+	}
+	jobs := strconv.FormatInt(per, 10)
+	return map[string]string{
+		"SPAWN_GATE_BUILD_JOBS": jobs,
+		"SPAWN_GATE_JOBS":       jobs,
+		"SPAWN_GATE_HOST_JOBS":  strconv.Itoa(cores),
+	}
+}
+
+// Backing is a gate slot's storage (a closed sum): Tmpfs, the job's own
+// sized tmpfs (L0), or Dir, a directory on an L1 data mount.
+type Backing interface{ isBacking() }
+
+// Tmpfs is an L0 slot: a tmpfs of SizeMB MiB mounted on the slot.
+type Tmpfs struct{ SizeMB int64 }
+
+// Dir is an L1 slot: the directory Path itself.
+type Dir struct{ Path string }
+
+func (Tmpfs) isBacking() {}
+func (Dir) isBacking()   {}
 
 // FloorOverCap reports a free-space floor of floorGB GiB that does not
 // fit a capMB MiB cap (F4), without the overflow floorGB*1024 has for a
@@ -340,38 +415,81 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	}
 	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
 	capMB, minFree := e.Limits()
-	charge := charge(g, capMB)
-	if charge < capMB {
-		return nil, fmt.Errorf("%w: tmpfs_mb %d is below the gate's cap %d", heartbeat.ErrRefused, charge, capMB)
-	}
-	if err := e.cfg.Budget.Reserve(id, charge); err != nil {
+	ask, hasAsk, err := tiers.Of(g.Cost)
+	if err != nil {
 		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+	}
+	var backing Backing
+	var charge int64
+	if hasAsk && ask.Tier == tiers.L1 {
+		// Spilled to L1 (scratch_mb): a directory, no tmpfs.
+		if e.cfg.Tiers == nil {
+			return nil, fmt.Errorf("%w: scratch_mb on a node without storage tiers", heartbeat.ErrRefused)
+		}
+		lease, err := e.cfg.Tiers.Reserve(id, ask)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+		}
+		backing = Dir{Path: filepath.Join(lease.Root, "spawn-node", "gate", id)}
+	} else {
+		charge = chargeOf(g, capMB)
+		if charge > proto.MaxTmpfsBudgetMB { // its bytes (charge << 20) would not fit int64
+			return nil, fmt.Errorf("%w: tmpfs_mb %d over %d", heartbeat.ErrRefused, charge, int64(proto.MaxTmpfsBudgetMB))
+		}
+		if charge < capMB {
+			return nil, fmt.Errorf("%w: tmpfs_mb %d is below the gate's cap %d", heartbeat.ErrRefused, charge, capMB)
+		}
+		if e.cfg.Tiers != nil {
+			_, err = e.cfg.Tiers.Reserve(id, tiers.Ask{Tier: tiers.L0, MB: charge})
+		} else {
+			err = e.cfg.Budget.Reserve(id, charge)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+		}
+		backing = Tmpfs{SizeMB: capMB}
 	}
 	slot, ok := e.takeSlot()
 	if !ok {
-		e.cfg.Budget.Release(id)
+		e.releaseTier(id)
 		return nil, fmt.Errorf("%w: no free slot", heartbeat.ErrRefused)
 	}
 	if err := os.MkdirAll(resultDir, 0o700); err != nil {
-		e.cfg.Budget.Release(id)
+		e.releaseTier(id)
 		e.freeSlot(slot)
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &Job{e: e, g: g, id: id, dir: resultDir, slot: slot, charge: charge, gateCapMB: capMB, minFreeGB: minFree,
+	j := &Job{e: e, g: g, id: id, dir: resultDir, slot: slot, charge: charge, backing: backing, gateCapMB: capMB, minFreeGB: minFree,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), started: e.cfg.Now(), code: -1}
+	if e.cfg.Watchdog != nil {
+		// Under the tier rules from its reservation on: a gate still
+		// fetching or cloning its inputs is a victim (its kill cancels
+		// the fetch), never a reservation pressure waits on. No charge
+		// yet (no tmpfs before launch): launch's Add takes it over.
+		e.cfg.Watchdog.Watch(id, 0, j.kill)
+	}
 	go j.run()
 	return j, nil
 }
 
+// releaseTier refunds job id's reservation on whichever tier holds it.
+func (e *Executor) releaseTier(id string) {
+	if e.cfg.Tiers != nil {
+		e.cfg.Tiers.Release(id)
+	}
+	e.cfg.Budget.Release(id)
+}
+
 // Job is one running gate; it implements leases.Job and leases.Canceler.
 type Job struct {
-	e      *Executor
-	g      *proto.Grant
-	id     string
-	dir    string
-	slot   string
-	charge int64
+	e       *Executor
+	g       *proto.Grant
+	id      string
+	dir     string
+	slot    string
+	charge  int64
+	backing Backing
 	// gateCapMB and minFreeGB are the executor's limits when the grant
 	// was accepted.
 	gateCapMB int64
@@ -546,7 +664,10 @@ func (j *Job) run() {
 		if e.beforeRelease != nil {
 			e.beforeRelease(j)
 		}
-		e.cfg.Budget.Release(j.id)
+		if e.cfg.Watchdog != nil {
+			e.cfg.Watchdog.Unwatch(j.id) // a pre-launch exit (no charge)
+		}
+		e.releaseTier(j.id)
 		e.freeSlot(j.slot)
 		close(j.done)
 		if e.cfg.OnFinished != nil &&
@@ -566,6 +687,9 @@ func (j *Job) run() {
 		code := result.WrapSandboxFailed
 		if errors.As(err, &we) {
 			code = we.code
+		}
+		if r := j.getReason(); r == watchdog.Reason || r == watchdog.ReasonScratch {
+			code = r // the tier rules stopped it (the fetch failed of that)
 		}
 		j.logf("%v", err)
 		j.finish(meta, code, nil, nil)
@@ -767,10 +891,38 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		minFree = n
 	}
-	if FloorOverCap(minFree, j.gateCapMB) {
-		return nil, wrap(result.WrapFloorOverCap, fmt.Errorf("floor %d GiB over the %d MiB cap", minFree, j.gateCapMB))
+	// The L1 roots' job directories are made first, before this gate's
+	// slot (on L1, one of them) is: only on each root's own disk
+	// (EnsureL1JobDirs), else the gate fails without making anything.
+	inForce := e.cfg.Tiers.Roots()
+	ensure := e.cfg.EnsureL1JobDirs
+	if ensure == nil {
+		ensure = tiers.JobDirs
 	}
+	l1Gate, l1Agent, err := ensure(inForce)
+	if err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
+	}
+	tmpfsMB := int64(0)
 	slotDir := filepath.Join(e.cfg.WorkRoot, "w", j.slot)
+	switch b := j.backing.(type) {
+	case Tmpfs:
+		if FloorOverCap(minFree, j.gateCapMB) {
+			return nil, wrap(result.WrapFloorOverCap, fmt.Errorf("floor %d GiB over the %d MiB cap", minFree, j.gateCapMB))
+		}
+		tmpfsMB = b.SizeMB
+	case Dir:
+		// L1: the slot is the job's own directory on the data mount,
+		// made empty now and removed when the job ends.
+		// Removed through handles pinned to its disk (safedir): a stale
+		// slot holding a mount below fails the gate, the mount untouched.
+		slotDir = b.Path
+		if err := safedir.RemovePath(slotDir, e.cfg.fsOf); err != nil {
+			return nil, wrap(result.WrapSandboxFailed, err)
+		}
+		dir := slotDir
+		*cleanups = append(*cleanups, func() { _ = safedir.RemovePath(dir, e.cfg.fsOf) })
+	}
 	if !filepath.IsAbs(slotDir) {
 		abs, err := filepath.Abs(slotDir)
 		if err != nil {
@@ -781,14 +933,25 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if err := os.MkdirAll(slotDir, 0o700); err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
-	if !e.cfg.Launcher.Isolated() {
+	if _, isDir := j.backing.(Dir); !isDir && !e.cfg.Launcher.Isolated() {
 		// No tmpfs: the slot is a plain directory that must start empty.
-		_ = cas.RemoveTree(slotDir)
+		if err := safedir.RemovePath(slotDir, e.cfg.fsOf); err != nil {
+			return nil, wrap(result.WrapSandboxFailed, err)
+		}
 		if err := os.MkdirAll(slotDir, 0o700); err != nil {
 			return nil, wrap(result.WrapSandboxFailed, err)
 		}
-		*cleanups = append(*cleanups, func() { _ = cas.RemoveTree(slotDir); _ = os.MkdirAll(slotDir, 0o700) })
+		dir := slotDir
+		*cleanups = append(*cleanups, func() { _ = safedir.RemovePath(dir, e.cfg.fsOf); _ = os.MkdirAll(dir, 0o700) })
 	}
+	// The gate is handed its slot as it resolves (argv, HOME, TMPDIR, the
+	// verdict, the plan): never a path through an alias in a directory the
+	// sandbox shields.
+	canon, err := filepath.EvalSymlinks(slotDir)
+	if err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
+	}
+	slotDir = canon
 	scenariosDir := filepath.Join(slotDir, "c", filepath.FromSlash(in.ScenariosDir))
 	argv := []string{
 		"sh",
@@ -809,9 +972,19 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if rustup == "" && e.cfg.Home != "" {
 		rustup = filepath.Join(e.cfg.Home, ".rustup")
 	}
+	if cargoHome == "" && e.cfg.Home != "" {
+		cargoHome = filepath.Join(e.cfg.Home, ".cargo")
+	}
+	// The gate writes only its slot: HOME and the XDG directories (the
+	// controller's caches) live in it; cargo and rustup still read the
+	// host's toolchains and registries.
+	home := filepath.Join(slotDir, "h")
 	envm := map[string]string{
 		"PATH":                   e.cfg.Path,
-		"HOME":                   e.cfg.Home,
+		"HOME":                   home,
+		"XDG_CACHE_HOME":         filepath.Join(home, ".cache"),
+		"XDG_CONFIG_HOME":        filepath.Join(home, ".config"),
+		"XDG_STATE_HOME":         filepath.Join(home, ".state"),
 		"LANG":                   "C.UTF-8",
 		"TMPDIR":                 filepath.Join(slotDir, "t"),
 		"CARGO_HOME":             cargoHome,
@@ -819,6 +992,16 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		"SPAWN_GATE_PG_BIN":      e.cfg.GatePGBin,
 		"SPAWN_GATE_VERDICT":     filepath.Join(slotDir, "o", "verdict"),
 		"SPAWN_GATE_MIN_FREE_GB": strconv.FormatInt(j.minFreeGB, 10),
+	}
+	cores := e.cfg.Cores
+	if cores <= 0 {
+		cores = runtime.NumCPU()
+	}
+	e.mu.Lock()
+	slots := e.gateSlots
+	e.mu.Unlock()
+	for k, v := range SizedEnv(cores, slots) {
+		envm[k] = v
 	}
 	if err := proto.CheckGrantEnv(g.Env); err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
@@ -836,9 +1019,9 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
 	plan := &sandbox.Plan{
-		Slot: slotDir, TmpfsMB: j.gateCapMB,
+		Slot: slotDir, TmpfsMB: tmpfsMB,
 		Mask:        append(append([]string(nil), e.cfg.ForbidReadable...), e.cfg.StateDir),
-		Mkdirs:      []string{"c", "t", "o"},
+		Mkdirs:      []string{"c", "t", "o", "h"},
 		Untar:       untar,
 		Materialize: materialize,
 		Clone:       &sandbox.Clone{Git: e.cfg.Git, Mirror: m.Dir, Dst: "r.git", Heads: map[string]string{"base": in.Base, "candidate": in.Candidate}},
@@ -851,6 +1034,52 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		if nm := filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules"); isDir(nm) {
 			plan.Binds = append(plan.Binds, sandbox.Bind{Src: nm, Dst: "c/web/node_modules"})
 		}
+	}
+	// The gate's HOME is its slot. The node's home is shielded whole (what
+	// the gate reads below it bound back: its toolchain, PATH, mirror);
+	// credentials, spawn-hc's sockets and the engine homes are masked
+	// wherever they resolve when the gate starts, without exception: no
+	// kept path may be over or under one (gateKeep).
+	var extra []string
+	if e.cfg.ExtraMasks != nil {
+		extra = e.cfg.ExtraMasks()
+	}
+	plan.SensitiveMasks = gateSensitiveMasks(e.cfg.Home, os.Environ(), e.cfg.HerdrSocket, extra)
+	plan.OptionalMasks = gateOptionalMasks(os.Environ())
+	roots := shieldRoots(e.cfg.Home, os.Environ())
+	// Every other gate's slot is hidden: the slot's parent, the tmpfs slots
+	// (<WorkRoot>/w) and the L1 gates' directories are shielded (only this
+	// slot put back); the L1 agent jobs' directories are masked.
+	// The configured roots' directories were made (ensure, above); another
+	// root's (held or retained: its disk perhaps not mounted) never: a
+	// mask or shield not there is skipped, and resolved again by every
+	// gate.
+	others := slices.DeleteFunc(e.cfg.Tiers.L1Roots(), func(r string) bool { return slices.Contains(inForce, r) })
+	g2, a2 := tiers.JobDirPaths(others)
+	l1Gate, l1Agent = append(l1Gate, g2...), append(l1Agent, a2...)
+	roots = append(roots, filepath.Dir(slotDir))
+	if e.cfg.WorkRoot != "" {
+		roots = append(roots, filepath.Join(e.cfg.WorkRoot, "w"))
+	}
+	roots = append(roots, l1Gate...)
+	plan.Mask = append(plan.Mask, l1Agent...)
+	if a := e.cfg.AgentWorkRoot; a != "" {
+		// Absolute (a mask is), made now so the mask holds before any
+		// agent job is there.
+		a, err := filepath.Abs(a)
+		if err != nil {
+			return nil, wrap(result.WrapSandboxFailed, err)
+		}
+		if err := os.MkdirAll(a, 0o700); err != nil {
+			return nil, wrap(result.WrapSandboxFailed, err)
+		}
+		plan.Mask = append(plan.Mask, a)
+	}
+	plan.Keep = gateKeep(plan, e.cfg.Home, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git, roots)
+	plan.Shields = gateShields(roots, plan.Slot)
+	plan.Guarded = gateGuarded(e.cfg.Home, cargoHome, roots)
+	if h := resolved(e.cfg.Home); h != "" && !slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, h) }) {
+		e.cfg.Logf("gate %s: the node's home %s holds the slot: not shielded (its credentials are masked)", g.JobID, e.cfg.Home)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
@@ -922,7 +1151,11 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 	j.pid = proc.Pid()
 	j.mu.Unlock()
 	if e.cfg.Watchdog != nil && j.pid > 0 {
-		e.cfg.Watchdog.Add(watchdog.Job{ID: j.id, Pid: j.pid, Slot: p.plan.Slot, ChargeBytes: j.charge << 20, Kill: j.kill})
+		if _, onL1 := j.backing.(Dir); onL1 {
+			e.cfg.Watchdog.Watch(j.id, 0, j.kill) // D2 only: it holds no tmpfs
+		} else {
+			e.cfg.Watchdog.Add(watchdog.Job{ID: j.id, Pid: j.pid, Slot: p.plan.Slot, ChargeBytes: j.charge << 20, Kill: j.kill})
+		}
 	}
 	// A cancel that arrived while launching still kills the group.
 	if j.ctx.Err() != nil && j.getReason() != "" {
@@ -946,8 +1179,11 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 	// SIGKILL the whole group now, before the watchdog forgets the job and
 	// before the budget and the slot return.
 	j.killGroup()
+	fill := 0
 	if e.cfg.Watchdog != nil {
+		fill = e.cfg.Watchdog.Fill(j.id)
 		e.cfg.Watchdog.Remove(j.id)
+		e.cfg.Watchdog.Unwatch(j.id)
 	}
 	j.setPhase("collecting")
 	o := proc.Outcome()
@@ -958,8 +1194,14 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 		return
 	}
 	code := o.WrapperError
-	if r := j.getReason(); r == watchdog.Reason {
+	if r := j.getReason(); r == watchdog.Reason || r == watchdog.ReasonScratch {
 		code = r
+	}
+	if code == "" && Overflowed(o, fill) {
+		// L0 overflow: the gate failed with its tmpfs (nearly) full; it is
+		// requeued on L1 (scratch_mb), never judged.
+		j.logf("gate failed with its tmpfs %d%% full: %s", fill, result.WrapTmpfsBudgetExceeded)
+		code = result.WrapTmpfsBudgetExceeded
 	}
 	if code == "" && !o.Started {
 		code = result.WrapSandboxFailed
@@ -968,6 +1210,17 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 		j.logf("sandbox: %s %s", code, o.Detail)
 	}
 	j.finishWith(meta, code, &o, &info)
+}
+
+// OverflowPct is how full a gate's tmpfs is, at least, when a failure
+// counts as its L0 budget exceeded.
+const OverflowPct = 99
+
+// Overflowed reports a gate that ran and failed (any exit other than 0,
+// or a signal) with its tmpfs at least OverflowPct full.
+func Overflowed(o sandbox.Outcome, fillPct int) bool {
+	failed := o.Signal != nil || o.ExitCode != nil && *o.ExitCode != 0
+	return o.Started && failed && fillPct >= OverflowPct
 }
 
 // finish writes a result for a job whose gate never ran (empty log).
@@ -1039,4 +1292,361 @@ func (j *Job) finishWith(meta result.Meta, code string, o *sandbox.Outcome, info
 		j.code = *meta.ExitCode
 	}
 	j.mu.Unlock()
+}
+
+// homeCredentials are what of the node's home a gate never reads (its own
+// HOME is in its slot; the home is shielded too where it can be).
+var homeCredentials = []string{".ssh", ".gnupg", ".aws", ".docker", ".kube", ".config/gh", ".claude", ".claude.json", ".codex",
+	".spawn-node", ".netrc", ".git-credentials", ".pgpass", ".t3", ".cargo/credentials", ".cargo/credentials.toml"}
+
+// gateSensitiveMasks are the paths a gate masks without exception
+// (Plan.SensitiveMasks) if they exist when it starts (resolved then, by
+// the sandbox): the node home's credentials, $XDG_CONFIG_HOME's herdr and
+// gh, the spawn-hc socket and its directories (agentexec.HerdrMaskDirs),
+// and extra (the engine homes); each as given and as it resolves now (an
+// old target stays masked too).
+func gateSensitiveMasks(home string, environ []string, herdrSock string, extra []string) []string {
+	env := envMap(environ)
+	var cands []string
+	xdgConfig := env["XDG_CONFIG_HOME"]
+	if home != "" {
+		for _, c := range homeCredentials {
+			cands = append(cands, filepath.Join(home, c))
+		}
+		if xdgConfig == "" {
+			xdgConfig = filepath.Join(home, ".config")
+		}
+	}
+	if xdgConfig != "" {
+		cands = append(cands, filepath.Join(xdgConfig, "herdr"), filepath.Join(xdgConfig, "gh"))
+	}
+	if herdrSock != "" {
+		cands = append(cands, herdrSock) // the socket itself, wherever it is
+	}
+	cands = append(cands, agentexec.HerdrMaskDirs(herdrSock, environ)...)
+	return maskForms(append(cands, extra...))
+}
+
+// gateOptionalMasks are the containers a gate masks if they exist when it
+// starts (Plan.OptionalMasks: one holding the slot or a kept path is
+// left, its shield covering it): $XDG_RUNTIME_DIR, /run/user/<uid> and
+// the temporary directories.
+func gateOptionalMasks(environ []string) []string {
+	env := envMap(environ)
+	var cands []string
+	if x := env["XDG_RUNTIME_DIR"]; x != "" {
+		cands = append(cands, x)
+	}
+	cands = append(cands, filepath.Join("/run/user", strconv.Itoa(os.Getuid())), os.TempDir(), "/tmp")
+	if t := env["TMPDIR"]; t != "" {
+		cands = append(cands, t)
+	}
+	return maskForms(cands)
+}
+
+// envMap is environ as a map.
+func envMap(environ []string) map[string]string {
+	env := map[string]string{}
+	for _, kv := range environ {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	return env
+}
+
+// maskForms is each absolute path of cands but /, clean and as it
+// resolves now, deduplicated.
+func maskForms(cands []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		if filepath.IsAbs(p) && p != "/" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, c := range cands {
+		c = filepath.Clean(c)
+		add(c)
+		if r, err := filepath.EvalSymlinks(c); err == nil {
+			add(r)
+		}
+	}
+	return out
+}
+
+// gateKeep is what a gate reads outside its slot: the mirror, the CAS
+// roots, the tarballs, the bound directories, the toolchain (RUSTUP_HOME;
+// CARGO_HOME, of which only bin, registry and git that exist when it is in
+// the node's home; SPAWN_GATE_PG_BIN and, for a .../bin, its install prefix:
+// pgPrefixKeep), PATH's directories and git; each clean and absolute, as
+// given and as resolved. One filter decides every one (keepFilter): none
+// may be or hold a shield root (roots: shieldRoots) or the node's home,
+// nor, when CARGO_HOME is in the home, CARGO_HOME (its credentials); none
+// may be over or under a mask the plan already has (plan.Mask,
+// plan.SensitiveMasks).
+func gateKeep(plan *sandbox.Plan, home, rustup, cargoHome, pgBin, path, git string, roots []string) []string {
+	var cands []string
+	if plan.Clone != nil {
+		cands = append(cands, plan.Clone.Mirror)
+	}
+	for _, m := range plan.Materialize {
+		cands = append(cands, m.CASRoot)
+	}
+	for _, u := range plan.Untar {
+		cands = append(cands, u.Src)
+	}
+	for _, b := range plan.Binds {
+		cands = append(cands, b.Src)
+	}
+	cands = append(cands, rustup, pgBin, git)
+	guarded := append([]string{home}, roots...)
+	if inHome(home, cargoHome) {
+		guarded = append(guarded, cargoHome)
+		for _, d := range []string{"bin", "registry", "git"} {
+			if sub := filepath.Join(cargoHome, d); resolved(sub) != "" {
+				cands = append(cands, sub) // one there now: resolved below
+			}
+		}
+	} else {
+		cands = append(cands, cargoHome)
+	}
+	cands = append(cands, filepath.SplitList(path)...)
+	keep := keepFilter(guarded, append(slices.Clone(plan.Mask), plan.SensitiveMasks...))
+	cands = append(cands, pgPrefixKeep(pgBin, keep)...)
+	seen := map[string]bool{}
+	var out []string
+	for _, c := range cands {
+		if !keep(c) {
+			continue
+		}
+		for _, p := range []string{filepath.Clean(c), resolved(c)} {
+			if p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// keepFilter accepts an absolute path none of whose forms (as given, as
+// resolved, as its deepest existing ancestor resolves: resolvedOrDeepest)
+// is or holds a form of a guarded path, nor is over or under a form of a
+// mask: a kept path is bound back whole, so one holding a shield root,
+// the home or CARGO_HOME would undo the shield (and the masks below it),
+// and one over or under a mask would be a way around it.
+func keepFilter(guarded, masks []string) func(string) bool {
+	forms := func(p string) []string {
+		return []string{filepath.Clean(p), resolved(p), resolvedOrDeepest(p)}
+	}
+	all := func(ps []string) []string {
+		var out []string
+		for _, p := range ps {
+			if p != "" && filepath.IsAbs(p) {
+				for _, f := range forms(p) {
+					if f != "" {
+						out = append(out, f)
+					}
+				}
+			}
+		}
+		return out
+	}
+	gs, ms := all(guarded), all(masks)
+	return func(c string) bool {
+		if c == "" || !filepath.IsAbs(c) {
+			return false
+		}
+		for _, f := range forms(c) {
+			if f == "" {
+				continue
+			}
+			if slices.ContainsFunc(gs, func(g string) bool { return sandbox.WithinDir(f, g) }) ||
+				slices.ContainsFunc(ms, func(m string) bool { return sandbox.WithinDir(f, m) || sandbox.WithinDir(m, f) }) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// gateGuarded is what no kept path may be or hold (Plan.Guarded): the
+// node's home, CARGO_HOME when in it, and the shield roots; each clean.
+func gateGuarded(home, cargoHome string, roots []string) []string {
+	var out []string
+	add := func(p string) {
+		if p != "" && filepath.IsAbs(p) && !slices.Contains(out, filepath.Clean(p)) {
+			out = append(out, filepath.Clean(p))
+		}
+	}
+	add(home)
+	if inHome(home, cargoHome) {
+		add(cargoHome)
+	}
+	for _, r := range roots {
+		add(r)
+	}
+	return out
+}
+
+// pgPrefixKeep is what of SPAWN_GATE_PG_BIN's install prefix (for a
+// .../bin) a gate reads: the prefix whole when it is no system root
+// (systemRoot) and keep accepts it; otherwise its bin, lib and share that
+// exist (gateKeep's filter decides each).
+func pgPrefixKeep(pgBin string, keep func(string) bool) []string {
+	if pgBin == "" || !filepath.IsAbs(pgBin) {
+		return nil
+	}
+	clean := filepath.Clean(pgBin)
+	if filepath.Base(clean) != "bin" {
+		return nil
+	}
+	prefix := filepath.Dir(clean)
+	if !systemRoot(prefix) && !systemRoot(resolved(prefix)) && keep(prefix) {
+		return []string{prefix}
+	}
+	var out []string
+	for _, d := range []string{"bin", "lib", "share"} {
+		if sub := filepath.Join(prefix, d); resolved(sub) != "" {
+			out = append(out, sub)
+		}
+	}
+	return out
+}
+
+// resolvedOrDeepest is p with its symlinks followed; for a path not there
+// (yet), its deepest existing ancestor resolved with the rest appended (a
+// runtime directory not made yet under an aliased /var/run).
+func resolvedOrDeepest(p string) string {
+	p = filepath.Clean(p)
+	rest := ""
+	for {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(r, rest)
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return filepath.Join(p, rest)
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+		p = parent
+	}
+}
+
+// systemRoot reports / or a directory right below it (/usr, /var, /opt,
+// /home; on macOS also /private/var and the like): never kept whole.
+func systemRoot(p string) bool {
+	if p == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	if rest, ok := strings.CutPrefix(p, "/private/"); ok {
+		p = "/" + rest
+	}
+	return strings.Count(p, "/") <= 1
+}
+
+// resolved is p with its symlinks followed, "" when it does not resolve.
+func resolved(p string) string {
+	r, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return ""
+	}
+	return r
+}
+
+// resolvedFromAncestor is p, not there (yet), as its deepest existing
+// ancestor resolves with the rest of p joined below it: where p will be
+// should it appear ("" when no ancestor resolves, or one cannot be read).
+func resolvedFromAncestor(p string) string {
+	if !filepath.IsAbs(p) {
+		return ""
+	}
+	dir, rest := filepath.Clean(p), ""
+	for {
+		r, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(r, rest)
+		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) || dir == "/" {
+			return ""
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = filepath.Dir(dir)
+	}
+}
+
+// inHome reports p (as given or as resolved) in the node's home.
+func inHome(home, p string) bool {
+	if home == "" || p == "" || !filepath.IsAbs(home) || !filepath.IsAbs(p) {
+		return false
+	}
+	h, c := filepath.Clean(home), filepath.Clean(p)
+	if sandbox.WithinDir(h, c) {
+		return true
+	}
+	rh, rc := resolved(h), resolved(c)
+	return rh != "" && rc != "" && sandbox.WithinDir(rh, rc)
+}
+
+// shieldRoots are the directories a gate may hide whole: the node's home,
+// /tmp, the temporary directory, $TMPDIR, $XDG_RUNTIME_DIR and
+// /run/user/<uid> (as given; "" left out).
+func shieldRoots(home string, environ []string) []string {
+	env := map[string]string{}
+	for _, kv := range environ {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	var out []string
+	for _, c := range []string{home, "/tmp", os.TempDir(), env["TMPDIR"], env["XDG_RUNTIME_DIR"], filepath.Join("/run/user", strconv.Itoa(os.Getuid()))} {
+		if c != "" && filepath.IsAbs(c) {
+			out = append(out, filepath.Clean(c))
+		}
+	}
+	return out
+}
+
+// gateShields are the directories a gate hides whole (of each only its
+// slot and kept paths put back): the roots (shieldRoots), each as it
+// resolves (one not there as its deepest ancestor resolves), one already inside another left out, and none that is the
+// slot or below it. A kept path never drops a shield (gateKeep keeps none
+// that is or holds a root; the sandbox checks that again).
+func gateShields(roots []string, slot string) []string {
+	needs := []string{slot}
+	if r := resolved(slot); r != "" {
+		needs = append(needs, r)
+	}
+	var rs []string
+	for _, c := range roots {
+		if c == "" || !filepath.IsAbs(c) {
+			continue
+		}
+		r := resolved(c)
+		if r == "" {
+			// Not there now (a former L1 root's disk not mounted): kept,
+			// where it would be, so a disk mounted before the gate's
+			// namespace is made is shielded too (one mounted after never
+			// propagates into it).
+			r = resolvedFromAncestor(c)
+		}
+		if r == "" || r == "/" || slices.Contains(rs, r) {
+			continue
+		}
+		if slices.ContainsFunc(needs, func(n string) bool { return sandbox.WithinDir(n, r) }) {
+			continue
+		}
+		rs = append(rs, r)
+	}
+	slices.SortFunc(rs, func(a, b string) int { return len(a) - len(b) })
+	var out []string
+	for _, r := range rs {
+		if !slices.ContainsFunc(out, func(o string) bool { return sandbox.WithinDir(o, r) }) {
+			out = append(out, r)
+		}
+	}
+	return out
 }

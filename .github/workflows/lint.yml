@@ -1,0 +1,129 @@
+name: CI Lint
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  go-lint-test:
+    name: Go fmt / vet / test
+    # Pin to the ubuntu-22.04 image (Azure kernel 6.8). The ubuntu-latest
+    # label switched to ubuntu-26.04 (kernel 7.0) in November 2026; that
+    # image's AppArmor confines unprivileged user-namespace creators to the
+    # shipped "unprivileged_userns" profile, which denies the sandbox
+    # launcher's first mount - syscall.Mount("none", "/", "",
+    # MS_REC|MS_PRIVATE, "") inside the CLONE_NEWUSER|CLONE_NEWNS helper
+    # (sandbox/ns_linux.go RunInit) - with
+    #   apparmor="DENIED" operation="mount" profile="unprivileged_userns"
+    #   name="/" flags="rw, rprivate"
+    # so the pre-existing sandbox/m2 namespace tests fail with
+    # wrapper_error=mount_failed ("make / private: permission denied").
+    # Relaxing kernel.apparmor_restrict_unprivileged_userns gets the
+    # namespace tests green, but the image's enforced /usr/bin/bwrap
+    # AppArmor profile then breaks TestM2RealBwrapControllerTreeEndToEnd's
+    # nested-bwrap leg. On ubuntu-22.04 the mandated
+    # gofmt/vet/`go test -p 2 ./...` gates are green (all packages ok,
+    # including ./sandbox and ./executor). Coverage caveat: the real-bwrap
+    # executor tests (TestM2RealBwrapControllerTreeEndToEnd and siblings)
+    # call requireNamespaceAndBwrap, which t.Skip's when unprivileged
+    # user/mount namespaces are unavailable OR neither the hard-coded
+    # /data00/spawn-toolchain/m2/bin/bwrap path nor a `bwrap` on PATH
+    # exists. The GitHub runner has no /data00 toolchain directory, so the
+    # nested-bwrap leg runs only if the image provides bwrap on PATH; a
+    # green ./executor package does not by itself prove that leg ran.
+    # TODO(sandbox): make the namespace/bwrap launcher compatible with the
+    # kernel-7/AppArmor ubuntu-26.04 runner, then move this job back to
+    # ubuntu-latest (ubuntu-22.04 image support ends April 2027).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check gofmt formatting
+        run: |
+          set -euo pipefail
+          # Print every file gofmt would reformat; a missing/broken gofmt
+          # binary or a parse error makes the substitution fail and the
+          # step exit non-zero instead of silently passing.
+          out=$(gofmt -l .) || exit 1
+          if [ -n "$out" ]; then
+            printf '%s\n' "$out"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: CGO_ENABLED=0 go vet ./...
+
+      - name: Run Go tests
+        run: CGO_ENABLED=0 go test -p 2 ./...
+
+  scripts-lint:
+    name: Shell / Python / whitespace lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whitespace errors
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Working tree (no-op on a clean CI checkout, kept for parity with
+          # local `git diff --check` usage).
+          git diff --check
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$BASE_SHA"
+            head="$HEAD_SHA"
+            # The checkout is fetch-depth: 0, but verify the objects are
+            # present so a shallow/missing fetch fails with a clear error.
+            for sha in "$base" "$head"; do
+              if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+                echo "Whitespace check: commit ${sha} is not present in the checkout" >&2
+                exit 1
+              fi
+            done
+            echo "Whitespace check across ${base}...${head} (three-dot merge-base range)"
+            git diff --check "${base}...${head}"
+          else
+            if [ -n "$BEFORE_SHA" ] \
+               && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
+               && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              echo "Whitespace check across ${BEFORE_SHA}..${HEAD_SHA}"
+              git diff --check "${BEFORE_SHA}" "${HEAD_SHA}"
+            else
+              # Initial branch push (all-zero before) or a force-push whose
+              # before object is unavailable: check the pushed commit
+              # itself instead of failing with "bad object".
+              echo "Whitespace check via git diff-tree --check ${HEAD_SHA}"
+              git diff-tree --check "${HEAD_SHA}"
+            fi
+          fi
+
+      - name: Compile Python scripts
+        run: python3 -m py_compile scripts/check-docs.py
+
+      - name: ShellCheck
+        # scripts/*.sh already includes scripts/test-check-docs.sh.
+        run: shellcheck scripts/*.sh

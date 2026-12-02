@@ -19,6 +19,7 @@ import (
 	"github.com/thinkseek/spawn-node/executor"
 	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/internal/readiness"
+	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/spec"
 )
 
@@ -26,12 +27,14 @@ import (
 // without one, the enrolled spec says what the node is.
 type Config struct {
 	// Spec facts (section 3.3); empty fields come from the enrolled spec.
-	Name          string               `json:"name"`
-	CellID        string               `json:"cell_id"`
-	Labels        []string             `json:"labels"`
-	Resources     *spec.Resources      `json:"resources_total"`
-	Capacities    spec.Ordered[int64]  `json:"capacities_total"`
-	TmpfsBudgetMB int64                `json:"tmpfs_budget_mb"`
+	Name       string              `json:"name"`
+	CellID     string              `json:"cell_id"`
+	Labels     []string            `json:"labels"`
+	Resources  *spec.Resources     `json:"resources_total"`
+	Capacities spec.Ordered[int64] `json:"capacities_total"`
+	// TmpfsBudgetMB: nil (omitted) keeps the enrolled spec's budget; a
+	// value, 0 included, replaces it. Reloadable.
+	TmpfsBudgetMB *int64               `json:"tmpfs_budget_mb"`
 	Holds         map[string]string    `json:"holds"` // fixed at setup: pg (and toolchain)
 	Versions      spec.Ordered[string] `json:"versions"`
 
@@ -59,8 +62,21 @@ type Config struct {
 	MemMinFreeGB     int64             `json:"mem_min_free_gb,omitempty"`
 	// GCQuotas override the store's per-namespace byte quotas
 	// (cas.DefaultQuotas: artifacts, base-cache); reloadable.
-	GCQuotas           map[string]int64 `json:"gc_quotas,omitempty"`
-	parsedDrainTimeout time.Duration    // populated by LoadConfig
+	GCQuotas map[string]int64 `json:"gc_quotas,omitempty"`
+
+	// Storage tiers (AR-5C §1). L0 is RAM: its cap is tmpfs_budget_mb.
+	// L1 is l1_roots, NVMe data mounts in preference order, holding job
+	// directories <root>/spawn-node/{gate,agent}/<job>.<epoch> up to
+	// l1_cap_mb MiB in all. Fixed at boot (restart to change).
+	L1CapMB int64    `json:"l1_cap_mb,omitempty"`
+	L1Roots []string `json:"l1_roots,omitempty"`
+	// AgentEngineHomes is one engine home per engine (agent runtime 2):
+	// the engine's HOME, a login made on this machine. Reloadable.
+	AgentEngineHomes   map[string]string `json:"agent_engine_homes,omitempty"`
+	parsedDrainTimeout time.Duration     // populated by LoadConfig
+	// configuredHomes is the engine homes as configured when
+	// AgentEngineHomes holds them as resolved (withHomes).
+	configuredHomes map[string]string
 }
 
 // maxFloorGB bounds a readiness floor (1 PiB).
@@ -280,11 +296,48 @@ func (c *Config) validate() error {
 			return invalidField(f.name, "%s %d must be 0 (the default) to %d GiB", f.name, f.gb, maxFloorGB)
 		}
 	}
+	if c.TmpfsBudgetMB != nil {
+		if err := CheckTmpfsBudget(*c.TmpfsBudgetMB); err != nil {
+			return err
+		}
+	}
 	if c.GateCapMB < 0 {
 		return invalidField("gate_cap_mb", "gate_cap_mb %d must be 0 (the default) or positive", c.GateCapMB)
 	}
 	if c.MinFreeGB < 0 {
 		return invalidField("min_free_gb", "min_free_gb %d must be 0 (the default) or positive", c.MinFreeGB)
+	}
+	if c.L1CapMB < 0 || c.L1CapMB > proto.MaxTmpfsBudgetMB {
+		return invalidField("l1_cap_mb", "l1_cap_mb %d must be 0 to %d", c.L1CapMB, int64(proto.MaxTmpfsBudgetMB))
+	}
+	for _, r := range c.L1Roots {
+		if !filepath.IsAbs(r) || filepath.Clean(r) != r || r == "/" {
+			return invalidField("l1_roots", "l1_roots: %q is not a clean absolute path below /", r)
+		}
+	}
+	for eng, home := range c.AgentEngineHomes {
+		if !proto.ValidEngine(eng) {
+			return invalidField("agent_engine_homes", "agent_engine_homes: engine %q", eng)
+		}
+		if !filepath.IsAbs(home) || filepath.Clean(home) != home || home == "/" {
+			return invalidField("agent_engine_homes", "agent_engine_homes[%s]: %q is not a clean absolute path below /", eng, home)
+		}
+	}
+	if c.L1CapMB < 0 || c.L1CapMB > proto.MaxTmpfsBudgetMB {
+		return invalidField("l1_cap_mb", "l1_cap_mb %d must be 0 to %d", c.L1CapMB, int64(proto.MaxTmpfsBudgetMB))
+	}
+	for _, r := range c.L1Roots {
+		if !filepath.IsAbs(r) || filepath.Clean(r) != r || r == "/" {
+			return invalidField("l1_roots", "l1_roots: %q is not a clean absolute path below /", r)
+		}
+	}
+	for eng, home := range c.AgentEngineHomes {
+		if !proto.ValidEngine(eng) {
+			return invalidField("agent_engine_homes", "agent_engine_homes: engine %q", eng)
+		}
+		if !filepath.IsAbs(home) || filepath.Clean(home) != home || home == "/" {
+			return invalidField("agent_engine_homes", "agent_engine_homes[%s]: %q is not a clean absolute path below /", eng, home)
+		}
 	}
 	for ns, q := range c.GCQuotas {
 		if _, ok := cas.DefaultQuotas[ns]; !ok {
@@ -293,6 +346,16 @@ func (c *Config) validate() error {
 		if q <= 0 || q > maxQuotaBytes {
 			return invalidField("gc_quotas", "gc_quotas[%q] %d must be 1 to %d bytes", ns, q, int64(maxQuotaBytes))
 		}
+	}
+	return nil
+}
+
+// CheckTmpfsBudget bounds a tmpfs_budget_mb (from the file or the enrolled
+// spec) to what a heartbeat can carry: 0 (no tmpfs reservation fits, so no
+// tmpfs-backed gate runs) to proto.MaxTmpfsBudgetMB MB (its bytes fit int64).
+func CheckTmpfsBudget(mb int64) error {
+	if mb < 0 || mb > proto.MaxTmpfsBudgetMB {
+		return invalidField("tmpfs_budget_mb", "tmpfs_budget_mb %d must be 0 to %d", mb, int64(proto.MaxTmpfsBudgetMB))
 	}
 	return nil
 }

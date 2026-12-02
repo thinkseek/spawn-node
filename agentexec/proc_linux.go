@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // procStat returns the /proc/<pid>/stat fields after the command name:
@@ -57,4 +58,33 @@ func processExited(pid int) bool {
 		return true
 	}
 	return false
+}
+
+// userHZ is the clock-tick rate of /proc times (USER_HZ: 100 on Linux).
+const userHZ = 100
+
+// procTicksNow is the time since boot in /proc starttime ticks (0 when
+// /proc/uptime cannot be read: no watermark).
+func procTicksNow() uint64 {
+	b, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0
+	}
+	f := strings.Fields(string(b))
+	if len(f) == 0 {
+		return 0
+	}
+	secs, err := strconv.ParseFloat(f[0], 64)
+	if err != nil || secs < 0 {
+		return 0
+	}
+	return uint64(secs * userHZ)
+}
+
+// reapJobProcesses SIGKILLs this user's live processes carrying the
+// launch identity (see reapJobProcessesAt) in /proc.
+func reapJobProcesses(q ReapQuery) (int, error) {
+	return reapJobProcessesAt("/proc", os.Getuid(), q, func(pid int) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
 }

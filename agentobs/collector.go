@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -18,6 +16,9 @@ type HerdrTerminalInfo struct {
 	Address string
 	Alive   bool
 	Exit    *int
+	Signal  *int   // the signal that ended it (spawn-hc "signal"), nil when none
+	State   string // spawn-hc "state" ("running", "finished", ...), "" when absent
+	Reason  string // why it finished (spawn-hc "reason": "holder_lost", ...), "" when absent
 	PID     int
 	Title   string
 }
@@ -138,45 +139,4 @@ func BuildObservedEvent(in ObservationInput) (proto.AgentEventEntry, error) {
 	}
 	RedactEvent(&entry)
 	return entry, nil
-}
-
-// TailTranscriptFile incrementally reads complete newline-terminated lines from
-// path starting at offset, returning only lines complete up to the last '\n'.
-func TailTranscriptFile(path string, offset int64, maxBytes int64) ([]string, int64, error) {
-	if maxBytes <= 0 {
-		maxBytes = 512 * 1024
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, offset, err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, offset, err
-	}
-	if fi.Size() <= offset {
-		return nil, offset, nil
-	}
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return nil, offset, err
-	}
-	buf, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil {
-		return nil, offset, err
-	}
-	lastNL := bytes.LastIndexByte(buf, '\n')
-	if lastNL < 0 {
-		return nil, offset, nil
-	}
-	chunk := buf[:lastNL+1]
-	rawLines := bytes.Split(bytes.TrimSuffix(chunk, []byte("\n")), []byte("\n"))
-	lines := make([]string, 0, len(rawLines))
-	for _, rl := range rawLines {
-		s := strings.TrimSpace(string(rl))
-		if s != "" {
-			lines = append(lines, s)
-		}
-	}
-	return lines, offset + int64(len(chunk)), nil
 }

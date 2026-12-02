@@ -16,22 +16,25 @@ import (
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/internal/hostmem"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/tiers"
 )
 
 // Default floors, below which the node goes unready.
 const (
 	DefaultRootFloor uint64 = 4 << 30  // "/": room for mktemp, TMPDIR, git and the logs
 	DefaultWorkFloor uint64 = 16 << 30 // node data: a fetch, a mirror update, an agent's checkout
-	MinMemFloor      uint64 = 2 << 30
+	MinMemFloor             = tiers.MinMemLow
 )
 
-// DefaultMemFloor is the memory floor when none is configured: a sixteenth
-// of RAM, at least 2 GiB. It lies well under the Tier-0 reserve
-// (hostmem.Reserve), so a small host still takes work.
-func DefaultMemFloor(total uint64) uint64 { return max(MinMemFloor, total/16) }
+// DefaultMemFloor is the memory floor when none is configured: W2 of the
+// storage tiers, a sixteenth of RAM, at least 4 GiB (tiers.MemLowFloor).
+// It lies well under the Tier-0 reserve (hostmem.Reserve), so a small host
+// still takes work.
+func DefaultMemFloor(total uint64) uint64 { return tiers.MemLowFloor(total) }
 
-// Recovery is where a low resource is ready again: 5/4 of its floor, so
-// usage hovering at the floor does not flap the node.
+// Recovery is where a low disk is ready again: 5/4 of its floor, so usage
+// hovering at the floor does not flap the node. Memory clears at twice its
+// floor (W2, tiers.MemLowClear).
 func Recovery(floor uint64) uint64 { return floor + floor/4 }
 
 // PressureLevel is under which a resource is under pressure: twice its
@@ -77,23 +80,31 @@ type Config struct {
 type level struct{ low bool }
 
 // update applies a reading and reports whether the verdict changed: low
-// under the floor, ready again only at Recovery(floor).
-func (l *level) update(avail, floor uint64) bool {
-	next := nextLow(l.low, avail, floor)
+// under the floor, ready again only at clear.
+func (l *level) update(avail, floor, clear uint64) bool {
+	next := nextLow(l.low, avail, floor, clear)
 	changed := next != l.low
 	l.low = next
 	return changed
 }
 
 // nextLow is the verdict after a reading, from low before it.
-func nextLow(low bool, avail, floor uint64) bool {
+func nextLow(low bool, avail, floor, clear uint64) bool {
 	switch {
 	case !low && avail < floor:
 		return true
-	case low && avail >= Recovery(floor):
+	case low && avail >= clear:
 		return false
 	}
 	return low
+}
+
+// clearAt is where r's resource is ready again.
+func (r reading) clearAt() uint64 {
+	if r.memory {
+		return tiers.MemLowClear(r.floor)
+	}
+	return Recovery(r.floor)
 }
 
 // Monitor is a node's readiness, kept between checks for the hysteresis.
@@ -217,11 +228,11 @@ func (m *Monitor) Check() []proto.UnreadyReason {
 			continue
 		case r.memory && r.err != nil:
 		default:
-			if r.lvl.update(r.avail, r.floor) {
+			if r.lvl.update(r.avail, r.floor, r.clearAt()) {
 				if r.lvl.low {
 					m.cfg.Logf("readiness: %s under its floor (%s available, floor %s%s): %s", r.name, size(r.avail), size(r.floor), cause(r.err), r.reason)
 				} else {
-					m.cfg.Logf("readiness: %s back at %s available (ready from %s): %s cleared", r.name, size(r.avail), size(Recovery(r.floor)), r.reason)
+					m.cfg.Logf("readiness: %s back at %s available (ready from %s): %s cleared", r.name, size(r.avail), size(r.clearAt()), r.reason)
 				}
 			}
 			if r.avail < PressureLevel(r.floor) {
@@ -271,7 +282,7 @@ func (m *Monitor) Preview(f Floors, workDirs, missing []string) []proto.UnreadyR
 			continue
 		case r.memory && r.err != nil:
 		default:
-			low = nextLow(low, r.avail, r.floor)
+			low = nextLow(low, r.avail, r.floor, r.clearAt())
 		}
 		if low {
 			out = append(out, r.reason)
