@@ -115,14 +115,52 @@ User units in [`deploy/systemd/`](./deploy/systemd/), all free of database crede
 | `spawn-node-out.service` | `front --serve outbound` on `%t/spawn/out.sock`; API key via `LoadCredential` | `GOMEMLIMIT=128MiB`, `MemoryMax=256M` |
 | `spawn-node.service` | `run` (the worker daemon); `KillMode=mixed`, `TimeoutStopSec=360`, SIGHUP reload | `GOMEMLIMIT=512MiB`, `MemoryMax=infinity` (gates budgeted by the node) |
 
-Each reads optional overrides from `~/.config/spawn/node-{edge,gw,out}.env`. The core side ships in `thinkseek/spawn`.
+The three front units read optional overrides from `~/.config/spawn/node-{edge,gw,out}.env` (`node-edge.env`, `node-gw.env`, `node-out.env`); the worker unit `spawn-node.service` reads `~/.config/spawn/node.env`. All four files are optional (the units use `EnvironmentFile=-...`). The Rust `spawn-node-gateway.service` shipped by the core side in `thinkseek/spawn` reads `~/.config/spawn/node-gateway.env` (a non-optional `EnvironmentFile=` directive there).
+
+## Environment variables
+
+The user units in [`deploy/systemd/`](./deploy/systemd/) wire the operator-facing variables below; the same names may be supplied through the optional `~/.config/spawn/node.env` and `node-{edge,gw,out}.env` files (the units call them optional non-secret overrides). Every value is non-secret configuration: credentials are delivered via `LoadCredential` or the credential file, never through these variables. For durations and flag values the resolution order is explicit CLI flag, then environment variable, then `node.json` / built-in default.
+
+**Gateway and worker daemon.**
+
+| Variable | Default / shipped value | Semantics and consumer |
+| --- | --- | --- |
+| `SPAWN_NODE_GATEWAY` | `http://127.0.0.1:18096` (`spawn-node.service`) | Base URL of the node gateway the `run` worker beats to and dials; consumed as `run --gateway` (required; production uses signed HTTPS). |
+| `SPAWN_NODE_ROOT` | `%h/.spawn-node` (`spawn-node.service`) | Worker state root (identity, leases, spec); `run --root`; code default `$HOME/.spawn-node`. |
+| `SPAWN_NODE_CONFIG` | `%h/.config/spawn/node.json` (`spawn-node.service`) | Path to the optional JSON node config; `run --config`; SIGHUP reloads it as one transaction between beats. |
+| `SPAWN_NODE_DRAIN_TIMEOUT` | `5m` (unit and built-in default) | Drain budget for gates on SIGTERM/SIGUSR1; `run --drain-timeout`; `TimeoutStopSec=360` must stay at least this plus 60 s. |
+| `SPAWN_NODE_SHUTDOWN_TIMEOUT` | `30s` (built-in) | Grace for HTTP/UDS connection drain in `front` and `coord`; `--shutdown-timeout`. |
+| `SPAWN_NODE_GATEWAY_KEY_FILE` | `%h/.config/spawn/node-gateway.pk8` (`spawn-node-gw.service`) | Primary Ed25519 PKCS#8 key (mode `0600`, generated on first start if absent) for `front --serve node`; `--node-key-file`; required by the node role. |
+| `SPAWN_NODE_GATEWAY_CELLS` | `c0` (`spawn-node-gw.service`; code default `c0`) | Comma-separated cell IDs served by the node gateway; `--cells`; distinct from the enroll `--cell`. |
+| `SPAWN_HERDR_SOCKET` | Auto-discovered under `$XDG_RUNTIME_DIR/herdr-core` and sibling paths | Explicit herdr-core UDS endpoint for terminal RPC (`agentexec`); takes precedence over `HERDR_SOCKET` and the filesystem scan; also settable via the `herdr_socket` key in `node.json`. |
+
+**Storage and artifacts.**
+
+| Variable | Default / shipped value | Semantics and consumer |
+| --- | --- | --- |
+| `SPAWN_CAS_DIR` | `%h/.local/share/spawn-rsi/cas` (`spawn-node-gw.service`) | Shared `d6-cas-v1` content-addressed store directory; `front --serve node --cas`. |
+| `SPAWN_NODE_ARTIFACTS` | `%h/.local/share/spawn-rsi/node-artifacts` (`spawn-node-gw.service`) | Node artifacts / registry-manifest directory; `--artifacts`. |
+| `SPAWN_NODE_RESULTS` | `%h/.local/share/spawn-rsi/node-results` (`spawn-node-gw.service`) | Node job-result directory; `--results`. |
+
+**Edge and outbound socket.**
+
+| Variable | Default / shipped value | Semantics and consumer |
+| --- | --- | --- |
+| `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787` (`spawn-node-edge.service`; code default) | Listen address of the HTTP/SSE edge front; `front --serve edge --listen`; loopback by default. |
+| `SPAWN_WEB_DIR` | `%h/.local/share/spawn-rsi/web` (`spawn-node-edge.service`) | Directory of the optional static web distribution served by the edge; `--web`. |
+| `SPAWN_OUT_SOCK` | `$XDG_RUNTIME_DIR/spawn/out.sock` (the out unit passes `%t/spawn/out.sock`) | UDS path of the private outbound unary-RPC relay; `front --serve outbound --out-sock`. |
+| `SPAWN_OUT_ALLOWLIST` | `https://api.typesafe.ai/v1/systemone` (`spawn-node-out.service`) | Comma-separated strict allowlist of outbound HTTPS URLs for `/out/v1/jev/call`; `--jev-allowlist`. |
+
+Grant and child-process environment names — the `AGENT_GRANT_ENV` allowlist and the eight `NODE_OWNED_ENV` names (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`) — are wire/contract variables enforced by the Rust core rather than operator unit settings; see [Node protocol v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md) and the [AR-5B remote agent contract](https://github.com/thinkseek/spawn/blob/main/docs/ar-5b-remote-agent-contract.md) in `thinkseek/spawn`.
 
 ## Build & test
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # all 33 packages with tests (36 in all)
+CGO_ENABLED=0 go test -count=1 ./...     # 34 packages with tests (37 in all) at pin 4e11212b
 ```
+
+Census note (2026-12-02, Stage 3 arbitration ticket `node-doc-1`): the count is recomputed from tracked `.go` files with `git ls-tree -r` (excluding `testdata/` and dot/underscore path parts; a package counts as tested when its directory contains a `_test.go`): at pin `4e11212b9ea8ce39b27e97212259d3008273749e` the tree has **37 Go packages total, 34 with tests** (the three without `_test.go` are the test-helper packages `internal/fakegw`, `internal/fakehost` and `internal/testrepo`). The unmerged `feat/ar5c-agent-runtime` PR [#35](https://github.com/thinkseek/spawn-node/pull/35) at `fb11f61dad45938102508772181388789decbb88` reaches **38 packages / 35 with tests**; the README count will be refreshed again after that merge (tracked as deferred item D4).
 
 Race detector: `go test -race -count=1 ./...` on macOS. On Linux `-race` needs cgo, which the sandbox refuses, so leave out `sandbox` and the packages that import it:
 
