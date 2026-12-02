@@ -44,8 +44,10 @@ func startUDSHerdrMock(t *testing.T, sock string) net.Listener {
 					}
 					var res any
 					switch req.Method {
+					case "hello":
+						res = map[string]any{"generation": 1, "version": "0.1.22", "core": map[string]any{"id": "herdr-core", "name": "herdr-core"}}
 					case "server.status":
-						res = map[string]any{"generation": 1, "session": "spawn", "version": "herdr-0.9.0"}
+						res = map[string]any{"session": "spawn", "version": "herdr-0.9.0"}
 					case "terminal.list":
 						res = []string{"a-agent01"}
 					default:
@@ -193,11 +195,11 @@ func TestVerifySocketOwnerAndModeRealUmask022(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	hp := ProbeHerdr(ctx, sock)
-	if !hp.OK || hp.Generation != 1 || hp.Version != "herdr-0.9.0" {
+	if !hp.OK || hp.Generation != 1 || hp.Version != "0.1.22" {
 		t.Fatalf("ProbeHerdr(umask-022) = %+v", hp)
 	}
 	st, err := NewHerdrClient(sock).ServerStatus(ctx)
-	if err != nil || st.Generation != 1 || st.Version != "herdr-0.9.0" {
+	if err != nil || st.Version != "herdr-0.9.0" {
 		t.Fatalf("ServerStatus(umask-022) = (%+v, %v)", st, err)
 	}
 

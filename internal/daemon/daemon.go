@@ -32,6 +32,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/hostmem"
 	"github.com/thinkseek/spawn-node/internal/nodegc"
 	"github.com/thinkseek/spawn-node/internal/readiness"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/power"
@@ -40,6 +41,7 @@ import (
 	"github.com/thinkseek/spawn-node/sandbox"
 	"github.com/thinkseek/spawn-node/spec"
 	nodesync "github.com/thinkseek/spawn-node/sync"
+	"github.com/thinkseek/spawn-node/tiers"
 	"github.com/thinkseek/spawn-node/watchdog"
 )
 
@@ -65,9 +67,11 @@ type Options struct {
 	// TelemetryFlushInterval rate-limits background telemetry.json writes (zero: defaultTelemetryFlushInterval).
 	TelemetryFlushInterval time.Duration
 	// Agent readiness and platform hooks (primarily for tests).
-	SandboxSupported       func() bool
-	ProbeHerdr             func(ctx context.Context, sock string) agentexec.HerdrProbeResult
-	ProbeEngine            func(ctx context.Context, engine, bin string) agentexec.EngineProbeResult
+	SandboxSupported func() bool
+	ProbeHerdr       func(ctx context.Context, sock string) agentexec.HerdrProbeResult
+	ProbeEngine      func(ctx context.Context, engine, bin string) agentexec.EngineProbeResult
+	// ProbeJail replaces the agent jail's smoke probe (tests; nil: run it).
+	ProbeJail              func(ctx context.Context, p agentexec.JailProbe) (string, error)
 	HerdrClient            agentexec.HerdrAPI
 	AgentEventPollInterval time.Duration
 	// Storage and gate probes behind readiness, the beat's telemetry and
@@ -103,12 +107,25 @@ type Node struct {
 	Router        *KindRouter
 	Submitter     *result.Submitter
 	Budget        *watchdog.Budget
+	Tiers         *tiers.Tiers
 	Watchdog      *watchdog.Watchdog
 	Readiness     *readiness.Monitor
 	baseMu        sync.Mutex
 	base          *spec.Spec
 	results       string
 	stateDir      string
+	// l1IDs is each known L1 root's id (RootIDFile; "": not known yet),
+	// under l1Mu; l1Gen counts its changes, l1SavedGen the last one
+	// L1RootsFile was saved at (a failed save leaves them apart: saved
+	// again at the next sweep). fsOf replaces the filesystem read (tests).
+	l1Mu       sync.Mutex
+	l1IDs      map[string]string
+	l1Gen      uint64
+	l1SavedGen uint64
+	fsOf       safedir.FSIDFunc
+	// specBase is the configured spec for c (BaseSpec; tests replace it):
+	// what a jail rebuilt after a sweep probes again from.
+	specBase func(c *Config) (*spec.Spec, error)
 
 	// Host storage, for the beat, readiness and the GC.
 	disks     hostdisk.Host
@@ -146,9 +163,37 @@ type Node struct {
 	dataDirs    []string // readiness's work dirs at boot
 	gateOffered atomic.Bool
 	probeGate   func() []string // the gate executor's missing programs
-	reprobe     func(ctx context.Context, base *spec.Spec, c *Config) *spec.Spec
-	reloads     reloadCounters
-	logf        func(format string, a ...any)
+	reprobe     func(ctx context.Context, base *spec.Spec, c *Config, jailVersion string) (*spec.Spec, map[string]string)
+	buildJail   func(ctx context.Context, c *Config) (*agentexec.Jail, string)
+	jailMasks   func(c *Config) (agentexec.MaskSet, error) // what buildJail's jail hides for c
+	// homesSeen is every engine home in force since boot, as configured
+	// (with the directories it resolved to at boot or when staged) and as
+	// resolved (homesMu): one a reload retired stays hidden (its logins,
+	// its transcripts). Never resolved again.
+	homesMu   sync.Mutex
+	homesSeen map[string][]string
+	// homePins pin the engine homes in force (homesMu): closed when a
+	// reload replaces them and when the daemon exits.
+	homePins map[string]agentexec.HomePin
+	// activeHomes is the engine homes in force, each engine with every
+	// form (as configured, as resolved when committed): reloadMu.
+	activeHomes []string
+	// canonHomes is the engine homes in force as resolved when committed
+	// (reloadMu): a reload resolving them otherwise publishes the spec
+	// again (an engine's home there now, or gone).
+	canonHomes map[string]string
+	// gatesInFlight and agentsInFlight (tests; nil: the executors\'
+	// InFlight) count the jobs still holding a slot or charges.
+	gatesInFlight, agentsInFlight func() int
+	unattended                    func(base *spec.Spec, c *Config) bool
+	rootPaths                     func(c *Config) []string
+	homeConflict                  func(c *Config) error // engine homes (withHomes) overlapping protected paths
+	beforeClaim                   func()                // tests: between the lease snapshot and the claim
+	// beforeRelease runs before a sweep's release (tests).
+	beforeRelease func()
+	jailVersion   string // versions["agent-jail"] of the jail in force (reloadMu)
+	reloads       reloadCounters
+	logf          func(format string, a ...any)
 }
 
 // BaseSpec merges the configuration over the enrolled spec.
@@ -172,8 +217,8 @@ func BaseSpec(enrolled []byte, c *Config) (*spec.Spec, error) {
 	if c.Capacities != nil {
 		s.CapacitiesTotal = c.Capacities
 	}
-	if c.TmpfsBudgetMB != 0 {
-		s.TmpfsBudgetMB = c.TmpfsBudgetMB
+	if c.TmpfsBudgetMB != nil {
+		s.TmpfsBudgetMB = *c.TmpfsBudgetMB
 	}
 	if c.Versions != nil {
 		s.Versions = c.Versions
@@ -262,6 +307,73 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	// Fail closed before a boot is spent: a budget no beat could carry
+	// (also one inherited from spec.json) never starts the node.
+	if err := CheckTmpfsBudget(base.TmpfsBudgetMB); err != nil {
+		return fmt.Errorf("enrolled spec or config: %w", err)
+	}
+	sandboxSupportedFn := o.SandboxSupported
+	if sandboxSupportedFn == nil {
+		sandboxSupportedFn = sandbox.Supported
+	}
+	nsSupported := sandboxSupportedFn()
+	disks := o.Disks
+	if disks == nil {
+		disks = hostdisk.Local{}
+	}
+	// The engine homes in force are the directories they resolve to now,
+	// once (canonicalHomes): every check below, the jail, the masks and
+	// the agent executor use those (and the configured paths are checked
+	// too), never an alias resolved again later.
+	// Each is pinned too (pinHomes): its directory's inode, held open for
+	// as long as it is in force, checked again before every admission and
+	// launch.
+	canon, bootPins := pinHomes(canonicalHomes(c.AgentEngineHomes))
+	var n *Node
+	defer func() {
+		if n == nil {
+			closePins(bootPins)
+			return
+		}
+		n.homesMu.Lock()
+		pins := n.homePins
+		n.homePins = nil
+		n.homesMu.Unlock()
+		closePins(pins)
+	}()
+	// Zero writes to "/" (§1.5), before a boot or a store is written: a
+	// node that would offer unattended capacity (gates in the namespace
+	// sandbox, or agents in the jail) refuses to start with node data on
+	// the root device.
+	if unattendedOffered(base, c, nsSupported, o.Launcher == nil) {
+		if err := checkRootWrites(disks, append(rootWritePaths(st.Dir, o.Root, c), rootWritePaths(st.Dir, o.Root, withHomes(c, canon))...)); err != nil {
+			return err
+		}
+	}
+	// Engine homes never overlap node data, the spawn-hc sockets, a
+	// forbid_readable_paths entry or each other, nor contain a masked
+	// credential (boot and every reload).
+	homeConflict := func(c *Config) error {
+		wr, awr := c.WorkRoots(o.Root)
+		node := []string{st.Dir, filepath.Join(o.Root, "cas"), filepath.Join(o.Root, "results"), wr, awr, o.ConfigPath}
+		node = append(node, agentexec.HerdrMaskDirs(c.HerdrSocket, os.Environ())...)
+		roots := slices.Clone(c.L1Roots)
+		if n != nil && n.Tiers != nil {
+			roots = append(roots, n.Tiers.L1Roots()...) // held and retained former roots
+		}
+		for _, r := range roots {
+			node = append(node, filepath.Join(r, "spawn-node"))
+		}
+		userHome, _ := os.UserHomeDir()
+		creds := agentexec.MaskSet{Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR")}.Masks()
+		return engineHomeConflict(c.AgentEngineHomes, node, c.ForbidReadablePaths, creds)
+	}
+	if err := homeConflict(c); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if err := homeConflict(withHomes(c, canon)); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
 	bootID, counter, err := st.NextBoot()
 	if err != nil {
 		return err
@@ -270,14 +382,19 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	sandboxSupportedFn := o.SandboxSupported
-	if sandboxSupportedFn == nil {
-		sandboxSupportedFn = sandbox.Supported
-	}
-	nsSupported := sandboxSupportedFn()
 
-	n := &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir,
-		cfg: c, enrolled: enrolled, tier: tierOf(base, c), logf: logf}
+	n = &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir,
+		cfg: c, enrolled: enrolled, tier: tierOf(base, c), logf: logf, homePins: bootPins}
+	// The L1 roots known last, read (strictly) before anything touches an
+	// L1 root or the leases open; each configured root checked to be its
+	// own disk (its persisted id there) before anything is made on it.
+	persistedRoots, err := loadL1Roots(st.Dir)
+	if err != nil {
+		return fmt.Errorf("startup: %w", err)
+	}
+	if err := n.checkConfiguredRoots(c.L1Roots, persistedRoots); err != nil {
+		return fmt.Errorf("startup: %w", err)
+	}
 	launcher := o.Launcher
 	if launcher == nil {
 		switch c.Sandbox {
@@ -300,27 +417,113 @@ func Run(ctx context.Context, o Options) error {
 	}
 	probeEngineFn := o.ProbeEngine
 	if probeEngineFn == nil {
-		probeEngineFn = agentexec.ProbeEngine
+		// Resolved once in the workers' PATH (gate_path): the probe and
+		// every launch run the same binary.
+		workerPath := agentexec.WorkerPath(c.GatePath)
+		probeEngineFn = func(ctx context.Context, engine, bin string) agentexec.EngineProbeResult {
+			return agentexec.ProbeEngineIn(ctx, engine, bin, workerPath)
+		}
 	}
 	workRoot, agentWorkRoot := c.WorkRoots(o.Root)
+	// Absolute once, for every mask, plan and job directory below.
+	if agentWorkRoot, err = filepath.Abs(agentWorkRoot); err != nil {
+		return fmt.Errorf("agent_work_root: %w", err)
+	}
+	home, _ := os.UserHomeDir()
+	scratch := o.Root
+	if len(c.L1Roots) > 0 {
+		scratch = c.L1Roots[0]
+	}
+	baseMasks := agentexec.MaskSet{
+		StateDir: st.Dir, CAS: store.Root, Results: n.results, AgentRoot: agentWorkRoot,
+		GateJobs: filepath.Join(workRoot, "w"), ConfigFile: o.ConfigPath, ForbidReadable: c.ForbidReadablePaths,
+		Home: home, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
+		HerdrSocket: c.HerdrSocket, Environ: os.Environ(),
+	}
+	n.noteEngineHomes(c.AgentEngineHomes, canon)
+	n.activeHomes = engineHomeForms(canon)
+	n.canonHomes = canon
+	// jailMasks is what the jail hides for a configuration whose engine
+	// homes are canonical (resolved once: never resolved again here): the
+	// parents of its engine homes (each job's own home bound back), and
+	// every engine home a reload retired since boot (never readable again,
+	// even under a parent no longer masked).
+	n.jailMasks = func(c *Config) (agentexec.MaskSet, error) { return n.jailMaskSet(baseMasks, c) }
+	// buildJail builds and probes the jail for a configuration's engine
+	// homes (boot, a restored job on a removed L1 root, and a reload that
+	// changes them).
+	n.buildJail = func(ctx context.Context, c *Config) (*agentexec.Jail, string) {
+		return n.jailFor(c, func(m agentexec.MaskSet) (*agentexec.Jail, string) {
+			return jailSetup(ctx, c, nsSupported, o.Launcher == nil, st.Dir, scratch, m, o.ProbeJail, logf)
+		}, logf)
+	}
+	n.unattended = func(base *spec.Spec, c *Config) bool {
+		return unattendedOffered(base, c, nsSupported, o.Launcher == nil)
+	}
+	n.rootPaths = func(c *Config) []string { return rootWritePaths(st.Dir, o.Root, c) }
+	// A reload's engine homes (c's as resolved when staged, withHomes:
+	// checked as configured and as resolved) also never overlap a home
+	// retired since boot (an active home over or under it would bind it
+	// back writable); a retired home configured again is in force, not
+	// retired.
+	n.homeConflict = func(c *Config) error {
+		retired := n.retiredEngineHomes(c)
+		for _, homes := range []map[string]string{c.configuredHomes, c.AgentEngineHomes} {
+			if err := homeConflict(withHomes(c, homes)); err != nil {
+				return err
+			}
+			if len(retired) > 0 {
+				if err := retiredHomeConflict(homes, retired); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	// Built before the tiers: over c's L1 roots alone (rejailHeldRoots
+	// adds the roots restored jobs still hold).
+	jailRoots := n.l1RootsFor(c)
+	jail, jailVersion := n.buildJail(ctx, withHomes(c, canon))
+	n.jailVersion = jailVersion
 
 	var agentPoll bool
 	n.baseMu.Lock()
-	effSpec := prepareEffectiveSpec(ctx, n.base, c, nsSupported, o.Launcher == nil, probeHerdrFn, probeEngineFn,
+	// The configured spec, never probed: every later probe starts from it
+	// (as a reload's does), never from a probe's result.
+	configuredBase := n.base
+	effSpec, engines := prepareEffectiveSpec(ctx, configuredBase, withHomes(c, specHomes(c.AgentEngineHomes, canon)), nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
 		func(what, detail string) { logf("agent probe: %s: %s", what, detail) })
 	n.base = effSpec
 	agentCaps := agentCapacitiesFromSpec(effSpec)
 	agentPoll = len(agentCaps) > 0 || len(c.AgentEngines) > 0 || o.HerdrClient != nil
 	n.baseMu.Unlock()
-	n.reprobe = func(ctx context.Context, base *spec.Spec, c *Config) *spec.Spec {
+	n.reprobe = func(ctx context.Context, base *spec.Spec, c *Config, jailVersion string) (*spec.Spec, map[string]string) {
 		// A reload logs what the probe decided, never its detail (paths
 		// from the file, an engine's own output).
-		return prepareEffectiveSpec(ctx, base, c, nsSupported, o.Launcher == nil, probeHerdrFn, probeEngineFn,
+		return prepareEffectiveSpec(ctx, base, c, nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
 			func(what, _ string) { logf("config reload: agent probe: %s", what) })
 	}
 	n.Budget = watchdog.NewBudget(base.TmpfsBudgetMB)
+	n.disks, n.memory = disks, o.Memory
+	if n.memory == nil {
+		n.memory = hostmem.Read
+	}
+	// The storage tiers (§1.2): L0 is the tmpfs budget's ledger, bounded
+	// by the cgroup-aware ephemeral RAM budget; L1 the data mounts, above
+	// the readiness floor of node data (F_L1).
+	n.Tiers = tiers.New(tiers.Config{
+		L0: n.Budget, L1CapMB: c.L1CapMB, L1Roots: c.L1Roots, Memory: n.memory, Statfs: n.disks.Statfs,
+		NoRAMBound: !launcher.Isolated(),
+		FloorL1: func() uint64 {
+			if n.Readiness == nil {
+				return readiness.DefaultWorkFloor
+			}
+			return n.Readiness.Floors().Work
+		},
+	})
 	n.Watchdog = watchdog.New(watchdog.HostProbe{})
 	n.Watchdog.Logf = logf
+	n.Watchdog.Tiers = tiers.Watch(n.Tiers)
 	if watchdog.Supported() {
 		if err := n.Watchdog.Baseline(); err != nil {
 			logf("watchdog: %v", err)
@@ -333,6 +536,15 @@ func Run(ctx context.Context, o Options) error {
 		Logf:        logf,
 		OnTelemetry: n.MarkTelemetryDirty,
 	}
+	// Each launch's job directory as the launches file recorded it (a
+	// lease from before Entry.JobDir, or one recorded before its Add):
+	// read, as the L1 roots known last were, before the leases open
+	// (their recovery drops what it cannot recover), an unreadable one
+	// stopping startup with nothing changed.
+	launchDirs, err := agentexec.LaunchJobDirs(filepath.Join(st.Dir, agentexec.LaunchesFile))
+	if err != nil {
+		return fmt.Errorf("startup: %w", err)
+	}
 	n.Leases, err = leases.Open(st.Dir, n.results, leases.Options{
 		Edge: func(e string) {
 			if n.Loop != nil {
@@ -343,11 +555,37 @@ func Run(ctx context.Context, o Options) error {
 			}
 		},
 		Logf: logf,
+		// H5: an agent job running when the node stopped whose wrapper
+		// had handed its work back keeps it: its result is rebuilt from the
+		// hand-back before anything sweeps its job directory.
+		Recover: func(e leases.Entry, resultDir string) (int, bool) {
+			hostName, _ := os.Hostname()
+			env := result.Env{Host: strings.SplitN(hostName, ".", 2)[0], Node: base.Name, Tier: tierOf(base, c)}
+			return recoverAgentResult(e, resultDir, primary, identity.NodeID(key), jobDirCandidates(c, agentWorkRoot, e, launchDirs[proto.JobEpoch{JobID: e.JobID, LeaseEpoch: e.LeaseEpoch}]), env, logf)
+		},
 	})
 	if err != nil {
 		return err
 	}
 	defer n.Leases.Close()
+	// Former L1 roots still holding job directories (a lease's, a
+	// launch's, or left unswept) stay masked: by every gate and every
+	// agent jail (the jail is rebuilt over them after reconcile).
+	jobDirs := n.Leases.JobDirs()
+	for _, d := range launchDirs {
+		jobDirs = append(jobDirs, d)
+	}
+	if err := n.retainFormerRoots(c.L1Roots, persistedRoots, jobDirs, logf); err != nil {
+		return fmt.Errorf("startup: %w", err)
+	}
+	// Before the leases close (defers run last-first): agents still
+	// settling stop waiting at once (their charges withheld), so a lease
+	// kill waiting on a settling job's Done never holds up shutdown.
+	defer func() {
+		if n.AgentExecutor != nil {
+			n.AgentExecutor.Close()
+		}
+	}()
 	n.Submitter.Leases = n.Leases
 
 	fetcher := &artifacts.Fetcher{
@@ -367,13 +605,12 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
-	home, _ := os.UserHomeDir()
 	host, _ := os.Hostname()
 	holds := n.Syncer.Holds()
 	n.Executor, err = executor.New(executor.Config{
-		Root: o.Root, WorkRoot: workRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
-		Launcher: launcher, Budget: n.Budget, Watchdog: n.Watchdog, Git: c.Git,
-		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir,
+		Root: o.Root, WorkRoot: workRoot, AgentWorkRoot: agentWorkRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
+		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, EnsureL1JobDirs: n.ensureConfiguredJobDirs, Watchdog: n.Watchdog, Git: c.Git,
+		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen, HerdrSocket: c.HerdrSocket,
 		Path: c.GatePath, Home: home, RustupHome: c.RustupHome, GatePGBin: c.GatePGBin,
 		GateCapMB: c.GateCapMB, MinFreeGB: c.MinFreeGB,
 		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
@@ -416,13 +653,6 @@ func Run(ctx context.Context, o Options) error {
 	defer func() { _ = n.PersistTelemetry() }()
 	defer func() { stopBG(); wg.Wait(); n.syncWG.Wait() }()
 
-	n.disks, n.memory = o.Disks, o.Memory
-	if n.disks == nil {
-		n.disks = hostdisk.Local{}
-	}
-	if n.memory == nil {
-		n.memory = hostmem.Read
-	}
 	loadProbe := o.Load1
 	if loadProbe == nil {
 		loadProbe = hostload.ReadMilli
@@ -450,6 +680,8 @@ func Run(ctx context.Context, o Options) error {
 	}
 	gateCap, _ := effSpec.CapacitiesTotal.Get("gate_sandbox")
 	n.gateOffered.Store(gateCap > 0)
+	n.Executor.SetGateSlots(gateCap)
+	workDirs = append(workDirs, c.L1Roots...)
 	n.dataDirs = slices.Clone(workDirs)
 	n.gcPol.workDirs = slices.Clone(workDirs)
 	n.gcKick = make(chan struct{}, 1)
@@ -479,7 +711,7 @@ func Run(ctx context.Context, o Options) error {
 
 	n.Loop, err = heartbeat.New(heartbeat.Config{
 		Gateway: o.Gateway, Key: key, BootID: bootID, Primary: primary, CellID: initCell, Spec: enrolled,
-		Pools: initPools, TmpfsTotalMB: initTmpfs, Leases: n.Leases, Runner: runner,
+		Pools: initPools, TmpfsTotalMB: initTmpfs, TmpfsUsed: n.Budget.Used, Tiers: n.Tiers.Free, Leases: n.Leases, Runner: runner,
 		OnNeedSync: func(need map[string]string) {
 			if n.Loop != nil && n.Loop.State() != heartbeat.WorkerRunning {
 				return
@@ -497,6 +729,12 @@ func Run(ctx context.Context, o Options) error {
 		DrainTimeout: drainTimeout, Drain: o.Drain,
 		BuildSHA: buildinfo.SHA(), NodeVersion: buildinfo.Version,
 		Readiness: n.Readiness.Check, Storage: n.storageTelemetry, Load1: loadProbe,
+		Withheld: func(running []leases.Held) map[string]int64 {
+			if n.AgentExecutor == nil {
+				return nil
+			}
+			return n.AgentExecutor.Withheld(running)
+		},
 	})
 	if err != nil {
 		return err
@@ -525,7 +763,7 @@ func Run(ctx context.Context, o Options) error {
 		Tier:           tierOf(effSpec, c),
 		BootID:         bootID,
 		Capacities:     agentCaps,
-		Engines:        c.AgentEngines,
+		Engines:        engines,
 		Path:           c.GatePath,
 		Home:           home,
 		PollInterval:   o.AgentEventPollInterval,
@@ -533,7 +771,15 @@ func Run(ctx context.Context, o Options) error {
 		Herdr:          o.HerdrClient,
 		Pusher:         n.AgentPusher,
 		Cursors:        n.AgentCursors,
+		Jail:           jail,
+		EngineHomes:    canon,
+		HomePins:       bootPins,
+		Tiers:          n.Tiers,
+		Mirrors:        n.Executor,
+		Watchdog:       n.Watchdog,
 		Logf:           logf,
+		OnFault:        n.MarkTelemetryDirty,
+		LaunchesPath:   filepath.Join(st.Dir, agentexec.LaunchesFile),
 		OnFinished: func(proto.JobEpoch) {
 			n.MarkTelemetryDirty()
 			n.Submitter.Notify()
@@ -541,6 +787,43 @@ func Run(ctx context.Context, o Options) error {
 	})
 	if err != nil {
 		return err
+	}
+	// Agents a previous run left behind are settled (or held, tainted)
+	// before the first sweep and the first beat: their directories and
+	// capacity are never handed out while they may run.
+	if err := n.AgentExecutor.ReconcileDetached(ctx, func(je proto.JobEpoch) bool {
+		running, _ := n.Leases.Snapshot()
+		return slices.ContainsFunc(running, func(h leases.Held) bool { return h.JobEpoch == je })
+	}); err != nil {
+		// The launches file unreadable: which agents may still run, and
+		// whose directories they use, is unknown. Nothing is swept and no
+		// job admitted.
+		return fmt.Errorf("startup: reconcile agents left by the last run: %w", err)
+	}
+	// The engine homes never inside a retained former L1 root's job
+	// directories either (homeConflict reads the tiers' L1 roots now).
+	if err := homeConflict(c); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if err := homeConflict(withHomes(c, canon)); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	// A job restored on an L1 root no longer configured still sits there:
+	// every jail from the first beat masks that root too.
+	if eff, ok := n.rejailAfterReconcile(ctx, withHomes(c, canon), canon, bootPins, jailRoots, configuredBase,
+		func(ctx context.Context, base *spec.Spec, version string) (*spec.Spec, map[string]string) {
+			return prepareEffectiveSpec(ctx, base, withHomes(c, specHomes(c.AgentEngineHomes, canon)), nsSupported, o.Launcher == nil, version, probeHerdrFn, probeEngineFn,
+				func(what, detail string) { logf("agent probe: %s: %s", what, detail) })
+		}); ok {
+		effSpec = eff
+		agentCaps = agentCapacitiesFromSpec(effSpec)
+		agentPoll = len(agentCaps) > 0 || len(c.AgentEngines) > 0 || o.HerdrClient != nil
+	}
+	if err := n.persistL1Roots(); err != nil {
+		return fmt.Errorf("startup: save %s: %w", L1RootsFile, err)
+	}
+	if rm := n.sweepJobDirs(); len(rm) > 0 {
+		logf("startup: removed %d job directories no lease holds", len(rm))
 	}
 	if agentPoll {
 		n.Router.Agent = n.AgentExecutor
@@ -595,16 +878,27 @@ func agentCapacitiesFromSpec(s *spec.Spec) map[string]int64 {
 	return out
 }
 
+// validEngineHome: an absolute path to a directory that exists.
+func validEngineHome(home string) bool {
+	if home == "" || !filepath.IsAbs(home) {
+		return false
+	}
+	fi, err := os.Stat(home)
+	return err == nil && fi.IsDir()
+}
+
 func prepareEffectiveSpec(
 	ctx context.Context,
 	base *spec.Spec,
 	c *Config,
 	nsSupported bool,
 	defaultLauncher bool,
+	jailVersion string, // versions["agent-jail"]: "" off Linux, always
 	probeHerdrFn func(context.Context, string) agentexec.HerdrProbeResult,
 	probeEngineFn func(context.Context, string, string) agentexec.EngineProbeResult,
 	note func(what, detail string), // what is fixed text and engine names; detail may quote config values
-) *spec.Spec {
+) (*spec.Spec, map[string]string) {
+	resolved := map[string]string{} // engine -> the binary its probe resolved (what every launch runs)
 	out := base.Clone()
 	capMap := map[string]int64{}
 	var order []string
@@ -657,7 +951,33 @@ func prepareEffectiveSpec(
 			verMap[k] = v
 		}
 		for _, kv := range out.Versions {
+			if kv.K == agentexec.AgentJailVersion {
+				continue // only the probe says it (never off Linux)
+			}
 			setVer(kv.K, kv.V)
+		}
+		// AR-5C: this node runs agent runtime 2 (workspace grants), jailed
+		// where the probe passed, once an engine has a home that exists.
+		// With agent_engine_homes set, an engine without one is no pool
+		// (runtime 2 would refuse its every grant).
+		if len(c.AgentEngineHomes) > 0 {
+			homed := false
+			for _, eng := range slices.Sorted(maps.Keys(engineSet)) {
+				if validEngineHome(c.AgentEngineHomes[eng]) {
+					homed = true
+					continue
+				}
+				name := eng
+				if !proto.ValidEngine(name) {
+					name = "?"
+				}
+				note("engine "+name+" has no engine home; zeroing agent_"+name, "")
+				setCap("agent_"+eng, 0)
+			}
+			if homed {
+				setVer(agentexec.AgentRuntime, agentexec.AgentRuntimeVersion)
+				setVer(agentexec.AgentJailVersion, jailVersion)
+			}
 		}
 
 		hp := probeHerdrFn(ctx, c.HerdrSocket)
@@ -687,6 +1007,10 @@ func prepareEffectiveSpec(
 					continue
 				}
 				setVer(eng, ep.Version)
+				resolved[eng] = ep.Binary
+				if ep.Binary == "" {
+					resolved[eng] = engineSet[eng]
+				}
 			}
 		}
 
@@ -701,7 +1025,7 @@ func prepareEffectiveSpec(
 	for _, k := range order {
 		newCaps = append(newCaps, spec.KV[int64]{K: k, V: capMap[k]})
 	}
-	return out.WithCapacities(newCaps)
+	return out.WithCapacities(newCaps), resolved
 }
 
 // needSync runs one sync at a time in the background; need_sync repeats on
@@ -845,7 +1169,77 @@ func (n *Node) gcTargets(p readiness.Pressure) []nodegc.Target {
 	return append(mem, disk...)
 }
 
-// GCOnce is one GC pass: the sweep of abandoned scratch, TMPDIR leftovers
+// sweepJobDirs removes the L1 job directories neither the lease ledger
+// (running, or finished and not yet acknowledged) nor the tier ledger (a
+// job reserved or admitted, its directory being made, not yet in the lease
+// ledger) holds. The lease snapshot and the claim run inside
+// Tiers.Exclusive: no admission interleaves between what is seen held and
+// what is taken. The removal runs after, outside it.
+func (n *Node) sweepJobDirs() []string {
+	if n.Leases == nil || n.Tiers == nil {
+		return nil
+	}
+	// Every L1 root a job directory may be on: the configured ones, those
+	// of leases held and the retained former ones (swept once their
+	// leases are acknowledged, then released), each only as its own disk
+	// (openRoot: its id), held open from the claim through the removal
+	// and the release (never opened again by path).
+	handles := map[string]*l1Handle{}
+	for _, r := range n.Tiers.L1Roots() {
+		if h, err := n.openRoot(r); err == nil {
+			handles[r] = h
+		} else if !errors.Is(err, os.ErrNotExist) && n.logf != nil {
+			n.logf("l1 roots: %s not swept: %v", r, err)
+		}
+	}
+	defer func() {
+		for _, h := range handles {
+			h.close()
+		}
+	}()
+	var claimed []string
+	n.Tiers.Exclusive(func(reserved func(string) bool) {
+		leased := map[string]bool{}
+		running, pending := n.Leases.Snapshot()
+		for _, h := range running {
+			leased[fmt.Sprintf("%s.%d", h.JobID, h.LeaseEpoch)] = true
+		}
+		for _, je := range pending {
+			leased[fmt.Sprintf("%s.%d", je.JobID, je.LeaseEpoch)] = true
+		}
+		if n.beforeClaim != nil {
+			n.beforeClaim()
+		}
+		var agents map[string]bool // launches the agent executor still holds (tainted ones too)
+		if n.AgentExecutor != nil {
+			agents = n.AgentExecutor.HeldJobDirs()
+		}
+		for _, r := range slices.Sorted(maps.Keys(handles)) {
+			claimed = append(claimed, handles[r].claim(func(name string) bool { return leased[name] || reserved(name) || agents[name] })...)
+		}
+	})
+	for _, h := range handles {
+		h.removeClaimed()
+	}
+	released := n.releaseDrainedRoots(handles)
+	if released || n.l1Unsaved() {
+		if err := n.persistL1Roots(); err != nil && n.logf != nil {
+			// Unsaved (l1Unsaved): saved again at the next sweep; a
+			// released root left in the file is masked again after a
+			// restart until swept again (fail closed).
+			n.logf("l1 roots: save %s: %v", L1RootsFile, err)
+		}
+	}
+	if released {
+		// The roots a jail masks changed: one that could not be built
+		// over a root then missing may be now.
+		n.rejailAfterRelease(context.Background())
+	}
+	return claimed
+}
+
+// GCOnce is one GC pass: the L1 job directories no lease holds, the
+// sweep of abandoned scratch, TMPDIR leftovers
 // and Tier-0 tmpfs directories (nodegc), then the store's LRU, results, R
 // and W versions. Under pressure (p) the tier under pressure is swept
 // first and harder (PressureTTL), the sweep stops once that pressure is
@@ -873,6 +1267,11 @@ func (n *Node) GCOnce(p readiness.Pressure, logf func(string, ...any)) {
 	isRelieved := func(p readiness.Pressure) bool { return n.Readiness.RelievedAt(pol.floors, pol.workDirs, p) }
 	if p.Any() {
 		cfg.Enough = func() bool { return isRelieved(p) }
+	}
+	// A job directory on an L1 root outlives its job until the result is
+	// acknowledged (the lease leaves the ledger): only then does it go.
+	if rm := n.sweepJobDirs(); len(rm) > 0 {
+		logf("gc: removed %d job directories no lease holds", len(rm))
 	}
 	sw := nodegc.Sweep(cfg)
 	if p.Any() || sw.Reclaimed+sw.Failed > 0 {
@@ -977,4 +1376,173 @@ func ExitCode(err error) (int, bool) {
 		return ee.Code, true
 	}
 	return 0, false
+}
+
+// canonicalHomes is each engine home as the directory it resolves to
+// now; one that does not resolve to a directory is left out (its engine
+// has no home: runtime 2 refuses its grants).
+func canonicalHomes(homes map[string]string) map[string]string {
+	out := map[string]string{}
+	for eng, h := range homes {
+		if h == "" {
+			continue
+		}
+		r, err := filepath.EvalSymlinks(h)
+		if err != nil {
+			continue
+		}
+		if fi, err := os.Stat(r); err == nil && fi.IsDir() {
+			out[eng] = r
+		}
+	}
+	return out
+}
+
+// pinHomes pins each canonical engine home (agentexec.PinHome); one that
+// cannot be pinned (a symlink in its path since it resolved, gone) is
+// left out with its home: its engine has no home.
+func pinHomes(canon map[string]string) (map[string]string, map[string]agentexec.HomePin) {
+	homes, pins := map[string]string{}, map[string]agentexec.HomePin{}
+	for eng, h := range canon {
+		p, err := agentexec.PinHome(h)
+		if err != nil {
+			continue
+		}
+		homes[eng], pins[eng] = h, p
+	}
+	return homes, pins
+}
+
+// closePins lets go of pins' handles.
+func closePins(pins map[string]agentexec.HomePin) {
+	for _, p := range pins {
+		p.Close()
+	}
+}
+
+// specHomes is homes (configured) mapped to their canonical directories,
+// "" for one that does not resolve: the spec zeroes that engine's pool.
+func specHomes(homes, canon map[string]string) map[string]string {
+	if len(homes) == 0 {
+		return homes
+	}
+	out := make(map[string]string, len(homes))
+	for eng := range homes {
+		out[eng] = canon[eng]
+	}
+	return out
+}
+
+// withHomes is a copy of c with homes (c's, as resolved) as its engine
+// homes; the configured ones are kept beside them (configuredHomes).
+func withHomes(c *Config, homes map[string]string) *Config {
+	cc := *c
+	if cc.configuredHomes == nil {
+		cc.configuredHomes = c.AgentEngineHomes
+	}
+	cc.AgentEngineHomes = homes
+	return &cc
+}
+
+// engineHomeForms is homes (canonical: resolved at boot or when staged,
+// never again here) as "engine=home", sorted: two sets differ when a home
+// moved or a symlinked one resolved elsewhere when staged.
+func engineHomeForms(homes map[string]string) []string {
+	var out []string
+	for eng, h := range homes {
+		if h != "" {
+			out = append(out, eng+"="+filepath.Clean(h))
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// jobsActive reports any job that may still run with the engine homes'
+// old masks: a running lease of any kind, a gate holding its slot (its
+// plan masks the homes seen when it started), an agent holding charges
+// (running, settling after its lease, or tainted: its jail).
+func (n *Node) jobsActive() bool {
+	if n.Leases != nil {
+		if running, _ := n.Leases.Snapshot(); len(running) > 0 {
+			return true
+		}
+	}
+	gates, agents := n.gatesInFlight, n.agentsInFlight
+	if gates == nil && n.Executor != nil {
+		gates = n.Executor.InFlight
+	}
+	if agents == nil && n.AgentExecutor != nil {
+		agents = n.AgentExecutor.InFlight
+	}
+	return (gates != nil && gates() > 0) || (agents != nil && agents() > 0)
+}
+
+// engineHomesSeen is every engine home seen since boot, active or retired,
+// in every form (a gate masks them all), sorted.
+func (n *Node) engineHomesSeen() []string {
+	n.homesMu.Lock()
+	defer n.homesMu.Unlock()
+	return slices.Sorted(maps.Keys(n.homesSeen))
+}
+
+// noteEngineHomes adds the engine homes as configured and canon (each
+// resolved at boot or when staged: nothing is resolved here) to the homes
+// seen since boot, a configured one with the directory it resolved to.
+func (n *Node) noteEngineHomes(configured, canon map[string]string) {
+	n.homesMu.Lock()
+	defer n.homesMu.Unlock()
+	if n.homesSeen == nil {
+		n.homesSeen = map[string][]string{}
+	}
+	note := func(f, twin string) {
+		twins, ok := n.homesSeen[f]
+		if !ok {
+			n.homesSeen[f] = nil
+		}
+		if twin != "" && twin != f && !slices.Contains(twins, twin) {
+			n.homesSeen[f] = append(twins, twin)
+		}
+	}
+	for eng, h := range configured {
+		if h == "" {
+			continue
+		}
+		c, r := filepath.Clean(h), ""
+		if canon[eng] != "" {
+			r = filepath.Clean(canon[eng])
+			note(r, "")
+		}
+		note(c, r)
+	}
+	for eng, r := range canon {
+		if _, ok := configured[eng]; !ok && r != "" {
+			note(filepath.Clean(r), "")
+		}
+	}
+}
+
+// retiredEngineHomes are the engine homes seen since boot of which
+// neither the home nor a directory it resolved to is one of c's engine
+// homes (as given, and as configured when given resolved: never resolved
+// here), sorted: an alias of a home in force is never masked over it.
+func (n *Node) retiredEngineHomes(c *Config) []string {
+	inUse := map[string]bool{}
+	for _, homes := range []map[string]string{c.AgentEngineHomes, c.configuredHomes} {
+		for _, a := range homes {
+			if a != "" {
+				inUse[filepath.Clean(a)] = true
+			}
+		}
+	}
+	n.homesMu.Lock()
+	defer n.homesMu.Unlock()
+	var out []string
+	for h, twins := range n.homesSeen {
+		if !inUse[h] && !slices.ContainsFunc(twins, func(f string) bool { return inUse[f] }) {
+			out = append(out, h)
+		}
+	}
+	slices.Sort(out)
+	return out
 }

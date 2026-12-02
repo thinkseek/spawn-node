@@ -1,0 +1,504 @@
+package agentexec
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/thinkseek/spawn-node/sandbox"
+	"github.com/thinkseek/spawn-node/tiers"
+)
+
+// The agent jail (AR-5C §4.1; probe H5's rules, bwrap 0.9.0, herdr 0.9.5):
+//
+//	bwrap --ro-bind / / --dev /dev --ro-bind <empty dir> /dev/shm --remount-ro /dev
+//	      --proc /proc --die-with-parent --unshare-pid --unshare-ipc
+//	      <masks> <writable binds> --setenv TMPDIR <scratch>/tmp --chdir <scratch>
+//	      -- <spawn-node> agent-wrap --dir <scratch> --out <dir>/out
+//	         --mirror <mirror> --base <base> -- <engine argv>
+//
+//   - Never --new-session: setsid takes the engine out of the pane's
+//     foreground process group and herdr's agent.get stops finding it.
+//   - Never --unshare-net: the engine calls its model API.
+//   - --unshare-pid: the engine cannot signal any host process.
+//   - --unshare-ipc: no System V or POSIX IPC object of the host (or of
+//     another job) is reachable.
+//   - No writable mount outside the job's charged scratch: every RAM the
+//     engine can write is the L0 tmpfs (--size, charged) or its L1
+//     directory. /dev (bwrap's own tmpfs) is remounted read-only and
+//     /dev/shm is an empty read-only directory; /tmp is the scratch's tmp
+//     on L1 (on L0 it stays masked: bwrap binds from the host, and the L0
+//     tmpfs is the jail's own; TMPDIR points into it).
+//   - Masks are re-resolved at every launch (filepath.EvalSymlinks, then
+//     os.Lstat): a directory gets the empty directory bound read-only (no
+//     tmpfs: it would hold uncharged RAM), a regular file an
+//     empty 0444 file read-only (never /dev/null, which reads EACCES), a
+//     missing path is skipped and logged (bwrap cannot make a mount point
+//     on the read-only /), anything else (a socket) is skipped and logged.
+//     Known hole, documented by H5: a path missing at launch that appears
+//     later is visible to the running engine.
+//   - Writable paths come last, each at its own path, so a bind below a
+//     masked directory re-exposes exactly this job's paths: the job's L0
+//     tmpfs (--size) or its L1 directory, its out directory, its engine
+//     home.
+
+// Jail starts engines inside bwrap.
+type Jail struct {
+	// Bwrap is the bwrap binary (absolute).
+	Bwrap string
+	// Empty is a private empty regular file of mode 0444 (in the node's
+	// state directory) bound over every masked regular file.
+	Empty string
+	// EmptyDir is a private empty directory of mode 0555 (in the node's
+	// state directory) bound read-only over every masked directory and
+	// /dev/shm.
+	EmptyDir string
+	// Masks are what no engine may see (see Masks); re-resolved at launch.
+	Masks []string
+	// FormerRoots are L1 roots no longer configured whose job directories
+	// may still be there (held or retained): re-resolved at every launch
+	// (formerRootMasks), never skipped: a launch that cannot hide one is
+	// refused.
+	FormerRoots []string
+	// Logf records each skipped mask.
+	Logf func(format string, a ...any)
+}
+
+// Launch is one jailed engine start.
+type Launch struct {
+	Ask  tiers.Ask // L0 (its own tmpfs of Ask.MB MiB) or L1
+	Dir  string    // the job directory <L1>/spawn-node/agent/<job>.<epoch>
+	Home string    // the engine's home (read-write)
+	// HomeDev, HomeIno are the home's directory as staged (HomePin): when
+	// set, agent-wrap checks the home is still it before the engine runs.
+	HomeDev, HomeIno uint64
+	Self             string   // the spawn-node binary (agent-wrap)
+	Mirror           string   // the bare mirror the workspace is cloned from
+	Base             string   // the commit the workspace starts at
+	Git              string   // agent-wrap's git ("": git on PATH)
+	Engine           []string // the engine's argv
+	Extra            []string // paths bound read-write besides (absolute)
+	Visible          []string // paths the launch needs to read: refused if a mask hides one
+	Masks            []string // masks of this launch besides the jail's (the spawn-hc socket directory)
+	// Env is the whole environment inside the jail: bwrap clears what it
+	// inherited (spawn-hc's own environment) and sets these, sorted;
+	// TMPDIR is always the scratch's.
+	Env map[string]string
+}
+
+// Scratch is the job's writable scratch: <dir>/l0 (a tmpfs) or <dir>/l1.
+func (l Launch) Scratch() string { return ScratchDir(l.Dir, l.Ask.Tier) }
+
+// ScratchDir is a job directory's scratch for tier.
+func ScratchDir(dir string, tier tiers.Tier) string { return filepath.Join(dir, tier.String()) }
+
+// OutDir is a job directory's out directory (on L1: it outlives the job's
+// namespace).
+func OutDir(dir string) string { return filepath.Join(dir, "out") }
+
+// WrapArgv is agent-wrap's command line for l (without the jail).
+func WrapArgv(l Launch) []string {
+	scratch := l.Scratch()
+	a := []string{l.Self, "agent-wrap", "--dir", scratch, "--out", OutDir(l.Dir), "--mirror", l.Mirror, "--base", l.Base}
+	if l.HomeDev != 0 || l.HomeIno != 0 {
+		a = append(a, "--home", l.Home, "--home-dev", strconv.FormatUint(l.HomeDev, 10), "--home-ino", strconv.FormatUint(l.HomeIno, 10))
+	}
+	if l.Git != "" {
+		a = append(a, "--git", l.Git)
+	}
+	return append(append(a, "--"), l.Engine...)
+}
+
+// ErrMaskHides: a mask would hide a path the launch must read.
+var ErrMaskHides = errors.New("agent jail: a mask hides what the launch needs")
+
+// mask is one resolved mask: a directory or a regular file.
+type mask struct {
+	path string
+	dir  bool
+}
+
+// resolve resolves j.Masks now, skipping (and logging) one not there
+// (ENOENT, ENOTDIR, a dangling link) or one that is neither a directory
+// nor a regular file; one not reachable (EACCES on the way) fails it:
+// where its files are, and so what would show them, cannot be known.
+func (j Jail) resolve() ([]mask, error) {
+	return resolveMasks(j.Masks, j.Logf)
+}
+
+func resolveMasks(paths []string, logf func(string, ...any)) ([]mask, error) {
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	missing := func(err error) bool {
+		return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+	}
+	var out []mask
+	seen := map[string]bool{}
+	for _, p := range paths {
+		if !filepath.IsAbs(p) || filepath.Clean(p) == "/" {
+			logf("jail: skip %q: not an absolute path below /", p)
+			continue
+		}
+		real, err := filepath.EvalSymlinks(p)
+		var st os.FileInfo
+		if err == nil {
+			st, err = os.Lstat(real)
+		}
+		switch {
+		case missing(err):
+			logf("jail: skip %s: %v", p, err)
+		case err != nil:
+			return nil, fmt.Errorf("agent jail: mask %s: %w", p, err)
+		case seen[real]:
+		case st.IsDir():
+			seen[real] = true
+			out = append(out, mask{real, true})
+		case st.Mode().IsRegular():
+			seen[real] = true
+			out = append(out, mask{real, false})
+		default:
+			logf("jail: skip %s: %v", real, st.Mode().Type())
+		}
+	}
+	return out, nil
+}
+
+// Argv is the bwrap command line that runs l jailed.
+func (j Jail) Argv(l Launch) ([]string, error) {
+	a, err := j.mounts(l)
+	if err != nil {
+		return nil, err
+	}
+	return append(append(a, "--"), WrapArgv(l)...), nil
+}
+
+// mounts is bwrap and every mount and setting of l's jail, without the
+// command: launches and the startup probe (JailProbe) share it, so the
+// probe checks the very layout an engine gets.
+func (j Jail) mounts(l Launch) ([]string, error) {
+	if !filepath.IsAbs(j.Bwrap) || !filepath.IsAbs(j.Empty) || !filepath.IsAbs(j.EmptyDir) {
+		return nil, errors.New("agent jail: bwrap, the empty file and the empty directory must be absolute")
+	}
+	if fi, err := os.Lstat(j.Empty); err != nil || !fi.Mode().IsRegular() || fi.Size() != 0 {
+		return nil, fmt.Errorf("agent jail: %s is not an empty regular file", j.Empty)
+	}
+	if err := checkEmptyDir(j.EmptyDir); err != nil {
+		return nil, err
+	}
+	for _, p := range append([]string{l.Dir, l.Home, l.Self, l.Mirror}, l.Extra...) {
+		if !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("agent jail: %q is not absolute", p)
+		}
+	}
+	if l.Ask.Tier == tiers.L0 && l.Ask.MB <= 0 {
+		return nil, errors.New("agent jail: an L0 job needs its tmpfs size")
+	}
+	masks, err := Jail{Masks: append(append([]string(nil), j.Masks...), l.Masks...), Logf: j.Logf}.resolve()
+	if err != nil {
+		return nil, err
+	}
+	former, err := formerRootMasks(j.FormerRoots, l)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range former {
+		if !slices.ContainsFunc(masks, func(o mask) bool { return o.path == m.path }) {
+			masks = append(masks, m)
+		}
+	}
+	// The launch must still read these through the masks (the writable
+	// binds re-expose only the job's own paths).
+	writable := append([]string{l.Dir, l.Home}, l.Extra...)
+	// No mount may show a mask's files where the jail shows them: outside
+	// every mask, or in a writable bind.
+	maskPaths := make([]string, len(masks))
+	for i, m := range masks {
+		maskPaths[i] = m.path
+	}
+	if err := sandbox.CheckJailMaskAliases(maskPaths, writable); err != nil {
+		return nil, fmt.Errorf("agent jail: %w", err)
+	}
+	for _, need := range append([]string{l.Self, l.Mirror}, l.Visible...) {
+		real, err := filepath.EvalSymlinks(need)
+		if err != nil {
+			real = need
+		}
+		for _, m := range masks {
+			if withinDir(m.path, real) && !underAny(writable, real) {
+				return nil, fmt.Errorf("%w: %s under %s", ErrMaskHides, real, m.path)
+			}
+		}
+	}
+	a := []string{j.Bwrap, "--ro-bind", "/", "/",
+		"--dev", "/dev", "--ro-bind", j.EmptyDir, "/dev/shm", "--remount-ro", "/dev",
+		"--proc", "/proc", "--die-with-parent", "--unshare-pid", "--unshare-ipc"}
+	scratch := l.Scratch()
+	out := OutDir(l.Dir)
+	binds := append([]string{scratch, out, l.Home}, l.Extra...)
+	if l.Ask.Tier == tiers.L1 {
+		binds = append(binds, "/tmp")
+	}
+	// A masked directory with nothing mounted below it is the empty
+	// directory, read-only. One with mounts below (a nested mask, the
+	// job's own paths) is a tiny tmpfs in which bwrap makes their mount
+	// points, remounted read-only before any binds bind: either way
+	// no mask holds a binds byte.
+	targets := slices.Clone(binds)
+	for _, m := range masks {
+		targets = append(targets, m.path)
+	}
+	var shells []string // the tmpfs masks, remounted read-only
+	for _, m := range masks {
+		switch {
+		case m.path == "/dev/shm": // already the empty directory
+		case !m.dir:
+			a = append(a, "--ro-bind", j.Empty, m.path)
+		case hasBelow(m.path, targets):
+			a = append(a, "--size", strconv.Itoa(maskShellBytes), "--tmpfs", m.path)
+			shells = append(shells, m.path)
+		default:
+			a = append(a, "--ro-bind", j.EmptyDir, m.path)
+		}
+	}
+	for _, w := range binds {
+		if underAny(shells, w) {
+			a = append(a, "--dir", w) // its mount point, before the shell is read-only
+		}
+	}
+	for _, sh := range shells {
+		a = append(a, "--remount-ro", sh)
+	}
+	if l.Ask.Tier == tiers.L0 {
+		a = append(a, "--size", strconv.FormatInt(l.Ask.MB<<20, 10), "--tmpfs", scratch)
+	} else {
+		a = append(a, "--bind", scratch, scratch, "--bind", filepath.Join(scratch, "tmp"), "/tmp")
+	}
+	a = append(a, "--bind", out, out, "--bind", l.Home, l.Home)
+	for _, p := range l.Extra {
+		a = append(a, "--bind", p, p)
+	}
+	a = append(a, "--clearenv")
+	for _, k := range slices.Sorted(maps.Keys(l.Env)) {
+		if k != "TMPDIR" && l.Env[k] != "" {
+			a = append(a, "--setenv", k, l.Env[k])
+		}
+	}
+	return append(a, "--setenv", "TMPDIR", filepath.Join(scratch, "tmp"), "--chdir", scratch), nil
+}
+
+// ErrFormerRootUnmasked: a former L1 root the jail cannot hide (not
+// there, or holding what the launch needs): the launch is refused.
+var ErrFormerRootUnmasked = errors.New("agent jail: a former L1 root cannot be masked")
+
+// formerRootMasks are the masks hiding each former L1 root for l, as it is
+// now: its spawn-node directory when that is a real directory; else the
+// root itself, a real directory holding nothing l needs (an empty mount
+// point: whatever is mounted there later is under the mask); else an
+// error (ErrFormerRootUnmasked). Nothing is made on a former root.
+func formerRootMasks(roots []string, l Launch) ([]mask, error) {
+	var needs, writable []string
+	real := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		return filepath.Clean(p)
+	}
+	for _, p := range append([]string{l.Self, l.Mirror}, l.Visible...) {
+		if p != "" {
+			needs = append(needs, real(p))
+		}
+	}
+	for _, p := range append([]string{l.Dir, l.Home}, l.Extra...) {
+		if p != "" {
+			writable = append(writable, real(p))
+		}
+	}
+	var out []mask
+	for _, r := range roots {
+		if !filepath.IsAbs(r) || filepath.Clean(r) == "/" {
+			return nil, fmt.Errorf("%w: %q", ErrFormerRootUnmasked, r)
+		}
+		sn := filepath.Join(r, "spawn-node")
+		if fi, err := os.Lstat(sn); err == nil && fi.IsDir() {
+			if rs, err := filepath.EvalSymlinks(sn); err == nil {
+				out = append(out, mask{rs, true})
+				continue
+			}
+		}
+		rr, err := filepath.EvalSymlinks(r)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", ErrFormerRootUnmasked, r, err)
+		}
+		if fi, err := os.Lstat(rr); err != nil || !fi.IsDir() {
+			return nil, fmt.Errorf("%w: %s is not a directory", ErrFormerRootUnmasked, r)
+		}
+		for _, n := range needs {
+			if withinDir(rr, n) {
+				return nil, fmt.Errorf("%w: %s holds %s", ErrFormerRootUnmasked, r, n)
+			}
+		}
+		for _, w := range writable {
+			if withinDir(rr, w) || withinDir(w, rr) {
+				return nil, fmt.Errorf("%w: %s overlaps %s", ErrFormerRootUnmasked, r, w)
+			}
+		}
+		out = append(out, mask{rr, true})
+	}
+	return out, nil
+}
+
+// maskShellBytes bounds a mask that holds mount points (read-only once
+// they are made).
+const maskShellBytes = 1 << 20
+
+// hasBelow reports a path of ps strictly below dir.
+func hasBelow(dir string, ps []string) bool {
+	for _, p := range ps {
+		if p != dir && withinDir(dir, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkEmptyDir: dir is a real (not symlinked) empty directory.
+func checkEmptyDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil || !fi.IsDir() {
+		return fmt.Errorf("agent jail: %s is not a directory", dir)
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(ents) != 0 {
+		return fmt.Errorf("agent jail: %s is not an empty directory", dir)
+	}
+	return nil
+}
+
+// EnsureEmptyDir makes (or checks) the jail's private empty 0555 directory.
+func EnsureEmptyDir(dir string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if err := checkEmptyDir(dir); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0o555)
+}
+
+func underAny(roots []string, p string) bool {
+	for _, r := range roots {
+		if withinDir(r, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// MaskSet names what the jail hides (§4.1). Every path is a candidate:
+// Argv skips what does not exist.
+type MaskSet struct {
+	StateDir        string   // node.key
+	CAS             string   // <root>/cas
+	Results         string   // the results spool
+	AgentRoot       string   // every agent job directory (this job's is bound back)
+	EngineHomeRoots []string // the parents of the engine homes (this engine's is bound back)
+	GateJobs        string   // the gate executor's per-job slots (<work_root>/w), never its mirror
+	L1JobDirs       []string // every L1 root's gate and agent job directories (this job's is bound back)
+	FormerRoots     []string // L1 roots no longer configured (Jail.FormerRoots)
+	ConfigFile      string   // the node configuration
+	ForbidReadable  []string // forbid_readable_paths
+	Home            string   // the node user's home
+	XDGConfigHome   string   // "": <home>/.config
+	XDGRuntimeDir   string   // herdr-core and the user's sockets
+	HerdrSocket     string   // the configured spawn-hc socket ("": discovered)
+	Environ         []string // the daemon's environment (where herdr-core sockets are discovered)
+}
+
+// Masks lists s's paths, plus /tmp, /dev/shm, $XDG_CONFIG_HOME/herdr and
+// the node user's credentials and own engine logins.
+func (s MaskSet) Masks() []string {
+	var out []string
+	add := func(ps ...string) {
+		for _, p := range ps {
+			if p != "" && filepath.IsAbs(p) {
+				out = append(out, filepath.Clean(p))
+			}
+		}
+	}
+	add(s.StateDir, s.CAS, s.Results, s.AgentRoot, s.GateJobs, s.ConfigFile, s.XDGRuntimeDir)
+	add(s.EngineHomeRoots...)
+	add(s.L1JobDirs...)
+	add(s.ForbidReadable...)
+	add("/tmp", "/dev/shm")
+	add(HerdrMaskDirs(s.HerdrSocket, s.Environ)...)
+	cfg := s.XDGConfigHome
+	if cfg == "" && s.Home != "" {
+		cfg = filepath.Join(s.Home, ".config")
+	}
+	if cfg != "" {
+		add(filepath.Join(cfg, "herdr"))
+	}
+	if h := s.Home; h != "" && filepath.Clean(h) != "/" {
+		for _, rel := range []string{
+			".ssh", ".gnupg", ".netrc", ".git-credentials", ".pgpass",
+			".config/gh", ".aws", ".docker", ".kube",
+			// The node user's own engine logins (an engine home is a
+			// separate directory, never these).
+			".claude", ".claude.json", ".codex", ".gemini", ".config/anthropic",
+			".config/antigravity", ".hermes", ".t3",
+		} {
+			add(filepath.Join(h, rel))
+		}
+	}
+	return out
+}
+
+// HerdrMaskDirs are the directories a spawn-hc (herdr-core) socket may sit
+// in: the configured socket's directory, those of SPAWN_HERDR_SOCKET and
+// HERDR_SOCKET, and every directory DiscoverHerdrSockets searches
+// ($XDG_RUNTIME_DIR/herdr-core, /run/user/<uid>/herdr-core,
+// $TMPDIR/herdr-core, the temp dir's herdr-core), each also resolved
+// through symlinks. Masking them all keeps the endpoint a job runs under
+// unreachable from inside the jail.
+func HerdrMaskDirs(sock string, environ []string) []string {
+	env := map[string]string{}
+	for _, kv := range environ {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	var out []string
+	add := func(d string) {
+		d = filepath.Clean(d)
+		if !filepath.IsAbs(d) || d == "/" {
+			return
+		}
+		out = append(out, d)
+		if real, err := filepath.EvalSymlinks(d); err == nil && real != d && real != "/" {
+			out = append(out, real)
+		}
+	}
+	for _, s := range []string{sock, env["SPAWN_HERDR_SOCKET"], env["HERDR_SOCKET"]} {
+		if s = strings.TrimSpace(s); s != "" {
+			add(filepath.Dir(s))
+		}
+	}
+	if environ != nil {
+		if x := env["XDG_RUNTIME_DIR"]; x != "" {
+			add(filepath.Join(x, "herdr-core"))
+		}
+		add(filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "herdr-core"))
+		if t := env["TMPDIR"]; t != "" {
+			add(filepath.Join(t, "herdr-core"))
+		}
+		add(filepath.Join(os.TempDir(), "herdr-core"))
+	}
+	return out
+}

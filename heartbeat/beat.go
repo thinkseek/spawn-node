@@ -1,7 +1,12 @@
 package heartbeat
 
 import (
+	"cmp"
+	"math"
+	"math/big"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/thinkseek/spawn-node/leases"
@@ -18,6 +23,21 @@ type beatInputs struct {
 	load1Milli *int64
 	power      *proto.PowerTelemetry
 	warmBases  []string
+	tmpfsUsed  int64            // the local budget's reservations (see Config.TmpfsUsed)
+	tiers      *tierFree        // Config.Tiers' sample (nil: static budget)
+	withheld   map[string]int64 // Config.Withheld: held for work no lease lists
+	worstFree  bool             // BeatFits: every free count at its widest possible value
+}
+
+// tierFree is one sample of the storage tiers.
+type tierFree struct{ l0, l1 proto.FreeTotal }
+
+func (l *Loop) sampleTiers() *tierFree {
+	if l.cfg.Tiers == nil {
+		return nil
+	}
+	l0, l1 := l.cfg.Tiers()
+	return &tierFree{l0, l1}
 }
 
 // BuildBeat makes the beat body: the full form, then without the storage
@@ -25,12 +45,12 @@ type beatInputs struct {
 // ok is false when even that does not fit. An unready node beats
 // "draining" with its reasons.
 func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
-	specBody, pools := l.SpecPools()
+	specBody, pools, tmpfsTotal := l.specPoolsTmpfs()
 	in, err := l.liveInputs()
 	if err != nil {
 		return nil, false, err
 	}
-	return l.encodeBeat(edge, specBody, pools, in)
+	return l.encodeBeat(edge, specBody, pools, tmpfsTotal, in)
 }
 
 // BeatFits reports whether the next beat would fit the 4 KiB budget if
@@ -40,12 +60,63 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 // would report now: its leases, the power sample the next beat sends
 // (one queued, else a fresh one), storage telemetry, warm bases. It
 // changes nothing: a queued power sample stays queued, no readiness check
-// runs. A config reload asks it before committing.
+// runs. The tmpfs budget total is the one in force (see BeatFitsTmpfs).
 func (l *Loop) BeatFits(specBody []byte, pools proto.Pools, unready []proto.UnreadyReason) bool {
+	return l.BeatFitsTmpfs(specBody, pools, l.TmpfsTotalMB(), unready)
+}
+
+// BeatFitsTmpfs is BeatFits with the tmpfs budget total the beat would
+// advertise. A config reload asks it before committing. It answers for
+// every beat the leases now held can lead to: each free count (tmpfs and
+// every pool) is sized at its widest possible value (a lease finishing
+// frees what it held: 0 can become the whole total), and the beat is
+// built both with the leases running and with all of them finished
+// (moved to lease_results_pending).
+func (l *Loop) BeatFitsTmpfs(specBody []byte, pools proto.Pools, tmpfsTotalMB int64, unready []proto.UnreadyReason) bool {
 	in := l.quietInputs()
 	in.unready = slices.Compact(slices.Sorted(slices.Values(unready)))
-	_, ok, err := l.encodeBeat(proto.EdgeCompleted, specBody, append(proto.Pools(nil), pools...), in)
-	return err == nil && ok
+	in.worstFree = true
+	finished := in
+	finished.running = nil
+	finished.pending = slices.Clone(in.pending)
+	for _, h := range in.running {
+		finished.pending = append(finished.pending, h.JobEpoch)
+	}
+	slices.SortFunc(finished.pending, func(a, b proto.JobEpoch) int {
+		if c := strings.Compare(a.JobID, b.JobID); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.LeaseEpoch, b.LeaseEpoch)
+	})
+	for _, v := range []beatInputs{in, finished} {
+		_, ok, err := l.encodeBeat(proto.EdgeCompleted, specBody, append(proto.Pools(nil), pools...), tmpfsTotalMB, v)
+		if err != nil || !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// widest is whichever of vs serializes longest in decimal.
+func widest(vs ...int64) int64 {
+	w := vs[0]
+	for _, v := range vs[1:] {
+		if len(strconv.FormatInt(v, 10)) > len(strconv.FormatInt(w, 10)) {
+			w = v
+		}
+	}
+	return w
+}
+
+// clampInt64 is v held within int64.
+func clampInt64(v *big.Int) int64 {
+	switch {
+	case v.IsInt64():
+		return v.Int64()
+	case v.Sign() > 0:
+		return math.MaxInt64
+	}
+	return math.MinInt64
 }
 
 // liveInputs measures readiness (kept for Snapshot), takes any pending
@@ -53,6 +124,7 @@ func (l *Loop) BeatFits(specBody []byte, pools proto.Pools, unready []proto.Unre
 func (l *Loop) liveInputs() (beatInputs, error) {
 	var in beatInputs
 	in.running, in.pending = l.cfg.Leases.Snapshot()
+	in.withheld = l.withheld(in.running)
 	in.unready = l.checkReadiness()
 	in.storage = l.storage()
 	in.load1Milli = l.sampleLoad1()
@@ -79,6 +151,8 @@ func (l *Loop) liveInputs() (beatInputs, error) {
 		in.power = curPower
 	}
 	in.warmBases = l.warmBases()
+	in.tmpfsUsed = l.tmpfsUsed()
+	in.tiers = l.sampleTiers()
 	return in, nil
 }
 
@@ -89,6 +163,7 @@ func (l *Loop) liveInputs() (beatInputs, error) {
 func (l *Loop) quietInputs() beatInputs {
 	var in beatInputs
 	in.running, in.pending = l.cfg.Leases.Snapshot()
+	in.withheld = l.withheld(in.running)
 	queued := false
 	if l.cfg.Power != nil {
 		l.mu.Lock()
@@ -118,6 +193,8 @@ func (l *Loop) quietInputs() beatInputs {
 	}
 	in.load1Milli = l.sampleLoad1()
 	in.warmBases = l.warmBases()
+	in.tmpfsUsed = l.tmpfsUsed()
+	in.tiers = l.sampleTiers()
 	return in
 }
 
@@ -145,19 +222,87 @@ func (l *Loop) warmBases() []string {
 
 // encodeBeat builds the beat from its parts and trims it to the budget.
 // pools is the caller's own copy (its Free is reduced by running leases).
-func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, in beatInputs) (body []byte, ok bool, err error) {
-	tmpfsFree := l.cfg.TmpfsTotalMB
+// The tmpfs reserved is the larger of the running leases' declared
+// tmpfs_mb and what the local budget holds (in.tmpfsUsed), and its Free
+// is held within [0, tmpfsTotal]: after a reload lowered the total under
+// what running jobs hold, the beat says nothing is free rather than a
+// negative amount.
+func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfsTotal int64, in beatInputs) (body []byte, ok bool, err error) {
+	// Sums are exact (math/big) and clamped to int64 only at the end, so
+	// no order of the costs changes them. held[name] keeps the positive
+	// and the negative costs the running leases hold in a pool apart:
+	// releasing any subset of them moves the pool's free count anywhere
+	// between base-pos (only the negative ones released) and base-neg
+	// (only the positive ones).
+	type held struct{ pos, neg big.Int }
+	holds := map[string]*held{}
+	var declaredTmpfs big.Int
+	costs := make([]map[string]int64, 0, len(in.running)+1)
 	for _, h := range in.running {
-		for name, n := range h.Cost {
+		costs = append(costs, h.Cost)
+	}
+	if len(in.withheld) > 0 {
+		costs = append(costs, in.withheld) // held like a running lease's
+	}
+	for _, cost := range costs {
+		for name, n := range cost {
+			if in.tiers != nil && name == "scratch_mb" {
+				continue // the tiers' free is net of it
+			}
 			if name == "tmpfs_mb" {
-				tmpfsFree -= n
+				declaredTmpfs.Add(&declaredTmpfs, big.NewInt(n))
 				continue
 			}
-			for i := range pools {
-				if pools[i].Name == name {
-					pools[i].Free -= n
-				}
+			hd := holds[name]
+			if hd == nil {
+				hd = &held{}
+				holds[name] = hd
 			}
+			if n > 0 {
+				hd.pos.Add(&hd.pos, big.NewInt(n))
+			} else {
+				hd.neg.Add(&hd.neg, big.NewInt(n))
+			}
+		}
+	}
+	var zero held
+	ends := make([][2]int64, len(pools)) // base-pos, base-neg
+	for i := range pools {
+		hd := holds[pools[i].Name]
+		if hd == nil {
+			hd = &zero
+		}
+		base := big.NewInt(pools[i].Free)
+		lo := new(big.Int).Sub(base, &hd.pos)
+		hi := new(big.Int).Sub(base, &hd.neg)
+		pools[i].Free = clampInt64(new(big.Int).Sub(lo, &hd.neg))
+		ends[i] = [2]int64{clampInt64(lo), clampInt64(hi)}
+	}
+	reserved := clampInt64(&declaredTmpfs)
+	free := new(big.Int).Sub(big.NewInt(tmpfsTotal), big.NewInt(max(reserved, in.tmpfsUsed)))
+	tmpfsFree := min(max(clampInt64(free), 0), max(tmpfsTotal, 0))
+	var scratch *proto.FreeTotal
+	if in.tiers != nil {
+		// Dynamic (§1.2): the tiers' L0 free is already net of what every
+		// lease holds and bounded by the ephemeral RAM budget.
+		tmpfsFree = min(max(in.tiers.l0.Free, 0), tmpfsFree)
+		if in.tiers.l1.Total > 0 {
+			l1 := in.tiers.l1
+			l1.Free = min(max(l1.Free, 0), l1.Total)
+			scratch = &l1
+		}
+	}
+	if in.worstFree {
+		// The widest each free count can be once any subset of what is
+		// held is released: tmpfs is held within [0, total], so its total;
+		// a pool's anywhere between its two ends, with the total and the
+		// current value in between.
+		tmpfsFree = max(tmpfsTotal, 0)
+		if scratch != nil {
+			scratch.Free = scratch.Total
+		}
+		for i := range pools {
+			pools[i].Free = widest(pools[i].Free, pools[i].Total, ends[i][0], ends[i][1])
 		}
 	}
 	state := "idle"
@@ -168,17 +313,13 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, in be
 		state = "draining"
 	}
 	st := in.storage
-	var memAvailMB *int64
-	if st.Memory != nil && st.Memory.MemAvailBytes >= 0 {
-		mb := st.Memory.MemAvailBytes >> 20
-		memAvailMB = &mb
-	}
 	hb := proto.Heartbeat{
 		V: 1, CellID: l.cfg.CellID, State: state, SpecSHA256: proto.SHA256Hex(specBody),
-		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: l.cfg.TmpfsTotalMB},
+		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: tmpfsTotal},
+		ScratchBudgetMB:     scratch,
 		LeaseResultsPending: in.pending, Edge: edge,
-		Load1Milli: in.load1Milli, MemAvailableMB: memAvailMB,
-		BuildSHA: l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
+		Load1Milli: in.load1Milli,
+		BuildSHA:   l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
 		UnreadyReasons: in.unready, Memory: st.Memory, Disks: st.Disks, RootDiskMisuse: st.RootDiskMisuse,
 		Power: in.power, WarmBases: in.warmBases,
 	}
@@ -193,13 +334,16 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, in be
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
 	}
-	hb.Disks, hb.RootDiskMisuse = nil, nil
-	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
-		return body, err == nil, err
-	}
+	// Over budget: the leases' phase and elapsed go first (progress
+	// detail), then the disks (the storage evidence a scheduler and the
+	// root-disk alarm act on).
 	for i := range hb.Leases {
 		hb.Leases[i].Phase, hb.Leases[i].ElapsedS = "", nil
 	}
+	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
+		return body, err == nil, err
+	}
+	hb.Disks, hb.RootDiskMisuse = nil, nil
 	if body, err = hb.Marshal(); err != nil {
 		return nil, false, err
 	}

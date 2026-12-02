@@ -62,8 +62,21 @@ type Config struct {
 	Spec    []byte // the registered spec's exact bytes
 
 	Pools        proto.Pools // totals; Free is computed from the lease table
-	TmpfsTotalMB int64
-	Draining     bool // the node's own wish to take no work
+	TmpfsTotalMB int64       // the initial total; SetSpecPoolsTmpfs replaces it
+	Draining     bool        // the node's own wish to take no work
+	// TmpfsUsed, when set, is what the local tmpfs budget actually holds
+	// (watchdog.Budget.Used): a job charged without cost.tmpfs_mb, or one
+	// fenced whose reservation is not released yet, counts in a beat's
+	// free tmpfs and in what a grant must fit, not only the declared costs
+	// of the running leases.
+	TmpfsUsed func() int64
+	// Tiers, when set, is the node's storage tiers (tiers.Tiers.Free,
+	// AR-5C §1.2): the beat's tmpfs_budget_mb.free and scratch_budget_mb
+	// come from it, already net of every lease's tmpfs_mb and scratch_mb
+	// and bounded by the ephemeral RAM budget, and a grant's tmpfs_mb or
+	// scratch_mb must fit what it says is free. L1 is advertised only when
+	// its total is above 0. It must not block.
+	Tiers func() (l0, l1 proto.FreeTotal)
 	// DrainTimeout bounds graceful epoch drain (default DefaultDrainTimeout = 5m;
 	// negative values fail closed in New).
 	DrainTimeout time.Duration
@@ -71,7 +84,13 @@ type Config struct {
 	Drain <-chan struct{}
 
 	Leases *leases.Manager
-	Runner Runner
+	// Withheld, when set, is what executors still hold for work no lease
+	// in running lists (a killed lease whose agent's exit is not yet
+	// confirmed, or one never confirmed: held until restart). Beats and
+	// the pre-claim check count it as held, so such a slot is never
+	// advertised or taken as free. Called from the loop; it must not block.
+	Withheld func(running []leases.Held) map[string]int64
+	Runner   Runner
 
 	// OnNeedSync receives a signed answer's non-empty need_sync (called
 	// from the loop; it must not block).
@@ -180,6 +199,7 @@ type Loop struct {
 	pendingEdge       string
 	edgeCh            chan struct{}
 	pools             proto.Pools
+	tmpfsTotal        int64 // tmpfs_budget_mb total advertised and checked by fits
 	spec              []byte
 	specChanged       bool
 	lastPower         *proto.PowerTelemetry
@@ -245,8 +265,9 @@ func New(cfg Config) (*Loop, error) {
 		cfg: cfg, nodeID: proto.KeyID(cfg.Key.Public().(ed25519.PublicKey)),
 		lifecycle: lifecycle, exitCh: make(chan struct{}),
 		nextBeat: DefaultNextBeat, leaseTTL: 90 * time.Second, edgeCh: make(chan struct{}, 1),
-		pools: append(proto.Pools(nil), cfg.Pools...),
-		spec:  append([]byte(nil), cfg.Spec...),
+		pools:      append(proto.Pools(nil), cfg.Pools...),
+		tmpfsTotal: cfg.TmpfsTotalMB,
+		spec:       append([]byte(nil), cfg.Spec...),
 	}, nil
 }
 
@@ -270,8 +291,22 @@ func (l *Loop) Between(f func()) {
 // SetSpecPools replaces the registered spec and the pools together: a
 // beat names either both old or both new (see SetSpec).
 func (l *Loop) SetSpecPools(b []byte, pools proto.Pools) {
+	l.setSpecPools(b, pools, nil)
+}
+
+// SetSpecPoolsTmpfs is SetSpecPools that also replaces the tmpfs budget
+// total (tmpfs_budget_mb) beats advertise and grants are checked against,
+// all under one lock: a beat names the old three or the new three.
+func (l *Loop) SetSpecPoolsTmpfs(b []byte, pools proto.Pools, tmpfsTotalMB int64) {
+	l.setSpecPools(b, pools, &tmpfsTotalMB)
+}
+
+func (l *Loop) setSpecPools(b []byte, pools proto.Pools, tmpfsTotalMB *int64) {
 	l.mu.Lock()
 	l.pools = append(proto.Pools(nil), pools...)
+	if tmpfsTotalMB != nil {
+		l.tmpfsTotal = *tmpfsTotalMB
+	}
 	changed := proto.SHA256Hex(b) != proto.SHA256Hex(l.spec)
 	if changed {
 		l.spec = append([]byte(nil), b...)
@@ -285,9 +320,29 @@ func (l *Loop) SetSpecPools(b []byte, pools proto.Pools) {
 
 // SpecPools reads the registered spec and pools under one lock (copies).
 func (l *Loop) SpecPools() ([]byte, proto.Pools) {
+	b, pools, _ := l.specPoolsTmpfs()
+	return b, pools
+}
+
+// tmpfsUsed is the local tmpfs budget's reservations (0 without TmpfsUsed).
+func (l *Loop) tmpfsUsed() int64 {
+	if l.cfg.TmpfsUsed == nil {
+		return 0
+	}
+	return max(l.cfg.TmpfsUsed(), 0)
+}
+
+// TmpfsTotalMB is the tmpfs budget total in force.
+func (l *Loop) TmpfsTotalMB() int64 {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]byte(nil), l.spec...), append(proto.Pools(nil), l.pools...)
+	return l.tmpfsTotal
+}
+
+func (l *Loop) specPoolsTmpfs() ([]byte, proto.Pools, int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]byte(nil), l.spec...), append(proto.Pools(nil), l.pools...), l.tmpfsTotal
 }
 
 func (l *Loop) getPools() proto.Pools {
@@ -1073,12 +1128,32 @@ func (l *Loop) fits(cost map[string]int64) bool {
 			used[k] += v
 		}
 	}
+	for k, v := range l.withheld(running) {
+		used[k] += v
+	}
+	used["tmpfs_mb"] = max(used["tmpfs_mb"], l.tmpfsUsed())
+	pools, tmpfsTotal := l.getPools(), l.TmpfsTotalMB()
+	var l0, l1 proto.FreeTotal
+	if l.cfg.Tiers != nil {
+		l0, l1 = l.cfg.Tiers()
+	}
 	for k, v := range cost {
+		if l.cfg.Tiers != nil && (k == "tmpfs_mb" || k == "scratch_mb") {
+			// The tiers' free amounts are net of every lease already.
+			free := l1.Free
+			if k == "tmpfs_mb" {
+				free = min(l0.Free, max(tmpfsTotal-l.tmpfsUsed(), 0))
+			}
+			if v > free {
+				return false
+			}
+			continue
+		}
 		var total int64 = -1
 		if k == "tmpfs_mb" {
-			total = l.cfg.TmpfsTotalMB
+			total = tmpfsTotal
 		}
-		for _, p := range l.getPools() {
+		for _, p := range pools {
 			if p.Name == k {
 				total = p.Total
 			}
@@ -1100,4 +1175,12 @@ func (l *Loop) sendSpec(ctx context.Context) outcome {
 		return outcome{kind: beatOK}
 	}
 	return l.refusal("/node/v1/spec", res.Status, ack, res.Body)
+}
+
+// withheld is Config.Withheld for running (nil without one).
+func (l *Loop) withheld(running []leases.Held) map[string]int64 {
+	if l.cfg.Withheld == nil {
+		return nil
+	}
+	return l.cfg.Withheld(running)
 }

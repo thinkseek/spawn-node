@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
 
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/spec"
 )
 
@@ -32,13 +34,14 @@ var reloadableKeys = map[string]bool{
 	"labels": true, "resources_total": true, "capacities_total": true, "versions": true,
 	"agent_engines": true, "gate_cap_mb": true, "min_free_gb": true,
 	"root_min_free_gb": true, "work_min_free_gb": true, "mem_min_free_gb": true,
-	"gc_quotas": true,
+	"gc_quotas": true, "tmpfs_budget_mb": true, "agent_engine_homes": true,
 }
 
 // specKeys rebuild the advertised spec (BaseSpec, agent probes) and are
 // sent before the next beat (SetSpec/SetPools).
 var specKeys = map[string]bool{
 	"labels": true, "resources_total": true, "capacities_total": true, "versions": true, "agent_engines": true,
+	"tmpfs_budget_mb": true, "agent_engine_homes": true, // the homes decide the engine pools and the jail
 }
 
 // ReloadResult is what one reload did. Keys are configuration key names.
@@ -132,9 +135,46 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 			EventReloadRefused, gen, joinKeys(refused))
 		return ReloadResult{Event: EventReloadRefused, Generation: gen, Keys: refused}
 	}
-	st := &stagedReload{next: next}
+	st := &stagedReload{next: next, jailVersion: n.jailVersion}
+	st.homes, st.pins = pinHomes(canonicalHomes(next.AgentEngineHomes))
+	committed := false
+	defer func() {
+		if !committed {
+			closePins(st.pins) // never in force
+		}
+	}()
+	// Zero writes to "/" (§1.5) holds for every generation: a reload that
+	// offers unattended capacity (gates turned on through
+	// capacities_total, agent homes, ...) is checked as boot is.
+	if n.unattended != nil && n.rootPaths != nil {
+		b := base
+		if b == nil {
+			b = n.base
+		}
+		if n.unattended(b, next) && RootWritesErr(n.disks, append(n.rootPaths(next), n.rootPaths(withHomes(next, st.homes))...)) != nil {
+			return n.reloadFailed(reasonDataOnRoot)
+		}
+	}
+	// The jail is staged again whenever there are engine homes (or a jail
+	// in force): a symlinked home may resolve elsewhere with the map
+	// unchanged; the new jail masks its new target's parent.
+	if len(next.AgentEngineHomes) > 0 || (n.AgentExecutor != nil && n.AgentExecutor.Jail() != nil) {
+		if reason := n.stageJail(ctx, st); reason != "" {
+			return n.reloadFailed(reason)
+		}
+	}
+	// A jail repaired or lost, or homes resolving otherwise, with the
+	// configuration's map unchanged (bwrap fixed, a home now on disk)
+	// change what the spec advertises (versions["agent-jail"], the agent
+	// capacities): published again.
+	if !needSpec && (st.jailVersion != n.jailVersion || !maps.Equal(st.homes, n.canonHomes)) {
+		if base, err = BaseSpec(n.enrolled, next); err != nil {
+			return n.reloadFailed("enrolled spec unreadable")
+		}
+		needSpec = true
+	}
 	if needSpec {
-		st.eff = n.reprobe(ctx, base, next)
+		st.eff, st.engines = n.reprobe(ctx, base, withHomes(next, specHomes(next.AgentEngineHomes, st.homes)), st.jailVersion)
 		if _, err := st.eff.WithHolds(n.Syncer.Holds()).Marshal(); err != nil {
 			return n.reloadFailed("new spec does not encode (labels, capacities or versions invalid)")
 		}
@@ -147,6 +187,7 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 	if refusal != "" {
 		return n.reloadFailed(refusal)
 	}
+	committed = true
 	n.cfg = next
 	gen := n.reloads.generation.Add(1)
 	n.reloads.reloaded.Add(1)
@@ -157,14 +198,51 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 // stagedReload is one validated generation: the configuration and, when
 // a spec key changed, the re-probed spec.
 type stagedReload struct {
-	next *Config
-	eff  *spec.Spec
+	next    *Config
+	eff     *spec.Spec
+	engines map[string]string // with eff: each engine's resolved binary
+	// swapJail: the engine homes changed; jail (nil: none) is built and
+	// probed for them, and jailVersion is its versions["agent-jail"].
+	swapJail    bool
+	jail        *agentexec.Jail
+	jailVersion string
+	// homes is next's engine homes resolved once (canonicalHomes) and
+	// pinned (pinHomes): what is checked, jailed and committed.
+	homes map[string]string
+	pins  map[string]agentexec.HomePin
+}
+
+// stageJail validates new engine homes before anything is applied: clear
+// of every protected path (engineHomeConflict), and a jail rebuilt over
+// them (their parents masked) that passes the probe again. A jail in
+// force is never lost to a reload: one that does not probe fails it.
+func (n *Node) stageJail(ctx context.Context, st *stagedReload) (reason string) {
+	// Checked and jailed: the homes as resolved once (st.homes), so an
+	// alias retargeted meanwhile changes nothing of what is committed.
+	next := withHomes(st.next, st.homes)
+	if n.homeConflict != nil && n.homeConflict(next) != nil {
+		return reasonHomesOverlap
+	}
+	if n.buildJail == nil {
+		return ""
+	}
+	jail, version := n.buildJail(ctx, next)
+	if jail == nil && len(next.AgentEngineHomes) > 0 && n.AgentExecutor != nil && n.AgentExecutor.Jail() != nil {
+		return reasonJailProbe
+	}
+	st.swapJail, st.jail, st.jailVersion = true, jail, version
+	return ""
 }
 
 // Commit-time failures of a reload (fixed text: never a value).
 const (
-	reasonSpecTooBig = "new spec does not encode with the holds now in force; nothing applied"
-	reasonBeatTooBig = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
+	reasonSpecTooBig   = "new spec does not encode with the holds now in force; nothing applied"
+	reasonBeatTooBig   = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
+	reasonTmpfsBad     = "the tmpfs budget would be out of bounds; nothing applied"
+	reasonDataOnRoot   = "the reloaded configuration offers unattended capacity with node data on the root device; nothing applied"
+	reasonJailProbe    = "the agent jail does not probe with the new agent_engine_homes; nothing applied"
+	reasonHomesInUse   = "agent_engine_homes changed while a job runs or settles; nothing applied (reload once none runs)"
+	reasonHomesOverlap = "agent_engine_homes overlap node data, a spawn-hc socket, a masked path or each other; nothing applied"
 )
 
 // applyReload commits st as a whole; it runs inside Loop.Between. It first
@@ -172,7 +250,10 @@ const (
 // in force now, and checks that the next heartbeat fits its budget with
 // them and with the readiness verdict the new floors and node data would
 // give (previewed: the live verdicts do not move); if either fails it
-// returns why, having changed nothing.
+// returns why, having changed nothing. A new tmpfs_budget_mb total moves
+// the local budget and the beat's advertised total together; reservations
+// of running jobs are kept whole even when they exceed a lower total (no
+// job is refunded or killed; new grants fit once enough are released).
 func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	next := st.next
 	n.baseMu.Lock()
@@ -202,14 +283,41 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	if gateCap > 0 {
 		missing = n.probeGate()
 	}
-	if !n.Loop.BeatFits(body, pools, n.Readiness.Preview(next.Floors(), previewDirs, missing)) {
+	tmpfsTotal := base.TmpfsBudgetMB
+	if CheckTmpfsBudget(tmpfsTotal) != nil {
+		return reasonTmpfsBad
+	}
+	if !n.Loop.BeatFitsTmpfs(body, pools, tmpfsTotal, n.Readiness.Preview(next.Floors(), previewDirs, missing)) {
 		return reasonBeatTooBig
+	}
+	// A job still running holds the masks (a gate's plan) or the jail (an
+	// agent's) it started with: engine homes in any other form (moved,
+	// added, retargeted) wait until none runs.
+	nextHomes := engineHomeForms(st.homes)
+	if !slices.Equal(nextHomes, n.activeHomes) && n.jobsActive() {
+		return reasonHomesInUse
 	}
 	// Nothing below can fail.
 	n.base = base
+	n.activeHomes, n.canonHomes = nextHomes, st.homes
 	n.gateOffered.Store(gateCap > 0)
 	n.AgentExecutor.UpdateCapacities(agentCaps)
-	n.AgentExecutor.UpdateEngines(next.AgentEngines)
+	if st.eff != nil {
+		n.AgentExecutor.UpdateEngines(st.engines)
+	}
+	n.noteEngineHomes(next.AgentEngineHomes, st.homes) // committed: retired ones stay hidden
+	if st.swapJail {
+		n.AgentExecutor.UpdateRuntime(st.homes, st.pins, st.jail)
+		n.jailVersion = st.jailVersion
+	} else {
+		n.AgentExecutor.UpdateEngineHomes(st.homes, st.pins)
+	}
+	n.homesMu.Lock()
+	old := n.homePins
+	n.homePins = st.pins // the generation in force holds them now
+	n.homesMu.Unlock()
+	closePins(old)
+	n.Executor.SetGateSlots(gateCap)
 	if routeAgent {
 		n.agentRouted = true
 		n.Router.SetAgent(n.AgentExecutor)
@@ -224,7 +332,8 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	n.gcPol = pol
 	n.policyMu.Unlock()
 	if st.eff != nil {
-		n.Loop.SetSpecPools(body, pools)
+		_ = n.Budget.SetTotal(tmpfsTotal) // cannot fail: CheckTmpfsBudget passed
+		n.Loop.SetSpecPoolsTmpfs(body, pools, tmpfsTotal)
 	}
 	return ""
 }

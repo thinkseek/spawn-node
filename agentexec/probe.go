@@ -82,67 +82,59 @@ func ProbeHerdr(ctx context.Context, sockPath string) HerdrProbeResult {
 	}
 
 	client := NewHerdrClient(target)
-	status, err := client.ServerStatus(ctx)
+	// The wire generation is hello's (spawn-hc 0.1.22's server.status
+	// carries none).
+	hello, err := client.Hello(ctx)
 	if err != nil {
 		return HerdrProbeResult{Socket: target, Error: err.Error()}
 	}
-	if status.Generation != ExpectedHerdrGeneration {
-		return HerdrProbeResult{
-			Socket:     target,
-			Generation: status.Generation,
-			Version:    status.Version,
-			Error:      fmt.Sprintf("wire generation %d, want %d", status.Generation, ExpectedHerdrGeneration),
-		}
+	res := HerdrProbeResult{Socket: target, Generation: hello.Generation, Version: hello.Version}
+	if hello.Generation != ExpectedHerdrGeneration {
+		res.Error = fmt.Sprintf("wire generation %d, want %d", hello.Generation, ExpectedHerdrGeneration)
+		return res
+	}
+	status, err := client.ServerStatus(ctx)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	if res.Version == "" {
+		res.Version = status.Version
 	}
 	if _, err := client.ListTerminals(ctx); err != nil {
-		return HerdrProbeResult{
-			Socket:     target,
-			Generation: status.Generation,
-			Version:    status.Version,
-			Error:      err.Error(),
-		}
+		res.Error = err.Error()
+		return res
 	}
-	return HerdrProbeResult{
-		OK:         true,
-		Socket:     target,
-		Generation: status.Generation,
-		Version:    status.Version,
-	}
+	res.OK = true
+	return res
 }
 
-// ProbeEngine checks that the requested engine CLI exists and answers `--version`
-// using a clean, credential-free subprocess environment.
+// ProbeEngine is ProbeEngineIn with the daemon's own PATH.
 func ProbeEngine(ctx context.Context, engine, binPath string) EngineProbeResult {
+	return ProbeEngineIn(ctx, engine, binPath, WorkerPath(""))
+}
+
+// ProbeEngineIn resolves engine's binary in the workers' PATH
+// (ResolveEngine: binPath, else the engine's name) and checks it answers
+// `--version` in a clean, credential-free environment. Binary is the
+// resolved path every launch of the engine then runs.
+func ProbeEngineIn(ctx context.Context, engine, binPath, path string) EngineProbeResult {
 	res := EngineProbeResult{Engine: engine}
 	if !proto.ValidEngine(engine) {
 		res.Error = fmt.Sprintf("invalid engine name %q", engine)
 		return res
 	}
-	resolved := strings.TrimSpace(binPath)
-	if resolved == "" {
-		lp, err := exec.LookPath(engine)
-		if err != nil {
-			res.Error = err.Error()
-			return res
-		}
-		resolved = lp
-	} else {
-		fi, err := os.Stat(resolved)
-		if err != nil {
-			res.Error = err.Error()
-			return res
-		}
-		if fi.IsDir() {
-			res.Error = "engine binary path is a directory"
-			return res
-		}
+	resolved, err := ResolveEngine(engine, binPath, path)
+	if err != nil {
+		res.Error = err.Error()
+		return res
 	}
 	res.Binary = resolved
 
 	pCtx, cancel := context.WithTimeout(ctx, DefaultEngineProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(pCtx, resolved, "--version")
-	pathEnv := os.Getenv("PATH")
+	pathEnv := path // the workers' PATH, as at launch
 	if pathEnv == "" {
 		pathEnv = "/usr/local/bin:/usr/bin:/bin"
 	}

@@ -1,0 +1,837 @@
+package agentexec
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/heartbeat"
+	"github.com/thinkseek/spawn-node/internal/safedir"
+	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
+	"github.com/thinkseek/spawn-node/tiers"
+	"github.com/thinkseek/spawn-node/watchdog"
+)
+
+// Agent runtime 2 (AR-5C §4.3): a grant with a workspace runs in its own
+// job directory on a storage tier, its workspace a `git clone --shared` of
+// the node's mirror, the engine under the jail where the node has one,
+// its HOME the engine's own home, its usage tailed from its transcript,
+// and its work handed back as a git bundle.
+
+// Mirrors brings a repository's mirror to hold a commit: the gate
+// executor's mirror and fetcher (executor.Executor.HoldBase).
+type Mirrors interface {
+	// HoldBase makes repo's mirror hold base (fetching what urls name when
+	// it does not), keeps base from collection for holder until release,
+	// and returns the bare mirror's directory.
+	HoldBase(ctx context.Context, holder, repo, base string, urls []proto.ArtifactURL) (dir string, release func(), err error)
+}
+
+// TierWatchdog is the watchdog's tier rules (watchdog.Watchdog).
+type TierWatchdog interface {
+	Watch(id string, chargeBytes int64, kill func(reason string))
+	Unwatch(id string)
+}
+
+// EngineBinary is what an engine runs: the configured (resolved)
+// agent_engines path, else the engine's own name. An engine id is the CLI
+// ("claude", "codex"); which model or backend it reaches is configuration
+// of its home (a model-relay route), never another engine id.
+func EngineBinary(engine, configured string) string {
+	if configured = strings.TrimSpace(configured); configured != "" {
+		return configured
+	}
+	return engine
+}
+
+// WorkerPath is the PATH every engine runs with (buildWorkerEnv): gate_path
+// when set, else the daemon's own.
+func WorkerPath(gatePath string) string {
+	if gatePath != "" {
+		return gatePath
+	}
+	return os.Getenv("PATH")
+}
+
+// ResolveEngine resolves the binary engine runs once, in the workers' PATH
+// (WorkerPath): the configured agent_engines path (absolute, a regular
+// file) or the engine's name looked up in path; symlinks followed. The
+// probe and every launch use what it returns.
+func ResolveEngine(engine, configured, path string) (string, error) {
+	bin := EngineBinary(engine, configured)
+	if strings.Contains(bin, "/") {
+		if !filepath.IsAbs(bin) {
+			return "", fmt.Errorf("engine binary %q is not absolute", bin)
+		}
+		real, err := filepath.EvalSymlinks(bin)
+		if err != nil {
+			return "", err
+		}
+		fi, err := os.Stat(real)
+		if err != nil {
+			return "", err
+		}
+		if !fi.Mode().IsRegular() {
+			return "", errors.New("engine binary path is not a regular file")
+		}
+		return real, nil
+	}
+	return lookEngine(bin, path)
+}
+
+// claudeEngine reports the Claude Code engine.
+func claudeEngine(engine string) bool { return engine == "claude" }
+
+// unattendedEngines are the engines that can run without an operator.
+func unattendedEngine(engine string) bool { return engine == "claude" || engine == "codex" }
+
+// ClaudeConfigDir is a Claude engine home's config directory: the home
+// itself when settings.json sits directly in it (a CLAUDE_CONFIG_DIR, as
+// a model-relay home such as N252's is), else <home>/.claude. The first is
+// set as CLAUDE_CONFIG_DIR.
+func ClaudeConfigDir(home string) (dir string, isConfigDir bool) {
+	if fi, err := os.Stat(filepath.Join(home, "settings.json")); err == nil && fi.Mode().IsRegular() {
+		return home, true
+	}
+	return filepath.Join(home, ".claude"), false
+}
+
+// newSessionID is a random UUIDv4.
+func newSessionID() (string, error) {
+	var b [16]byte
+	if _, err := io.ReadFull(rand.Reader, b[:]); err != nil {
+		return "", err
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	h := hex.EncodeToString(b[:])
+	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:], nil
+}
+
+// r2 is a runtime-2 job's own state.
+type r2 struct {
+	ask       tiers.Ask
+	reserved  bool    // the tier lease is held
+	root      string  // the L1 root the job directory is under ("": none)
+	dir       string  // the job directory
+	home      string  // the engine home
+	pin       HomePin // its directory as staged (zero: no check)
+	jail      *Jail   // the jail in force at admission (nil: none)
+	configDir string  // Claude's config directory ("": not a Claude engine)
+	setConfig bool    // CLAUDE_CONFIG_DIR = configDir
+	// tailDir is configDir under the home as it resolves (an operator's
+	// symlinked home): the tailer follows no symlink of its own below
+	// the home's parent.
+	tailDir    string
+	session    string // the native session id the engine writes
+	unattended bool
+	release    func() // the mirror hold
+	herdrSock  string // the spawn-hc socket this job's terminal runs under ("": injected)
+	tailer     *agentobs.SessionTailer
+	usageSent  bool
+	// pending are usage lines read but not queued yet (the terminal's
+	// queue full of usage, perhaps another job's): queued first, in order.
+	pending []agentobs.UsageLine
+	// lastUsageID is the pusher's id of the last usage event queued: the
+	// result waits for the gateway to settle up to it (awaitUsageAck).
+	lastUsageID uint64
+}
+
+func refuse(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", heartbeat.ErrRefused, fmt.Sprintf(format, a...))
+}
+
+// tierKeys are the cost keys the tiers account (not capacity pools).
+func withoutTierKeys(cost map[string]int64) map[string]int64 {
+	out := make(map[string]int64, len(cost))
+	for k, v := range cost {
+		if k != tiers.KeyL0 && k != tiers.KeyL1 {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// agentDirRoot is where runtime-2 job directories go: <L1>/spawn-node/agent
+// on the roomiest L1 root (root given: the L1 lease's), or agent_work_root
+// on a node without L1 roots (attended only).
+func (e *Executor) agentDirRoot(root string) (string, error) {
+	if root == "" && e.cfg.Tiers != nil {
+		if roots := e.cfg.Tiers.Roots(); len(roots) > 0 {
+			root = roots[0]
+			if best, ok := e.cfg.Tiers.Best(); ok {
+				root = best
+			}
+		}
+	}
+	if root != "" {
+		return filepath.Join(root, "spawn-node", "agent"), nil
+	}
+	base := e.cfg.WorkRoot
+	if base == "" {
+		return "", errors.New("no l1_roots and no agent_work_root")
+	}
+	return filepath.Abs(base)
+}
+
+// startRuntime2 admits a runtime-2 grant: the engine home, the jail when
+// unattended, the tier, the slots; the job directory is made now.
+func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resultDir string) (*Job, error) {
+	e.mu.Lock()
+	home, pin, jail := e.homes[in.Engine], e.pins[in.Engine], e.jail // one generation
+	e.mu.Unlock()
+	if home == "" {
+		return nil, refuse("%s: no engine home for %s", proto.UnreadyExecutorMissing, in.Engine)
+	}
+	if pin.Pinned() {
+		// Still the directory staged: no component of its path swapped
+		// for a symlink, no other directory in its place.
+		if err := pin.Check(home); err != nil {
+			return nil, refuse("%s: engine home of %s: %v", proto.UnreadyExecutorMissing, in.Engine, err)
+		}
+	} else if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
+		return nil, refuse("%s: engine home of %s is not a directory", proto.UnreadyExecutorMissing, in.Engine)
+	}
+	unattended := in.PromptMode == "oneshot"
+	if unattended && jail == nil {
+		return nil, refuse("an unattended agent needs the jail, which this node has not")
+	}
+	if unattended && !unattendedEngine(in.Engine) {
+		return nil, refuse("engine %s runs attended only", in.Engine)
+	}
+	ask, hasAsk, err := tiers.Of(g.Cost)
+	if err != nil {
+		return nil, refuse("%v", err)
+	}
+	if unattended && !hasAsk {
+		return nil, refuse("an unattended agent names tmpfs_mb or scratch_mb")
+	}
+	if !hasAsk {
+		ask = tiers.Ask{Tier: tiers.L1} // attended: scratch on the operator's disk, unreserved
+	}
+	if ask.Tier == tiers.L0 && jail == nil {
+		return nil, refuse("an L0 workspace needs the jail's tmpfs")
+	}
+	if hasAsk && e.cfg.Tiers == nil {
+		return nil, refuse("this node has no storage tiers")
+	}
+	charges, bin, err := e.reserve(withoutTierKeys(g.Cost), in.Engine)
+	if err != nil {
+		return nil, err
+	}
+	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
+	st := &r2{ask: ask, home: home, pin: pin, jail: jail, unattended: unattended}
+	undo := func() {
+		e.release(charges)
+		if st.reserved {
+			e.cfg.Tiers.Release(id)
+		}
+	}
+	// The job directory is registered with the tiers (reserved, or for an
+	// attended job without an ask admitted) before it is made: the GC
+	// sweep never takes a directory being made (Tiers.Exclusive).
+	var root string
+	switch {
+	case hasAsk:
+		lease, err := e.cfg.Tiers.Reserve(id, ask)
+		if err != nil {
+			undo()
+			return nil, refuse("%v", err)
+		}
+		st.reserved, root = true, lease.Root
+	case e.cfg.Tiers != nil && len(e.cfg.Tiers.Roots()) > 0:
+		lease, err := e.cfg.Tiers.Admit(id)
+		if err != nil {
+			undo()
+			return nil, refuse("%v", err)
+		}
+		st.reserved, root = true, lease.Root
+	}
+	st.root = root
+	agentRoot, err := e.agentDirRoot(root)
+	if err != nil {
+		undo()
+		return nil, refuse("%v", err)
+	}
+	st.dir = filepath.Join(agentRoot, id)
+	if err := e.checkNotForbidden(st.dir); err != nil {
+		undo()
+		return nil, refuse("%v", err)
+	}
+	// A stale directory of this very lease, removed through handles
+	// pinned to its filesystem: one holding a mount (another disk, a bind
+	// mount) is refused whole, never emptied, and so is the admission.
+	if err := safedir.RemovePath(st.dir, e.cfg.fsOf); err != nil {
+		undo()
+		return nil, err
+	}
+	mk := []string{ScratchDir(st.dir, ask.Tier), OutDir(st.dir)}
+	if ask.Tier == tiers.L1 {
+		mk = append(mk, filepath.Join(ScratchDir(st.dir, ask.Tier), "tmp"))
+	}
+	for _, d := range mk {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			undo()
+			return nil, err
+		}
+	}
+	if claudeEngine(in.Engine) {
+		st.configDir, st.setConfig = ClaudeConfigDir(home)
+		st.tailDir = st.configDir
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			st.tailDir, _ = ClaudeConfigDir(r)
+		}
+		st.session = in.ResumeNativeSessionID
+		if st.session == "" {
+			if st.session, err = newSessionID(); err != nil {
+				undo()
+				_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
+				return nil, err
+			}
+		}
+	}
+	if err := os.MkdirAll(resultDir, 0o700); err != nil {
+		undo()
+		_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
+		return nil, err
+	}
+	j := e.newJob(g, in, resultDir, ScratchDir(st.dir, ask.Tier), charges, bin)
+	j.r2 = st
+	j.nativeSessID = st.session
+	if e.cfg.Watchdog != nil && hasAsk {
+		var charge int64
+		if ask.Tier == tiers.L0 {
+			charge = ask.MB << 20 // its own tmpfs fills the host's Shmem
+		}
+		e.cfg.Watchdog.Watch(id, charge, j.Cancel)
+	}
+	return j, nil
+}
+
+// r2Env is the engine's environment: HOME its engine home, TMPDIR in its
+// scratch, a git identity, no system git config, CLAUDE_CONFIG_DIR when
+// the home is a Claude config directory.
+func (j *Job) r2Env(env map[string]string) {
+	st := j.r2
+	scratch := ScratchDir(st.dir, st.ask.Tier)
+	ident := "spawn-agent@" + j.e.cfg.Node
+	if j.e.cfg.Node == "" {
+		ident = "spawn-agent@node"
+	}
+	env["HOME"] = st.home
+	env["TMPDIR"] = filepath.Join(scratch, "tmp")
+	env["GIT_AUTHOR_NAME"] = "spawn-agent"
+	env["GIT_AUTHOR_EMAIL"] = ident
+	env["GIT_COMMITTER_NAME"] = "spawn-agent"
+	env["GIT_COMMITTER_EMAIL"] = ident
+	env["GIT_CONFIG_NOSYSTEM"] = "1"
+	if st.setConfig {
+		env["CLAUDE_CONFIG_DIR"] = st.configDir
+	}
+}
+
+// r2EngineArgv is the engine's argv: unattended Claude runs
+// `-p --dangerously-skip-permissions --setting-sources user --session-id
+// <uuid> [--model M] <prompt>`; attended Claude has no -p, no skip and gets
+// its prompt through the pane. Claude reads user settings only: the engine
+// home configures it (its model route included), never the workspace's
+// project settings. Codex runs `exec` unattended.
+func (j *Job) r2EngineArgv() []string {
+	st, in := j.r2, j.in
+	a := []string{EngineBinary(in.Engine, j.engineBin)}
+	switch {
+	case claudeEngine(in.Engine):
+		if st.unattended {
+			a = append(a, "-p", "--dangerously-skip-permissions")
+		}
+		a = append(a, "--setting-sources", "user")
+		if in.ResumeNativeSessionID != "" {
+			a = append(a, "--resume", in.ResumeNativeSessionID)
+		} else {
+			a = append(a, "--session-id", st.session)
+		}
+		if in.Model != "" {
+			a = append(a, "--model", in.Model)
+		}
+	case in.Engine == "codex" && st.unattended:
+		a = append(a, "exec", "--dangerously-bypass-approvals-and-sandbox")
+		if in.Model != "" {
+			a = append(a, "--model", in.Model)
+		}
+	default:
+		if in.Model != "" {
+			a = append(a, "--model", in.Model)
+		}
+	}
+	if st.unattended && in.InitialPrompt != "" {
+		a = append(a, in.InitialPrompt)
+	}
+	return a
+}
+
+// r2Argv holds the base in the mirror and returns what spawn-hc starts:
+// agent-wrap around the engine, inside the jail where the node has one.
+func (j *Job) r2Argv(env map[string]string) ([]string, error) {
+	st, in := j.r2, j.in
+	if j.e.cfg.Mirrors == nil {
+		return nil, errors.New("no mirror on this node")
+	}
+	if st.pin.Pinned() {
+		// Right before the launch: the home bound (and agent-wrap,
+		// inside, checks it again) is still the directory staged.
+		if err := st.pin.Check(st.home); err != nil {
+			return nil, err
+		}
+	}
+	mirror, release, err := j.e.cfg.Mirrors.HoldBase(j.ctx, "agent-"+j.g.JobID+"."+strconv.FormatUint(j.g.LeaseEpoch, 10),
+		in.Workspace.Repo, in.Workspace.Base, j.g.ArtifactURLs)
+	if err != nil {
+		return nil, err
+	}
+	st.release = release
+	self := j.e.cfg.Self
+	if self == "" {
+		if self, err = os.Executable(); err != nil {
+			return nil, err
+		}
+	}
+	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, HomeDev: st.pin.Dev, HomeIno: st.pin.Ino, Self: self, Mirror: mirror,
+		Base: in.Workspace.Base, Engine: j.r2EngineArgv(), Env: env}
+	if st.jail == nil {
+		return WrapArgv(l), nil
+	}
+	if p, err := lookEngine(l.Engine[0], j.e.cfg.Path); err == nil {
+		l.Visible = append(l.Visible, p)
+	}
+	// The socket this very job's terminal runs under: its directory is
+	// hidden whatever the static mask set says (a reachable spawn-hc lets
+	// the engine open an unjailed pane: probe H5).
+	l.Masks = HerdrMaskDirs(st.herdrSock, nil)
+	return st.jail.Argv(l)
+}
+
+// usageKey dedups and keys one usage line of this job's terminal.
+func (j *Job) usageKey(u agentobs.UsageLine) string {
+	return agentobs.UsageKey(j.e.cfg.BootID, j.localTerm, u.ModelUsage)
+}
+
+// tailUsage emits the model_usage entries the transcript gained and
+// reports whether it was read to its end. Usage it cannot build or queue
+// is never dropped silently: the job is marked usageFailed and the error
+// returned. No usage is ever evicted: a line is queued only while the
+// terminal's queue holds fewer than QueueCap usage events
+// (TryEnqueueUsage; screen events never count, jobs sharing the terminal
+// do). A line that finds no room waits in r2.pending: a live tick leaves
+// it for the next, the drain waits for one usage slot to free
+// (awaitUsageRoom).
+// Nothing more is read while one waits.
+func (j *Job) tailUsage(drain bool) (bool, error) {
+	st := j.r2
+	if st == nil || st.configDir == "" || j.e.cfg.Pusher == nil {
+		return true, nil
+	}
+	if st.tailer == nil {
+		st.tailer = agentobs.NewSessionTailer(st.tailDir, st.session, j.usageKey)
+	}
+	p := j.e.cfg.Pusher
+	complete, err := false, error(nil)
+	if len(st.pending) == 0 {
+		limit := agentobs.MaxPollLines
+		if maxQ := p.QueueCap(); maxQ > 0 {
+			limit = maxQ
+			if !drain {
+				// Read no more than there is room for (the transcript
+				// waits where it is).
+				avail := maxQ - p.PendingUsage(j.localTerm)
+				if avail <= 0 {
+					return false, nil
+				}
+				limit = avail
+			}
+		}
+		var lines []agentobs.UsageLine
+		lines, complete, err = st.tailer.PollLimit(drain, limit)
+		st.pending = lines
+	}
+	for len(st.pending) > 0 {
+		ev, berr := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, st.session, st.pending[0])
+		var id uint64
+		ok := false
+		if berr == nil {
+			id, ok, berr = p.TryEnqueueUsage(j.localTerm, ev.SourceEventID, ev)
+		}
+		if berr == nil && !ok {
+			if !drain {
+				return false, err // the rest waits for the next tick
+			}
+			berr = j.awaitUsageRoom() // one usage slot free, or the lease over
+		}
+		if berr != nil {
+			j.usageFailed = true
+			return false, fmt.Errorf("model_usage: %w", berr)
+		}
+		if !ok {
+			continue // try the same line again
+		}
+		st.pending = st.pending[1:]
+		st.lastUsageID = id
+		j.mu.Lock()
+		j.latestKey = ev.SourceEventID
+		j.mu.Unlock()
+		st.usageSent = true
+	}
+	st.pending = nil
+	return complete, err
+}
+
+// drainUsage reads the transcript to its end once the engine is gone,
+// waiting for the gateway's acknowledgement between budgeted polls (so
+// the pusher's queue never overflows), and reports whether all of it was
+// read and acknowledged. A failure or the lease ending marks the job
+// usageFailed: no completed result claims its usage.
+func (j *Job) drainUsage() bool {
+	// A search the live polls left under way may have passed the project
+	// before the transcript appeared in it: the drain searches afresh,
+	// once (its own polls go on where the last stopped).
+	if j.r2 != nil && j.r2.tailer != nil {
+		j.r2.tailer.ResetScan()
+	}
+	for {
+		complete, err := j.tailUsage(true)
+		if err != nil {
+			j.appendLog("usage not read: " + err.Error())
+			j.usageFailed = true
+			return false
+		}
+		if j.r2.usageSent && j.e.cfg.Pusher != nil {
+			if err := j.awaitUsageAck(); err != nil {
+				j.appendLog("usage not delivered: " + err.Error())
+				j.usageFailed = true
+				return false
+			}
+		}
+		if complete {
+			return true
+		}
+		if j.ctx.Err() != nil {
+			j.appendLog("usage not read to its end before the lease ended")
+			j.usageFailed = true
+			return false
+		}
+	}
+}
+
+// MaxHandoffBytes bounds handoff.json.
+const MaxHandoffBytes = 4 << 10
+
+// agentReturn reads the wrapper's handoff and report into an AgentReturn
+// and copies the bundle into the result directory; nil when the wrapper
+// handed nothing back. Every file is agent-controlled: read through
+// readOut/openOut only (no symlink, no FIFO, bounded before reading).
+func (j *Job) agentReturn() (*result.AgentReturn, *int, error) {
+	ret, _, sig, err := handBack(j.r2.dir, j.dir, j.in.Workspace.Base)
+	return ret, sig, err
+}
+
+// handBack reads jobDir's hand-back (see agentReturn) against base, copies
+// its bundle into resultDir and returns it with how the engine ended:
+// exactly one of its exit status and the signal that ended it.
+func handBack(jobDir, resultDir, base string) (*result.AgentReturn, *int, *int, error) {
+	b, err := readOut(jobDir, HandoffFile, MaxHandoffBytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var h Handoff
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&h); err != nil {
+		return nil, nil, nil, fmt.Errorf("handoff.json: %v", err)
+	}
+	if h.Base != base {
+		return nil, nil, nil, errors.New("handoff.json names another base")
+	}
+	if (h.EngineExit == nil) == (h.EngineSignal == nil) {
+		return nil, nil, nil, errors.New("handoff.json names neither, or both, an engine exit status and signal")
+	}
+	// out/ is agent-writable: only what the result's wire allows (an exit
+	// status 0..255, a signal 1..128).
+	if e := h.EngineExit; e != nil && !validExit(*e) {
+		return nil, nil, nil, fmt.Errorf("handoff.json: engine exit status %d out of range", *e)
+	}
+	if s := h.EngineSignal; s != nil && !validSignal(*s) {
+		return nil, nil, nil, fmt.Errorf("handoff.json: engine signal %d out of range", *s)
+	}
+	report, err := readOut(jobDir, ReportFile, proto.MaxAgentReport)
+	if errors.Is(err, os.ErrNotExist) {
+		report, err = nil, nil
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	// A stray NUL in the agent's markdown never costs it its committed
+	// bundle: dropped here (out/ is agent-writable), so the strict wire
+	// contract (no NUL in the report) still holds.
+	report = bytes.ReplaceAll(report, []byte{0}, nil)
+	ret := &result.AgentReturn{Base: h.Base, Head: h.Head, BundleBytes: h.BundleBytes, BundleSHA256: h.BundleSHA256, Report: string(report)}
+	if err := ret.Validate(); err != nil {
+		return nil, nil, nil, err
+	}
+	dst := filepath.Join(resultDir, result.BundleFile)
+	_ = os.Remove(dst)
+	if h.BundleBytes > 0 {
+		if err := copyChecked(jobDir, BundleFile, dst, h.BundleBytes, h.BundleSHA256); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return ret, h.EngineExit, h.EngineSignal, nil
+}
+
+// RecoveredLog is the log of a result recovered after a restart.
+const RecoveredLog = "spawn-node: the node restarted after the agent handed its work back; result recovered from the hand-back\n"
+
+// RecoverHandBack makes the result of a runtime-2 job the node was running
+// when it stopped (H5): a job whose wrapper completed its hand-back
+// (handoff.json with the engine's exit status) and whose usage the gateway
+// acknowledged (the durable UsageAckedFile, written before any result)
+// before the daemon could publish it. A result already in resultDir
+// (meta.json for this lease: a completed result or a sandbox_failed one)
+// is kept verbatim and its exit status returned. Otherwise it rebuilds the
+// result as the live path would (meta.json with agent_return, the bundle,
+// a log saying so) and returns the engine's exit status; an error when
+// there is no complete, acknowledged hand-back (nothing is written then).
+func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (int, error) {
+	if code, ok := PersistedResult(resultDir, g.JobID, g.LeaseEpoch, jobDir); ok {
+		return code, nil
+	}
+	in, err := proto.ParseAgentGrantInputs(g.Inputs)
+	if err != nil {
+		return 0, err
+	}
+	if in.Workspace == nil {
+		return 0, errors.New("not a workspace grant")
+	}
+	if !usageAcked(jobDir) {
+		return 0, errors.New("the job's usage was never acknowledged")
+	}
+	if err := safedir.RemovePath(resultDir, nil); err != nil {
+		return 0, err
+	}
+	if err := os.MkdirAll(resultDir, 0o700); err != nil {
+		return 0, err
+	}
+	ret, exit, sig, err := handBack(jobDir, resultDir, in.Workspace.Base)
+	if err != nil {
+		_ = safedir.RemovePath(resultDir, nil)
+		return 0, err
+	}
+	logText := []byte(RecoveredLog)
+	if err := os.WriteFile(filepath.Join(resultDir, "log"), logText, 0o600); err != nil {
+		return 0, err
+	}
+	meta := result.Meta{
+		V: 1, JobID: g.JobID, LeaseEpoch: g.LeaseEpoch, ExitCode: exit, Signal: sig,
+		StdoutBytes: int64(len(logText)), LogBytes: int64(len(logText)), LogSHA256: proto.SHA256Hex(logText),
+		Env: &env, AgentReturn: ret,
+	}
+	line, err := meta.Marshal()
+	if err == nil {
+		err = result.WriteMeta(resultDir, line)
+	}
+	if err != nil {
+		_ = safedir.RemovePath(resultDir, nil)
+		return 0, err
+	}
+	if exit == nil {
+		return -1, nil // a signal ended the engine (leases: -1 for a signal)
+	}
+	return *exit, nil
+}
+
+// copyChecked copies <jobDir>/out/name to dst (tmp + rename), refusing a
+// size or digest other than declared; the original is never touched.
+func copyChecked(jobDir, name, dst string, size int64, sum string) error {
+	in, n, err := openOut(jobDir, name, proto.MaxResultBundle)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if n != size {
+		return fmt.Errorf("bundle is %d bytes, handoff says %d", n, size)
+	}
+	tmp := dst + ".part"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	copied, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(in, size+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	switch {
+	case err != nil:
+	case copied != size:
+		err = fmt.Errorf("bundle changed size while copied (%d bytes)", copied)
+	case hex.EncodeToString(h.Sum(nil)) != sum:
+		err = errors.New("bundle digest differs from handoff.json")
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+// r2Done releases what a runtime-2 job held and removes its scratch (the
+// workspace). The job directory itself, with out/ (the original handoff,
+// report and bundle), stays until no lease holds the job any more: the
+// daemon's GC removes it once the gateway acknowledged the result
+// (daemon.SweepJobDirs), so a crash before the result is durably published
+// or acknowledged never loses the agent's work.
+func (j *Job) r2Done() {
+	st := j.r2
+	if st == nil {
+		return
+	}
+	id := j.g.JobID + "." + strconv.FormatUint(j.g.LeaseEpoch, 10)
+	if j.e.cfg.Watchdog != nil {
+		j.e.cfg.Watchdog.Unwatch(id)
+	}
+	if st.release != nil {
+		st.release()
+	}
+	if err := safedir.RemovePath(ScratchDir(st.dir, st.ask.Tier), j.e.cfg.fsOf); err != nil {
+		j.logf("remove scratch: %v", err)
+	}
+	if st.reserved {
+		j.e.cfg.Tiers.Release(id)
+	}
+}
+
+// killedFor is the wrapper error of a job the watchdog killed.
+func killedFor(reason string) string {
+	switch reason {
+	case watchdog.Reason:
+		return result.WrapTmpfsBudgetExceeded
+	case watchdog.ReasonScratch:
+		return result.WrapScratchBudgetExceeded
+	}
+	return ""
+}
+
+// UsageAckedFile marks, at the root of a job directory (<jobDir>/usage.acked,
+// outside the jail-writable out/: the root is never writable from the
+// jail, only scratch, out and the home are bound), that the
+// job's usage was delivered, or that it had none to deliver. It is written
+// durably before the result, and RecoverHandBack requires it: a crash
+// before the gateway acknowledged the usage never publishes agent_return.
+const UsageAckedFile = "usage.acked"
+
+// markUsageAcked writes UsageAckedFile durably: a fresh file, fsynced,
+// renamed into place, the directory fsynced.
+func markUsageAcked(jobDir string) error {
+	root, err := os.OpenRoot(jobDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	tmp := UsageAckedFile + ".part"
+	_ = root.Remove(tmp)
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString("acked\n")
+	if serr := f.Sync(); err == nil {
+		err = serr
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = root.Rename(tmp, UsageAckedFile)
+	}
+	if err != nil {
+		return err
+	}
+	d, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// usageAcked reports a regular UsageAckedFile in jobDir (no symlink).
+func usageAcked(jobDir string) bool {
+	root, err := os.OpenRoot(jobDir)
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	fi, err := root.Lstat(UsageAckedFile)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+// PersistedResult reports a complete result already in resultDir for the
+// lease (jobID, epoch) and its exit status (-1 without one): meta.json for
+// that lease, its log matching log_bytes and log_sha256, and, when it
+// returns a bundle, the bundle matching its size and digest. Such a result
+// (completed, sandbox_failed, inputs_missing, ...) was written before a
+// restart and is kept verbatim. One returning the agent's work
+// (agent_return) counts only when one of jobDirs holds its durable usage
+// acknowledgement (<jobDir>/usage.acked, at the job directory's root,
+// never out/, which the jail can write): never published unacknowledged.
+func PersistedResult(resultDir, jobID string, epoch uint64, jobDirs ...string) (int, bool) {
+	m, err := result.ReadMeta(resultDir)
+	if err != nil || m.JobID != jobID || m.LeaseEpoch != epoch || m.Validate() != nil {
+		return 0, false
+	}
+	if !fileMatches(filepath.Join(resultDir, "log"), m.LogBytes, m.LogSHA256) {
+		return 0, false
+	}
+	if r := m.AgentReturn; r != nil && r.BundleBytes > 0 &&
+		!fileMatches(filepath.Join(resultDir, result.BundleFile), r.BundleBytes, r.BundleSHA256) {
+		return 0, false
+	}
+	if m.AgentReturn != nil && !slices.ContainsFunc(jobDirs, usageAcked) {
+		return 0, false
+	}
+	if m.ExitCode == nil {
+		return -1, true
+	}
+	return *m.ExitCode, true
+}
+
+// fileMatches reports a regular file (no symlink) of size bytes whose
+// SHA-256 is sum.
+func fileMatches(path string, size int64, sum string) bool {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() != size {
+		return false
+	}
+	h := sha256.New()
+	if n, err := io.Copy(h, io.LimitReader(f, size+1)); err != nil || n != size {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == sum
+}

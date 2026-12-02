@@ -55,12 +55,20 @@ type Gateway struct {
 
 	// OnBeat answers a verified heartbeat; nil answers an idle signed ACK.
 	OnBeat func(env proto.Envelope, beat proto.Heartbeat, raw []byte) Reply
-	// OnEnroll may rewrite the enrollment answer (forgeries).
+	// OnEnroll may rewrite the enrollment answer (forgeries); the
+	// enrollment itself has already happened.
 	OnEnroll func(r Reply) Reply
+	// PreEnroll, when it returns true, answers an enrollment with its
+	// reply before (instead of) enrolling: a refusal that commits nothing.
+	PreEnroll func() (Reply, bool)
 	// OnSpec answers a verified spec; nil answers a signed 200.
 	OnSpec func(env proto.Envelope, body []byte) Reply
 	// Now is the gateway's clock in Unix ms.
 	Now func() uint64
+	// RefuseUnknownNodes answers a request (other than enroll) from a node
+	// the gateway does not know with a signed 401 unknown_node, as the real
+	// gateway does, instead of recording a violation.
+	RefuseUnknownNodes bool
 
 	// Artifacts are served at GET /node/v1/artifacts/<digest> with Range
 	// (unsigned bodies: the content address verifies them).
@@ -95,6 +103,9 @@ type Result struct {
 	Env  proto.Envelope
 	Meta []byte
 	Log  []byte
+	// Bundle is an agent result's bundle (agent_return.bundle_bytes of
+	// the body after the log; nil when none).
+	Bundle []byte
 }
 
 // PutArtifact serves data under digest.
@@ -152,6 +163,13 @@ func (g *Gateway) AddNode(pub ed25519.PublicKey) {
 	g.nodes[proto.KeyID(pub)] = pub
 }
 
+func (g *Gateway) preEnroll() (Reply, bool) {
+	if g.PreEnroll == nil {
+		return Reply{}, false
+	}
+	return g.PreEnroll()
+}
+
 // Seen returns a copy of every accepted request.
 func (g *Gateway) Seen() []Seen {
 	g.mu.Lock()
@@ -188,7 +206,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := int64(proto.MaxEnrollBody + 1)
 	if strings.HasSuffix(r.URL.Path, "/result") {
-		limit = proto.MaxResultMeta + 1 + proto.MaxResultLog + 1
+		limit = proto.MaxResultMeta + 1 + proto.MaxResultLog + proto.MaxResultBundle + 1
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, limit))
 	if err != nil {
@@ -221,6 +239,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
 		pub = g.nodes[r.Header.Get(proto.HeaderNodeID)]
 		g.mu.Unlock()
+		if pub == nil && g.RefuseUnknownNodes {
+			seq, _ := proto.ParseDecimal(r.Header.Get(proto.HeaderNodeSeq))
+			env := proto.Envelope{Method: r.Method, Path: r.RequestURI, NodeID: r.Header.Get(proto.HeaderNodeID),
+				BootID: r.Header.Get(proto.HeaderNodeBoot), Seq: seq}
+			g.mu.Lock()
+			g.seen = append(g.seen, Seen{env, body, time.Now()})
+			g.mu.Unlock()
+			g.write(w, env, g.Refusal(401, "unknown_node"))
+			return
+		}
 		if pub == nil {
 			pub = make(ed25519.PublicKey, ed25519.PublicKeySize) // verification fails below
 		}
@@ -240,6 +268,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var reply Reply
 	switch {
 	case env.Path == "/node/v1/enroll":
+		if pre, ok := g.preEnroll(); ok {
+			reply = pre
+			break
+		}
 		reply = g.enroll(env, enrollBody.Token, pub, enrollBody.Spec)
 		if g.OnEnroll != nil {
 			reply = g.OnEnroll(reply)
@@ -278,13 +310,27 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b, _ := json.Marshal(m)
 		reply = Reply{Status: 200, Body: b}
 	case strings.HasPrefix(env.Path, "/node/v1/jobs/") && strings.HasSuffix(env.Path, "/result"):
-		meta, log, _ := bytes.Cut(body, []byte("\n"))
+		meta, rest, _ := bytes.Cut(body, []byte("\n"))
 		var mm struct {
 			JobID     string `json:"job_id"`
 			LogBytes  int    `json:"log_bytes"`
 			LogSHA256 string `json:"log_sha256"`
+			Return    *struct {
+				BundleBytes  int    `json:"bundle_bytes"`
+				BundleSHA256 string `json:"bundle_sha256"`
+			} `json:"agent_return"`
 		}
 		_ = json.Unmarshal(meta, &mm)
+		// The body is the meta line, the log, then an agent's bundle.
+		log, bundle := rest, []byte(nil)
+		if mm.Return != nil && mm.Return.BundleBytes > 0 && mm.LogBytes >= 0 && mm.LogBytes <= len(rest) {
+			log, bundle = rest[:mm.LogBytes], rest[mm.LogBytes:]
+			if len(bundle) != mm.Return.BundleBytes || proto.SHA256Hex(bundle) != mm.Return.BundleSHA256 {
+				g.violate("result: the bundle disagrees with agent_return")
+				reply = g.Refusal(400, "bad_request")
+				break
+			}
+		}
 		if "/node/v1/jobs/"+mm.JobID+"/result" != env.Path || mm.LogBytes != len(log) || mm.LogSHA256 != proto.SHA256Hex(log) {
 			g.violate("result: job_id, log_bytes or log_sha256 disagree with the body")
 			reply = g.Refusal(400, "bad_request")
@@ -292,7 +338,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if !g.DiscardResults {
 			g.mu.Lock()
-			g.results = append(g.results, Result{env, append([]byte(nil), meta...), append([]byte(nil), log...)})
+			g.results = append(g.results, Result{env, append([]byte(nil), meta...), append([]byte(nil), log...), bundle})
 			g.mu.Unlock()
 		}
 		if g.OnResult != nil {

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -220,7 +221,7 @@ printf '{"v":1,"verdict":"accepted"}\n' > "$SPAWN_GATE_VERDICT"
 	if decoded.VerdictRaw == nil || !strings.Contains(*decoded.VerdictRaw, "accepted") || decoded.Inputs.ScenariosSHA256 != goldenScenario {
 		t.Fatalf("unexpected verdict/scenarios in meta=%s", meta)
 	}
-	slot := filepath.Join(h.exec.cfg.WorkRoot, "w", "g00")
+	slot := filepath.Join(resolved(h.exec.cfg.WorkRoot), "w", "g00")
 	if ents, _ := os.ReadDir(slot); len(ents) != 0 {
 		t.Fatalf("host slot %s not empty after namespace exit: %v", slot, ents)
 	}
@@ -232,8 +233,6 @@ func TestM2TimeoutAndCancelReapEphemeralPGAndBwrap(t *testing.T) {
 
 	t.Run("timeout_suppresses_decoy_verdict_and_reaps_bwrap", func(t *testing.T) {
 		h := newNamespaceExecutorHarness(t, gatePath, "/data00/spawn-toolchain/bin-m2-pg", nil)
-		pidDir := t.TempDir()
-		pidFile := filepath.Join(pidDir, "bwrap.pid")
 		files, err := testrepo.FixtureTree(fixtureDir, "rsi/scenarios")
 		if err != nil {
 			t.Fatal(err)
@@ -243,32 +242,51 @@ func TestM2TimeoutAndCancelReapEphemeralPGAndBwrap(t *testing.T) {
 			Body: `#!/bin/sh
 set -eu
 setsid ` + bwrapPath + ` --ro-bind / / --unshare-user --proc /proc -- sleep 300 </dev/null >/dev/null 2>&1 &
-echo $! > "` + pidFile + `"
+echo "BWRAP_PID=$!"
 printf '{"v":1,"verdict":"accepted"}\n' > "$SPAWN_GATE_VERDICT"
 sleep 60
 `,
 		}
 		treeDigest := buildTestControllerTree(t, h.exec.cfg.Store.Root, files)
 
+		// The gate writes only its slot: the PID comes out on its stdout.
+		// beforeRelease reads it itself when the poll below has not yet
+		// (the log may have been built from stdout.head by then).
+		var bwrapPID atomic.Int64
 		var sawBeforeRelease bool
 		var childAliveBeforeRelease bool
+		var pidAtRelease int
+		var jobDir string
 		h.exec.beforeRelease = func(_ *Job) {
 			sawBeforeRelease = true
-			if raw, rerr := os.ReadFile(pidFile); rerr == nil {
-				if p, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && p > 1 {
-					childAliveBeforeRelease = syscall.Kill(p, 0) == nil
+			if bwrapPID.Load() <= 1 {
+				if p, ok := gateLine(jobDir, "BWRAP_PID="); ok {
+					n, _ := strconv.Atoi(p)
+					bwrapPID.Store(int64(n))
 				}
+			}
+			pidAtRelease = int(bwrapPID.Load())
+			if pidAtRelease > 1 {
+				childAliveBeforeRelease = syscall.Kill(pidAtRelease, 0) == nil
 			}
 		}
 
 		g := makeTreeGrant(h, 2, treeDigest.String(), 2)
+		jobDir = h.dir(g)
 		jj, err := h.exec.Start(g, h.dir(g))
 		if err != nil {
 			t.Fatal(err)
 		}
 		j := jj.(*Job)
+		if p, ok := awaitGateLine(h.dir(g), "BWRAP_PID=", j, 20*time.Second); ok {
+			n, _ := strconv.Atoi(p)
+			bwrapPID.Store(int64(n))
+		}
 		h.wait(j)
 		meta, log := h.read(g)
+		if pidAtRelease <= 1 {
+			t.Fatalf("the bwrap PID was not known when the slot was released (%d): log=%s", pidAtRelease, log)
+		}
 		var decoded struct {
 			VerdictRaw   *string `json:"verdict_raw"`
 			TimedOut     bool    `json:"timed_out"`
@@ -300,10 +318,6 @@ sleep 60
 		t.Cleanup(func() { _ = cas.RemoveTree(shortWork) })
 		h.exec.cfg.WorkRoot = shortWork
 
-		pidDir := t.TempDir()
-		pgPidFile := filepath.Join(pidDir, "postmaster.pid")
-		readyFile := filepath.Join(pidDir, "ready")
-
 		files, err := testrepo.FixtureTree(fixtureDir, "rsi/scenarios")
 		if err != nil {
 			t.Fatal(err)
@@ -318,21 +332,22 @@ if ! "$SPAWN_GATE_PG_BIN/pg_ctl" -D "$TMPDIR/p" -l "$TMPDIR/pg.log" -o "-k $TMPD
   cat "$TMPDIR/pg.log" >&2 || true
   exit 1
 fi
-head -n 1 "$TMPDIR/p/postmaster.pid" > "` + pgPidFile + `"
-touch "` + readyFile + `"
+echo "PG_PID=$(head -n 1 "$TMPDIR/p/postmaster.pid")"
+echo "PG_READY"
 sleep 60
 `,
 		}
 		treeDigest := buildTestControllerTree(t, h.exec.cfg.Store.Root, files)
 
+		// The gate writes only its slot: the PID and readiness come out on
+		// its stdout.
+		var pgPIDSeen atomic.Int64
 		var sawBeforeRelease bool
 		var pgAliveBeforeRelease bool
 		h.exec.beforeRelease = func(_ *Job) {
 			sawBeforeRelease = true
-			if raw, rerr := os.ReadFile(pgPidFile); rerr == nil {
-				if p, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && p > 1 {
-					pgAliveBeforeRelease = syscall.Kill(p, 0) == nil
-				}
+			if p := int(pgPIDSeen.Load()); p > 1 {
+				pgAliveBeforeRelease = syscall.Kill(p, 0) == nil
 			}
 		}
 
@@ -342,24 +357,26 @@ sleep 60
 			t.Fatal(err)
 		}
 		j := jj.(*Job)
-		deadline := time.Now().Add(20 * time.Second)
-		for {
-			if _, serr := os.Stat(readyFile); serr == nil {
-				break
-			}
+		if _, ok := awaitGateLine(h.dir(g), "PG_READY", j, 20*time.Second); !ok {
 			select {
 			case <-j.Done():
 				meta, log := h.read(g)
 				t.Fatalf("gate exited before PG16 became ready: meta=%s\nlog=%s", meta, log)
 			default:
 			}
-			if time.Now().After(deadline) {
-				j.Cancel("timed_out")
-				h.wait(j)
-				t.Fatal("timed out waiting for ephemeral PG16 startup")
-			}
-			time.Sleep(25 * time.Millisecond)
+			j.Cancel("timed_out")
+			h.wait(j)
+			t.Fatal("timed out waiting for ephemeral PG16 startup")
 		}
+		// PG_PID is printed before PG_READY.
+		p, ok := awaitGateLine(h.dir(g), "PG_PID=", j, time.Second)
+		pgPID, _ := strconv.Atoi(p)
+		if !ok || pgPID <= 1 {
+			j.Cancel("timed_out")
+			h.wait(j)
+			t.Fatalf("no postmaster PID on the gate's stdout (%q)", p)
+		}
+		pgPIDSeen.Store(int64(pgPID))
 
 		j.Cancel(leases.KillFenced)
 		h.wait(j)
@@ -367,12 +384,7 @@ sleep 60
 		if !sawBeforeRelease || pgAliveBeforeRelease {
 			t.Fatalf("ephemeral PG16 postmaster survived cancellation before slot release (saw=%v alive=%v)", sawBeforeRelease, pgAliveBeforeRelease)
 		}
-		raw, err := os.ReadFile(pgPidFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		pgPID, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if pgPID <= 1 || syscall.Kill(pgPID, 0) == nil {
+		if syscall.Kill(pgPID, 0) == nil {
 			_ = syscall.Kill(pgPID, syscall.SIGKILL)
 			t.Fatalf("ephemeral PG16 postmaster PID %d still alive after job finished", pgPID)
 		}
@@ -413,5 +425,46 @@ exit 0
 	}
 	if decoded.ExitCode == nil || *decoded.ExitCode != 0 || decoded.VerdictRaw != nil {
 		t.Fatalf("symlink verdict should be suppressed deterministically, got meta=%s", meta)
+	}
+}
+
+// gateLine finds a whole line starting with prefix in the gate's live
+// stdout (<jobDir>/stdout.head) or, once the result's log is built from
+// it, in <jobDir>/log, and returns the rest of it.
+func gateLine(jobDir, prefix string) (string, bool) {
+	for _, name := range []string{"stdout.head", "log"} {
+		raw, err := os.ReadFile(filepath.Join(jobDir, name))
+		if err != nil {
+			continue
+		}
+		lines := strings.Split(string(raw), "\n")
+		for _, line := range lines[:len(lines)-1] { // whole lines only
+			if rest, ok := strings.CutPrefix(line, prefix); ok {
+				return strings.TrimSpace(rest), true
+			}
+		}
+	}
+	return "", false
+}
+
+// awaitGateLine waits (until the job ends or wait passes) for gateLine.
+// The gate writes only its slot, so what a test needs of a running gate
+// comes out on its stdout.
+func awaitGateLine(jobDir, prefix string, j *Job, wait time.Duration) (string, bool) {
+	deadline := time.Now().Add(wait)
+	for {
+		done := false // read once more after the job is seen ended
+		select {
+		case <-j.Done():
+			done = true
+		default:
+		}
+		if rest, ok := gateLine(jobDir, prefix); ok {
+			return rest, true
+		}
+		if done || time.Now().After(deadline) {
+			return "", false
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }

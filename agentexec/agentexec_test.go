@@ -96,8 +96,10 @@ func (s *mockHerdrServer) serveConn(c net.Conn) {
 		s.calls = append(s.calls, req.Method)
 		var res any
 		switch req.Method {
+		case "hello":
+			res = map[string]any{"generation": 1, "version": "0.1.22", "core": map[string]any{"id": "herdr-core", "name": "herdr-core"}}
 		case "server.status":
-			res = map[string]any{"generation": 1, "session": "spawn", "version": "herdr-0.9.0"}
+			res = map[string]any{"session": "spawn", "version": "herdr-0.9.0"}
 		case "terminal.list":
 			res = []string{"a-agent01"}
 		case "terminal.run":
@@ -177,7 +179,7 @@ func TestProbeHerdrAndEngine(t *testing.T) {
 	hCtx, hCancel := context.WithTimeout(context.Background(), 15*time.Second)
 	hp := agentexec.ProbeHerdr(hCtx, srv.sock)
 	hCancel()
-	if !hp.OK || hp.Generation != 1 || hp.Version != "herdr-0.9.0" {
+	if !hp.OK || hp.Generation != 1 || hp.Version != "0.1.22" {
 		t.Fatalf("ProbeHerdr = %+v", hp)
 	}
 
@@ -276,7 +278,6 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 	inputsJSON, _ := json.Marshal(proto.AgentGrantInputs{
 		Engine:                "claude",
 		Terminal:              "t7",
-		SnapshotDigest:        "sha256:" + strings.Repeat("b", 64),
 		ResumeNativeSessionID: "nat-prev-9",
 		InitialPrompt:         "continue task",
 		TurnTimeoutS:          7200,
@@ -359,7 +360,7 @@ func TestAgentExecutorLifecycleEpochDrainAndEvents(t *testing.T) {
 	}
 	if meta.AgentHandoff == nil || meta.AgentHandoff.HandoffReason != "drain" ||
 		meta.AgentHandoff.Terminal != "t7" || meta.AgentHandoff.NativeSessionID != "nat-prev-9" ||
-		meta.AgentHandoff.WorkspaceSnapshotDigest == "" || meta.AgentHandoff.LatestKey == "" {
+		meta.AgentHandoff.LatestKey == "" {
 		t.Fatalf("unexpected AgentHandoff: %+v", meta.AgentHandoff)
 	}
 	if _, err := os.Stat(filepath.Join(resDir, "log")); err != nil {
@@ -488,6 +489,7 @@ type scriptedHerdrAPI struct {
 	readFn    func(call int, addr string) (string, error)
 	killFn    func(call int, addr string) error
 	runFn     func(req agentexec.RunTerminalReq) (string, error)
+	runCtxFn  func(ctx context.Context, req agentexec.RunTerminalReq) (string, error) // over runFn
 	getCalls  int
 	readCalls int
 	killCalls int
@@ -497,7 +499,10 @@ func (s *scriptedHerdrAPI) ServerStatus(context.Context) (agentexec.ServerStatus
 	return agentexec.ServerStatus{Generation: 1, Version: "herdr-0.9.0"}, nil
 }
 func (s *scriptedHerdrAPI) ListTerminals(context.Context) ([]string, error) { return nil, nil }
-func (s *scriptedHerdrAPI) RunTerminal(_ context.Context, req agentexec.RunTerminalReq) (string, error) {
+func (s *scriptedHerdrAPI) RunTerminal(ctx context.Context, req agentexec.RunTerminalReq) (string, error) {
+	if s.runCtxFn != nil {
+		return s.runCtxFn(ctx, req)
+	}
 	if s.runFn != nil {
 		return s.runFn(req)
 	}
@@ -765,8 +770,10 @@ func TestAgentExecutorHerdrUnreachableFailClosedAndCancelFallbackPID(t *testing.
 		Herdr:          api,
 		MaxHerdrErrors: 3,
 		PollInterval:   15 * time.Millisecond,
-		// The agent's process is gone too: no blind tolerance applies.
-		ProcessAlive: func(int) bool { return false },
+		// The agent's process is gone too: no blind tolerance applies, and
+		// the process table (scanned) confirms its exit.
+		ProcessAlive:     func(int) bool { return false },
+		ReapJobProcesses: func(agentexec.ReapQuery) (int, error) { return 0, nil },
 		ProcessStartID: func(pid int) (string, bool) {
 			if pid == 424242 {
 				return "test-start-424242", true
