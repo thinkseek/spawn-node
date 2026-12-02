@@ -25,6 +25,7 @@ import (
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
@@ -932,6 +933,17 @@ func (h *endHerdr) alive() bool {
 // the pid's start identity proving it gone; it returns the meta and
 // whether a drain_handoff observation was pushed.
 func drainCutoffRun(t *testing.T, reason string, stale int32) (string, bool, *r2Gateway) {
+	meta, handoffEv, _, gw := drainRun(t, reason, stale, nil, func(push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		ackPush(push, sign)
+	})
+	return meta, handoffEv, gw
+}
+
+// drainRun is drainCutoffRun answering pushes with reply, cfg (when set)
+// adjusting the executor's configuration; it also returns the
+// drain_handoff event's key as pushed ("" when never pushed).
+func drainRun(t *testing.T, reason string, stale int32, cfg func(*Config),
+	reply func(push proto.AgentEventsPush, sign func(int, []byte), refuse func(int, string))) (string, bool, string, *r2Gateway) {
 	r2EngineExtra = `sleep 3`
 	var h *endHerdr
 	r2Wrap = func(p *procHerdr) HerdrAPI {
@@ -943,6 +955,9 @@ func drainCutoffRun(t *testing.T, reason string, stale int32) (string, bool, *r2
 		onlyPaneKills(c)
 		c.ProcessStartID = func(int) (string, bool) { return "s-engine", h.alive() }
 		c.ProcessAlive = func(int) bool { return h.alive() }
+		if cfg != nil {
+			cfg(c)
+		}
 	}
 	r2Start = func(j *Job) {
 		go func() {
@@ -952,15 +967,19 @@ func drainCutoffRun(t *testing.T, reason string, stale int32) (string, bool, *r2
 	}
 	t.Cleanup(func() { r2EngineExtra, r2Wrap, r2Config, r2Start = "", nil, nil, nil })
 	var (
-		gw        r2Gateway
-		handoffEv bool
+		gw         r2Gateway
+		handoffEv  bool
+		handoffKey string
 	)
-	meta, _, _ := runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
-		b, _ := json.Marshal(push.Events)
-		handoffEv = handoffEv || strings.Contains(string(b), "drain_handoff")
-		ackPush(push, sign)
+	meta, _, _ := runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), refuse func(int, string)) {
+		for _, ev := range push.Events {
+			if b, _ := json.Marshal(ev); strings.Contains(string(b), "drain_handoff") {
+				handoffEv, handoffKey = true, ev.SourceEventID
+			}
+		}
+		reply(push, sign, refuse)
 	})
-	return meta, handoffEv, &gw
+	return meta, handoffEv, handoffKey, &gw
 }
 
 // Round 9 (P2): at the drain cutoff the pane still runs; it then ends,
@@ -1541,5 +1560,179 @@ func TestDrainNotStalledBySharedTerminalTraffic(t *testing.T) {
 		if n != 1 {
 			t.Fatalf("a_%d delivered %d times", i, n)
 		}
+	}
+}
+
+// mountAt is an fsOf hook (safedir) making mnt, and all below it, a
+// separate mount on the same device (a bind mount).
+func mountAt(mnt string) safedir.FSIDFunc {
+	return func(p string, _ *os.Root) (safedir.FSID, error) {
+		if p == mnt || strings.HasPrefix(p, mnt+"/") {
+			return safedir.FSID{Dev: 1, Mnt: 2}, nil
+		}
+		return safedir.FSID{Dev: 1, Mnt: 1}, nil
+	}
+}
+
+// Review round 33 (P1): a stale job directory of the very lease admitted
+// holding a mount (a bind mount below its scratch) is never emptied: the
+// admission is refused, the mount's contents stay, the slot is released.
+func TestRuntime2AdmissionRefusesStaleDirWithMount(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	home := filepath.Join(root, "homes", "claude")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(root, "agent-work")
+	e, err := New(Config{WorkRoot: work, Node: "n1", BootID: strings.Repeat("a", 32), Capacities: map[string]int64{"agent_claude": 1},
+		Engines: map[string]string{"claude": "claude"}, EngineHomes: map[string]string{"claude": home}, Herdr: &procHerdr{}, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentRoot, err := e.agentDirRoot("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(agentRoot, "agent-0123456789.2")
+	mnt := filepath.Join(stale, "l1", "mnt")
+	if err := os.MkdirAll(mnt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mnt, "data"), []byte("the mount's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.cfg.fsOf = mountAt(mnt)
+	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: strings.Repeat("a", 40)},
+		PromptMode: "interactive"})
+	g := &proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent, Cost: map[string]int64{"agent_claude": 1}, Inputs: inputs}
+	if _, err := e.Start(g, filepath.Join(root, "results", "agent-0123456789.2")); err == nil || !strings.Contains(err.Error(), "another filesystem or mount") {
+		t.Fatalf("admitted over a mount: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(mnt, "data")); err != nil || string(b) != "the mount's" {
+		t.Fatalf("the mount emptied: %q %v", b, err)
+	}
+	if e.used["agent_claude"] != 0 {
+		t.Fatalf("the slot kept: %v", e.used)
+	}
+}
+
+// Review round 33 (P1): the scratch removed when a job ends is removed
+// through handles pinned to its filesystem: a mount below it (a bind
+// mount made in the scratch) keeps its contents.
+func TestRuntime2ScratchRemovalStopsAtMount(t *testing.T) {
+	var at atomic.Pointer[string]
+	r2Config = func(c *Config) {
+		c.fsOf = func(p string, r *os.Root) (safedir.FSID, error) {
+			if m := at.Load(); m != nil && (p == *m || strings.HasPrefix(p, *m+"/")) {
+				return safedir.FSID{Dev: 1, Mnt: 2}, nil
+			}
+			return safedir.FSID{Dev: 1, Mnt: 1}, nil
+		}
+	}
+	r2Start = func(j *Job) {
+		mnt := filepath.Join(ScratchDir(j.r2.dir, j.r2.ask.Tier), "mnt")
+		at.Store(&mnt)
+		if err := os.MkdirAll(mnt, 0o700); err != nil {
+			t.Error(err)
+		}
+		if err := os.WriteFile(filepath.Join(mnt, "data"), []byte("the mount's"), 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	t.Cleanup(func() { r2Config, r2Start = nil, nil })
+	var gw r2Gateway
+	meta, _, _ := runR2WithGateway(t, &gw, func(w http.ResponseWriter, push proto.AgentEventsPush, sign func(int, []byte), _ func(int, string)) {
+		ackPush(push, sign)
+	})
+	if meta == "" {
+		t.Fatal("no result")
+	}
+	if b, err := os.ReadFile(filepath.Join(*at.Load(), "data")); err != nil || string(b) != "the mount's" {
+		t.Fatalf("the mount emptied: %q %v", b, err)
+	}
+}
+
+// Review round 33 (P2-4 of R32): the handoff names drain_handoff as its
+// latest key only once the gateway acknowledged it: delivered, it does;
+// refused as poison (400) it names the job's last event before it; never
+// acknowledged in time (503 until the wait ends), no handoff names it
+// either (the run fails: its usage unacknowledged).
+func TestDrainHandoffKeyOnlyWhenDelivered(t *testing.T) {
+	for _, answer := range []string{"200", "400", "503"} {
+		t.Run(answer, func(t *testing.T) {
+			var cfg func(*Config)
+			if answer == "503" {
+				cfg = func(c *Config) { c.UsageAckTimeout = 1500 * time.Millisecond }
+			}
+			meta, handoffEv, key, gw := drainRun(t, "", 0, cfg, func(push proto.AgentEventsPush, sign func(int, []byte), refuse func(int, string)) {
+				b, _ := json.Marshal(push.Events)
+				if !strings.Contains(string(b), "drain_handoff") || answer == "200" {
+					ackPush(push, sign)
+					return
+				}
+				if answer == "400" {
+					refuse(http.StatusBadRequest, "bad_event")
+				} else {
+					refuse(http.StatusServiceUnavailable, "busy")
+				}
+			})
+			gw.mu.Lock()
+			defer gw.mu.Unlock()
+			var m struct {
+				Handoff *struct {
+					LatestKey string `json:"latest_key"`
+				} `json:"agent_handoff"`
+			}
+			if err := json.Unmarshal([]byte(meta), &m); err != nil || !handoffEv || key == "" {
+				t.Fatalf("meta %s (%v), handoff pushed %v %q", meta, err, handoffEv, key)
+			}
+			if answer == "200" && (m.Handoff == nil || m.Handoff.LatestKey != key) {
+				t.Fatalf("delivered, yet the handoff names %+v, not %q: %s", m.Handoff, key, meta)
+			}
+			// Undelivered: a handoff (when one is published at all: no
+			// usage acknowledged fails the run) never names it.
+			if answer != "200" && m.Handoff != nil && m.Handoff.LatestKey == key {
+				t.Fatalf("%s: the handoff names the undelivered drain_handoff %q", answer, key)
+			}
+		})
+	}
+}
+
+// Review round 33 (P2-4 of R32): another job's usage filling the shared
+// terminal's protected slots never evicts drain_handoff: it waits for a
+// slot (flushing), is queued, delivered, acknowledged.
+func TestDrainHandoffWaitsForRoom(t *testing.T) {
+	r := newUsageRig(t, 0, 2, nil)
+	term := LocalTerminalName("agent-shared0003")
+	a := r.job(t, "agent-0123456789", term, "a_", 0)
+	for i := range 2 { // another job's usage: every protected slot
+		u, err := agentobs.BuildUsageEvent(r.e.cfg.BootID, term, "claude", "b",
+			agentobs.UsageLine{ModelUsage: proto.ModelUsage{MessageID: "b_" + strconv.Itoa(i), Model: "m", InputTokens: 1}, AtMs: 1_793_771_172_345})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, err := r.pusher.TryEnqueueUsage(term, u.SourceEventID, u); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
+	key, id, ack := a.emitDrainHandoff()
+	if key == "" || id == 0 || ack == nil {
+		t.Fatalf("not queued: %q %d", key, id)
+	}
+	if err := r.pusher.FlushThrough(a.ctx, term, id); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-ack:
+		if !ok {
+			t.Fatal("not delivered")
+		}
+	default:
+		t.Fatal("not settled")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !slices.Contains(r.got, key) || r.pusher.UsageLost(term) != 0 {
+		t.Fatalf("pushed %v, lost %d", r.got, r.pusher.UsageLost(term))
 	}
 }

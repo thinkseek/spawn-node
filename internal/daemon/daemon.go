@@ -32,6 +32,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/hostmem"
 	"github.com/thinkseek/spawn-node/internal/nodegc"
 	"github.com/thinkseek/spawn-node/internal/readiness"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/power"
@@ -121,7 +122,7 @@ type Node struct {
 	l1IDs      map[string]string
 	l1Gen      uint64
 	l1SavedGen uint64
-	fsOf       fsIDFunc
+	fsOf       safedir.FSIDFunc
 	// specBase is the configured spec for c (BaseSpec; tests replace it):
 	// what a jail rebuilt after a sweep probes again from.
 	specBase func(c *Config) (*spec.Spec, error)
@@ -188,9 +189,11 @@ type Node struct {
 	rootPaths                     func(c *Config) []string
 	homeConflict                  func(c *Config) error // engine homes (withHomes) overlapping protected paths
 	beforeClaim                   func()                // tests: between the lease snapshot and the claim
-	jailVersion                   string                // versions["agent-jail"] of the jail in force (reloadMu)
-	reloads                       reloadCounters
-	logf                          func(format string, a ...any)
+	// beforeRelease runs before a sweep's release (tests).
+	beforeRelease func()
+	jailVersion   string // versions["agent-jail"] of the jail in force (reloadMu)
+	reloads       reloadCounters
+	logf          func(format string, a ...any)
 }
 
 // BaseSpec merges the configuration over the enrolled spec.
@@ -606,7 +609,7 @@ func Run(ctx context.Context, o Options) error {
 	holds := n.Syncer.Holds()
 	n.Executor, err = executor.New(executor.Config{
 		Root: o.Root, WorkRoot: workRoot, AgentWorkRoot: agentWorkRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
-		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, Watchdog: n.Watchdog, Git: c.Git,
+		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, EnsureL1JobDirs: n.ensureConfiguredJobDirs, Watchdog: n.Watchdog, Git: c.Git,
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen, HerdrSocket: c.HerdrSocket,
 		Path: c.GatePath, Home: home, RustupHome: c.RustupHome, GatePGBin: c.GatePGBin,
 		GateCapMB: c.GateCapMB, MinFreeGB: c.MinFreeGB,

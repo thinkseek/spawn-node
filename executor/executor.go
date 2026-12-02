@@ -30,6 +30,7 @@ import (
 	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/heartbeat"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/mirror"
@@ -74,6 +75,13 @@ type Config struct {
 	// slot is a directory <L1>/spawn-node/gate/<job>.<epoch> (Backing Dir).
 	// Its L0 ledger must be Budget.
 	Tiers *tiers.Tiers
+	// EnsureL1JobDirs makes the gate and agent job directories of the L1
+	// roots in force before a gate is planned (nil: tiers.JobDirs); the
+	// daemon makes them only on each root's own disk (its id checked).
+	EnsureL1JobDirs func(roots []string) (gate, agent []string, err error)
+	// fsOf is the filesystem and mount of a held directory (tests;
+	// nil: safedir.OpenedFS).
+	fsOf safedir.FSIDFunc
 	// Cores sizes the gate's build jobs (0: runtime.NumCPU()).
 	Cores int
 
@@ -883,6 +891,18 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		minFree = n
 	}
+	// The L1 roots' job directories are made first, before this gate's
+	// slot (on L1, one of them) is: only on each root's own disk
+	// (EnsureL1JobDirs), else the gate fails without making anything.
+	inForce := e.cfg.Tiers.Roots()
+	ensure := e.cfg.EnsureL1JobDirs
+	if ensure == nil {
+		ensure = tiers.JobDirs
+	}
+	l1Gate, l1Agent, err := ensure(inForce)
+	if err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
+	}
 	tmpfsMB := int64(0)
 	slotDir := filepath.Join(e.cfg.WorkRoot, "w", j.slot)
 	switch b := j.backing.(type) {
@@ -894,10 +914,14 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	case Dir:
 		// L1: the slot is the job's own directory on the data mount,
 		// made empty now and removed when the job ends.
+		// Removed through handles pinned to its disk (safedir): a stale
+		// slot holding a mount below fails the gate, the mount untouched.
 		slotDir = b.Path
-		_ = cas.RemoveTree(slotDir)
+		if err := safedir.RemovePath(slotDir, e.cfg.fsOf); err != nil {
+			return nil, wrap(result.WrapSandboxFailed, err)
+		}
 		dir := slotDir
-		*cleanups = append(*cleanups, func() { _ = cas.RemoveTree(dir) })
+		*cleanups = append(*cleanups, func() { _ = safedir.RemovePath(dir, e.cfg.fsOf) })
 	}
 	if !filepath.IsAbs(slotDir) {
 		abs, err := filepath.Abs(slotDir)
@@ -911,12 +935,14 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	}
 	if _, isDir := j.backing.(Dir); !isDir && !e.cfg.Launcher.Isolated() {
 		// No tmpfs: the slot is a plain directory that must start empty.
-		_ = cas.RemoveTree(slotDir)
+		if err := safedir.RemovePath(slotDir, e.cfg.fsOf); err != nil {
+			return nil, wrap(result.WrapSandboxFailed, err)
+		}
 		if err := os.MkdirAll(slotDir, 0o700); err != nil {
 			return nil, wrap(result.WrapSandboxFailed, err)
 		}
 		dir := slotDir
-		*cleanups = append(*cleanups, func() { _ = cas.RemoveTree(dir); _ = os.MkdirAll(dir, 0o700) })
+		*cleanups = append(*cleanups, func() { _ = safedir.RemovePath(dir, e.cfg.fsOf); _ = os.MkdirAll(dir, 0o700) })
 	}
 	// The gate is handed its slot as it resolves (argv, HOME, TMPDIR, the
 	// verdict, the plan): never a path through an alias in a directory the
@@ -1024,14 +1050,10 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	// Every other gate's slot is hidden: the slot's parent, the tmpfs slots
 	// (<WorkRoot>/w) and the L1 gates' directories are shielded (only this
 	// slot put back); the L1 agent jobs' directories are masked.
-	// The configured roots' directories are made now; another root's
-	// (held or retained: its disk perhaps not mounted) never: a mask or
-	// shield not there is skipped, and resolved again by every gate.
-	inForce := e.cfg.Tiers.Roots()
-	l1Gate, l1Agent, err := tiers.JobDirs(inForce)
-	if err != nil {
-		return nil, wrap(result.WrapSandboxFailed, err)
-	}
+	// The configured roots' directories were made (ensure, above); another
+	// root's (held or retained: its disk perhaps not mounted) never: a
+	// mask or shield not there is skipped, and resolved again by every
+	// gate.
 	others := slices.DeleteFunc(e.cfg.Tiers.L1Roots(), func(r string) bool { return slices.Contains(inForce, r) })
 	g2, a2 := tiers.JobDirPaths(others)
 	l1Gate, l1Agent = append(l1Gate, g2...), append(l1Agent, a2...)

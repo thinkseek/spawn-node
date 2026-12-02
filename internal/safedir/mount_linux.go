@@ -1,4 +1,4 @@
-package daemon
+package safedir
 
 import (
 	"bufio"
@@ -8,10 +8,10 @@ import (
 	"strings"
 )
 
-// mountID is the mount f (an open directory) is on: mnt_id in
+// MountID is the mount f (an open directory) is on: mnt_id in
 // /proc/self/fdinfo/<fd>, read for that descriptor (a bind mount has its
 // own, though it shares its source's device).
-func mountID(f *os.File) (uint64, error) {
+func MountID(f *os.File) (uint64, error) {
 	info, err := os.Open("/proc/self/fdinfo/" + strconv.FormatUint(uint64(f.Fd()), 10))
 	if err != nil {
 		return 0, err

@@ -53,7 +53,25 @@ type queuedItem struct {
 	entry     proto.AgentEventEntry
 	fidelity  string
 	latestKey string
+	// protected: never evicted to make room (usage, a tracked event); it
+	// holds one of the terminal's QueueCap protected slots.
+	protected bool
+	// ack (tracked events only, buffered 1) receives the item's fate once:
+	// true on the signed 200 that acknowledged it, false when it is
+	// dropped (evicted, refused as poison, its batch never acknowledged).
+	ack chan bool
 }
+
+// resolve sends the item's fate to its ack, if tracked (once: each item leaves
+// the queue once).
+func (it queuedItem) resolve(ok bool) {
+	if it.ack != nil {
+		it.ack <- ok
+	}
+}
+
+// holdsRoom: the item takes a protected slot.
+func (it queuedItem) holdsRoom() bool { return it.protected || it.fidelity == UsageFidelity }
 
 type termQueue struct {
 	items        []queuedItem
@@ -68,7 +86,7 @@ type termQueue struct {
 	// A signed 200 delivered those up to the batch's last item; the rest,
 	// and all of them on any other end, are lost.
 	inFlightLastID  uint64
-	inFlightEvicted []uint64
+	inFlightEvicted []queuedItem // usage and tracked items only
 }
 
 // Pusher buffers, redacts, splits, signs, and pushes `agent.observed` batches
@@ -148,8 +166,28 @@ func (p *Pusher) Notify() {
 
 // Enqueue buffers redacted events for node-local terminal and schedules flush.
 func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.AgentEventEntry) error {
-	_, _, err := p.enqueue(terminal, fidelity, latestKey, false, entries)
+	_, _, _, err := p.enqueue(terminal, fidelity, latestKey, enqueuePlain, entries)
 	return err
+}
+
+// EnqueueKept is Enqueue reporting whether every entry is still queued:
+// false when making room evicted one of them at once (a queue full of
+// protected events), so a caller never names an event as its latest
+// that was never queued.
+func (p *Pusher) EnqueueKept(terminal, fidelity, latestKey string, entries ...proto.AgentEventEntry) (bool, error) {
+	_, _, kept, err := p.enqueue(terminal, fidelity, latestKey, enqueuePlain, entries)
+	return kept, err
+}
+
+// TryEnqueueProtected queues one event for terminal as a protected,
+// tracked one (sharing usage's QueueCap protected slots: never evicted)
+// unless the terminal's queue holds QueueCap protected events already
+// (false, nothing queued: FlushForProtectedRoom first). ack receives its
+// fate once: true on the signed 200 that acknowledged it, false when it
+// is dropped.
+func (p *Pusher) TryEnqueueProtected(terminal, fidelity, latestKey string, ev proto.AgentEventEntry) (id uint64, ack <-chan bool, ok bool, err error) {
+	id, ch, ok, err := p.enqueue(terminal, fidelity, latestKey, enqueueTracked, []proto.AgentEventEntry{ev})
+	return id, ch, ok, err
 }
 
 // TryEnqueueUsage queues one usage event for terminal unless its queue
@@ -160,7 +198,8 @@ func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.
 // (ids only grow: FlushThrough waits for it). Atomic: jobs sharing a
 // terminal never evict each other's usage.
 func (p *Pusher) TryEnqueueUsage(terminal, latestKey string, ev proto.AgentEventEntry) (id uint64, ok bool, err error) {
-	return p.enqueue(terminal, UsageFidelity, latestKey, true, []proto.AgentEventEntry{ev})
+	id, _, ok, err = p.enqueue(terminal, UsageFidelity, latestKey, enqueueRoom, []proto.AgentEventEntry{ev})
+	return id, ok, err
 }
 
 // AckedID is the last event id of terminal a signed 200 acknowledged.
@@ -182,13 +221,23 @@ func (p *Pusher) LastQueuedID(terminal string) uint64 {
 	return 0
 }
 
-// settledThrough reports no event of terminal up to id still queued
-// (sent or not): each was acknowledged, or lost (UsageLost counts usage).
-func (p *Pusher) settledThrough(terminal string, id uint64) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// settledThroughLocked reports no event of terminal up to id still
+// queued (sent or not), nor evicted from a batch still out (its fate the
+// batch's answer): each was acknowledged, or lost (UsageLost counts
+// usage). p.mu held.
+func (p *Pusher) settledThroughLocked(terminal string, id uint64) bool {
 	q := p.queues[terminal]
-	return q == nil || len(q.items) == 0 || q.items[0].id > id
+	if q == nil {
+		return true
+	}
+	if q.inFlight {
+		for _, it := range q.inFlightEvicted {
+			if it.id <= id {
+				return false
+			}
+		}
+	}
+	return len(q.items) == 0 || q.items[0].id > id
 }
 
 // FlushThrough pushes terminal's queue until no event up to id is left in
@@ -196,25 +245,40 @@ func (p *Pusher) settledThrough(terminal string, id uint64) bool {
 // waiting for later ones (another job's, queued meanwhile); transient
 // failures are retried every 50ms until ctx ends.
 func (p *Pusher) FlushThrough(ctx context.Context, terminal string, id uint64) error {
-	return p.flushUntil(ctx, terminal, func() bool { return p.settledThrough(terminal, id) })
+	return p.flushUntil(ctx, terminal, func() bool { return p.settledThroughLocked(terminal, id) })
 }
 
-// FlushForUsageRoom pushes terminal's queue until it holds fewer than maxQ
-// usage events (maxQ <= 0: no bound), retrying as FlushThrough does.
+// FlushForUsageRoom pushes terminal's queue until a usage event can be
+// queued (FlushForProtectedRoom: usage holds protected slots).
 func (p *Pusher) FlushForUsageRoom(ctx context.Context, terminal string, maxQ int) error {
-	return p.flushUntil(ctx, terminal, func() bool { return maxQ <= 0 || p.PendingUsage(terminal) < maxQ })
+	return p.FlushForProtectedRoom(ctx, terminal, maxQ)
+}
+
+// FlushForProtectedRoom pushes terminal's queue until it holds fewer than
+// maxQ protected events (maxQ <= 0: no bound), retrying as FlushThrough
+// does.
+func (p *Pusher) FlushForProtectedRoom(ctx context.Context, terminal string, maxQ int) error {
+	return p.flushUntil(ctx, terminal, func() bool { return maxQ <= 0 || protectedQueued(p.queues[terminal]) < maxQ })
 }
 
 // refusalRetry spaces flushes after a signed refusal that keeps the
 // batch (beat_first: the next beat comes first).
 const refusalRetry = time.Second
 
-func (p *Pusher) flushUntil(ctx context.Context, terminal string, done func() bool) error {
+// flushUntil pushes terminal's batches until doneLocked (checked with
+// p.mu held: also before each batch flushOneTerminal starts, and after
+// waiting for one out, so no batch is sent once it holds).
+func (p *Pusher) flushUntil(ctx context.Context, terminal string, doneLocked func() bool) error {
+	done := func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return doneLocked()
+	}
 	for !done() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		more, err := p.flushOneTerminal(ctx, terminal, true)
+		more, err := p.flushOneTerminal(ctx, terminal, true, doneLocked)
 		if err == nil {
 			continue
 		}
@@ -231,54 +295,69 @@ func (p *Pusher) flushUntil(ctx context.Context, terminal string, done func() bo
 	return nil
 }
 
-// PendingUsage is how many usage events are queued for terminal (unsent,
-// or in a batch not acknowledged yet).
+// PendingUsage is how many of terminal's QueueCap protected slots are
+// taken (usage and tracked events, unsent or in a batch not acknowledged
+// yet): what a usage event waits for room among.
 func (p *Pusher) PendingUsage(terminal string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return usageQueued(p.queues[terminal])
+	return protectedQueued(p.queues[terminal])
 }
 
-func usageQueued(q *termQueue) int {
+func protectedQueued(q *termQueue) int {
 	if q == nil {
 		return 0
 	}
 	n := 0
 	for _, it := range q.items {
-		if it.fidelity == UsageFidelity {
+		if it.holdsRoom() {
 			n++
 		}
 	}
 	return n
 }
 
-// enqueue is Enqueue; with usageRoom, nothing is queued (false) while the
-// terminal's queue holds QueueCap usage events. last is the last id
-// queued.
-func (p *Pusher) enqueue(terminal, fidelity, latestKey string, usageRoom bool, entries []proto.AgentEventEntry) (last uint64, ok bool, err error) {
+// enqueueMode is how enqueue queues: plain (Enqueue: evicting to make
+// room), room (usage: queued only into a free protected slot), tracked
+// (TryEnqueueProtected: a free protected slot, an ack).
+type enqueueMode int
+
+const (
+	enqueuePlain enqueueMode = iota
+	enqueueRoom
+	enqueueTracked
+)
+
+// enqueue queues entries for terminal as mode says. ok: plain, every
+// entry still queued after room was made; room and tracked, queued at
+// all (false: no free protected slot, nothing queued). last is the last
+// id given, ack a tracked entry's.
+func (p *Pusher) enqueue(terminal, fidelity, latestKey string, mode enqueueMode, entries []proto.AgentEventEntry) (last uint64, ack chan bool, ok bool, err error) {
 	if !proto.ValidNodeLocalTerminal(terminal) {
-		return 0, false, fmt.Errorf("agentobs: invalid node-local terminal %q", terminal)
+		return 0, nil, false, fmt.Errorf("agentobs: invalid node-local terminal %q", terminal)
 	}
 	if fidelity != "" && !proto.ValidFidelity(fidelity) {
-		return 0, false, fmt.Errorf("agentobs: invalid fidelity %q", fidelity)
+		return 0, nil, false, fmt.Errorf("agentobs: invalid fidelity %q", fidelity)
 	}
 	if latestKey != "" && !proto.ValidEventKey(latestKey) {
-		return 0, false, errors.New("agentobs: invalid latest_key")
+		return 0, nil, false, errors.New("agentobs: invalid latest_key")
 	}
 	if len(entries) == 0 {
-		return 0, true, nil
+		return 0, nil, true, nil
 	}
 
 	p.mu.Lock()
-	if maxQ := p.cfg.MaxQueuePerTerminal; usageRoom && maxQ > 0 && usageQueued(p.queues[terminal])+len(entries) > maxQ {
+	maxQ := p.cfg.MaxQueuePerTerminal
+	if mode != enqueuePlain && maxQ > 0 && protectedQueued(p.queues[terminal])+len(entries) > maxQ {
 		p.mu.Unlock()
-		return 0, false, nil
+		return 0, nil, false, nil
 	}
 	q := p.queues[terminal]
 	if q == nil {
 		q = &termQueue{}
 		p.queues[terminal] = q
 	}
+	first := p.nextID + 1
 	for i := range entries {
 		e := entries[i]
 		RedactEvent(&e)
@@ -287,43 +366,54 @@ func (p *Pusher) enqueue(terminal, fidelity, latestKey string, usageRoom bool, e
 			lk = e.SourceEventID
 		}
 		p.nextID++
-		q.items = append(q.items, queuedItem{
-			id:        p.nextID,
-			entry:     e,
-			fidelity:  fidelity,
-			latestKey: lk,
-		})
+		it := queuedItem{id: p.nextID, entry: e, fidelity: fidelity, latestKey: lk, protected: mode != enqueuePlain}
+		if mode == enqueueTracked {
+			it.ack = make(chan bool, 1)
+			ack = it.ack
+		}
+		q.items = append(q.items, it)
 	}
-	if maxQ := p.cfg.MaxQueuePerTerminal; maxQ > 0 && len(q.items) > maxQ {
+	last = p.nextID
+	ok = true
+	if maxQ > 0 && len(q.items) > maxQ {
 		excess := len(q.items) - maxQ
-		// Oldest non-usage events go first: usage is what a job's
-		// billing waits on, a screen line only what a viewer sees.
+		// Oldest unprotected events go first (a screen line is only what a
+		// viewer sees); a protected one (usage a job's billing waits on, a
+		// tracked event) only when protected events alone overflow (plain
+		// Enqueue of usage, never the room-checked paths).
 		drop := make([]bool, len(q.items))
 		left := excess
 		for i := 0; i < len(q.items) && left > 0; i++ {
-			if q.items[i].fidelity != UsageFidelity {
+			if !q.items[i].holdsRoom() {
 				drop[i] = true
 				left--
 			}
 		}
 		for i := 0; i < len(q.items) && left > 0; i++ {
-			if drop[i] {
-				continue
-			}
-			drop[i] = true
-			left--
-			if it := q.items[i]; it.id <= q.inFlightLastID {
-				q.inFlightEvicted = append(q.inFlightEvicted, it.id) // its fate is the batch's answer
-			} else {
-				p.lostUsage[terminal]++
+			if !drop[i] {
+				drop[i] = true
+				left--
 			}
 		}
-		// Ids stay ascending, which trimUpToLocked relies on.
 		n := 0
 		for i, it := range q.items {
-			if !drop[i] {
-				q.items[n] = it
+			switch {
+			case !drop[i]:
+				q.items[n] = it // ids stay ascending, which trimUpToLocked relies on
 				n++
+				continue
+			case it.id >= first:
+				ok = false // one of these entries: never queued
+			}
+			switch {
+			case !it.holdsRoom() && it.ack == nil:
+			case it.id <= q.inFlightLastID:
+				q.inFlightEvicted = append(q.inFlightEvicted, it) // its fate is the batch's answer
+			default:
+				if it.fidelity == UsageFidelity {
+					p.lostUsage[terminal]++
+				}
+				it.resolve(false)
 			}
 		}
 		for i := n; i < len(q.items); i++ {
@@ -333,10 +423,9 @@ func (p *Pusher) enqueue(terminal, fidelity, latestKey string, usageRoom bool, e
 		p.droppedEvents += uint64(excess)
 		p.cfg.Logf("agentobs: dropped %d oldest queued event(s) for %s (cap=%d)", excess, terminal, maxQ)
 	}
-	last = p.nextID
 	p.mu.Unlock()
 	p.Notify()
-	return last, true, nil
+	return last, ack, ok, nil
 }
 
 // UsageLost is how many usage entries of terminal ever left the queue
@@ -353,6 +442,7 @@ func (p *Pusher) loseUsageLocked(terminal string, items []queuedItem) {
 		if it.fidelity == UsageFidelity {
 			p.lostUsage[terminal]++
 		}
+		it.resolve(false)
 	}
 }
 
@@ -391,7 +481,7 @@ func (p *Pusher) FlushTerminal(ctx context.Context, terminal string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		more, err := p.flushOneTerminal(ctx, terminal, true)
+		more, err := p.flushOneTerminal(ctx, terminal, true, nil)
 		if !more {
 			return err
 		}
@@ -423,7 +513,7 @@ func (p *Pusher) Pass(ctx context.Context) {
 			return
 		}
 		for {
-			more, err := p.flushOneTerminal(ctx, term, false)
+			more, err := p.flushOneTerminal(ctx, term, false, nil)
 			if err != nil || !more || ctx.Err() != nil {
 				break
 			}
@@ -446,7 +536,10 @@ func trimUpToLocked(q *termQueue, lastID uint64) int {
 	return len(q.items)
 }
 
-func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bool) (more bool, err error) {
+// flushOneTerminal sends one batch of terminal's queue (waiting, when
+// force, for one already out). doneLocked (nil: none), checked with p.mu
+// held before each batch and after each wait, ends it sending nothing.
+func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bool, doneLocked func() bool) (more bool, err error) {
 	if p.cfg.Gateway == nil || p.cfg.Signer == nil || len(p.cfg.Primary) != ed25519.PublicKeySize {
 		return false, errors.New("agentobs: pusher gateway/signer/primary unconfigured")
 	}
@@ -457,11 +550,17 @@ func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bo
 	)
 	for {
 		p.mu.Lock()
-		q = p.queues[terminal]
-		if q == nil || len(q.items) == 0 {
+		if doneLocked != nil && doneLocked() {
 			p.mu.Unlock()
 			return false, nil
 		}
+		q = p.queues[terminal]
+		if q == nil {
+			p.mu.Unlock()
+			return false, nil
+		}
+		// A batch out first (even with nothing left queued: what was
+		// evicted from it settles with its answer), then an empty queue.
 		if q.inFlight {
 			if !force {
 				p.mu.Unlock()
@@ -475,6 +574,10 @@ func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bo
 				return true, ctx.Err()
 			}
 			continue
+		}
+		if len(q.items) == 0 {
+			p.mu.Unlock()
+			return false, nil
 		}
 		if !force && (q.waitBeat || time.Now().Before(q.next)) {
 			p.mu.Unlock()
@@ -491,9 +594,10 @@ func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bo
 		defer func() {
 			p.mu.Lock()
 			if q.inFlightLastID != 0 {
-				// No signed 200 for the batch: usage evicted from it
-				// while it was out was never acknowledged.
-				p.lostUsage[terminal] += uint64(len(q.inFlightEvicted))
+				// No signed 200 for the batch: usage (and tracked
+				// events) evicted from it while it was out were never
+				// acknowledged.
+				p.loseUsageLocked(terminal, q.inFlightEvicted)
 				q.inFlightLastID, q.inFlightEvicted = 0, nil
 			}
 			q.inFlight = false
@@ -554,12 +658,17 @@ func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bo
 		p.mu.Lock()
 		// Acknowledged up to lastSentID, the items evicted from the batch
 		// while it was out included; ones evicted past it were never sent.
-		for _, id := range q.inFlightEvicted {
-			if id > lastSentID {
-				p.lostUsage[terminal]++
+		for _, it := range q.inFlightEvicted {
+			if it.id > lastSentID {
+				p.loseUsageLocked(terminal, []queuedItem{it})
+			} else {
+				it.resolve(true)
 			}
 		}
 		q.inFlightLastID, q.inFlightEvicted = 0, nil
+		for i := 0; i < len(q.items) && q.items[i].id <= lastSentID; i++ {
+			q.items[i].resolve(true)
+		}
 		remaining := trimUpToLocked(q, lastSentID)
 		if p.acked == nil {
 			p.acked = map[string]uint64{}

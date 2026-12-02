@@ -572,3 +572,42 @@ func TestBootRefusesConfiguredRootOffItsDisk(t *testing.T) {
 		})
 	}
 }
+
+// Review round 33 (P1-1): a configured root persisted without an id (a
+// former root only ever seen unmounted) whose disk is not there at boot
+// (its path gone, or an empty mount point) stops startup: no spawn-node
+// directory made on what may be a fallback filesystem, no id stamped,
+// l1-roots.json unchanged, no beat.
+func TestBootRefusesConfiguredRootKnownWithoutID(t *testing.T) {
+	for _, how := range []string{"gone", "empty mount point"} {
+		t.Run(how, func(t *testing.T) {
+			n := newNode(t)
+			l1 := filepath.Join(t.TempDir(), "data01")
+			if how == "empty mount point" {
+				if err := os.Mkdir(l1, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			n.cfg.L1Roots, n.cfg.L1CapMB = []string{l1}, 1024
+			state := filepath.Join(n.root, "state")
+			if err := saveL1Roots(state, []persistedL1Root{{Path: l1}}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(filepath.Join(state, L1RootsFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err, beats := startupFails(t, n)
+			if err == nil || !strings.Contains(err.Error(), "spawn-node directory not there") || beats != 0 {
+				t.Fatalf("Run: %v, %d beats", err, beats)
+			}
+			if after, _ := os.ReadFile(filepath.Join(state, L1RootsFile)); string(after) != string(before) {
+				t.Fatalf("l1-roots.json changed:\n%s\n%s", before, after)
+			}
+			ents, err := os.ReadDir(l1)
+			if how == "gone" && !os.IsNotExist(err) || how != "gone" && len(ents) != 0 {
+				t.Fatalf("made on it: %v %v", ents, err)
+			}
+		})
+	}
+}
