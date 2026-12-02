@@ -252,3 +252,37 @@ fi`
 		}
 	}
 }
+
+// Review round 24 (P2): .spawn is the hand-back channel, never work: what
+// the engine itself staged there is unstaged before the commit (pathspecs
+// from the work tree's top, wherever git runs), its other work committed.
+func TestWrapNeverCommitsSpawn(t *testing.T) {
+	mirror, base := wrapMirror(t)
+	t.Setenv("GIT_AUTHOR_NAME", "a")
+	t.Setenv("GIT_AUTHOR_EMAIL", "a@a")
+	t.Setenv("GIT_COMMITTER_NAME", "a")
+	t.Setenv("GIT_COMMITTER_EMAIL", "a@a")
+	dir, out := t.TempDir(), t.TempDir()
+	script := `mkdir -p .spawn sub && printf REPORT > .spawn/report.md && git add -f .spawn && printf work > sub/work.txt`
+	var stderr bytes.Buffer
+	code := Wrap(WrapOptions{Dir: dir, Out: out, Mirror: mirror, Base: base, Engine: []string{"/bin/sh", "-c", script},
+		Stdin: strings.NewReader(""), Stdout: &bytes.Buffer{}, Stderr: &stderr})
+	if code != 0 {
+		t.Fatalf("code %d %s", code, stderr.String())
+	}
+	hb, err := os.ReadFile(filepath.Join(out, HandoffFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h Handoff
+	if err := json.Unmarshal(hb, &h); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := exec.Command("git", "-C", filepath.Join(dir, "ws"), "ls-tree", "-r", "--name-only", h.Head).Output()
+	if err != nil || !strings.Contains(string(tree), "sub/work.txt") || strings.Contains(string(tree), ".spawn") {
+		t.Fatalf("committed tree %q %v", tree, err)
+	}
+	if r, _ := os.ReadFile(filepath.Join(out, ReportFile)); string(r) != "REPORT" {
+		t.Fatalf("report %q", r)
+	}
+}

@@ -258,12 +258,12 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 	if err := ws.check(git, ""); err != nil {
 		return fmt.Errorf("workspace: %w", err)
 	}
-	if _, err := o.gitIn(ctx, ws, "add", "-A", "--", ".", ":(exclude).spawn"); err != nil {
+	if _, err := o.gitIn(ctx, ws, "add", "-A", "--", ":(top)", ":(top,exclude).spawn"); err != nil {
 		return err
 	}
 	// What the engine itself staged under .spawn goes back to HEAD's
 	// state: .spawn is the agent's hand-back channel, never work.
-	if _, err := o.gitIn(ctx, ws, "reset", "-q", "HEAD", "--", ".spawn"); err != nil {
+	if _, err := o.gitIn(ctx, ws, "reset", "-q", "HEAD", "--", ":(top).spawn"); err != nil {
 		return err
 	}
 	if _, err := o.gitIn(ctx, ws, "diff", "--cached", "--quiet"); err != nil {

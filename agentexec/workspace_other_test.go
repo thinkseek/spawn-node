@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -63,6 +65,16 @@ func TestWorkspaceRootReportAndGitCheck(t *testing.T) {
 	}
 	if err := held.check(git, decoyHead); err == nil {
 		t.Fatal("another HEAD passed")
+	}
+	// git's repository the held one's, its work tree another: refused.
+	elsewhere := func(args ...string) ([]byte, error) {
+		if slices.Contains(args, "--show-toplevel") {
+			return []byte(filepath.Join(root, "decoy") + "\n"), nil
+		}
+		return git(args...)
+	}
+	if err := held.check(elsewhere, head); err == nil {
+		t.Fatal("another work tree passed")
 	}
 	// A symlinked .spawn (to a directory inside), a symlinked report, a
 	// FIFO: no report, at once.
@@ -127,11 +139,12 @@ func TestRootHeadFollowsRefs(t *testing.T) {
 	}
 }
 
-// Review round 21 (P2-3, P2-4): while the workspace is renamed away and a
-// decoy checkout put at its path, again and again, git started in the
-// held directory never answers from the decoy; and while .spawn flips
-// between the real directory and a symlink to another one, the report is
-// never the other one's.
+// Review rounds 21 (P2-3, P2-4) and 24 (P2): while the workspace is
+// renamed away and a decoy checkout put at its path, again and again, git
+// (which turns its directories into paths) may answer from the decoy, but
+// the hand-back's check, reading HEAD below the held Root, never passes
+// such an answer; and while .spawn flips between the real directory and a
+// symlink to another one, the report is never the other one's.
 func TestWorkspaceGitAndReportAmidReplacement(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "scratch")
@@ -174,12 +187,13 @@ func TestWorkspaceGitAndReportAmidReplacement(t *testing.T) {
 		}
 	}()
 	o := WrapOptions{}
+	git := func(args ...string) ([]byte, error) { return o.gitIn(context.Background(), held, args...) }
 	ok := 0
 	for i := 0; i < 30; i++ {
-		out, err := o.gitIn(context.Background(), held, "rev-parse", "HEAD")
+		out, err := o.gitIn(context.Background(), held, "rev-parse", "--verify", "-q", "HEAD")
 		if got := strings.TrimSpace(string(out)); err == nil {
-			if got != head {
-				t.Fatalf("git answered %s (decoy %s), held %s", got, decoyHead, head)
+			if got != head && held.check(git, got) == nil {
+				t.Fatalf("the check passed git's answer %s (decoy %s), held %s", got, decoyHead, head)
 			}
 			ok++
 		}
@@ -194,5 +208,62 @@ func TestWorkspaceGitAndReportAmidReplacement(t *testing.T) {
 	}
 	if b, err := held.report(); err != nil || string(b) != "ORIGINAL" {
 		t.Fatalf("report %q %v", b, err)
+	}
+}
+
+// Review round 24 (P2): while the workspace's .git flips between the real
+// directory, a symlink to another repository's and a .git file naming it,
+// commits made through the held workspace land in its real .git or fail:
+// the other repository never moves.
+func TestWorkspaceGitDirReplacementNeverRedirects(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "scratch")
+	ws := filepath.Join(dir, "ws")
+	gitRepo(t, ws)
+	other := filepath.Join(root, "other")
+	otherHead := gitRepo(t, other)
+	held, err := pinWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	t.Setenv("GIT_AUTHOR_NAME", "a")
+	t.Setenv("GIT_AUTHOR_EMAIL", "a@a")
+	t.Setenv("GIT_COMMITTER_NAME", "a")
+	t.Setenv("GIT_COMMITTER_EMAIL", "a@a")
+	dotGit, real := filepath.Join(ws, ".git"), filepath.Join(ws, ".git-real")
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				os.Remove(dotGit)
+				os.Rename(real, dotGit)
+				return
+			default:
+			}
+			os.Rename(dotGit, real)
+			os.Symlink(filepath.Join(other, ".git"), dotGit)
+			os.Remove(dotGit)
+			os.WriteFile(dotGit, []byte("gitdir: "+filepath.Join(other, ".git")+"\n"), 0o600)
+			os.Remove(dotGit)
+			os.Rename(real, dotGit)
+		}
+	}()
+	o, made := WrapOptions{}, 0
+	for i := 0; i < 30; i++ {
+		if _, err := o.gitIn(context.Background(), held, "commit", "--allow-empty", "-qm", "x"); err == nil {
+			made++
+		}
+	}
+	close(stop)
+	<-done
+	if h, _ := exec.Command("git", "-C", other, "rev-parse", "HEAD").Output(); strings.TrimSpace(string(h)) != otherHead {
+		t.Fatalf("a commit landed in the other repository: %s", h)
+	}
+	n, _ := exec.Command("git", "-C", ws, "rev-list", "--count", "HEAD").Output()
+	if got := strings.TrimSpace(string(n)); got != strconv.Itoa(1+made) {
+		t.Fatalf("%d commits made, the workspace has %s (1 before)", made, got)
 	}
 }
