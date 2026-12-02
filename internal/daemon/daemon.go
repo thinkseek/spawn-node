@@ -159,14 +159,21 @@ type Node struct {
 	homesSeen map[string]bool
 	// activeHomes is the engine homes in force, each engine with every
 	// form (as configured, as resolved when committed): reloadMu.
-	activeHomes  []string
-	unattended   func(base *spec.Spec, c *Config) bool
-	rootPaths    func(c *Config) []string
-	homeConflict func(c *Config) error // engine homes overlapping protected paths
-	beforeClaim  func()                // tests: between the lease snapshot and the claim
-	jailVersion  string                // versions["agent-jail"] of the jail in force (reloadMu)
-	reloads      reloadCounters
-	logf         func(format string, a ...any)
+	activeHomes []string
+	// canonHomes is the engine homes in force as resolved when committed
+	// (reloadMu): a reload resolving them otherwise publishes the spec
+	// again (an engine's home there now, or gone).
+	canonHomes map[string]string
+	// gatesInFlight and agentsInFlight (tests; nil: the executors\'
+	// InFlight) count the jobs still holding a slot or charges.
+	gatesInFlight, agentsInFlight func() int
+	unattended                    func(base *spec.Spec, c *Config) bool
+	rootPaths                     func(c *Config) []string
+	homeConflict                  func(c *Config) error // engine homes overlapping protected paths
+	beforeClaim                   func()                // tests: between the lease snapshot and the claim
+	jailVersion                   string                // versions["agent-jail"] of the jail in force (reloadMu)
+	reloads                       reloadCounters
+	logf                          func(format string, a ...any)
 }
 
 // BaseSpec merges the configuration over the enrolled spec.
@@ -294,12 +301,17 @@ func Run(ctx context.Context, o Options) error {
 	if disks == nil {
 		disks = hostdisk.Local{}
 	}
+	// The engine homes in force are the directories they resolve to now,
+	// once (canonicalHomes): every check below, the jail, the masks and
+	// the agent executor use those (and the configured paths are checked
+	// too), never an alias resolved again later.
+	canon := canonicalHomes(c.AgentEngineHomes)
 	// Zero writes to "/" (§1.5), before a boot or a store is written: a
 	// node that would offer unattended capacity (gates in the namespace
 	// sandbox, or agents in the jail) refuses to start with node data on
 	// the root device.
 	if unattendedOffered(base, c, nsSupported, o.Launcher == nil) {
-		if err := checkRootWrites(disks, rootWritePaths(st.Dir, o.Root, c)); err != nil {
+		if err := checkRootWrites(disks, append(rootWritePaths(st.Dir, o.Root, c), rootWritePaths(st.Dir, o.Root, withHomes(c, canon))...)); err != nil {
 			return err
 		}
 	}
@@ -318,6 +330,9 @@ func Run(ctx context.Context, o Options) error {
 		return engineHomeConflict(c.AgentEngineHomes, node, c.ForbidReadablePaths, creds)
 	}
 	if err := homeConflict(c); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if err := homeConflict(withHomes(c, canon)); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
 	bootID, counter, err := st.NextBoot()
@@ -375,27 +390,21 @@ func Run(ctx context.Context, o Options) error {
 	for _, r := range c.L1Roots {
 		baseMasks.EngineHomeRoots = append(baseMasks.EngineHomeRoots, filepath.Join(r, "spawn-node"))
 	}
-	// jailMasks is what the jail hides for a configuration: the parents of
-	// its engine homes, as configured and as resolved (a home named through
-	// a symlink lives under its target's parent; each job's own home is
-	// bound back), and every engine home a reload retired since boot (never
-	// readable again, even under a parent no longer masked).
-	// The engine homes in force are the directories they resolve to now,
-	// once (canonicalHomes): the jail, the masks and the agent executor
-	// use those, never an alias resolved again later.
-	canon := canonicalHomes(c.AgentEngineHomes)
 	n.noteEngineHomes(c.AgentEngineHomes)
 	n.noteEngineHomes(canon)
 	n.activeHomes = engineHomeForms(canon)
+	n.canonHomes = canon
+	// jailMasks is what the jail hides for a configuration whose engine
+	// homes are canonical (resolved once: never resolved again here): the
+	// parents of its engine homes (each job's own home bound back), and
+	// every engine home a reload retired since boot (never readable again,
+	// even under a parent no longer masked).
 	n.jailMasks = func(c *Config) agentexec.MaskSet {
 		masks := baseMasks
 		masks.EngineHomeRoots = slices.Clone(baseMasks.EngineHomeRoots)
 		masks.ForbidReadable = slices.Clone(c.ForbidReadablePaths)
 		for _, h := range c.AgentEngineHomes {
 			masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Dir(h))
-			if r, err := filepath.EvalSymlinks(h); err == nil && filepath.Dir(r) != filepath.Dir(h) {
-				masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Dir(r))
-			}
 		}
 		masks.ForbidReadable = append(masks.ForbidReadable, n.retiredEngineHomes(c.AgentEngineHomes)...)
 		return masks
@@ -426,7 +435,7 @@ func Run(ctx context.Context, o Options) error {
 
 	var agentPoll bool
 	n.baseMu.Lock()
-	effSpec, engines := prepareEffectiveSpec(ctx, n.base, c, nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
+	effSpec, engines := prepareEffectiveSpec(ctx, n.base, withHomes(c, specHomes(c.AgentEngineHomes, canon)), nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
 		func(what, detail string) { logf("agent probe: %s: %s", what, detail) })
 	n.base = effSpec
 	agentCaps := agentCapacitiesFromSpec(effSpec)
@@ -1270,6 +1279,19 @@ func canonicalHomes(homes map[string]string) map[string]string {
 	return out
 }
 
+// specHomes is homes (configured) mapped to their canonical directories,
+// "" for one that does not resolve: the spec zeroes that engine's pool.
+func specHomes(homes, canon map[string]string) map[string]string {
+	if len(homes) == 0 {
+		return homes
+	}
+	out := make(map[string]string, len(homes))
+	for eng := range homes {
+		out[eng] = canon[eng]
+	}
+	return out
+}
+
 // withHomes is a copy of c with homes as its engine homes.
 func withHomes(c *Config, homes map[string]string) *Config {
 	cc := *c
@@ -1304,7 +1326,14 @@ func (n *Node) jobsActive() bool {
 			return true
 		}
 	}
-	return (n.Executor != nil && n.Executor.InFlight() > 0) || (n.AgentExecutor != nil && n.AgentExecutor.InFlight() > 0)
+	gates, agents := n.gatesInFlight, n.agentsInFlight
+	if gates == nil && n.Executor != nil {
+		gates = n.Executor.InFlight
+	}
+	if agents == nil && n.AgentExecutor != nil {
+		agents = n.AgentExecutor.InFlight
+	}
+	return (gates != nil && gates() > 0) || (agents != nil && agents() > 0)
 }
 
 // engineHomesSeen is every engine home seen since boot, active or retired,

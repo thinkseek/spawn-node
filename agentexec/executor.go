@@ -766,6 +766,9 @@ func (j *Job) run() {
 	defer func() {
 		// The slot, scratch and watchdog registration outlive the pane:
 		// released on a confirmed exit, withheld for good otherwise.
+		if j.r2 != nil && j.r2.tailer != nil {
+			j.r2.tailer.Close() // no poll after the run's last
+		}
 		if j.ensureSettled() {
 			j.e.forget(j)
 			j.r2Done()

@@ -49,9 +49,14 @@ type SessionTailer struct {
 	project   string // the <p> of projects/<p>/<session>.jsonl once found
 	offset    int64
 	last      os.FileInfo // the transcript's fstat at the last poll (its identity)
-	skipping  bool        // inside a line over MaxUsageLineBytes: dropped up to its '\n'
-	seen      map[string]bool
-	key       func(UsageLine) string
+	// scan is projects/ while a search the poll deadline cut is under
+	// way, and pending the entries of its last batch not looked at yet:
+	// the next poll goes on from there.
+	scan     *os.File
+	pending  []os.DirEntry
+	skipping bool // inside a line over MaxUsageLineBytes: dropped up to its '\n'
+	seen     map[string]bool
+	key      func(UsageLine) string
 }
 
 // NewSessionTailer follows session's transcript under configDir (a Claude
@@ -101,55 +106,80 @@ func stepErr(path string, err error) error {
 	return err
 }
 
+// findNow is find's clock (tests stop a search at a chosen entry).
+var findNow = time.Now
+
 // findBatch is how many entries of projects/ find reads at a time.
 const findBatch = 256
 
 // find looks for the transcript: projects/<p>/<session>.jsonl, <p> a real
 // directory (not a symlink), the file a regular one, reading projects/ in
-// batches of findBatch until deadline. Not there (no projects/, no such
-// file) is (false, true, nil); a search the deadline cut is (false, false,
-// nil) and starts over at the next poll; a failure to look is an error.
+// batches of findBatch and looking at entries until deadline. Not there
+// (no projects/, no such file) is (false, true, nil); a search the
+// deadline cut is (false, false, nil) and goes on where it stopped at the
+// next poll (scan, pending); a failure to look is an error.
 func (t *SessionTailer) find(cfg *os.File, deadline time.Time) (found, searched bool, err error) {
 	if !sessionRE.MatchString(t.session) {
 		return false, false, fmt.Errorf("transcript: session id %q", t.session)
 	}
-	projects, err := openStep(cfg, "projects", true)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, true, nil
-	}
-	if err != nil {
-		return false, false, err
-	}
-	defer projects.Close()
-	for {
-		if time.Now().After(deadline) {
-			return false, false, nil
-		}
-		ents, err := projects.ReadDir(findBatch)
-		if errors.Is(err, io.EOF) {
+	if t.scan == nil {
+		projects, err := openStep(cfg, "projects", true)
+		if errors.Is(err, fs.ErrNotExist) {
 			return false, true, nil
 		}
 		if err != nil {
 			return false, false, err
 		}
-		for _, e := range ents {
+		t.scan, t.pending = projects, nil
+	}
+	done := func(found, searched bool, err error) (bool, bool, error) {
+		t.Close()
+		return found, searched, err
+	}
+	for {
+		for len(t.pending) > 0 {
+			if findNow().After(deadline) {
+				return false, false, nil // kept: the next poll goes on
+			}
+			e := t.pending[0]
+			t.pending = t.pending[1:]
 			if !e.IsDir() {
 				continue
 			}
-			f, err := t.openIn(projects, e.Name())
+			f, err := t.openIn(t.scan, e.Name())
 			switch {
 			case err == nil:
 				f.Close()
 				t.project = e.Name()
-				return true, true, nil
+				return done(true, true, nil)
 			case errors.Is(err, fs.ErrNotExist):
 			case errors.Is(err, ErrTranscript) && !errors.Is(err, errNotFile):
 				// projects/<p> is no real directory (now): not this one.
 			default:
-				return false, false, err
+				return done(false, false, err)
 			}
 		}
+		if findNow().After(deadline) {
+			return false, false, nil
+		}
+		ents, err := t.scan.ReadDir(findBatch)
+		if errors.Is(err, io.EOF) {
+			return done(false, true, nil)
+		}
+		if err != nil {
+			return done(false, false, err)
+		}
+		t.pending = ents
 	}
+}
+
+// Close lets go of a search under way (the tailer can still poll: a new
+// search starts).
+func (t *SessionTailer) Close() {
+	if t.scan != nil {
+		t.scan.Close()
+	}
+	t.scan, t.pending = nil, nil
 }
 
 // errNotFile marks a transcript that is there but no regular file.

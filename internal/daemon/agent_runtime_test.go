@@ -758,3 +758,29 @@ func TestRecoverSkipsStaleCandidateAndRecoversLaterValid(t *testing.T) {
 		t.Fatalf("recovered meta %+v %v", m, err)
 	}
 }
+
+// Review round 14 (P1-4): an engine home configured as an alias whose
+// target lies in a forbidden path stops the boot (checked as it resolves).
+func TestBootRefusesAliasedEngineHomeInForbiddenPath(t *testing.T) {
+	n := newNode(t)
+	forbid := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(forbid, "relay-claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "claude-home")
+	if err := os.Symlink(filepath.Join(forbid, "relay-claude"), alias); err != nil {
+		t.Fatal(err)
+	}
+	n.cfg.ForbidReadablePaths = []string{forbid}
+	n.cfg.AgentEngineHomes = map[string]string{"claude": alias}
+	st, err := identity.Open(filepath.Join(n.root, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	err = Run(context.Background(), Options{Gateway: n.g, Root: n.root, State: st, Config: n.cfg,
+		SandboxSupported: func() bool { return true }})
+	if err == nil || !strings.Contains(err.Error(), "forbid_readable_paths") {
+		t.Fatalf("Run = %v, want a forbid_readable_paths overlap", err)
+	}
+}

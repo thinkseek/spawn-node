@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -143,7 +144,7 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 		if b == nil {
 			b = n.base
 		}
-		if n.unattended(b, next) && RootWritesErr(n.disks, n.rootPaths(next)) != nil {
+		if n.unattended(b, next) && RootWritesErr(n.disks, append(n.rootPaths(next), n.rootPaths(withHomes(next, st.homes))...)) != nil {
 			return n.reloadFailed(reasonDataOnRoot)
 		}
 	}
@@ -155,17 +156,18 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 			return n.reloadFailed(reason)
 		}
 	}
-	// A jail repaired or lost with the configuration's map unchanged (bwrap
-	// fixed, a home now on disk) changes what the spec advertises
-	// (versions["agent-jail"], the agent capacities): published again.
-	if !needSpec && st.jailVersion != n.jailVersion {
+	// A jail repaired or lost, or homes resolving otherwise, with the
+	// configuration's map unchanged (bwrap fixed, a home now on disk)
+	// change what the spec advertises (versions["agent-jail"], the agent
+	// capacities): published again.
+	if !needSpec && (st.jailVersion != n.jailVersion || !maps.Equal(st.homes, n.canonHomes)) {
 		if base, err = BaseSpec(n.enrolled, next); err != nil {
 			return n.reloadFailed("enrolled spec unreadable")
 		}
 		needSpec = true
 	}
 	if needSpec {
-		st.eff, st.engines = n.reprobe(ctx, base, next, st.jailVersion)
+		st.eff, st.engines = n.reprobe(ctx, base, withHomes(next, specHomes(next.AgentEngineHomes, st.homes)), st.jailVersion)
 		if _, err := st.eff.WithHolds(n.Syncer.Holds()).Marshal(); err != nil {
 			return n.reloadFailed("new spec does not encode (labels, capacities or versions invalid)")
 		}
@@ -288,7 +290,7 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	}
 	// Nothing below can fail.
 	n.base = base
-	n.activeHomes = nextHomes
+	n.activeHomes, n.canonHomes = nextHomes, st.homes
 	n.gateOffered.Store(gateCap > 0)
 	n.AgentExecutor.UpdateCapacities(agentCaps)
 	if st.eff != nil {

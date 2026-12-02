@@ -23,12 +23,14 @@ func TestMain(m *testing.M) {
 		os.Exit(RunInit())
 	}
 	if len(os.Args) > 2 && os.Args[1] == "connect-probe" {
-		// Review round 13: inside a gate, try a Unix socket.
-		if c, err := net.Dial("unix", os.Args[2]); err == nil {
-			c.Close()
-			fmt.Println("CONNECTED")
-		} else {
-			fmt.Println("REFUSED", err)
+		// Review rounds 13-14: inside a gate, try each Unix socket.
+		for _, sock := range os.Args[2:] {
+			if c, err := net.Dial("unix", sock); err == nil {
+				c.Close()
+				fmt.Println("CONNECTED", sock)
+			} else {
+				fmt.Println("REFUSED", sock, err)
+			}
 		}
 		os.Exit(0)
 	}
@@ -492,7 +494,7 @@ func TestNamespaceShieldsHome(t *testing.T) {
 			os.Symlink(filepath.Join(root, "a"), alias)
 			script := `cat "$H/.ssh/id" 2>/dev/null; cat "$H/.claude/new" 2>/dev/null; cat "$ALIAS/secret" 2>/dev/null; cat "$TOOL"; ` +
 				`echo ok > "$SLOT/o" && echo SLOT-WRITABLE; ls -A "$H"; echo RAN`
-			plan := &Plan{Slot: slot, TmpfsMB: tmpfsMB, Shield: home, Keep: []string{filepath.Dir(filepath.Dir(tool)), "/usr/bin"},
+			plan := &Plan{Slot: slot, TmpfsMB: tmpfsMB, Shields: []string{home}, Keep: []string{filepath.Dir(filepath.Dir(tool)), "/usr/bin"},
 				OptionalMasks: []string{alias, filepath.Join(root, "a")}, Argv: []string{"sh", "-c", script},
 				Env: []string{"PATH=/usr/bin:/bin", "H=" + home, "ALIAS=" + alias, "TOOL=" + tool, "SLOT=" + slot}, Verdict: "v"}
 			// After the plan: a new credential in the home, the alias
@@ -507,5 +509,203 @@ func TestNamespaceShieldsHome(t *testing.T) {
 				t.Fatalf("%+v %q", o, s)
 			}
 		})
+	}
+}
+
+// listenUnix serves a Unix socket at path (accepting and closing) until
+// the test ends.
+func listenUnix(t *testing.T, path string) {
+	t.Helper()
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close(); os.Remove(path) })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+}
+
+// Review round 14 (P1-1): with the slot under /tmp, shielding /tmp hides
+// an explicit spawn-hc socket directly in /tmp and a socket directory
+// made there after the plan was; unshielded, both are reachable (and the
+// slot under /tmp works either way).
+func TestNamespaceShieldTmpHidesExplicitAndLateSockets(t *testing.T) {
+	userNamespacesWork(t)
+	exe, _ := os.Executable()
+	tag := strconv.Itoa(os.Getpid())
+	explicit := "/tmp/spawn-hc-" + tag + ".sock"
+	listenUnix(t, explicit)
+	slotRoot, err := os.MkdirTemp("/tmp", "spawn-slot-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(slotRoot) })
+	for _, shielded := range []bool{false, true} {
+		t.Run(strconv.FormatBool(shielded), func(t *testing.T) {
+			slot := filepath.Join(slotRoot, "g"+strconv.FormatBool(shielded))
+			os.MkdirAll(slot, 0o700)
+			plan := &Plan{Slot: slot, TmpfsMB: 16, Mkdirs: []string{"o"}, Keep: []string{exe},
+				Env: []string{"PATH=/usr/bin:/bin"}, Verdict: "o/verdict"}
+			if shielded {
+				plan.Shields, plan.OptionalMasks = []string{"/tmp"}, []string{explicit}
+			}
+			// Made after the plan: a socket directory under /tmp.
+			late := filepath.Join("/tmp", "hc-late-"+tag+"-"+strconv.FormatBool(shielded))
+			os.MkdirAll(late, 0o700)
+			t.Cleanup(func() { os.RemoveAll(late) })
+			listenUnix(t, filepath.Join(late, "herdr.sock"))
+			plan.Argv = []string{exe, "connect-probe", explicit, filepath.Join(late, "herdr.sock")}
+			o, s := runPlan(t, plan)
+			want, other := "REFUSED", "CONNECTED"
+			if !shielded {
+				want, other = other, want
+			}
+			if !o.Started || strings.Count(s, want) != 2 || strings.Contains(s, other) {
+				t.Fatalf("%+v %q, want both %s", o, s, want)
+			}
+		})
+	}
+}
+
+// Review round 14 (P1-2): /dev/shm is judged as the slot resolves: a slot
+// spelled outside /dev/shm whose target lies in it keeps working (its
+// /dev/shm is left); one spelled under /dev/shm whose target lies
+// elsewhere gets a private /dev/shm (a host entry stays hidden).
+func TestNamespaceShmJudgedByResolvedSlot(t *testing.T) {
+	userNamespacesWork(t)
+	tag := strconv.Itoa(os.Getpid())
+	marker := "/dev/shm/spawn-node-shm-marker-" + tag
+	if err := os.WriteFile(marker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("host /dev/shm: %v", err)
+	}
+	t.Cleanup(func() { os.Remove(marker) })
+	script := `echo ok > o/w && echo SLOT-WRITABLE; ls -A /dev/shm 2>/dev/null | grep -q spawn-node-shm-marker && echo SHM-HOST-VISIBLE; echo RAN`
+	run := func(slot string) (Outcome, string) {
+		return runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Mkdirs: []string{"o"}, Argv: []string{"sh", "-c", script},
+			Env: []string{"PATH=/usr/bin:/bin"}, Verdict: "o/verdict"})
+	}
+	// (a) a link outside, its target in /dev/shm.
+	inShm := "/dev/shm/spawn-node-slot-" + tag
+	os.MkdirAll(inShm, 0o700)
+	t.Cleanup(func() { os.RemoveAll(inShm) })
+	link := filepath.Join(t.TempDir(), "slot")
+	if err := os.Symlink(inShm, link); err != nil {
+		t.Fatal(err)
+	}
+	if o, s := run(link); !o.Started || !strings.Contains(s, "SLOT-WRITABLE") || !strings.Contains(s, "RAN") {
+		t.Fatalf("slot resolving into /dev/shm: %+v %q", o, s)
+	}
+	// (b) spelled under /dev/shm, its target elsewhere.
+	target := filepath.Join(t.TempDir(), "slot")
+	os.MkdirAll(target, 0o700)
+	alias := "/dev/shm/spawn-node-alias-" + tag
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(alias) })
+	if o, s := run(alias); !o.Started || !strings.Contains(s, "SLOT-WRITABLE") || strings.Contains(s, "SHM-HOST-VISIBLE") || !strings.Contains(s, "RAN") {
+		t.Fatalf("slot spelled under /dev/shm: %+v %q", o, s)
+	}
+}
+
+// Review round 14 (P1-3a): kept paths nested in one another (tool,
+// tool-extra, tool/git) are bound back once each where needed: no file
+// below a bound-back directory is ever opened for writing, so the host's
+// tool/git keeps its bytes.
+func TestNamespaceShieldKeepsNestedToolsIntact(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	for _, d := range []string{"tool", "tool-extra"} {
+		os.MkdirAll(filepath.Join(home, d), 0o700)
+	}
+	git := filepath.Join(home, "tool", "git")
+	os.WriteFile(git, []byte("#!/bin/sh\necho GIT-BYTES\n"), 0o700)
+	os.WriteFile(filepath.Join(home, "tool-extra", "x"), []byte("EXTRA"), 0o600)
+	slot := filepath.Join(root, "g06")
+	os.MkdirAll(slot, 0o700)
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home},
+		Keep: []string{filepath.Join(home, "tool"), filepath.Join(home, "tool-extra"), git},
+		Argv: []string{"sh", "-c", `cat "$G"; cat "$X"; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "G=" + git, "X=" + filepath.Join(home, "tool-extra", "x")}, Verdict: "v"})
+	if !o.Started || !strings.Contains(s, "GIT-BYTES") || !strings.Contains(s, "EXTRA") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+	if b, _ := os.ReadFile(git); string(b) != "#!/bin/sh\necho GIT-BYTES\n" {
+		t.Fatalf("the host's tool/git changed: %q", b)
+	}
+}
+
+// Review round 14 (P1-3b): with only ~/.cargo/bin kept, the shield hides
+// ~/.cargo's credentials, one there before the plan and one made after;
+// a masked descendant of a kept directory named through a symlink (kept
+// as the link) is hidden at the link and at its target.
+func TestNamespaceShieldHidesCargoCredentialsAndSymlinkedKeepDescendant(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	cargoBin := filepath.Join(home, ".cargo", "bin")
+	tooldir := filepath.Join(home, "tooldir")
+	for _, d := range []string{cargoBin, tooldir} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(cargoBin, "cargo"), []byte("CARGO-BIN"), 0o700)
+	os.WriteFile(filepath.Join(home, ".cargo", "credentials.toml"), []byte("LEAK-old"), 0o600)
+	os.WriteFile(filepath.Join(tooldir, "ok"), []byte("TOOL-OK"), 0o600)
+	os.WriteFile(filepath.Join(tooldir, "secret"), []byte("LEAK-secret"), 0o600)
+	link := filepath.Join(root, "tools")
+	if err := os.Symlink(tooldir, link); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(root, "g07")
+	os.MkdirAll(slot, 0o700)
+	script := `cat "$H/.cargo/credentials.toml" "$H/.cargo/credentials" 2>/dev/null; cat "$H/.cargo/bin/cargo"; ` +
+		`cat "$L/secret" "$H/tooldir/secret" 2>/dev/null; cat "$L/ok"; echo RAN`
+	plan := &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home}, Keep: []string{cargoBin, link},
+		OptionalMasks: []string{filepath.Join(link, "secret")}, Argv: []string{"sh", "-c", script},
+		Env: []string{"PATH=/usr/bin:/bin", "H=" + home, "L=" + link}, Verdict: "v"}
+	os.WriteFile(filepath.Join(home, ".cargo", "credentials"), []byte("LEAK-new"), 0o600) // after the plan
+	o, s := runPlan(t, plan)
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "CARGO-BIN") || !strings.Contains(s, "TOOL-OK") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+}
+
+// Review round 14 (P1-3c): a slot spelled through a work_root alias
+// outside the shielded home but resolving inside it stays the slot (bound
+// back as it resolves: writable, its writes on the host); a kept
+// PostgreSQL prefix in the home keeps bin, lib and share.
+func TestNamespaceShieldKeepsAliasedSlotAndPGPrefix(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	wr := filepath.Join(home, "wr")
+	pg := filepath.Join(home, "pg")
+	for _, d := range []string{filepath.Join(wr, "g08"), filepath.Join(pg, "bin"), filepath.Join(pg, "lib"), filepath.Join(pg, "share")} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(pg, "lib", "libpq.so"), []byte("PG-LIB"), 0o600)
+	os.WriteFile(filepath.Join(pg, "share", "postgres.bki"), []byte("PG-SHARE"), 0o600)
+	os.WriteFile(filepath.Join(home, ".netrc"), []byte("LEAK"), 0o600)
+	alias := filepath.Join(root, "work-root")
+	if err := os.Symlink(wr, alias); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(alias, "g08")
+	script := `echo ok > "$SLOT/out" && echo SLOT-WRITABLE; cat "$P/lib/libpq.so" "$P/share/postgres.bki"; cat "$H/.netrc" 2>/dev/null; echo RAN`
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 0, Shields: []string{home}, Keep: []string{pg},
+		Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin", "SLOT=" + slot, "P=" + pg, "H=" + home}, Verdict: "v"})
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "SLOT-WRITABLE") || !strings.Contains(s, "PG-LIB") ||
+		!strings.Contains(s, "PG-SHARE") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+	if b, _ := os.ReadFile(filepath.Join(wr, "g08", "out")); string(b) != "ok\n" {
+		t.Fatalf("the slot's write is not on the host: %q", b)
 	}
 }

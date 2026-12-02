@@ -300,3 +300,54 @@ func TestSessionTailerFindBounded(t *testing.T) {
 		t.Fatalf("with time left: %+v", got)
 	}
 }
+
+// Review round 14 (P2-3): a search the deadline cuts goes on where it
+// stopped: with time for only a few entries per poll, polls make progress
+// through a large projects/ and find the transcript, never starting over.
+func TestSessionTailerFindResumesAcrossPolls(t *testing.T) {
+	cfg, file, tl := tailerFixture(t)
+	const dirs = 2*findBatch + 37
+	for i := 0; i < dirs; i++ {
+		if err := os.Mkdir(filepath.Join(cfg, "projects", "d"+strconv.Itoa(i)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(file, []byte(usageLine("msg_1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Unix(1_000_000, 0)
+	ticks := 0
+	findNow = func() time.Time { // 4 looks per poll, then past the deadline
+		ticks++
+		if ticks%5 == 0 {
+			return deadline.Add(time.Second)
+		}
+		return deadline
+	}
+	t.Cleanup(func() { findNow = time.Now; tl.Close() })
+	c, err := tl.openConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	polls := 0
+	for ; polls < 400; polls++ {
+		found, searched, err := tl.find(c, deadline)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found {
+			break
+		}
+		if searched {
+			t.Fatalf("searched to the end without finding it (poll %d)", polls)
+		}
+	}
+	// dirs+1 entries at about 4 per poll (plus one batch read per batch).
+	if tl.project != "p" || polls > (dirs+1)/3+8 {
+		t.Fatalf("found %q after %d polls", tl.project, polls)
+	}
+	if tl.scan != nil || tl.pending != nil {
+		t.Fatal("the search was not let go once found")
+	}
+}

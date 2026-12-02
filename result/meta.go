@@ -137,7 +137,7 @@ type Meta struct {
 }
 
 // Validate is upstream's ResultMeta::validate on a metadata line already
-// decoded: v 1; a job_id of the job-id form (proto.ValidJobID); a
+// decoded: v 1; a job_id of upstream's form (isUpstreamJobID); a
 // verdict_raw of at most MaxVerdict bytes; seconds, stdout_bytes and log_bytes not negative,
 // log_bytes at most proto.MaxResultLog and stdout_bytes at most
 // log_bytes; log_sha256 64 lowercase hex; not both an exit code and a
@@ -150,7 +150,7 @@ func (m Meta) Validate() error {
 	switch {
 	case m.V != 1:
 		return errors.New("meta: v is not 1")
-	case !proto.ValidJobID(m.JobID):
+	case !isUpstreamJobID(m.JobID):
 		return errors.New("meta: job_id is not a job id")
 	case m.VerdictRaw != nil && len(*m.VerdictRaw) > MaxVerdict:
 		return errors.New("meta: verdict_raw over 64 KiB")
@@ -175,6 +175,21 @@ func (m Meta) Validate() error {
 		return m.AgentReturn.Validate()
 	}
 	return nil
+}
+
+// isUpstreamJobID is upstream's is_job_id (node_proto/target.rs): 1 to
+// 128 bytes of A-Z a-z 0-9 . _ -, neither "." nor "..".
+func isUpstreamJobID(id string) bool {
+	if len(id) < 1 || len(id) > 128 || id == "." || id == ".." {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateRawMeta checks what decoding loses: a "wrapper_error" present
