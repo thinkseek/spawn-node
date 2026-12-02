@@ -447,9 +447,11 @@ func (e *Executor) holdTainted(r launchRecord) launchRecord {
 		if r.ScratchTier == tiers.L0.String() && r.ScratchMB > 0 {
 			ask.Tier = tiers.L0
 		}
+		// Its job directory's L1 root (an L0 job's out and ws sit on one
+		// too): a record from before scratch_root, or an L0 one.
 		root := r.ScratchRoot
-		if ask.Tier == tiers.L1 && root == "" && r.JobDir != "" {
-			root = t.RootForPath(r.JobDir) // a record from before scratch_root
+		if root == "" && r.JobDir != "" {
+			root = t.RootForPath(r.JobDir)
 		}
 		t.ForceHold(id, ask, root)
 	}

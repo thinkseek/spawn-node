@@ -1793,3 +1793,39 @@ func TestNamespaceRefusesShieldBindAlias(t *testing.T) {
 		}
 	}
 }
+
+// Review round 27 (P1-2): /dev/shm is hidden as a shield is (privateShm):
+// a host bind showing it elsewhere is refused (ErrForbidden) before the
+// gate runs, nothing of it read; with no such bind the gate runs with its
+// private /dev/shm.
+func TestNamespaceRefusesShmBindAlias(t *testing.T) {
+	userNamespacesWork(t)
+	shm := shmDir()
+	if shm == "" {
+		t.Skip("no /dev/shm")
+	}
+	token := filepath.Join(shm, "spawn-shm-alias-"+strconv.Itoa(os.Getpid()))
+	if err := os.WriteFile(token, []byte("LEAK-shm"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(token) })
+	root := t.TempDir()
+	slot, pub, other := filepath.Join(root, "g31"), filepath.Join(root, "pub"), filepath.Join(root, "other")
+	for _, d := range []string{slot, pub, other} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(other, filepath.Base(token)), []byte("OTHER"), 0o600)
+	plan := func() *Plan {
+		return &Plan{Slot: slot, TmpfsMB: 16, Verdict: "v",
+			Argv: []string{"sh", "-c", `cat "$P/$N" "$S/$N" 2>/dev/null; echo; echo RAN`},
+			Env:  []string{"PATH=/usr/bin:/bin", "P=" + pub, "S=" + shm, "N=" + filepath.Base(token)}}
+	}
+	s, err := bindRun(t, shm, pub, plan())
+	if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+		t.Fatalf("/dev/shm shown at %s: %v %s", pub, err, s)
+	}
+	s, err = bindRun(t, other, pub, plan())
+	if err != nil || !strings.Contains(s, `"started":true`) || !strings.Contains(s, "OTHER") || strings.Contains(s, "LEAK") || !strings.Contains(s, "RAN") {
+		t.Fatalf("an unrelated bind: %v %s", err, s)
+	}
+}

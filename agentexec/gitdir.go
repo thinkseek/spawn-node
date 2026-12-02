@@ -20,28 +20,28 @@ import (
 var gitSafety = []string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.bare=false",
 	"-c", "core.attributesFile=/dev/null", "-c", "core.pager=cat", "-c", "diff.external=", "-c", "protocol.ext.allow=never"}
 
-// gitEnvStripped are the environment variables the hand-back's git never
-// inherits (each redirects git to another repository, index, object
-// store or configuration, or runs a program); GIT_CONFIG_KEY_<n> and
-// GIT_CONFIG_VALUE_<n> too. handBackGitEnv sets what replaces them.
-var gitEnvStripped = []string{"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS",
-	"GIT_CONFIG_COUNT", "GIT_EXTERNAL_DIFF", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
-	"GIT_TERMINAL_PROMPT", "GIT_CONFIG_NOSYSTEM", "GIT_ATTR_NOSYSTEM"}
+// gitIdentityEnv are the only GIT_* variables the hand-back's git
+// inherits: who the commit is by.
+var gitIdentityEnv = []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"}
 
-// handBackGitEnv is environ for the hand-back's git: gitEnvStripped
-// dropped; no system or global configuration, no system attributes, no
-// prompt.
+// handBackGitEnv is environ for the hand-back's git: every GIT_* variable
+// dropped but gitIdentityEnv (each other one redirects git to another
+// repository, index, object store or configuration, runs a program, or
+// changes what a pathspec means), and HOME and XDG_CONFIG_HOME pointed
+// at /dev/null (git before 2.32 reads its global configuration there,
+// whatever GIT_CONFIG_GLOBAL says); no system or global configuration, no
+// system attributes, no prompt.
 func handBackGitEnv(environ []string) []string {
 	var out []string
 	for _, kv := range environ {
 		k, _, _ := strings.Cut(kv, "=")
-		if slices.Contains(gitEnvStripped, k) || strings.HasPrefix(k, "GIT_CONFIG_KEY_") || strings.HasPrefix(k, "GIT_CONFIG_VALUE_") {
+		if k == "HOME" || k == "XDG_CONFIG_HOME" || strings.HasPrefix(k, "GIT_") && !slices.Contains(gitIdentityEnv, k) {
 			continue
 		}
 		out = append(out, kv)
 	}
-	return append(out, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1")
+	return append(out, "HOME=/dev/null", "XDG_CONFIG_HOME=/dev/null",
+		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1")
 }
 
 // gitInternals are the entries of a .git git reads its repository through:

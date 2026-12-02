@@ -328,7 +328,8 @@ func (t *Tiers) Reserve(id string, a Ask) (Lease, error) {
 // exit was never confirmed): it never fails, whatever the pressure or the
 // caps now. Its full a.MB counts against its tier (Free clamps at 0); an
 // L1 hold stays on root, the root the job's directory is under (when root
-// is "", the roomiest root, else the first configured one). Release
+// is "", the roomiest root, else the first configured one); an L0 hold
+// records root as given (its job directory's L1 root, "" for none). Release
 // refunds it. A reservation id already holds is returned as is.
 func (t *Tiers) ForceHold(id string, a Ask, root string) Lease {
 	a.MB = min(max(a.MB, 0), proto.MaxTmpfsBudgetMB)
@@ -341,7 +342,10 @@ func (t *Tiers) ForceHold(id string, a Ask, root string) Lease {
 	l := Lease{Ask: a, seq: t.seq}
 	switch a.Tier {
 	case L0:
+		// Its job directory's L1 root, when it has one (L1Roots keeps it;
+		// the L1 rules pass over an L0 lease): never one made up.
 		t.cfg.L0.Hold(id, a.MB)
+		l.Root = root
 	default:
 		l.Tier = L1
 		if root == "" {

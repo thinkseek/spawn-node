@@ -495,7 +495,8 @@ type preflighted struct {
 	// optionalIDs are the optional masks mounted, as they were after the
 	// shields (optionalMaskIDs): checked for aliases (maskAliasCheck) only.
 	optionalIDs []fileID
-	// shieldIDs are the directories actually shielded (never plan.Guarded
+	// shieldIDs are the directories actually shielded, /dev/shm included
+	// (never plan.Guarded
 	// alone: the home holding the slot is guarded, not shielded), each
 	// with the mounts below it not kept (guardedMounts): no mount may show
 	// their contents elsewhere but where a kept path puts them back
@@ -568,7 +569,11 @@ func preflight(plan *Plan, rawSlot string, shields []string, shm string) (pre pr
 	if err != nil {
 		return pre, ErrMount, err
 	}
-	shieldRoots, err := identifyAll("shield", shields, ms)
+	shielded := slices.Clone(shields)
+	if shm != "" {
+		shielded = append(shielded, shm) // hidden as a shield is (privateShm)
+	}
+	shieldRoots, err := identifyAll("shield", shielded, ms)
 	if err != nil {
 		return pre, ErrMount, err
 	}

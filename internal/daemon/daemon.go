@@ -396,6 +396,10 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}
 	workRoot, agentWorkRoot := c.WorkRoots(o.Root)
+	// Absolute once, for every mask, plan and job directory below.
+	if agentWorkRoot, err = filepath.Abs(agentWorkRoot); err != nil {
+		return fmt.Errorf("agent_work_root: %w", err)
+	}
 	home, _ := os.UserHomeDir()
 	scratch := o.Root
 	if len(c.L1Roots) > 0 {
@@ -455,7 +459,10 @@ func Run(ctx context.Context, o Options) error {
 
 	var agentPoll bool
 	n.baseMu.Lock()
-	effSpec, engines := prepareEffectiveSpec(ctx, n.base, withHomes(c, specHomes(c.AgentEngineHomes, canon)), nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
+	// The configured spec, never probed: every later probe starts from it
+	// (as a reload's does), never from a probe's result.
+	configuredBase := n.base
+	effSpec, engines := prepareEffectiveSpec(ctx, configuredBase, withHomes(c, specHomes(c.AgentEngineHomes, canon)), nsSupported, o.Launcher == nil, jailVersion, probeHerdrFn, probeEngineFn,
 		func(what, detail string) { logf("agent probe: %s: %s", what, detail) })
 	n.base = effSpec
 	agentCaps := agentCapacitiesFromSpec(effSpec)
@@ -747,18 +754,14 @@ func Run(ctx context.Context, o Options) error {
 	}
 	// A job restored on an L1 root no longer configured still sits there:
 	// every jail from the first beat masks that root too.
-	if ok, j, v := n.rejailHeldRoots(ctx, withHomes(c, canon), jailRoots); ok {
-		n.jailVersion = v
-		n.AgentExecutor.UpdateRuntime(canon, bootPins, j)
-		n.baseMu.Lock()
-		effSpec, engines = prepareEffectiveSpec(ctx, n.base, withHomes(c, specHomes(c.AgentEngineHomes, canon)), nsSupported, o.Launcher == nil, v, probeHerdrFn, probeEngineFn,
-			func(what, detail string) { logf("agent probe: %s: %s", what, detail) })
-		n.base = effSpec
+	if eff, ok := n.rejailAfterReconcile(ctx, withHomes(c, canon), canon, bootPins, jailRoots, configuredBase,
+		func(ctx context.Context, base *spec.Spec, version string) (*spec.Spec, map[string]string) {
+			return prepareEffectiveSpec(ctx, base, withHomes(c, specHomes(c.AgentEngineHomes, canon)), nsSupported, o.Launcher == nil, version, probeHerdrFn, probeEngineFn,
+				func(what, detail string) { logf("agent probe: %s: %s", what, detail) })
+		}); ok {
+		effSpec = eff
 		agentCaps = agentCapacitiesFromSpec(effSpec)
 		agentPoll = len(agentCaps) > 0 || len(c.AgentEngines) > 0 || o.HerdrClient != nil
-		n.baseMu.Unlock()
-		n.AgentExecutor.UpdateEngines(engines)
-		n.AgentExecutor.UpdateCapacities(agentCaps)
 	}
 	if rm := n.sweepJobDirs(); len(rm) > 0 {
 		logf("startup: removed %d job directories no lease holds", len(rm))

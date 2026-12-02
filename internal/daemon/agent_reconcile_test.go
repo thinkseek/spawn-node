@@ -17,6 +17,7 @@ import (
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/spec"
 	"github.com/thinkseek/spawn-node/tiers"
 )
 
@@ -178,11 +179,19 @@ func TestJailFailsClosedWithoutL1JobDirs(t *testing.T) {
 	}
 }
 
-// Review round 26 (P1-2): after a restart, an unconfirmed agent launch
-// restored on an L1 root since removed from l1_roots still holds that
-// root: the jail is rebuilt (its version taken), masking that root's
-// spawn-node, gate and agent directories as well as the configured one's.
+// Review rounds 26 (P1-2) and 27 (P1-1): after a restart, an unconfirmed
+// agent launch restored on an L1 root since removed from l1_roots (an L1
+// job, or an L0 one whose out and ws sit there) still holds that root:
+// the tiers keep it (L1Roots: what every gate shields and masks), and the
+// jail is rebuilt (its version taken), masking that root's spawn-node,
+// gate and agent directories as well as the configured one's.
 func TestRestoredJobOnRemovedL1RootRejails(t *testing.T) {
+	for _, tier := range []string{"l1", "l0"} {
+		t.Run(tier, func(t *testing.T) { restoredOnRemovedRoot(t, tier) })
+	}
+}
+
+func restoredOnRemovedRoot(t *testing.T, tier string) {
 	kept, removed, state := t.TempDir(), t.TempDir(), t.TempDir()
 	statfs := func(string) (hostdisk.Usage, error) {
 		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
@@ -201,10 +210,12 @@ func TestRestoredJobOnRemovedL1RootRejails(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(state, agentexec.LaunchesFile)
-	recs, _ := json.Marshal([]map[string]any{{
+	rec := map[string]any{
 		"job_id": "agent-0ld0000001", "lease_epoch": 2, "launch": "nonce-old", "herdr_addr": "a-old",
 		"charges": map[string]int64{"agent_claude": 1}, "job_dir": dir, "tainted": true,
-	}})
+		"scratch_tier": tier, "scratch_mb": 64,
+	}
+	recs, _ := json.Marshal([]map[string]any{rec})
 	if err := os.WriteFile(path, recs, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -226,6 +237,9 @@ func TestRestoredJobOnRemovedL1RootRejails(t *testing.T) {
 	defer cancel()
 	if err := n.AgentExecutor.ReconcileDetached(ctx, nil); err != nil {
 		t.Fatal(err)
+	}
+	if got := n.Tiers.L1Roots(); !slices.Contains(got, removed) {
+		t.Fatalf("the tiers dropped the removed root: %v", got)
 	}
 	var masks agentexec.MaskSet
 	n.jailMasks = func(c *Config) (agentexec.MaskSet, error) { return n.jailMaskSet(agentexec.MaskSet{}, c) }
@@ -251,5 +265,51 @@ func TestRestoredJobOnRemovedL1RootRejails(t *testing.T) {
 	n.Tiers.Release("agent-0ld0000001.2")
 	if ok, _, _ := n.rejailHeldRoots(ctx, c, built); ok {
 		t.Fatal("rebuilt with nothing held on a removed root")
+	}
+}
+
+// Review round 27 (P2-3): the startup probe failed transiently (agent
+// capacity 0); the jail rebuilt after reconcile probes again from the
+// configured spec, never from that probe's result: full capacity is back.
+func TestRejailReprobesFromConfiguredSpec(t *testing.T) {
+	kept, removed := t.TempDir(), t.TempDir()
+	statfs := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
+	}
+	c := &Config{L1Roots: []string{kept}}
+	configured := &spec.Spec{CapacitiesTotal: spec.Ordered[int64]{{K: "agent_claude", V: 2}}}
+	failed := &spec.Spec{CapacitiesTotal: spec.Ordered[int64]{{K: "agent_claude", V: 0}}}
+	n := &Node{base: failed, Tiers: tiers.New(tiers.Config{L1CapMB: 1 << 20, L1Roots: c.L1Roots, Statfs: statfs,
+		FloorL1: func() uint64 { return 0 }})}
+	built := n.l1RootsFor(c)
+	n.Tiers.ForceHold("agent-0ld0000001.2", tiers.Ask{Tier: tiers.L1, MB: 1}, removed)
+	var err error
+	n.AgentExecutor, err = agentexec.New(agentexec.Config{WorkRoot: t.TempDir(), Capacities: map[string]int64{"agent_claude": 0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.jailMasks = func(c *Config) (agentexec.MaskSet, error) { return n.jailMaskSet(agentexec.MaskSet{}, c) }
+	n.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
+		return n.jailFor(c, func(agentexec.MaskSet) (*agentexec.Jail, string) {
+			return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
+		}, t.Logf)
+	}
+	var probed *spec.Spec
+	eff, ok := n.rejailAfterReconcile(context.Background(), c, nil, nil, built, configured,
+		func(_ context.Context, base *spec.Spec, version string) (*spec.Spec, map[string]string) {
+			probed = base
+			if version != "bwrap 0.11.0" {
+				t.Errorf("probed for %q", version)
+			}
+			return base.Clone(), map[string]string{"claude": "/bin/claude"}
+		})
+	if !ok || probed != configured || n.jailVersion != "bwrap 0.11.0" {
+		t.Fatalf("rebuilt %v, probed %p (configured %p), version %q", ok, probed, configured, n.jailVersion)
+	}
+	if got := agentCapacitiesFromSpec(eff)["agent_claude"]; got != 2 || agentCapacitiesFromSpec(n.base)["agent_claude"] != 2 {
+		t.Fatalf("capacity %d, base %v", got, n.base.CapacitiesTotal)
+	}
+	if n.AgentExecutor.Jail() == nil {
+		t.Fatal("the executor kept no jail")
 	}
 }

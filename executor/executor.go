@@ -1035,7 +1035,12 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	roots = append(roots, l1Gate...)
 	plan.Mask = append(plan.Mask, l1Agent...)
 	if a := e.cfg.AgentWorkRoot; a != "" {
-		// Made now, so the mask holds before any agent job is there.
+		// Absolute (a mask is), made now so the mask holds before any
+		// agent job is there.
+		a, err := filepath.Abs(a)
+		if err != nil {
+			return nil, wrap(result.WrapSandboxFailed, err)
+		}
 		if err := os.MkdirAll(a, 0o700); err != nil {
 			return nil, wrap(result.WrapSandboxFailed, err)
 		}
