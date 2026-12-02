@@ -65,7 +65,10 @@ type JailProbe struct {
 	Empty    string   // the jail's empty 0444 file
 	EmptyDir string   // the jail's empty 0555 directory
 	Masks    []string // the jail's full mask set (the node key's directory among them)
-	NodeKey  string   // a file the jail must hide (node.key)
+	// FormerRoots are the jail's former L1 roots (Jail.FormerRoots): one
+	// it cannot hide fails the probe.
+	FormerRoots []string
+	NodeKey     string // a file the jail must hide (node.key)
 	// Unreachable are paths that must not exist inside the jail: the
 	// spawn-hc socket the node's terminals run under.
 	Unreachable []string
@@ -146,7 +149,7 @@ func (p JailProbe) Run(ctx context.Context) (string, error) {
 			masks = append(masks, m) // never hide the probe's own directory
 		}
 	}
-	j := Jail{Bwrap: p.Bwrap, Empty: p.Empty, EmptyDir: p.EmptyDir, Masks: masks}
+	j := Jail{Bwrap: p.Bwrap, Empty: p.Empty, EmptyDir: p.EmptyDir, Masks: masks, FormerRoots: p.FormerRoots}
 	for _, home := range homes {
 		l := Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 1}, Dir: dir, Home: home, Self: "/bin/sh", Mirror: dir,
 			Env: map[string]string{"PATH": "/usr/bin:/bin", "HOME": home}}

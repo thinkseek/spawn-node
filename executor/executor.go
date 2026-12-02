@@ -1535,6 +1535,27 @@ func resolved(p string) string {
 	return r
 }
 
+// resolvedFromAncestor is p, not there (yet), as its deepest existing
+// ancestor resolves with the rest of p joined below it: where p will be
+// should it appear ("" when no ancestor resolves, or one cannot be read).
+func resolvedFromAncestor(p string) string {
+	if !filepath.IsAbs(p) {
+		return ""
+	}
+	dir, rest := filepath.Clean(p), ""
+	for {
+		r, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(r, rest)
+		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) || dir == "/" {
+			return ""
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+		dir = filepath.Dir(dir)
+	}
+}
+
 // inHome reports p (as given or as resolved) in the node's home.
 func inHome(home, p string) bool {
 	if home == "" || p == "" || !filepath.IsAbs(home) || !filepath.IsAbs(p) {
@@ -1569,7 +1590,7 @@ func shieldRoots(home string, environ []string) []string {
 
 // gateShields are the directories a gate hides whole (of each only its
 // slot and kept paths put back): the roots (shieldRoots), each as it
-// resolves, one already inside another left out, and none that is the
+// resolves (one not there as its deepest ancestor resolves), one already inside another left out, and none that is the
 // slot or below it. A kept path never drops a shield (gateKeep keeps none
 // that is or holds a root; the sandbox checks that again).
 func gateShields(roots []string, slot string) []string {
@@ -1583,6 +1604,13 @@ func gateShields(roots []string, slot string) []string {
 			continue
 		}
 		r := resolved(c)
+		if r == "" {
+			// Not there now (a former L1 root's disk not mounted): kept,
+			// where it would be, so a disk mounted before the gate's
+			// namespace is made is shielded too (one mounted after never
+			// propagates into it).
+			r = resolvedFromAncestor(c)
+		}
 		if r == "" || r == "/" || slices.Contains(rs, r) {
 			continue
 		}

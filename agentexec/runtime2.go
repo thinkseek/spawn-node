@@ -142,6 +142,9 @@ type r2 struct {
 	herdrSock  string // the spawn-hc socket this job's terminal runs under ("": injected)
 	tailer     *agentobs.SessionTailer
 	usageSent  bool
+	// pending are usage lines read but not queued yet (the terminal's
+	// queue full of usage, perhaps another job's): queued first, in order.
+	pending []agentobs.UsageLine
 }
 
 func refuse(format string, a ...any) error {
@@ -419,9 +422,12 @@ func (j *Job) usageKey(u agentobs.UsageLine) string {
 // tailUsage emits the model_usage entries the transcript gained and
 // reports whether it was read to its end. Usage it cannot build or queue
 // is never dropped silently: the job is marked usageFailed and the error
-// returned. The pusher's queue is never overrun: a live tick reads at most
-// the room it has left; the drain waits for its acknowledgement whenever
-// it is full.
+// returned. No usage is ever evicted: a line is queued only while the
+// terminal's queue holds fewer than QueueCap usage events
+// (TryEnqueueUsage; screen events never count, jobs sharing the terminal
+// do). A line that finds no room waits in r2.pending: a live tick leaves
+// it for the next, the drain waits for the gateway's acknowledgement.
+// Nothing more is read while one waits.
 func (j *Job) tailUsage(drain bool) (bool, error) {
 	st := j.r2
 	if st == nil || st.configDir == "" || j.e.cfg.Pusher == nil {
@@ -431,39 +437,51 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 		st.tailer = agentobs.NewSessionTailer(st.tailDir, st.session, j.usageKey)
 	}
 	p := j.e.cfg.Pusher
-	maxQ := p.QueueCap()
-	limit := agentobs.MaxPollLines
-	if maxQ > 0 {
-		limit = maxQ
-		if !drain {
-			// A live tick reads no more than the queue has room for (the
-			// transcript waits where it is), so no usage is ever evicted.
-			avail := maxQ - p.Pending(j.localTerm)
-			if avail <= 0 {
-				return false, nil
+	complete, err := false, error(nil)
+	if len(st.pending) == 0 {
+		limit := agentobs.MaxPollLines
+		if maxQ := p.QueueCap(); maxQ > 0 {
+			limit = maxQ
+			if !drain {
+				// Read no more than there is room for (the transcript
+				// waits where it is).
+				avail := maxQ - p.PendingUsage(j.localTerm)
+				if avail <= 0 {
+					return false, nil
+				}
+				limit = avail
 			}
-			limit = avail
 		}
+		var lines []agentobs.UsageLine
+		lines, complete, err = st.tailer.PollLimit(drain, limit)
+		st.pending = lines
 	}
-	lines, complete, err := st.tailer.PollLimit(drain, limit)
-	for _, u := range lines {
-		ev, berr := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, st.session, u)
-		if berr == nil && drain && maxQ > 0 && p.Pending(j.localTerm) >= maxQ {
-			// Full: acknowledged first, never evicted.
-			berr = j.awaitUsageAck()
-		}
+	for len(st.pending) > 0 {
+		ev, berr := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, st.session, st.pending[0])
+		ok := false
 		if berr == nil {
-			berr = p.Enqueue(j.localTerm, agentobs.UsageFidelity, ev.SourceEventID, ev)
+			ok, berr = p.TryEnqueueUsage(j.localTerm, ev.SourceEventID, ev)
+		}
+		if berr == nil && !ok {
+			if !drain {
+				return false, err // the rest waits for the next tick
+			}
+			berr = j.awaitUsageAck() // room made, or the lease over
 		}
 		if berr != nil {
 			j.usageFailed = true
 			return false, fmt.Errorf("model_usage: %w", berr)
 		}
+		if !ok {
+			continue // try the same line again
+		}
+		st.pending = st.pending[1:]
 		j.mu.Lock()
 		j.latestKey = ev.SourceEventID
 		j.mu.Unlock()
 		st.usageSent = true
 	}
+	st.pending = nil
 	return complete, err
 }
 

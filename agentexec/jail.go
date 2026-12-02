@@ -61,6 +61,11 @@ type Jail struct {
 	EmptyDir string
 	// Masks are what no engine may see (see Masks); re-resolved at launch.
 	Masks []string
+	// FormerRoots are L1 roots no longer configured whose job directories
+	// may still be there (held or retained): re-resolved at every launch
+	// (formerRootMasks), never skipped: a launch that cannot hide one is
+	// refused.
+	FormerRoots []string
 	// Logf records each skipped mask.
 	Logf func(format string, a ...any)
 }
@@ -199,6 +204,15 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	former, err := formerRootMasks(j.FormerRoots, l)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range former {
+		if !slices.ContainsFunc(masks, func(o mask) bool { return o.path == m.path }) {
+			masks = append(masks, m)
+		}
+	}
 	// The launch must still read these through the masks (the writable
 	// binds re-expose only the job's own paths).
 	writable := append([]string{l.Dir, l.Home}, l.Extra...)
@@ -279,6 +293,67 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	return append(a, "--setenv", "TMPDIR", filepath.Join(scratch, "tmp"), "--chdir", scratch), nil
 }
 
+// ErrFormerRootUnmasked: a former L1 root the jail cannot hide (not
+// there, or holding what the launch needs): the launch is refused.
+var ErrFormerRootUnmasked = errors.New("agent jail: a former L1 root cannot be masked")
+
+// formerRootMasks are the masks hiding each former L1 root for l, as it is
+// now: its spawn-node directory when that is a real directory; else the
+// root itself, a real directory holding nothing l needs (an empty mount
+// point: whatever is mounted there later is under the mask); else an
+// error (ErrFormerRootUnmasked). Nothing is made on a former root.
+func formerRootMasks(roots []string, l Launch) ([]mask, error) {
+	var needs, writable []string
+	real := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		return filepath.Clean(p)
+	}
+	for _, p := range append([]string{l.Self, l.Mirror}, l.Visible...) {
+		if p != "" {
+			needs = append(needs, real(p))
+		}
+	}
+	for _, p := range append([]string{l.Dir, l.Home}, l.Extra...) {
+		if p != "" {
+			writable = append(writable, real(p))
+		}
+	}
+	var out []mask
+	for _, r := range roots {
+		if !filepath.IsAbs(r) || filepath.Clean(r) == "/" {
+			return nil, fmt.Errorf("%w: %q", ErrFormerRootUnmasked, r)
+		}
+		sn := filepath.Join(r, "spawn-node")
+		if fi, err := os.Lstat(sn); err == nil && fi.IsDir() {
+			if rs, err := filepath.EvalSymlinks(sn); err == nil {
+				out = append(out, mask{rs, true})
+				continue
+			}
+		}
+		rr, err := filepath.EvalSymlinks(r)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", ErrFormerRootUnmasked, r, err)
+		}
+		if fi, err := os.Lstat(rr); err != nil || !fi.IsDir() {
+			return nil, fmt.Errorf("%w: %s is not a directory", ErrFormerRootUnmasked, r)
+		}
+		for _, n := range needs {
+			if withinDir(rr, n) {
+				return nil, fmt.Errorf("%w: %s holds %s", ErrFormerRootUnmasked, r, n)
+			}
+		}
+		for _, w := range writable {
+			if withinDir(rr, w) || withinDir(w, rr) {
+				return nil, fmt.Errorf("%w: %s overlaps %s", ErrFormerRootUnmasked, r, w)
+			}
+		}
+		out = append(out, mask{rr, true})
+	}
+	return out, nil
+}
+
 // maskShellBytes bounds a mask that holds mount points (read-only once
 // they are made).
 const maskShellBytes = 1 << 20
@@ -336,6 +411,7 @@ type MaskSet struct {
 	EngineHomeRoots []string // the parents of the engine homes (this engine's is bound back)
 	GateJobs        string   // the gate executor's per-job slots (<work_root>/w), never its mirror
 	L1JobDirs       []string // every L1 root's gate and agent job directories (this job's is bound back)
+	FormerRoots     []string // L1 roots no longer configured (Jail.FormerRoots)
 	ConfigFile      string   // the node configuration
 	ForbidReadable  []string // forbid_readable_paths
 	Home            string   // the node user's home

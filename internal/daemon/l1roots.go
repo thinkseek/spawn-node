@@ -14,22 +14,23 @@ import (
 )
 
 // L1RootsFile (in the state directory) is every L1 root the node knew
-// last (configured, held or retained), each with the device of the
-// filesystem it was on: a root removed from l1_roots while job
-// directories are left on it is still masked after a restart, also while
-// its disk is not mounted.
+// last (configured, held or retained), each with its id (RootIDFile on
+// its disk): a root removed from l1_roots while job directories are left
+// on it is still masked after a restart, also while its disk is not
+// mounted, and only that disk is ever swept as it.
 const L1RootsFile = "l1-roots.json"
 
-// persistedL1Root is one root of L1RootsFile: Dev is its filesystem's
-// device when known (nil: never seen mounted).
+// persistedL1Root is one root of L1RootsFile: ID is its disk's id when
+// known ("": never seen with its spawn-node directory).
 type persistedL1Root struct {
-	Path string  `json:"path"`
-	Dev  *uint64 `json:"dev,omitempty"`
+	Path string `json:"path"`
+	ID   string `json:"id,omitempty"`
 }
 
-// loadL1Roots reads stateDir's L1RootsFile: none is no root; one that
-// cannot be read or decoded, null, or holding an empty or relative path
-// is an error (the roots to mask unknown).
+// loadL1Roots reads stateDir's L1RootsFile: none is no root. One that
+// cannot be read or decoded, null, holding an entry that is not an object
+// (null among them), an empty or relative path, a path twice or an id
+// that is not one is an error (the roots to mask unknown).
 func loadL1Roots(stateDir string) ([]persistedL1Root, error) {
 	b, err := os.ReadFile(filepath.Join(stateDir, L1RootsFile))
 	if errors.Is(err, os.ErrNotExist) {
@@ -38,17 +39,35 @@ func loadL1Roots(stateDir string) ([]persistedL1Root, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.HasPrefix(bytes.TrimSpace(b), []byte("[")) {
-		return nil, fmt.Errorf("%s: expected JSON array", L1RootsFile)
-	}
-	var roots []persistedL1Root
-	if err := json.Unmarshal(b, &roots); err != nil {
+	var raws []json.RawMessage
+	if err := json.Unmarshal(b, &raws); err != nil {
 		return nil, fmt.Errorf("%s: %w", L1RootsFile, err)
 	}
-	for _, r := range roots {
+	if raws == nil {
+		return nil, fmt.Errorf("%s: expected JSON array, got null", L1RootsFile)
+	}
+	roots := make([]persistedL1Root, 0, len(raws))
+	seen := map[string]bool{}
+	for i, raw := range raws {
+		if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+			return nil, fmt.Errorf("%s: entry %d is not an object", L1RootsFile, i)
+		}
+		var r persistedL1Root
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, fmt.Errorf("%s: entry %d: %w", L1RootsFile, i, err)
+		}
 		if r.Path == "" || !filepath.IsAbs(r.Path) {
 			return nil, fmt.Errorf("%s: %q is not an absolute path", L1RootsFile, r.Path)
 		}
+		if r.ID != "" && !validRootID(r.ID) {
+			return nil, fmt.Errorf("%s: %s: %q is not an id", L1RootsFile, r.Path, r.ID)
+		}
+		r.Path = filepath.Clean(r.Path)
+		if seen[r.Path] {
+			return nil, fmt.Errorf("%s: %s listed twice", L1RootsFile, r.Path)
+		}
+		seen[r.Path] = true
+		roots = append(roots, r)
 	}
 	return roots, nil
 }
@@ -94,119 +113,107 @@ func saveL1Roots(stateDir string, roots []persistedL1Root) error {
 	return err
 }
 
-// statRootDev is the device of the filesystem root is on now
-// (n.rootDev when set: tests).
-func (n *Node) statRootDev(root string) (uint64, error) {
-	if n.rootDev != nil {
-		return n.rootDev(root)
-	}
-	fi, err := os.Stat(root)
-	if err != nil {
-		return 0, err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, fmt.Errorf("%s: no device", root)
-	}
-	return uint64(st.Dev), nil
+// rootID is root's known id ("": none yet).
+func (n *Node) rootID(root string) string {
+	n.l1Mu.Lock()
+	defer n.l1Mu.Unlock()
+	return n.l1IDs[root]
 }
 
-// jobDirsOccupied reports whether root's gate or agent job directory
-// holds anything (a job's directory, one being swept); one not there is
-// empty, one that cannot be read an error.
-func jobDirsOccupied(root string) (bool, error) {
-	for _, kind := range []string{"gate", "agent"} {
-		ents, err := os.ReadDir(filepath.Join(root, "spawn-node", kind))
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-		case err != nil:
-			return false, err
-		case len(ents) > 0:
-			return true, nil
+// learnRootID records root's id (l1Dirty: L1RootsFile to be saved).
+func (n *Node) learnRootID(root, id string) {
+	n.l1Mu.Lock()
+	defer n.l1Mu.Unlock()
+	if n.l1IDs == nil {
+		n.l1IDs = map[string]string{}
+	}
+	if n.l1IDs[root] != id {
+		n.l1IDs[root] = id
+		n.l1Dirty = true
+	}
+}
+
+// takeL1Dirty reports (and clears) an id learnt since the last save.
+func (n *Node) takeL1Dirty() bool {
+	n.l1Mu.Lock()
+	defer n.l1Mu.Unlock()
+	d := n.l1Dirty
+	n.l1Dirty = false
+	return d
+}
+
+// openRoot opens root's spawn-node directory (openL1) as root's own disk:
+// its id the one known; with none known yet, the id there (made when
+// there is none) is adopted. Anything else (not mounted, an empty mount
+// point, another disk, a separate mount at its gate or agent directory)
+// is an error: never swept, never released.
+func (n *Node) openRoot(root string) (*l1Handle, error) {
+	h, err := openL1(root, n.devOf)
+	if err != nil {
+		return nil, err
+	}
+	want := n.rootID(root)
+	var id string
+	if want == "" {
+		id, err = h.ensureID()
+	} else {
+		id, err = h.readID()
+		if err == nil && id != want {
+			err = fmt.Errorf("%s: id %q, not %q: another disk", h.path, id, want)
 		}
 	}
-	return false, nil
+	if err != nil {
+		h.close()
+		return nil, err
+	}
+	if want == "" {
+		n.learnRootID(root, id)
+	}
+	return h, nil
 }
 
-// onItsDisk reports a former L1 root is there, on the filesystem it was
-// on: its device now is want (when recorded), else its spawn-node
-// directory is there. Anything else (not mounted, an empty mount point,
-// another disk) is not its disk: never swept, never released.
-func (n *Node) onItsDisk(root string, want *uint64) bool {
-	cur, err := n.statRootDev(root)
+// drained reports a former L1 root on its own disk (openRoot) whose gate
+// and agent directories are empty or gone.
+func (n *Node) drained(root string) bool {
+	h, err := n.openRoot(root)
 	if err != nil {
 		return false
 	}
-	if want != nil {
-		return cur == *want
-	}
-	_, err = os.Stat(filepath.Join(root, "spawn-node"))
-	return err == nil
-}
-
-// drained reports a former L1 root on its disk (onItsDisk) whose gate
-// and agent directories are empty or gone.
-func (n *Node) drained(root string, want *uint64) bool {
-	if !n.onItsDisk(root, want) {
-		return false
-	}
-	occupied, err := jobDirsOccupied(root)
+	defer h.close()
+	occupied, err := h.occupied()
 	return err == nil && !occupied
 }
 
-// rootDevOf is root's recorded device (nil: none).
-func (n *Node) rootDevOf(root string) *uint64 {
-	n.l1Mu.Lock()
-	defer n.l1Mu.Unlock()
-	return n.l1Devs[root]
-}
-
-// noteRootDev records root's device when root is one with its spawn-node
-// directory there now (a former root seen mounted), unless one is known.
-func (n *Node) noteRootDev(root string) {
-	n.l1Mu.Lock()
-	_, known := n.l1Devs[root]
-	n.l1Mu.Unlock()
-	if known {
-		return
-	}
-	var dev *uint64
-	if _, err := os.Lstat(filepath.Join(root, "spawn-node")); err == nil {
-		if d, err := n.statRootDev(root); err == nil {
-			dev = &d
-		}
-	}
-	n.l1Mu.Lock()
-	if _, known := n.l1Devs[root]; !known {
-		n.l1Devs[root] = dev
-	}
-	n.l1Mu.Unlock()
-}
-
 // retainFormerRoots, at startup, makes the configured roots' job
-// directories and records their devices (an error stops startup), and
-// keeps in the tiers (RetainRoot) every former L1 root (persisted, or the
-// root of a job directory a lease or launch records) not configured now
-// unless it is drained (on its disk, nothing left on it) and no lease or
-// launch records a job directory on it: a disk not mounted now, or one
-// that cannot be read, stays masked.
+// directories and ids and learns them (an error stops startup), and keeps
+// in the tiers (RetainRoot) every former L1 root (persisted, or the root
+// of a job directory a lease or launch records) not configured now unless
+// it is drained (its own disk, nothing left on it) and no lease or launch
+// records a job directory on it: a disk not mounted now, or one that
+// cannot be read, stays masked.
 func (n *Node) retainFormerRoots(configured []string, persisted []persistedL1Root, jobDirs []string, logf func(string, ...any)) error {
-	n.l1Mu.Lock()
-	if n.l1Devs == nil {
-		n.l1Devs = map[string]*uint64{}
-	}
-	n.l1Mu.Unlock()
 	if _, _, err := tiers.JobDirs(configured); err != nil {
 		return fmt.Errorf("l1_roots: %w", err)
 	}
+	ids := map[string]string{}
+	for _, p := range persisted {
+		ids[p.Path] = p.ID
+	}
 	for _, r := range configured {
-		d, err := n.statRootDev(r)
+		r = filepath.Clean(r)
+		h, err := openL1(r, n.devOf)
 		if err != nil {
 			return fmt.Errorf("l1_roots: %w", err)
 		}
-		n.l1Mu.Lock()
-		n.l1Devs[filepath.Clean(r)] = &d
-		n.l1Mu.Unlock()
+		id, err := h.ensureID()
+		h.close()
+		if err != nil {
+			return fmt.Errorf("l1_roots: %s: %w", r, err)
+		}
+		if want := ids[r]; want != "" && want != id {
+			logf("l1 roots: %s is another disk now (id %s, was %s)", r, id, want)
+		}
+		n.learnRootID(r, id)
 	}
 	refs := map[string]bool{}
 	for _, d := range jobDirs {
@@ -216,55 +223,42 @@ func (n *Node) retainFormerRoots(configured []string, persisted []persistedL1Roo
 	}
 	var cands []string
 	for _, p := range persisted {
-		r := filepath.Clean(p.Path)
-		cands = append(cands, r)
-		if !slices.Contains(configured, r) {
-			n.l1Mu.Lock()
-			n.l1Devs[r] = p.Dev // as recorded: never the device of whatever is mounted there now
-			n.l1Mu.Unlock()
+		cands = append(cands, p.Path)
+		if !slices.Contains(configured, p.Path) && p.ID != "" {
+			n.learnRootID(p.Path, p.ID) // as recorded: never the id of whatever is mounted there now
 		}
 	}
 	for r := range refs {
 		cands = append(cands, r)
-		n.noteRootDev(r)
 	}
 	slices.Sort(cands)
 	for _, r := range slices.Compact(cands) {
 		if slices.Contains(configured, r) {
 			continue
 		}
-		if refs[r] || !n.drained(r, n.rootDevOf(r)) {
+		// drained opens it: one with no id known adopts the id of its
+		// spawn-node directory there now, if any (never one not there).
+		if !n.drained(r) || refs[r] {
 			n.Tiers.RetainRoot(r)
 			continue
 		}
 		logf("l1 roots: former root %s drained: no longer masked", r)
-		n.l1Mu.Lock()
-		delete(n.l1Devs, r)
-		n.l1Mu.Unlock()
+		n.forgetRoot(r)
 	}
 	return nil
 }
 
-// sweepableRoots are the L1 roots a sweep may touch: those in force, and
-// each other one (held or retained) only on its disk (onItsDisk).
-func (n *Node) sweepableRoots() []string {
-	inForce := n.Tiers.Roots()
-	var out []string
-	for _, r := range n.Tiers.L1Roots() {
-		if slices.Contains(inForce, r) {
-			out = append(out, r)
-			continue
-		}
-		n.noteRootDev(r)
-		if n.onItsDisk(r, n.rootDevOf(r)) {
-			out = append(out, r)
-		}
+func (n *Node) forgetRoot(root string) {
+	n.l1Mu.Lock()
+	defer n.l1Mu.Unlock()
+	if _, ok := n.l1IDs[root]; ok {
+		delete(n.l1IDs, root)
+		n.l1Dirty = true
 	}
-	return out
 }
 
 // releaseDrainedRoots drops every retained former L1 root no lease's job
-// directory is on and that is drained (on its disk, its gate and agent
+// directory is on and that is drained (its own disk, its gate and agent
 // directories empty or gone); it reports whether it dropped one.
 func (n *Node) releaseDrainedRoots() bool {
 	inForce := n.Tiers.Roots()
@@ -274,29 +268,25 @@ func (n *Node) releaseDrainedRoots() bool {
 	}
 	changed := false
 	for _, r := range n.Tiers.L1Roots() {
-		if slices.Contains(inForce, r) || used[r] || !n.drained(r, n.rootDevOf(r)) {
+		if slices.Contains(inForce, r) || used[r] || !n.drained(r) {
 			continue
 		}
 		if n.Tiers.ReleaseRetainedRoot(r) {
-			n.l1Mu.Lock()
-			delete(n.l1Devs, r)
-			n.l1Mu.Unlock()
+			n.forgetRoot(r)
 			changed = true
 		}
 	}
 	return changed
 }
 
-// persistL1Roots saves the tiers' L1 roots with their devices
-// (L1RootsFile).
+// persistL1Roots saves the tiers' L1 roots with their ids (L1RootsFile).
 func (n *Node) persistL1Roots() error {
 	if n.stateDir == "" || n.Tiers == nil {
 		return nil
 	}
 	var out []persistedL1Root
 	for _, r := range n.Tiers.L1Roots() {
-		n.noteRootDev(r)
-		out = append(out, persistedL1Root{Path: r, Dev: n.rootDevOf(r)})
+		out = append(out, persistedL1Root{Path: r, ID: n.rootID(r)})
 	}
 	return saveL1Roots(n.stateDir, out)
 }

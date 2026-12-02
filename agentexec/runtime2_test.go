@@ -1160,6 +1160,7 @@ func TestOneshotNeedsWorkspaceAndJail(t *testing.T) {
 // once gate (when not nil) is closed. delivered reports the events
 // acknowledged and the largest push.
 type usageRig struct {
+	e      *Executor
 	j      *Job
 	pusher *agentobs.Pusher
 	mu     sync.Mutex
@@ -1175,19 +1176,6 @@ func (r *usageRig) delivered() (int, int) {
 
 func newUsageRig(t *testing.T, n, queueCap int, gate chan struct{}) *usageRig {
 	t.Helper()
-	cfgDir := t.TempDir()
-	session := "0b4c3e5a-6f1d-4a3b-9c7e-2d5f8a1b0c9d"
-	if err := os.MkdirAll(filepath.Join(cfgDir, "projects", "p"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	var b strings.Builder
-	for i := range n {
-		b.WriteString(`{"type":"assistant","timestamp":"2026-11-04T05:46:12.345Z","message":{"id":"msg_` + strconv.Itoa(i) +
-			`","model":"m","usage":{"input_tokens":1}}}` + "\n")
-	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "projects", "p", session+".jsonl"), []byte(b.String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	r := &usageRig{}
 	_, primPriv, _ := ed25519.GenerateKey(rand.Reader)
 	_, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
@@ -1233,12 +1221,32 @@ func newUsageRig(t *testing.T, n, queueCap int, gate chan struct{}) *usageRig {
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.e = e
+	r.j = r.job(t, "agent-0123456789", LocalTerminalName("agent-0123456789"), "msg_", n)
+	return r
+}
+
+// job is a job of the rig's executor on terminal whose transcript holds n
+// usage lines, message ids prefix0 .. prefix<n-1>.
+func (r *usageRig) job(t *testing.T, jobID, terminal, prefix string, n int) *Job {
+	t.Helper()
+	cfgDir := t.TempDir()
+	session := "0b4c3e5a-6f1d-4a3b-9c7e-2d5f8a1b0c9d"
+	if err := os.MkdirAll(filepath.Join(cfgDir, "projects", "p"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for i := range n {
+		b.WriteString(`{"type":"assistant","timestamp":"2026-11-04T05:46:12.345Z","message":{"id":"` + prefix + strconv.Itoa(i) +
+			`","model":"m","usage":{"input_tokens":1}}}` + "\n")
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "projects", "p", session+".jsonl"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
-	r.j = &Job{e: e, g: &proto.Grant{JobID: "agent-0123456789", LeaseEpoch: 2}, in: proto.AgentGrantInputs{Engine: "claude"},
-		localTerm: LocalTerminalName("agent-0123456789"), ctx: ctx,
-		r2: &r2{configDir: cfgDir, tailDir: cfgDir, session: session}}
-	return r
+	return &Job{e: r.e, g: &proto.Grant{JobID: jobID, LeaseEpoch: 2}, in: proto.AgentGrantInputs{Engine: "claude"},
+		localTerm: terminal, ctx: ctx, r2: &r2{configDir: cfgDir, tailDir: cfgDir, session: session}}
 }
 
 // Review round 28 (P2-2): the final drain of a transcript longer than the
@@ -1259,10 +1267,12 @@ func TestDrainUsageNeverOverrunsQueue(t *testing.T) {
 	}
 }
 
-// Review round 30 (P2-3): live ticks read no more than the queue has room
-// for. With a queue of 16 already holding 5 screen events and the gateway
-// stalled, the first tick reads 11 of 60 usage lines, the later ticks read
-// nothing, and nothing is evicted; once the gateway answers, the drain
+// Review round 30 (P2-3), round 31 (P2-3): live ticks read no more than
+// the queue has room for in usage; screen events take none (they are
+// evicted first). With a queue of 16 holding 5 screen events and 4 usage
+// events of another job, and the gateway stalled, the first tick reads 12
+// of 60 usage lines (the screen events evicted), the later ticks read
+// nothing, and no usage is lost; once the gateway answers, the drain
 // delivers all 60, once each, in order.
 func TestLiveUsageTicksStopAtQueueRoom(t *testing.T) {
 	gate := make(chan struct{})
@@ -1281,21 +1291,31 @@ func TestLiveUsageTicksStopAtQueueRoom(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for i := range 4 { // another job's usage on the same terminal
+		ev, err := agentobs.BuildUsageEvent(r.j.e.cfg.BootID, term, "claude", "other",
+			agentobs.UsageLine{ModelUsage: proto.ModelUsage{MessageID: "other_" + strconv.Itoa(i), Model: "m", InputTokens: 1}, AtMs: 1_793_771_172_345})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := r.pusher.TryEnqueueUsage(term, ev.SourceEventID, ev); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+	}
 	flushed := make(chan error, 1)
 	for tick := range 5 {
 		complete, err := r.j.tailUsage(false)
 		if err != nil || complete {
 			t.Fatalf("tick %d: complete %v, %v", tick, complete, err)
 		}
-		if got := r.pusher.Pending(term); got != 16 {
-			t.Fatalf("tick %d: %d queued, want 16", tick, got)
+		if got := r.pusher.PendingUsage(term); got != 16 || r.pusher.Pending(term) != 16 {
+			t.Fatalf("tick %d: %d usage of %d queued, want 16", tick, got, r.pusher.Pending(term))
 		}
 		if tick == 0 {
 			go func() { flushed <- r.pusher.FlushTerminal(r.j.ctx, term) }() // stalls at the gateway
 		}
 	}
-	if lost := r.pusher.UsageLost(term); lost != 0 || r.pusher.DroppedCount() != 0 {
-		t.Fatalf("lost %d, dropped %d while stalled", lost, r.pusher.DroppedCount())
+	if lost := r.pusher.UsageLost(term); lost != 0 || r.pusher.DroppedCount() != 5 {
+		t.Fatalf("lost %d, dropped %d while stalled (want the 5 screen events)", lost, r.pusher.DroppedCount())
 	}
 	release()
 	if err := <-flushed; err != nil {
@@ -1308,11 +1328,11 @@ func TestLiveUsageTicksStopAtQueueRoom(t *testing.T) {
 	defer r.mu.Unlock()
 	var usage []string
 	for _, id := range r.got {
-		if strings.Contains(id, ":usage:") {
+		if strings.Contains(id, ":usage:msg_") {
 			usage = append(usage, id)
 		}
 	}
-	if lost := r.pusher.UsageLost(term); lost != 0 || len(usage) != 60 || len(r.got) != 65 || r.batch > 16 {
+	if lost := r.pusher.UsageLost(term); lost != 0 || len(usage) != 60 || len(r.got) != 64 || r.batch > 16 {
 		t.Fatalf("lost %d, delivered %d usage of %d, largest push %d", lost, len(usage), len(r.got), r.batch)
 	}
 	for i, id := range usage {
@@ -1354,5 +1374,110 @@ func TestUsageQueueCapOneProgresses(t *testing.T) {
 	delivered, maxBatch := r.delivered()
 	if lost := r.pusher.UsageLost(term); lost != 0 || delivered != 30 || maxBatch != 1 || r.pusher.DroppedCount() != 0 {
 		t.Fatalf("lost %d, delivered %d, largest push %d, dropped %d", lost, delivered, maxBatch, r.pusher.DroppedCount())
+	}
+}
+
+// Review round 31 (P2-3): at a queue of one, a screen event queued before
+// every live tick (the supervision order) never starves usage: screen
+// events take no usage room and are evicted first. 30 lines, all
+// delivered, none lost, the drain finishing at once.
+func TestScreenEventsNeverStarveUsageAtCapOne(t *testing.T) {
+	r := newUsageRig(t, 30, 1, nil)
+	term := r.j.localTerm
+	for tick := range 40 {
+		ev, err := agentobs.BuildObservedEvent(agentobs.ObservationInput{BootID: strings.Repeat("a", 32), Terminal: term, Fidelity: "screen_only",
+			Origins: []string{"herdr_pty"}, EventKind: "output_delta", Summary: "screen", ObservedAtMs: 1_700_000_000_000 + int64(tick), Seq: uint64(tick + 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.pusher.Enqueue(term, "screen_only", ev.SourceEventID, ev); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.j.tailUsage(false); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.pusher.FlushTerminal(r.j.ctx, term); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.mu.Lock()
+	var usage int
+	for _, id := range r.got {
+		if strings.Contains(id, ":usage:") {
+			usage++
+		}
+	}
+	r.mu.Unlock()
+	if usage != 30 {
+		t.Fatalf("%d of 30 usage lines delivered by the live ticks: starved", usage)
+	}
+	if !r.j.drainUsage() {
+		t.Fatalf("drain failed: %s", r.j.logBuf.buf)
+	}
+	if lost := r.pusher.UsageLost(term); lost != 0 {
+		t.Fatalf("lost %d", lost)
+	}
+}
+
+// Review round 31 (P2-4): two jobs on one terminal (a queue of 4), each
+// with 80 usage lines, ticking, flushing and draining at once: each
+// delivers every line once, no usage is lost, none evicted.
+func TestTwoJobsShareTerminalQueue(t *testing.T) {
+	r := newUsageRig(t, 0, 4, nil)
+	term := LocalTerminalName("agent-shared0001")
+	jobs := []*Job{r.job(t, "agent-0123456789", term, "a_", 80), r.job(t, "agent-9876543210", term, "b_", 80)}
+	var wg sync.WaitGroup
+	errs := make(chan string, len(jobs))
+	for _, j := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for tick := range 200 {
+				complete, err := j.tailUsage(false)
+				if err != nil {
+					errs <- err.Error()
+					return
+				}
+				if tick%2 == 0 {
+					_ = r.pusher.FlushTerminal(j.ctx, term)
+				}
+				if complete {
+					break
+				}
+			}
+			if !j.drainUsage() {
+				errs <- "drain: " + string(j.logBuf.buf)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
+	}
+	if err := r.pusher.FlushTerminal(context.Background(), term); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seen := map[string]int{}
+	for _, id := range r.got {
+		seen[id]++
+	}
+	for _, prefix := range []string{"a_", "b_"} {
+		for i := range 80 {
+			n := 0
+			for id, c := range seen {
+				if strings.Contains(id, ":usage:"+prefix+strconv.Itoa(i)+":") {
+					n += c
+				}
+			}
+			if n != 1 {
+				t.Fatalf("%s%d delivered %d times", prefix, i, n)
+			}
+		}
+	}
+	if lost := r.pusher.UsageLost(term); lost != 0 || r.pusher.DroppedCount() != 0 || len(r.got) != 160 || r.batch > 4 {
+		t.Fatalf("lost %d, dropped %d, delivered %d, largest push %d", lost, r.pusher.DroppedCount(), len(r.got), r.batch)
 	}
 }

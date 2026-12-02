@@ -598,3 +598,50 @@ exit 0
 		t.Fatalf("handed back %s %v (base %s)", b, err, baseCommit)
 	}
 }
+
+// Review round 31 (P1-2): in the real jail, a former L1 root's job
+// directories are hidden (its spawn-node directory masked), and so is a
+// former root with no spawn-node directory (masked whole: what another
+// disk mounted there holds is never shown), nothing made on either.
+func TestRealJailMasksFormerRoots(t *testing.T) {
+	bwrap := bwrapOrSkip(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"job/l0", "job/out", "home", "mirror", "a/spawn-node/agent/agent-0ld0000001.2", "b"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secret := filepath.Join(root, "a/spawn-node/agent/agent-0ld0000001.2/secret")
+	other := filepath.Join(root, "b/other-disk")
+	for _, f := range []string{secret, other} {
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty, emptyDir := filepath.Join(root, "empty"), filepath.Join(root, "empty.d")
+	if err := EnsureEmptyFile(empty); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureEmptyDir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	j := Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, FormerRoots: []string{filepath.Join(root, "a"), filepath.Join(root, "b")}}
+	l := Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 1}, Dir: filepath.Join(root, "job"), Home: filepath.Join(root, "home"), Self: "/bin/sh",
+		Mirror: filepath.Join(root, "mirror"), Env: map[string]string{"PATH": "/usr/bin:/bin"}}
+	argv, err := j.mounts(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `[ -e "$1" ] && echo A-VISIBLE; [ -e "$2" ] && echo B-VISIBLE; [ -d "$3" ] || echo B-GONE; echo done`
+	argv = append(argv, "--", "/bin/sh", "-c", script, "sh", secret, other, filepath.Join(root, "b"))
+	out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "done" {
+		t.Fatalf("jail: %v\n%s", err, out)
+	}
+	if ents, err := os.ReadDir(filepath.Join(root, "b")); err != nil || len(ents) != 1 {
+		t.Fatalf("made on the former root: %v %v", ents, err)
+	}
+}

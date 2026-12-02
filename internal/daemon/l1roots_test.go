@@ -4,9 +4,11 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,13 +21,14 @@ import (
 
 // l1Node is a node's tiers over kept, its leases in state, and its
 // former L1 roots retained as startup does (persisted, the leases' and
-// launches' job directories); dev, when set, reads devices (n.rootDev).
-func l1Node(t *testing.T, state, kept string, m *leases.Manager, dev func(string) (uint64, error)) *Node {
+// launches' job directories), L1RootsFile saved as the boot saves it;
+// devOf, when set, reads devices (n.devOf).
+func l1Node(t *testing.T, state, kept string, m *leases.Manager, devOf devFunc) *Node {
 	t.Helper()
 	statfs := func(string) (hostdisk.Usage, error) {
 		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
 	}
-	n := &Node{stateDir: state, logf: t.Logf, Leases: m, rootDev: dev, Tiers: tiers.New(tiers.Config{L1CapMB: 1 << 20, L1Roots: []string{kept},
+	n := &Node{stateDir: state, logf: t.Logf, Leases: m, devOf: devOf, Tiers: tiers.New(tiers.Config{L1CapMB: 1 << 20, L1Roots: []string{kept},
 		Statfs: statfs, FloorL1: func() uint64 { return 0 }})}
 	persisted, err := loadL1Roots(state)
 	if err != nil {
@@ -51,7 +54,7 @@ func l1Node(t *testing.T, state, kept string, m *leases.Manager, dev func(string
 
 // masked fails unless root's job directories are among the L1 roots (what
 // every gate shields and masks: executor.prepare) and the agent jail's
-// masks, as want says.
+// masks and former roots, as want says.
 func masked(t *testing.T, n *Node, kept, root string, want bool) {
 	t.Helper()
 	got := slices.Contains(n.Tiers.L1Roots(), root)
@@ -61,7 +64,7 @@ func masked(t *testing.T, n *Node, kept, root string, want bool) {
 	}
 	all := m.Masks()
 	jailed := slices.Contains(all, filepath.Join(root, "spawn-node", "agent")) && slices.Contains(all, filepath.Join(root, "spawn-node", "gate")) &&
-		slices.Contains(all, filepath.Join(root, "spawn-node"))
+		slices.Contains(all, filepath.Join(root, "spawn-node")) && slices.Contains(m.FormerRoots, root)
 	if got != want || jailed != want {
 		t.Fatalf("%s in L1Roots %v, jailed %v; want %v (%v)", root, got, jailed, want, n.Tiers.L1Roots())
 	}
@@ -85,18 +88,68 @@ func addFinished(t *testing.T, m *leases.Manager, jobID string, epoch uint64, di
 	return je
 }
 
-// persistedPaths are the paths of state's L1RootsFile.
-func persistedPaths(t *testing.T, state string) []string {
+// persisted is state's L1RootsFile by path.
+func persisted(t *testing.T, state string) map[string]string {
 	t.Helper()
 	rs, err := loadL1Roots(state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out []string
+	out := map[string]string{}
 	for _, r := range rs {
-		out = append(out, r.Path)
+		out[r.Path] = r.ID
 	}
 	return out
+}
+
+func persistedPaths(t *testing.T, state string) []string {
+	t.Helper()
+	return slices.Sorted(func(yield func(string) bool) {
+		for p := range persisted(t, state) {
+			if !yield(p) {
+				return
+			}
+		}
+	})
+}
+
+// stampID makes root's spawn-node directory and its id (as a configured
+// root gets them) and returns the id.
+func stampID(t *testing.T, root string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(root, "spawn-node"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h, err := openL1(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.close()
+	id, err := h.ensureID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// writeID writes id as root's (a disk stamped elsewhere).
+func writeID(t *testing.T, root, id string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(root, "spawn-node"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "spawn-node", RootIDFile), []byte(id+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mkdirs(t *testing.T, ds ...string) {
+	t.Helper()
+	for _, d := range ds {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // Review round 28 (P1), (a): a completed agent job whose lease is not
@@ -114,9 +167,7 @@ func TestCompletedJobKeepsRemovedRootMaskedUntilSwept(t *testing.T) {
 		t.Fatal(err)
 	}
 	jobDir := filepath.Join(removed, "spawn-node", "agent", "agent-0123456789.2")
-	if err := os.MkdirAll(filepath.Join(jobDir, "out"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mkdirs(t, filepath.Join(jobDir, "out"))
 	je := addFinished(t, m, "agent-0123456789", 2, jobDir)
 	m.Close()
 
@@ -129,9 +180,6 @@ func TestCompletedJobKeepsRemovedRootMaskedUntilSwept(t *testing.T) {
 	defer m.Close()
 	n := l1Node(t, state, kept, m, nil)
 	masked(t, n, kept, removed, true)
-	if err := n.persistL1Roots(); err != nil {
-		t.Fatal(err)
-	}
 	if rm := n.sweepJobDirs(); len(rm) != 0 {
 		t.Fatalf("swept an unacknowledged job's directory: %v", rm)
 	}
@@ -152,27 +200,22 @@ func TestCompletedJobKeepsRemovedRootMaskedUntilSwept(t *testing.T) {
 	}
 }
 
-// Review rounds 28 (P1, b) and 29 (P1-1): a job directory left unswept on
-// a former L1 root (its lease acknowledged, the node restarted before the
-// sweep): the persisted root stays masked until the sweep removes it. A
-// former root not there at all (its disk not mounted), or that cannot be
-// read, is kept masked too.
+// Review rounds 28 (P1, b), 29 (P1-1) and 31 (P1-1): a job directory left
+// unswept on a former L1 root (its lease acknowledged, the node restarted
+// before the sweep): the persisted root, its id the one on its disk,
+// stays masked until the sweep removes it. A former root not there at all
+// (its disk not mounted), or that cannot be read, is kept masked too.
+// Configured roots get their id, persisted.
 func TestPersistedFormerRootMaskedUntilSwept(t *testing.T) {
 	root := t.TempDir()
 	state := filepath.Join(root, "state")
 	kept, former, gone := filepath.Join(root, "l1-now"), filepath.Join(root, "former"), filepath.Join(root, "unmounted")
 	_ = os.MkdirAll(state, 0o700)
 	left := filepath.Join(former, "spawn-node", "gate", "gate-0123456789.4")
-	if err := os.MkdirAll(left, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	n0 := &Node{}
-	fdev, err := n0.statRootDev(former)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gdev := uint64(77)
-	if err := saveL1Roots(state, []persistedL1Root{{Path: former, Dev: &fdev}, {Path: gone, Dev: &gdev}, {Path: kept}}); err != nil {
+	mkdirs(t, left)
+	fid := stampID(t, former)
+	gid := strings.Repeat("7", 32)
+	if err := saveL1Roots(state, []persistedL1Root{{Path: former, ID: fid}, {Path: gone, ID: gid}, {Path: kept}}); err != nil {
 		t.Fatal(err)
 	}
 	m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
@@ -183,6 +226,12 @@ func TestPersistedFormerRootMaskedUntilSwept(t *testing.T) {
 	n := l1Node(t, state, kept, m, nil)
 	masked(t, n, kept, former, true)
 	masked(t, n, kept, gone, true)
+	if p := persisted(t, state); !validRootID(p[kept]) || p[former] != fid || p[gone] != gid {
+		t.Fatalf("persisted %v", p)
+	}
+	if b, err := os.ReadFile(filepath.Join(kept, "spawn-node", RootIDFile)); err != nil || string(b) != persisted(t, state)[kept]+"\n" {
+		t.Fatalf("the configured root's id: %q %v", b, err)
+	}
 	if rm := n.sweepJobDirs(); !slices.Equal(rm, []string{left}) {
 		t.Fatalf("swept %v", rm)
 	}
@@ -193,14 +242,13 @@ func TestPersistedFormerRootMaskedUntilSwept(t *testing.T) {
 	}
 	// An unreadable former root's job directory: kept masked.
 	if os.Getuid() != 0 {
-		if err := os.MkdirAll(filepath.Join(former, "spawn-node", "agent"), 0o700); err != nil {
+		agent := filepath.Join(former, "spawn-node", "agent")
+		mkdirs(t, agent)
+		if err := os.Chmod(agent, 0); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(filepath.Join(former, "spawn-node", "agent"), 0); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { os.Chmod(filepath.Join(former, "spawn-node", "agent"), 0o700) })
-		if err := saveL1Roots(state, []persistedL1Root{{Path: former, Dev: &fdev}, {Path: kept}}); err != nil {
+		t.Cleanup(func() { os.Chmod(agent, 0o700) })
+		if err := saveL1Roots(state, []persistedL1Root{{Path: former, ID: fid}, {Path: kept}}); err != nil {
 			t.Fatal(err)
 		}
 		n = l1Node(t, state, kept, m, nil)
@@ -210,36 +258,21 @@ func TestPersistedFormerRootMaskedUntilSwept(t *testing.T) {
 	}
 }
 
-// Review round 29 (P1-1): a former L1 root whose disk is not mounted (its
-// path gone, or an empty mount point on another device) stays retained
-// across a restart and after its lease is acknowledged: masked by path,
-// with no directory made on it, and nothing on the wrong disk swept. Once
-// its disk is back (the device recorded) with a job directory left on it,
-// both masks hold, the sweep removes that directory, and only then is the
-// root released (l1-roots.json too).
+// Review rounds 29 (P1-1) and 31 (P1-1): a former L1 root whose disk is
+// not there (its path gone; an empty mount point; another disk mounted
+// there, with a job directory of its own and no id or another id) stays
+// retained across a restart and after its lease is acknowledged: masked,
+// nothing swept or made on what is there. With its own disk back (its id
+// there), the directory left on it is swept and the root released.
 func TestUnmountedFormerRootStaysMaskedUntilRemounted(t *testing.T) {
-	for _, how := range []string{"gone", "empty mount point"} {
+	for _, how := range []string{"gone", "empty mount point", "another disk, no id", "another disk, another id"} {
 		t.Run(how, func(t *testing.T) {
 			root := t.TempDir()
 			state, results := filepath.Join(root, "state"), filepath.Join(root, "state", "results")
 			kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data09")
 			_ = os.MkdirAll(state, 0o700)
-			const disk, other = uint64(9009), uint64(1)
-			mounted := false
-			dev := func(r string) (uint64, error) {
-				if r != former {
-					return (&Node{}).statRootDev(r)
-				}
-				if _, err := os.Stat(r); err != nil {
-					return 0, err
-				}
-				if mounted {
-					return disk, nil
-				}
-				return other, nil
-			}
-			d := disk
-			if err := saveL1Roots(state, []persistedL1Root{{Path: former, Dev: &d}}); err != nil {
+			id := strings.Repeat("9", 32)
+			if err := saveL1Roots(state, []persistedL1Root{{Path: former, ID: id}}); err != nil {
 				t.Fatal(err)
 			}
 			m, err := leases.Open(state, results, leases.Options{})
@@ -249,25 +282,32 @@ func TestUnmountedFormerRootStaysMaskedUntilRemounted(t *testing.T) {
 			defer m.Close()
 			jobDir := filepath.Join(former, "spawn-node", "agent", "agent-0123456789.5")
 			je := addFinished(t, m, "agent-0123456789", 5, jobDir)
-			var decoy string
-			if how == "empty mount point" {
-				// What is at the path now: another disk, with a directory
-				// shaped like a job's (never the former root's to sweep).
-				decoy = filepath.Join(former, "spawn-node", "gate", "gate-0123456789.6")
-				if err := os.MkdirAll(decoy, 0o700); err != nil {
-					t.Fatal(err)
-				}
+			// What is at the path now: a directory shaped like a job's,
+			// never the former root's to sweep.
+			decoy := filepath.Join(former, "spawn-node", "gate", "gate-0123456789.6")
+			switch how {
+			case "empty mount point":
+				mkdirs(t, former)
+			case "another disk, no id":
+				mkdirs(t, decoy)
+			case "another disk, another id":
+				mkdirs(t, decoy)
+				writeID(t, former, strings.Repeat("a", 32))
 			}
-			n := l1Node(t, state, kept, m, dev)
+			n := l1Node(t, state, kept, m, nil)
 			masked(t, n, kept, former, true)
 			m.AckResult(je)
 			n.sweepJobDirs()
 			masked(t, n, kept, former, true)
-			masked(t, l1Node(t, state, kept, m, dev), kept, former, true) // across a restart
+			masked(t, l1Node(t, state, kept, m, nil), kept, former, true) // across a restart
 			switch how {
 			case "gone":
 				if _, err := os.Lstat(former); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("a directory made on the unmounted root: %v", err)
+				}
+			case "empty mount point":
+				if ents, err := os.ReadDir(former); err != nil || len(ents) != 0 {
+					t.Fatalf("made on the mount point: %v %v", ents, err)
 				}
 			default:
 				if _, err := os.Stat(decoy); err != nil {
@@ -276,16 +316,19 @@ func TestUnmountedFormerRootStaysMaskedUntilRemounted(t *testing.T) {
 				if _, err := os.Lstat(filepath.Join(former, "spawn-node", "agent")); !errors.Is(err, os.ErrNotExist) {
 					t.Fatalf("a directory made on another disk: %v", err)
 				}
-				_ = os.RemoveAll(former)
+				if how == "another disk, no id" {
+					if _, err := os.Lstat(filepath.Join(former, "spawn-node", RootIDFile)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("an id stamped on another disk: %v", err)
+					}
+				}
 			}
-			if !slices.Contains(persistedPaths(t, state), former) {
-				t.Fatalf("persisted %v", persistedPaths(t, state))
+			if persisted(t, state)[former] != id {
+				t.Fatalf("persisted %v", persisted(t, state))
 			}
-			// The disk back, a job directory left on it.
-			mounted = true
-			if err := os.MkdirAll(filepath.Join(jobDir, "out"), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			// Its own disk back, a job directory left on it.
+			_ = os.RemoveAll(former)
+			writeID(t, former, id)
+			mkdirs(t, filepath.Join(jobDir, "out"))
 			masked(t, n, kept, former, true)
 			if rm := n.sweepJobDirs(); !slices.Equal(rm, []string{jobDir}) {
 				t.Fatalf("swept %v", rm)
@@ -298,10 +341,208 @@ func TestUnmountedFormerRootStaysMaskedUntilRemounted(t *testing.T) {
 	}
 }
 
-// Review rounds 28 (P1) and 29 (P1-1): a lease whose job directory is on
-// a former L1 root keeps that root masked with nothing there (its disk
-// not mounted): retained at startup, never released while the lease is
-// held, nor once acknowledged while the disk is away.
+// Review round 31 (P1-1), (a): a root's identity is its id, not its
+// device number: across a reboot that renumbers devices (every device
+// read differs from the last boot's), a former root with its id is still
+// its own disk: swept and released; and a configured root keeps its id.
+func TestRootIDSurvivesDeviceRenumbering(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data07")
+	_ = os.MkdirAll(state, 0o700)
+	left := filepath.Join(former, "spawn-node", "agent", "agent-0123456789.3")
+	mkdirs(t, left)
+	m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	boot := func(dev uint64) devFunc {
+		return func(string, fs.FileInfo) (uint64, error) { return dev, nil }
+	}
+	je := addFinished(t, m, "agent-0123456789", 3, left)
+	l1Node(t, state, kept, m, boot(64769))
+	ids := persisted(t, state)
+	if !validRootID(ids[former]) || !validRootID(ids[kept]) {
+		t.Fatalf("ids %v", ids)
+	}
+	m.AckResult(je)
+	// The reboot: other device numbers.
+	n2 := l1Node(t, state, kept, m, boot(66305))
+	masked(t, n2, kept, former, true) // a directory is left on it
+	if rm := n2.sweepJobDirs(); !slices.Equal(rm, []string{left}) {
+		t.Fatalf("swept %v", rm)
+	}
+	masked(t, n2, kept, former, false)
+	if p := persisted(t, state); p[kept] != ids[kept] {
+		t.Fatalf("the configured root's id changed: %v, was %v", p, ids)
+	}
+}
+
+// Review round 31 (P1-1), (b): a separate mount at a former root's gate
+// or agent directory (another device than its spawn-node directory) is
+// never swept, and keeps the root retained; one at a job directory itself
+// is never claimed (left at its name).
+func TestSweepRefusesSeparateMountAtJobKind(t *testing.T) {
+	for _, kind := range []string{"gate", "agent", "agent/agent-0123456789.3"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			state := filepath.Join(root, "state")
+			kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data07")
+			_ = os.MkdirAll(state, 0o700)
+			left := filepath.Join(former, "spawn-node", "agent", "agent-0123456789.3")
+			if kind == "gate" {
+				left = filepath.Join(former, "spawn-node", "gate", "gate-0123456789.3")
+			}
+			mkdirs(t, left)
+			id := stampID(t, former)
+			if err := saveL1Roots(state, []persistedL1Root{{Path: former, ID: id}}); err != nil {
+				t.Fatal(err)
+			}
+			m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			mount := filepath.Join(former, "spawn-node", kind)
+			devOf := func(p string, fi fs.FileInfo) (uint64, error) {
+				if p == mount || strings.HasPrefix(p, mount+"/") {
+					return 2, nil
+				}
+				return 1, nil
+			}
+			n := l1Node(t, state, kept, m, devOf)
+			if rm := n.sweepJobDirs(); len(rm) != 0 {
+				t.Fatalf("swept %v across a mount", rm)
+			}
+			if _, err := os.Stat(left); err != nil {
+				t.Fatalf("the directory on the mount: %v", err)
+			}
+			masked(t, n, kept, former, true)
+			if !slices.Contains(persistedPaths(t, state), former) {
+				t.Fatalf("released: %v", persistedPaths(t, state))
+			}
+			if ents, _ := os.ReadDir(filepath.Dir(left)); len(ents) != 1 || ents[0].Name() != filepath.Base(left) {
+				t.Fatalf("claimed across a mount: %v", ents)
+			}
+		})
+	}
+}
+
+// Review rounds 29-31 (P1-1), (c): a former root known only from a
+// lease's job directory, its disk not mounted: retained, no id learnt,
+// nothing made; once its disk is mounted (its spawn-node directory
+// there, no id yet) the id is adopted, stamped and persisted while the
+// lease still holds it; acknowledged, it is swept and released.
+func TestUnknownRootAdoptsIDOnceMounted(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data06")
+	_ = os.MkdirAll(state, 0o700)
+	m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	jobDir := filepath.Join(former, "spawn-node", "agent", "agent-0123456789.4")
+	je := addFinished(t, m, "agent-0123456789", 4, jobDir)
+	n := l1Node(t, state, kept, m, nil)
+	n.sweepJobDirs()
+	masked(t, n, kept, former, true)
+	if id, ok := persisted(t, state)[former]; !ok || id != "" || n.rootID(former) != "" {
+		t.Fatalf("persisted %v, known %q", persisted(t, state), n.rootID(former))
+	}
+	mkdirs(t, former) // an empty mount point: still nothing
+	n.sweepJobDirs()
+	if ents, _ := os.ReadDir(former); len(ents) != 0 || n.rootID(former) != "" {
+		t.Fatalf("made on the mount point: %v, id %q", ents, n.rootID(former))
+	}
+	mkdirs(t, filepath.Join(jobDir, "out")) // its disk mounted
+	n.sweepJobDirs()
+	b, err := os.ReadFile(filepath.Join(former, "spawn-node", RootIDFile))
+	id := strings.TrimSpace(string(b))
+	if err != nil || !validRootID(id) || persisted(t, state)[former] != id || n.rootID(former) != id {
+		t.Fatalf("id %q (%v), persisted %v", b, err, persisted(t, state))
+	}
+	if _, err := os.Stat(jobDir); err != nil {
+		t.Fatalf("swept while leased: %v", err)
+	}
+	m.AckResult(je)
+	if rm := n.sweepJobDirs(); !slices.Equal(rm, []string{jobDir}) {
+		t.Fatalf("swept %v", rm)
+	}
+	masked(t, n, kept, former, false)
+}
+
+// Review round 31 (P1-1), (d): the sweep reads, claims and removes
+// through the directories it opened: a spawn-node directory moved away
+// and replaced at its path between the open and the claim (a remount)
+// has its own job directory removed where it now is, and the one put at
+// the path is never touched. A filesystem mounted inside a claimed job
+// directory is never descended into nor removed.
+func TestSweepWorksThroughHeldDirectories(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data05")
+	_ = os.MkdirAll(state, 0o700)
+	name := "agent-0123456789.2"
+	left := filepath.Join(former, "spawn-node", "agent", name)
+	inner := filepath.Join(left, "mnt")
+	mkdirs(t, filepath.Join(left, "out"), inner)
+	if err := os.WriteFile(filepath.Join(inner, "keep"), []byte("other disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(former, "spawn-node", "gate", "gate-0123456789.1")
+	mkdirs(t, other)
+	id := stampID(t, former)
+	if err := saveL1Roots(state, []persistedL1Root{{Path: former, ID: id}}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	devOf := func(p string, fi fs.FileInfo) (uint64, error) {
+		if strings.HasSuffix(filepath.Dir(p), sweepPrefix+name) && filepath.Base(p) == "mnt" || strings.Contains(p, "/mnt/") {
+			return 2, nil
+		}
+		return 1, nil
+	}
+	n := l1Node(t, state, kept, m, devOf)
+	moved := filepath.Join(root, "moved")
+	n.beforeClaim = func() {
+		if err := os.Rename(filepath.Join(former, "spawn-node"), moved); err != nil {
+			t.Fatal(err)
+		}
+		mkdirs(t, left, other) // put at the path: never touched
+		writeID(t, former, id)
+	}
+	if rm := n.sweepJobDirs(); len(rm) != 2 {
+		t.Fatalf("swept %v", rm)
+	}
+	for _, p := range []string{left, other, filepath.Join(former, "spawn-node", RootIDFile)} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("touched at the path: %v", err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(moved, "gate", "gate-0123456789.1")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the moved directory's gate job: %v", err)
+	}
+	gone := filepath.Join(moved, "agent", sweepPrefix+name)
+	if _, err := os.Stat(filepath.Join(gone, "out")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("its out/: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(gone, "mnt", "keep")); err != nil || string(b) != "other disk" {
+		t.Fatalf("crossed into a mount: %q %v", b, err)
+	}
+}
+
+// Review round 29 (P1-1): a former root with a lease's job directory on
+// it, its disk away (no directory at all), stays retained after the
+// lease is acknowledged; an empty mount point at its path changes
+// nothing (no id learnt, nothing made); its disk back (its spawn-node
+// there, nothing left in it), it is released.
 func TestLeaseKeepsFormerRootWithoutItsDirectory(t *testing.T) {
 	root := t.TempDir()
 	state, results := filepath.Join(root, "state"), filepath.Join(root, "state", "results")
@@ -326,35 +567,29 @@ func TestLeaseKeepsFormerRootWithoutItsDirectory(t *testing.T) {
 	if !slices.Contains(n.Tiers.L1Roots(), removed) {
 		t.Fatalf("released while its disk is away: %v", n.Tiers.L1Roots())
 	}
-	// Review round 30 (P1-1): an empty mount point at its path (no device
-	// recorded, no spawn-node there) is not its disk: kept, no device
-	// noted for it, nothing made there.
-	if err := os.Mkdir(removed, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mkdirs(t, removed)
 	n.sweepJobDirs()
-	if !slices.Contains(n.Tiers.L1Roots(), removed) || n.rootDevOf(removed) != nil {
-		t.Fatalf("an empty mount point taken for its disk: %v, dev %v", n.Tiers.L1Roots(), n.rootDevOf(removed))
+	if !slices.Contains(n.Tiers.L1Roots(), removed) || n.rootID(removed) != "" {
+		t.Fatalf("an empty mount point taken for its disk: %v, id %q", n.Tiers.L1Roots(), n.rootID(removed))
 	}
 	if ents, err := os.ReadDir(removed); err != nil || len(ents) != 0 {
 		t.Fatalf("made on the mount point: %v %v", ents, err)
 	}
-	// Its disk back (its spawn-node there, nothing left in it): released.
-	if err := os.MkdirAll(filepath.Join(removed, "spawn-node", "agent"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mkdirs(t, filepath.Join(removed, "spawn-node", "agent"))
 	n.sweepJobDirs()
 	if slices.Contains(n.Tiers.L1Roots(), removed) {
 		t.Fatalf("kept once drained: %v", n.Tiers.L1Roots())
 	}
 }
 
-// Review round 29 (P1-2, P2-2): l1-roots.json that cannot be decoded, is
-// null, not an array, or holds an empty or relative path: an error; a
-// save that cannot replace it: an error.
+// Review rounds 29 (P2-2) and 31 (P2-2): L1RootsFile is read strictly:
+// none is no root; anything else not an array of objects each with an
+// absolute path (once) and, when set, an id is an error. A save that
+// cannot replace it fails.
 func TestL1RootsFileStrict(t *testing.T) {
 	state := t.TempDir()
-	for _, body := range []string{"{", "null", `{"path":"/x"}`, `[{"path":""}]`, `[{"path":"rel"}]`, `["/x"]`} {
+	for _, body := range []string{"{", "null", `{"path":"/x"}`, `[{"path":""}]`, `[{"path":"rel"}]`, `["/x"]`,
+		`[null]`, `[{"path":"/x"},null]`, `[[]]`, `[{"path":"/x"},{"path":"/x/"}]`, `[{"path":"/x","id":"nothex"}]`} {
 		if err := os.WriteFile(filepath.Join(state, L1RootsFile), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -362,60 +597,55 @@ func TestL1RootsFileStrict(t *testing.T) {
 			t.Errorf("%q read as %v", body, got)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(state, L1RootsFile), []byte(`[]`), 0o600); err != nil {
+	id := strings.Repeat("0f", 16)
+	if err := os.WriteFile(filepath.Join(state, L1RootsFile), []byte(`[{"path":"/x/","id":"`+id+`"},{"path":"/y"}]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := loadL1Roots(state); err != nil || len(got) != 0 {
-		t.Fatalf("[]: %v %v", got, err)
+	if got, err := loadL1Roots(state); err != nil || !slices.Equal(got, []persistedL1Root{{Path: "/x", ID: id}, {Path: "/y"}}) {
+		t.Fatalf("read %v %v", got, err)
 	}
 	blocked := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(blocked, L1RootsFile, "x"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mkdirs(t, filepath.Join(blocked, L1RootsFile, "x"))
 	if err := saveL1Roots(blocked, []persistedL1Root{{Path: "/x"}}); err == nil {
 		t.Fatal("a save over a non-empty directory passed")
 	}
 }
 
-// Review round 30 (P1-1): a former root first seen as an empty mount
-// point (a lease's directory on it, no spawn-node there) gets no device
-// noted from the disk under it: once its lease is acknowledged it stays
-// retained, nothing is made on it; with its spawn-node back it is released.
-func TestEmptyMountPointGetsNoDevice(t *testing.T) {
+// Review round 31 (P1-1): a root's id file is made once, 0600, and read
+// strictly: one that is not a regular file, or not an id, is an error.
+func TestRootIDFile(t *testing.T) {
 	root := t.TempDir()
-	state, results := filepath.Join(root, "state"), filepath.Join(root, "state", "results")
-	kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data07")
-	for _, d := range []string{state, former} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
+	id := stampID(t, root)
+	p := filepath.Join(root, "spawn-node", RootIDFile)
+	if fi, err := os.Lstat(p); err != nil || fi.Mode().Perm() != 0o600 || !validRootID(id) {
+		t.Fatalf("%v %v %q", fi, err, id)
+	}
+	if again := stampID(t, root); again != id {
+		t.Fatalf("made again: %s, was %s", again, id)
+	}
+	for name, setup := range map[string]func(){
+		"not an id": func() { _ = os.WriteFile(p, []byte("x\n"), 0o600) },
+		"a symlink": func() { _ = os.Symlink(filepath.Join(root, "elsewhere"), p) },
+		"a dir":     func() { _ = os.Mkdir(p, 0o700) },
+	} {
+		_ = os.RemoveAll(p)
+		setup()
+		h, err := openL1(root, nil)
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	m, err := leases.Open(state, results, leases.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-	je := addFinished(t, m, "agent-0123456789", 4, filepath.Join(former, "spawn-node", "agent", "agent-0123456789.4"))
-	n := l1Node(t, state, kept, m, nil)
-	if n.rootDevOf(former) != nil {
-		t.Fatalf("device %d noted for an empty mount point", *n.rootDevOf(former))
-	}
-	m.AckResult(je)
-	n.sweepJobDirs()
-	n2 := l1Node(t, state, kept, m, nil) // across a restart too
-	for _, n := range []*Node{n, n2} {
-		if !slices.Contains(n.Tiers.L1Roots(), former) || n.rootDevOf(former) != nil {
-			t.Fatalf("taken for its disk: %v, dev %v", n.Tiers.L1Roots(), n.rootDevOf(former))
+		if got, err := h.readID(); err == nil {
+			t.Errorf("%s read as %q", name, got)
 		}
+		h.close()
 	}
-	if ents, err := os.ReadDir(former); err != nil || len(ents) != 0 {
-		t.Fatalf("made on the mount point: %v %v", ents, err)
-	}
-	if err := os.MkdirAll(filepath.Join(former, "spawn-node", "gate"), 0o700); err != nil {
+	// A symlinked spawn-node directory is not a root's.
+	other := t.TempDir()
+	mkdirs(t, filepath.Join(other, "real"))
+	if err := os.Symlink(filepath.Join(other, "real"), filepath.Join(other, "spawn-node")); err != nil {
 		t.Fatal(err)
 	}
-	n2.sweepJobDirs()
-	if slices.Contains(n2.Tiers.L1Roots(), former) || slices.Contains(persistedPaths(t, state), former) {
-		t.Fatalf("kept once drained: %v, persisted %v", n2.Tiers.L1Roots(), persistedPaths(t, state))
+	if _, err := openL1(other, nil); err == nil {
+		t.Fatal("a symlinked spawn-node opened")
 	}
 }

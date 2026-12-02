@@ -1,6 +1,7 @@
 package agentexec
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -195,14 +196,30 @@ func loadLaunches(path string) (map[proto.JobEpoch]launchRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	var recs []launchRecord
-	if err := json.Unmarshal(b, &recs); err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
+	// Structurally checked before any of it is believed: an array of
+	// objects, each naming its job and launch, each job epoch once.
+	name := filepath.Base(path)
+	var raws []json.RawMessage
+	if err := json.Unmarshal(b, &raws); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	if recs == nil { // null: never what the node writes ([] for none)
-		return nil, fmt.Errorf("%s: expected JSON array, got null", filepath.Base(path))
+	if raws == nil { // null: never what the node writes ([] for none)
+		return nil, fmt.Errorf("%s: expected JSON array, got null", name)
 	}
-	for _, r := range recs {
+	for i, raw := range raws {
+		if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+			return nil, fmt.Errorf("%s: record %d is not an object", name, i)
+		}
+		var r launchRecord
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, fmt.Errorf("%s: record %d: %w", name, i, err)
+		}
+		if r.JobID == "" || r.Launch == "" {
+			return nil, fmt.Errorf("%s: record %d: no job_id or launch", name, i)
+		}
+		if _, dup := out[r.key()]; dup {
+			return nil, fmt.Errorf("%s: %s@%d recorded twice", name, r.JobID, r.LeaseEpoch)
+		}
 		out[r.key()] = r
 	}
 	return out, nil

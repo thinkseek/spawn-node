@@ -270,3 +270,41 @@ func TestPusherEvictsScreenBeforeUsage(t *testing.T) {
 		t.Fatalf("dropped %d", p.DroppedCount())
 	}
 }
+
+// Review round 31 (P2-3, P2-4): TryEnqueueUsage queues while the queue
+// holds fewer than its cap of usage events (screen events evicted to make
+// room), and refuses (false, nothing evicted, nothing lost) once it holds
+// that many; PendingUsage counts usage only.
+func TestTryEnqueueUsageNeverEvictsUsage(t *testing.T) {
+	p, err := NewPusher(PusherConfig{MaxQueuePerTerminal: 2, Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := func(id string) (bool, error) {
+		ev, err := BuildUsageEvent("b00tb00t", "t1", "claude", "s",
+			UsageLine{proto.ModelUsage{MessageID: id, Model: "m", InputTokens: 1}, 1_793_771_172_345})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.TryEnqueueUsage("t1", ev.SourceEventID, ev)
+	}
+	for _, k := range []string{"a", "b"} {
+		if err := p.Enqueue("t1", "screen_only", k, proto.AgentEventEntry{SourceEventID: k}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.PendingUsage("t1") != 0 || p.Pending("t1") != 2 {
+		t.Fatalf("usage %d of %d", p.PendingUsage("t1"), p.Pending("t1"))
+	}
+	for _, id := range []string{"msg_1", "msg_2"} {
+		if ok, err := usage(id); !ok || err != nil {
+			t.Fatalf("%s: %v %v", id, ok, err)
+		}
+	}
+	if ok, err := usage("msg_3"); ok || err != nil {
+		t.Fatalf("msg_3 queued over the cap: %v %v", ok, err)
+	}
+	if p.PendingUsage("t1") != 2 || p.Pending("t1") != 2 || p.UsageLost("t1") != 0 || p.DroppedCount() != 2 {
+		t.Fatalf("usage %d of %d, lost %d, dropped %d", p.PendingUsage("t1"), p.Pending("t1"), p.UsageLost("t1"), p.DroppedCount())
+	}
+}
