@@ -311,6 +311,12 @@ func RunInit() int {
 	if code, err := postBindCheck(&pre); err != nil {
 		return fail(code, "%v", err)
 	}
+	// 4a'. Every mount as the gate will see it: no mask's files reachable
+	// at another path (a bind of a masked directory, or of a filesystem
+	// below one, anywhere in the namespace).
+	if code, err := maskAliasCheck(&pre); err != nil {
+		return fail(code, "%v", err)
+	}
 	// 4b. Read-only (§1.5): "/" and every other writable mount but the
 	// slot's own (and the masks): the gate writes only its slot, never the
 	// root device, another tmpfs or the rest of an L1 data mount.
@@ -734,6 +740,35 @@ func postBindCheck(pre *preflighted) (string, error) {
 		return ErrForbidden, fmt.Errorf("bound: %w", err)
 	}
 	return "", nil
+}
+
+// maskAliasCheck reads this namespace's mounts once every shield, mask
+// and bind is made and fails ErrForbidden when a path where a mount shows
+// a mask's files (maskAliases: the mask roots and every mount below them,
+// as preflight read them) still reaches them (visibleMaskAlias, looked up
+// by reachable).
+func maskAliasCheck(pre *preflighted) (string, error) {
+	ms, err := readMountinfo()
+	if err != nil {
+		return ErrMount, err
+	}
+	lookup := func(p string) (fileID, error) { return reachable(p, ms) }
+	if err := visibleMaskAlias(maskAliases(ms, pre.maskIDs), lookup); err != nil {
+		return ErrForbidden, err
+	}
+	return "", nil
+}
+
+// reachable is what p reaches now, the last step followed as the gate's
+// lookup would (identifyFD on an O_PATH handle).
+func reachable(p string, ms []mountEntry) (fileID, error) {
+	fd, err := syscall.Open(p, oPath|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fileID{}, &os.PathError{Op: "open", Path: p, Err: err}
+	}
+	defer syscall.Close(fd)
+	id, _, err := identifyFD(fd, ms)
+	return id, err
 }
 
 // needed is what no optional mask may hide: the slot (as spelled and as

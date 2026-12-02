@@ -1502,3 +1502,49 @@ func TestAssertMaskedRefusesFilesAndFIFOs(t *testing.T) {
 		}
 	}
 }
+
+// Review round 22 (P1): a mount made before the sandbox that shows a
+// mask's files elsewhere, outside the slot, kept paths and shields (a
+// bind of a part of a filesystem below a masked directory, or a bind of
+// the masked directory's parent), fails the sandbox closed, for a
+// mandatory and for a sensitive mask; with no such mount it runs, the
+// mask unreadable.
+func TestNamespaceExternalMaskSubmountAliasFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent")
+	engine := filepath.Join(parent, "engine")
+	vault, outside, palias := filepath.Join(engine, "vault"), filepath.Join(root, "outside"), filepath.Join(root, "palias")
+	for _, d := range []string{vault, outside, palias} {
+		os.MkdirAll(d, 0o700)
+	}
+	slot := filepath.Join(root, "g30")
+	os.MkdirAll(slot, 0o700)
+	vaultOps := []string{"tmpfs", vault, "file", filepath.Join(vault, "k", "token"), "LEAK-vault"}
+	script := `cat "$O/token" "$P/engine/vault/k/token" "$E/vault/k/token" 2>/dev/null; echo; echo RAN`
+	for _, c := range []struct {
+		name string
+		ops  []string
+		ok   bool
+	}{
+		{"a part of the vault bound outside", []string{"bind", filepath.Join(vault, "k"), outside}, false},
+		{"the masked directory's parent bound elsewhere", []string{"bind", parent, palias}, false},
+		{"no alias", nil, true},
+	} {
+		for kind, masks := range map[string]Plan{"mandatory": {Mask: []string{engine}}, "sensitive": {SensitiveMasks: []string{engine}}} {
+			plan := masks
+			plan.Slot, plan.TmpfsMB = slot, 16
+			plan.Argv, plan.Env, plan.Verdict = []string{"sh", "-c", script}, []string{"PATH=/usr/bin:/bin", "O=" + outside, "P=" + palias, "E=" + engine}, "v"
+			s, err := mountRun(t, &plan, append(slices.Clone(vaultOps), c.ops...)...)
+			if c.ok {
+				if err != nil || !strings.Contains(s, `"started":true`) || strings.Contains(s, "LEAK") || !strings.Contains(s, "RAN") {
+					t.Fatalf("%s (%s mask): %v %s", c.name, kind, err, s)
+				}
+				continue
+			}
+			if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+				t.Fatalf("%s (%s mask): %v %s", c.name, kind, err, s)
+			}
+		}
+	}
+}
