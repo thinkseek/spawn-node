@@ -78,6 +78,7 @@ type Pusher struct {
 
 	mu            sync.Mutex
 	queues        map[string]*termQueue
+	acked         map[string]uint64 // per terminal: AckedID
 	nextID        uint64
 	droppedEvents uint64
 	// lostUsage counts, per terminal and for good, the usage entries
@@ -147,7 +148,7 @@ func (p *Pusher) Notify() {
 
 // Enqueue buffers redacted events for node-local terminal and schedules flush.
 func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.AgentEventEntry) error {
-	_, err := p.enqueue(terminal, fidelity, latestKey, false, entries)
+	_, _, err := p.enqueue(terminal, fidelity, latestKey, false, entries)
 	return err
 }
 
@@ -155,10 +156,79 @@ func (p *Pusher) Enqueue(terminal, fidelity, latestKey string, entries ...proto.
 // already holds QueueCap usage events: then it queues nothing, evicts
 // nothing and reports false (the caller keeps the line and tries again
 // once the gateway has acknowledged some). Queued, it evicts only
-// non-usage events to stay within the cap. Atomic: jobs sharing a
+// non-usage events to stay within the cap, and returns the event's id
+// (ids only grow: FlushThrough waits for it). Atomic: jobs sharing a
 // terminal never evict each other's usage.
-func (p *Pusher) TryEnqueueUsage(terminal, latestKey string, ev proto.AgentEventEntry) (bool, error) {
+func (p *Pusher) TryEnqueueUsage(terminal, latestKey string, ev proto.AgentEventEntry) (id uint64, ok bool, err error) {
 	return p.enqueue(terminal, UsageFidelity, latestKey, true, []proto.AgentEventEntry{ev})
+}
+
+// AckedID is the last event id of terminal a signed 200 acknowledged.
+func (p *Pusher) AckedID(terminal string) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.acked[terminal]
+}
+
+// LastQueuedID is the id of the last event queued for terminal now (0:
+// none): what FlushThrough settles to deliver everything queued so far,
+// never what is queued after.
+func (p *Pusher) LastQueuedID(terminal string) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if q := p.queues[terminal]; q != nil && len(q.items) > 0 {
+		return q.items[len(q.items)-1].id
+	}
+	return 0
+}
+
+// settledThrough reports no event of terminal up to id still queued
+// (sent or not): each was acknowledged, or lost (UsageLost counts usage).
+func (p *Pusher) settledThrough(terminal string, id uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	q := p.queues[terminal]
+	return q == nil || len(q.items) == 0 || q.items[0].id > id
+}
+
+// FlushThrough pushes terminal's queue until no event up to id is left in
+// it (each acknowledged or lost: AckedID, UsageLost tell which), never
+// waiting for later ones (another job's, queued meanwhile); transient
+// failures are retried every 50ms until ctx ends.
+func (p *Pusher) FlushThrough(ctx context.Context, terminal string, id uint64) error {
+	return p.flushUntil(ctx, terminal, func() bool { return p.settledThrough(terminal, id) })
+}
+
+// FlushForUsageRoom pushes terminal's queue until it holds fewer than maxQ
+// usage events (maxQ <= 0: no bound), retrying as FlushThrough does.
+func (p *Pusher) FlushForUsageRoom(ctx context.Context, terminal string, maxQ int) error {
+	return p.flushUntil(ctx, terminal, func() bool { return maxQ <= 0 || p.PendingUsage(terminal) < maxQ })
+}
+
+// refusalRetry spaces flushes after a signed refusal that keeps the
+// batch (beat_first: the next beat comes first).
+const refusalRetry = time.Second
+
+func (p *Pusher) flushUntil(ctx context.Context, terminal string, done func() bool) error {
+	for !done() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		more, err := p.flushOneTerminal(ctx, terminal, true)
+		if err == nil {
+			continue
+		}
+		wait := 50 * time.Millisecond // transient: swiftly, as FlushTerminal
+		if !more {
+			wait = refusalRetry
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+	return nil
 }
 
 // PendingUsage is how many usage events are queued for terminal (unsent,
@@ -183,25 +253,26 @@ func usageQueued(q *termQueue) int {
 }
 
 // enqueue is Enqueue; with usageRoom, nothing is queued (false) while the
-// terminal's queue holds QueueCap usage events.
-func (p *Pusher) enqueue(terminal, fidelity, latestKey string, usageRoom bool, entries []proto.AgentEventEntry) (bool, error) {
+// terminal's queue holds QueueCap usage events. last is the last id
+// queued.
+func (p *Pusher) enqueue(terminal, fidelity, latestKey string, usageRoom bool, entries []proto.AgentEventEntry) (last uint64, ok bool, err error) {
 	if !proto.ValidNodeLocalTerminal(terminal) {
-		return false, fmt.Errorf("agentobs: invalid node-local terminal %q", terminal)
+		return 0, false, fmt.Errorf("agentobs: invalid node-local terminal %q", terminal)
 	}
 	if fidelity != "" && !proto.ValidFidelity(fidelity) {
-		return false, fmt.Errorf("agentobs: invalid fidelity %q", fidelity)
+		return 0, false, fmt.Errorf("agentobs: invalid fidelity %q", fidelity)
 	}
 	if latestKey != "" && !proto.ValidEventKey(latestKey) {
-		return false, errors.New("agentobs: invalid latest_key")
+		return 0, false, errors.New("agentobs: invalid latest_key")
 	}
 	if len(entries) == 0 {
-		return true, nil
+		return 0, true, nil
 	}
 
 	p.mu.Lock()
 	if maxQ := p.cfg.MaxQueuePerTerminal; usageRoom && maxQ > 0 && usageQueued(p.queues[terminal])+len(entries) > maxQ {
 		p.mu.Unlock()
-		return false, nil
+		return 0, false, nil
 	}
 	q := p.queues[terminal]
 	if q == nil {
@@ -262,9 +333,10 @@ func (p *Pusher) enqueue(terminal, fidelity, latestKey string, usageRoom bool, e
 		p.droppedEvents += uint64(excess)
 		p.cfg.Logf("agentobs: dropped %d oldest queued event(s) for %s (cap=%d)", excess, terminal, maxQ)
 	}
+	last = p.nextID
 	p.mu.Unlock()
 	p.Notify()
-	return true, nil
+	return last, true, nil
 }
 
 // UsageLost is how many usage entries of terminal ever left the queue
@@ -489,6 +561,10 @@ func (p *Pusher) flushOneTerminal(ctx context.Context, terminal string, force bo
 		}
 		q.inFlightLastID, q.inFlightEvicted = 0, nil
 		remaining := trimUpToLocked(q, lastSentID)
+		if p.acked == nil {
+			p.acked = map[string]uint64{}
+		}
+		p.acked[terminal] = max(p.acked[terminal], lastSentID)
 		q.failures = 0
 		q.next = time.Time{}
 		q.waitBeat = false

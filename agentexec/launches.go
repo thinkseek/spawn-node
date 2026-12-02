@@ -197,7 +197,9 @@ func loadLaunches(path string) (map[proto.JobEpoch]launchRecord, error) {
 		return nil, err
 	}
 	// Structurally checked before any of it is believed: an array of
-	// objects, each naming its job and launch, each job epoch once.
+	// objects, each naming a valid job, a lease epoch and its launch,
+	// each job epoch once, a job directory only its own
+	// (ValidRecordedJobDir).
 	name := filepath.Base(path)
 	var raws []json.RawMessage
 	if err := json.Unmarshal(b, &raws); err != nil {
@@ -214,8 +216,11 @@ func loadLaunches(path string) (map[proto.JobEpoch]launchRecord, error) {
 		if err := json.Unmarshal(raw, &r); err != nil {
 			return nil, fmt.Errorf("%s: record %d: %w", name, i, err)
 		}
-		if r.JobID == "" || r.Launch == "" {
-			return nil, fmt.Errorf("%s: record %d: no job_id or launch", name, i)
+		if !proto.ValidJobID(r.JobID) || r.LeaseEpoch == 0 || r.Launch == "" {
+			return nil, fmt.Errorf("%s: record %d: no valid job_id, lease_epoch or launch", name, i)
+		}
+		if r.JobDir != "" && !ValidRecordedJobDir(r.JobID, r.LeaseEpoch, r.JobDir) {
+			return nil, fmt.Errorf("%s: %s@%d: job_dir %q is not its own", name, r.JobID, r.LeaseEpoch, r.JobDir)
 		}
 		if _, dup := out[r.key()]; dup {
 			return nil, fmt.Errorf("%s: %s@%d recorded twice", name, r.JobID, r.LeaseEpoch)
@@ -496,4 +501,12 @@ func (e *Executor) HeldJobDirs() map[string]bool {
 		out[je.JobID+"."+strconv.FormatUint(je.LeaseEpoch, 10)] = true
 	}
 	return out
+}
+
+// ValidRecordedJobDir reports dir a recorded job directory of jobID's
+// lease epoch can be: absolute, clean, named <job>.<epoch> (a state file
+// never points recovery or a sweep elsewhere).
+func ValidRecordedJobDir(jobID string, epoch uint64, dir string) bool {
+	return proto.ValidJobID(jobID) && epoch > 0 && filepath.IsAbs(dir) && filepath.Clean(dir) == dir &&
+		filepath.Base(dir) == fmt.Sprintf("%s.%d", jobID, epoch)
 }

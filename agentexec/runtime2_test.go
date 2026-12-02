@@ -1297,7 +1297,7 @@ func TestLiveUsageTicksStopAtQueueRoom(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok, err := r.pusher.TryEnqueueUsage(term, ev.SourceEventID, ev); !ok || err != nil {
+		if _, ok, err := r.pusher.TryEnqueueUsage(term, ev.SourceEventID, ev); !ok || err != nil {
 			t.Fatal(ok, err)
 		}
 	}
@@ -1479,5 +1479,67 @@ func TestTwoJobsShareTerminalQueue(t *testing.T) {
 	}
 	if lost := r.pusher.UsageLost(term); lost != 0 || r.pusher.DroppedCount() != 0 || len(r.got) != 160 || r.batch > 4 {
 		t.Fatalf("lost %d, dropped %d, delivered %d, largest push %d", lost, r.pusher.DroppedCount(), len(r.got), r.batch)
+	}
+}
+
+// Review round 32 (P2-2): a job's result waits only for what was queued
+// on its terminal when it finished, never for what another job on the
+// same terminal keeps queueing. Job B queues screen and usage events
+// without pause on a healthy gateway; job A (40 usage lines) drains and
+// settles promptly, every line of its delivered, none lost.
+func TestDrainNotStalledBySharedTerminalTraffic(t *testing.T) {
+	r := newUsageRig(t, 0, 4, nil)
+	term := LocalTerminalName("agent-shared0002")
+	a := r.job(t, "agent-0123456789", term, "a_", 40)
+	r.e.cfg.UsageAckTimeout = 5 * time.Second
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() { // job B
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			ev, err := agentobs.BuildObservedEvent(agentobs.ObservationInput{BootID: strings.Repeat("a", 32), Terminal: term, Fidelity: "screen_only",
+				Origins: []string{"herdr_pty"}, EventKind: "output_delta", Summary: "b", ObservedAtMs: 1_700_000_000_000 + int64(i), Seq: uint64(i + 1)})
+			if err == nil {
+				_ = r.pusher.Enqueue(term, "screen_only", ev.SourceEventID, ev)
+			}
+			u, err := agentobs.BuildUsageEvent(r.e.cfg.BootID, term, "claude", "b",
+				agentobs.UsageLine{ModelUsage: proto.ModelUsage{MessageID: "b_" + strconv.Itoa(i), Model: "m", InputTokens: 1}, AtMs: 1_793_771_172_345})
+			if err == nil {
+				_, _, _ = r.pusher.TryEnqueueUsage(term, u.SourceEventID, u)
+			}
+			time.Sleep(200 * time.Microsecond)
+		}
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+	start := time.Now()
+	if !a.drainUsage() {
+		t.Fatalf("drain failed: %s", a.logBuf.buf)
+	}
+	if err := a.awaitUsageAck(); err != nil {
+		t.Fatalf("the result's wait: %v", err)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("job A waited %v behind job B", took)
+	}
+	if lost := r.pusher.UsageLost(term); lost != 0 {
+		t.Fatalf("lost %d", lost)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range 40 {
+		n := 0
+		for _, id := range r.got {
+			if strings.Contains(id, ":usage:a_"+strconv.Itoa(i)+":") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("a_%d delivered %d times", i, n)
+		}
 	}
 }

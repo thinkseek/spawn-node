@@ -321,8 +321,10 @@ func TestRejailReprobesFromConfiguredSpec(t *testing.T) {
 
 // Review rounds 28 (P2-1), 29 (P2-2) and 31 (P2-2): an
 // agent-launches.json or l1-roots.json that cannot be decoded, is null,
-// holds a null or non-object entry, the same job epoch or path twice, or
-// a launch without its nonce stops startup before the leases open (a
+// holds a null or non-object entry, the same job epoch or path twice, a
+// launch without a valid job id, lease epoch or nonce, a job directory
+// not its own, or an id that is not one (round 32, P2-1) stops startup
+// before the leases open (a
 // lease left running would be dropped): the lease table and its result
 // directories are left as they are, no job directory is swept, no beat
 // sent. Repaired, the next boot starts.
@@ -335,9 +337,16 @@ func TestStartupFailsOnCorruptLaunches(t *testing.T) {
 		{agentexec.LaunchesFile, "[" + rec + ",7]"},
 		{agentexec.LaunchesFile, "[" + rec + "," + rec + "]"},
 		{agentexec.LaunchesFile, `[{"job_id":"agent-0123456789","lease_epoch":1}]`},
+		{agentexec.LaunchesFile, `[{"job_id":"X","lease_epoch":1,"launch":"n1"}]`},
+		{agentexec.LaunchesFile, `[{"job_id":"agent-0123456789","lease_epoch":0,"launch":"n1"}]`},
+		{agentexec.LaunchesFile, `[{"job_id":"agent-0123456789","launch":"n1"}]`},
+		{agentexec.LaunchesFile, `[{"job_id":"agent-0123456789","lease_epoch":1,"launch":"n1","job_dir":"rel/agent-0123456789.1"}]`},
+		{agentexec.LaunchesFile, `[{"job_id":"agent-0123456789","lease_epoch":1,"launch":"n1","job_dir":"/l1/spawn-node/agent/agent-0123456789.2"}]`},
+		{agentexec.LaunchesFile, `[{"job_id":"agent-0123456789","lease_epoch":1,"launch":"n1","job_dir":"/l1/x/../agent-0123456789.1"}]`},
 		{L1RootsFile, "null"},
 		{L1RootsFile, "[null]"},
 		{L1RootsFile, `[{"path":"/x"},{"path":"/x"}]`},
+		{L1RootsFile, `[{"path":"/x","id":null}]`},
 	} {
 		file, body := tc.file, tc.body
 		t.Run(file+" "+body, func(t *testing.T) {
@@ -511,5 +520,55 @@ func markRunning(t *testing.T, state string, je proto.JobEpoch) {
 	}
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Review round 32 (P1-1): a configured L1 root persisted with an id whose
+// disk is not there at boot (an empty mount point left at its path, or
+// another disk with another id) stops startup: nothing made on it, no id
+// stamped, l1-roots.json unchanged, no beat.
+func TestBootRefusesConfiguredRootOffItsDisk(t *testing.T) {
+	for _, how := range []string{"empty mount point", "another disk"} {
+		t.Run(how, func(t *testing.T) {
+			n := newNode(t)
+			l1 := t.TempDir()
+			n.cfg.L1Roots, n.cfg.L1CapMB = []string{l1}, 1024
+			state := filepath.Join(n.root, "state")
+			want := strings.Repeat("5", 32)
+			if err := saveL1Roots(state, []persistedL1Root{{Path: l1, ID: want}}); err != nil {
+				t.Fatal(err)
+			}
+			if how == "another disk" {
+				if err := os.MkdirAll(filepath.Join(l1, "spawn-node"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(l1, "spawn-node", RootIDFile), []byte(strings.Repeat("6", 32)+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.ReadFile(filepath.Join(state, L1RootsFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err, beats := startupFails(t, n)
+			if err == nil || !strings.Contains(err.Error(), "expected disk id "+want) || beats != 0 {
+				t.Fatalf("Run: %v, %d beats", err, beats)
+			}
+			if after, _ := os.ReadFile(filepath.Join(state, L1RootsFile)); string(after) != string(before) {
+				t.Fatalf("l1-roots.json changed:\n%s\n%s", before, after)
+			}
+			ents, _ := os.ReadDir(l1)
+			switch how {
+			case "empty mount point":
+				if len(ents) != 0 {
+					t.Fatalf("made on the mount point: %v", ents)
+				}
+			default:
+				sn, _ := os.ReadDir(filepath.Join(l1, "spawn-node"))
+				if len(ents) != 1 || len(sn) != 1 {
+					t.Fatalf("made on another disk: %v %v", ents, sn)
+				}
+			}
+		})
 	}
 }
