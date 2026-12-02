@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -24,15 +25,15 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "sandbox-init" {
 		os.Exit(RunInit())
 	}
-	if len(os.Args) == 5 && os.Args[1] == "bind-run" {
-		// Review round 17 (P1-3): in a user and mount namespace of its
-		// own, bind src at dst, then run the plan (a JSON file) in the
-		// sandbox from there and print its outcome.
-		if err := syscall.Mount(os.Args[2], os.Args[3], "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
-			fmt.Println("BIND-FAILED", err)
+	if len(os.Args) > 2 && os.Args[1] == "mount-run" {
+		// Review rounds 17 and 20: in a user and mount namespace of its
+		// own, make the mounts asked (mountOps), then run the plan (a
+		// JSON file) in the sandbox from there and print its outcome.
+		if err := mountOps(os.Args[3:]); err != nil {
+			fmt.Println("MOUNT-FAILED", err)
 			os.Exit(2)
 		}
-		b, _ := os.ReadFile(os.Args[4])
+		b, _ := os.ReadFile(os.Args[2])
 		var plan Plan
 		if err := json.Unmarshal(b, &plan); err != nil {
 			fmt.Println("PLAN", err)
@@ -1030,17 +1031,50 @@ func TestNamespaceKeptBindAliasFailsClosed(t *testing.T) {
 	}
 }
 
-// bindRun runs plan through bind-run: in a user and mount namespace of
-// its own, as root there (uid and gid 0 mapped to ours: with any other id
-// it has no capability in it, and the bind fails EPERM), src is bound at
-// dst, then the sandbox started; its output is returned.
+// mountOps makes, in order, each of ops: "bind SRC DST" (recursive),
+// "tmpfs DST", "file PATH CONTENT" (a directory made for it).
+func mountOps(ops []string) error {
+	for len(ops) > 0 {
+		var err error
+		switch {
+		case ops[0] == "bind" && len(ops) >= 3:
+			err = syscall.Mount(ops[1], ops[2], "", syscall.MS_BIND|syscall.MS_REC, "")
+			ops = ops[3:]
+		case ops[0] == "tmpfs" && len(ops) >= 2:
+			err = syscall.Mount("tmpfs", ops[1], "tmpfs", 0, "mode=0755")
+			ops = ops[2:]
+		case ops[0] == "file" && len(ops) >= 3:
+			if err = os.MkdirAll(filepath.Dir(ops[1]), 0o700); err == nil {
+				err = os.WriteFile(ops[1], []byte(ops[2]), 0o600)
+			}
+			ops = ops[3:]
+		default:
+			return fmt.Errorf("op %q", ops)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bindRun is mountRun with src bound at dst.
 func bindRun(t *testing.T, src, dst string, plan *Plan) (string, error) {
+	t.Helper()
+	return mountRun(t, plan, "bind", src, dst)
+}
+
+// mountRun runs plan through mount-run: in a user and mount namespace of
+// its own, as root there (uid and gid 0 mapped to ours: with any other id
+// it has no capability in it, and a mount fails EPERM), ops are made
+// (mountOps), then the sandbox started; its output is returned.
+func mountRun(t *testing.T, plan *Plan, ops ...string) (string, error) {
 	t.Helper()
 	exe, _ := os.Executable()
 	b, _ := json.Marshal(plan)
 	pf := filepath.Join(t.TempDir(), "plan.json")
 	os.WriteFile(pf, b, 0o600)
-	cmd := exec.Command(exe, "bind-run", src, dst, pf)
+	cmd := exec.Command(exe, append([]string{"mount-run", pf}, ops...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
@@ -1245,5 +1279,123 @@ func TestNamespaceMaskThroughUnreadableDir(t *testing.T) {
 		Argv: []string{"sh", "-c", `cat "$M/token" 2>/dev/null; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "M=" + mask}, Verdict: "v"})
 	if !o.Started || o.WrapperError != "" || strings.Contains(s, "LEAK") || !strings.Contains(s, "RAN") {
 		t.Fatalf("%+v %q", o, s)
+	}
+}
+
+// Review round 20 (P1-1): another filesystem mounted below the guarded
+// home (~/vol, a tmpfs) is guarded on its own: a part of it bound below a
+// kept directory, or a kept path that is a bind of a part of it, fails
+// closed; a kept directory on it, or the whole of it kept, runs.
+func TestNamespaceGuardedSubmountAliasFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	vol, keepIn, alias := filepath.Join(home, "vol"), filepath.Join(home, "keepdir"), filepath.Join(home, "alias")
+	for _, d := range []string{vol, filepath.Join(keepIn, "sub"), alias} {
+		os.MkdirAll(d, 0o700)
+	}
+	slot := filepath.Join(root, "g26")
+	os.MkdirAll(slot, 0o700)
+	volOps := []string{"tmpfs", vol, "file", filepath.Join(vol, "secret", "token"), "LEAK-vol", "file", filepath.Join(vol, "bin", "token"), "VOL-BIN"}
+	for _, c := range []struct {
+		name string
+		ops  []string
+		keep []string
+		read string
+		ok   bool
+	}{
+		{"~/vol/secret bound below a kept dir", []string{"bind", filepath.Join(vol, "secret"), filepath.Join(keepIn, "sub")}, []string{keepIn}, filepath.Join(keepIn, "sub"), false},
+		{"a kept alias of ~/vol/secret", []string{"bind", filepath.Join(vol, "secret"), alias}, []string{alias}, alias, false},
+		{"kept ~/vol/bin", nil, []string{filepath.Join(vol, "bin")}, filepath.Join(vol, "bin"), true},
+		{"the whole of ~/vol kept", nil, []string{vol}, filepath.Join(vol, "bin"), true},
+	} {
+		plan := &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home}, Guarded: []string{home}, Keep: c.keep,
+			Argv: []string{"sh", "-c", `cat "$D/token"; echo; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "D=" + c.read}, Verdict: "v"}
+		s, err := mountRun(t, plan, append(slices.Clone(volOps), c.ops...)...)
+		if c.ok {
+			if err != nil || !strings.Contains(s, `"started":true`) || !strings.Contains(s, "VOL-BIN") || !strings.Contains(s, "RAN") {
+				t.Fatalf("%s: %v %s", c.name, err, s)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %v %s", c.name, err, s)
+		}
+	}
+}
+
+// Review round 20 (P1-2): a Plan.Binds source is held from before any
+// mount and bound from that handle; one with a mount inside it (a bind of
+// a masked directory, or of a part of the guarded home) fails closed
+// before anything runs; one with a mount of nothing guarded is bound,
+// read-only, with it.
+func TestNamespaceBindSourceSubmountFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home, engine, other := filepath.Join(root, "home"), filepath.Join(root, "engine"), filepath.Join(root, "other")
+	ssh, src := filepath.Join(home, ".ssh"), filepath.Join(root, "web", "node_modules")
+	sub := filepath.Join(src, "sub")
+	for _, d := range []string{ssh, engine, other, sub} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(engine, "token"), []byte("LEAK-engine"), 0o600)
+	os.WriteFile(filepath.Join(ssh, "token"), []byte("LEAK-ssh"), 0o600)
+	os.WriteFile(filepath.Join(other, "token"), []byte("OTHER"), 0o600)
+	slot := filepath.Join(root, "g27")
+	os.MkdirAll(slot, 0o700)
+	for _, c := range []struct {
+		name, from string
+		plan       Plan
+		ok         bool
+	}{
+		{"a masked dir inside the bind source", engine, Plan{Mask: []string{engine}}, false},
+		{"a part of the guarded home inside the bind source", ssh, Plan{Guarded: []string{home}}, false},
+		{"nothing guarded inside the bind source", other, Plan{Guarded: []string{home}, Mask: []string{engine}}, true},
+	} {
+		plan := c.plan
+		plan.Slot, plan.TmpfsMB, plan.Binds = slot, 16, []Bind{{Src: src, Dst: "nm"}}
+		plan.Argv, plan.Env, plan.Verdict = []string{"sh", "-c", `cat nm/sub/token; echo; touch nm/w 2>/dev/null && echo WROTE; echo RAN`}, []string{"PATH=/usr/bin:/bin"}, "v"
+		s, err := bindRun(t, c.from, sub, &plan)
+		if c.ok {
+			if err != nil || !strings.Contains(s, `"started":true`) || !strings.Contains(s, "OTHER") || strings.Contains(s, "WROTE") || !strings.Contains(s, "RAN") {
+				t.Fatalf("%s: %v %s", c.name, err, s)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %v %s", c.name, err, s)
+		}
+	}
+}
+
+// Review round 20 (P2-3): a mandatory mask not reachable (a link through
+// a mode-0000 directory) is not mounted but still checked as given: made
+// readable after, it fails the assertion.
+func TestResolveMasksKeepsUnreachableSpelling(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("run as a normal user: as root nothing is unreachable")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	os.MkdirAll(filepath.Join(locked, "inner"), 0o700)
+	os.WriteFile(filepath.Join(locked, "inner", "token"), []byte("x"), 0o600)
+	mask := filepath.Join(root, "mlink")
+	if err := os.Symlink(filepath.Join(locked, "inner"), mask); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	masks, check, err := resolveMasks([]string{mask})
+	if err != nil || len(masks) != 0 || !slices.Equal(check, []string{mask}) {
+		t.Fatalf("masks %v check %v %v", masks, check, err)
+	}
+	if p, err := assertMasked(check); err != nil {
+		t.Fatalf("unreachable, yet %s: %v", p, err)
+	}
+	os.Chmod(locked, 0o700)
+	if p, err := assertMasked(check); err == nil || p != mask {
+		t.Fatalf("made readable, still passed: %q %v", p, err)
 	}
 }

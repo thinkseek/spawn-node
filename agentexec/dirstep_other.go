@@ -5,7 +5,6 @@ package agentexec
 import (
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 )
@@ -30,8 +29,3 @@ func openAt(parent *os.File, name string, flags int) (*os.File, error) {
 	}
 	return os.OpenFile(filepath.Join(dir, name), flags|syscall.O_CLOEXEC, 0)
 }
-
-// gitDirArg is the directory git is run in (-C) for the held directory
-// ws: where ws is now (heldPath). A swap between the lookup and git's
-// chdir is not caught here (on Linux git enters the descriptor itself).
-func gitDirArg(_ *exec.Cmd, ws *os.File) (string, error) { return heldPath(ws) }

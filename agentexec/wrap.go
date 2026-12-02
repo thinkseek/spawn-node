@@ -119,21 +119,21 @@ func (o WrapOptions) git(ctx context.Context, dir string, args ...string) ([]byt
 	return o.runGit(ctx, dir, nil, args)
 }
 
-// gitIn runs git in the held directory ws (gitDirArg), never by its path.
-func (o WrapOptions) gitIn(ctx context.Context, ws *os.File, args ...string) ([]byte, error) {
+// gitIn runs git in the held workspace ws (gitDir), never by its path.
+func (o WrapOptions) gitIn(ctx context.Context, ws *workspace, args ...string) ([]byte, error) {
 	return o.runGit(ctx, "", ws, args)
 }
 
-// runGit runs git with args in dir, or in the held directory ws when
+// runGit runs git with args in dir, or in the held workspace ws when
 // given.
-func (o WrapOptions) runGit(ctx context.Context, dir string, ws *os.File, args []string) ([]byte, error) {
+func (o WrapOptions) runGit(ctx context.Context, dir string, ws *workspace, args []string) ([]byte, error) {
 	bin := o.Git
 	if bin == "" {
 		bin = "git"
 	}
 	cmd := exec.CommandContext(ctx, bin)
 	if ws != nil {
-		c, err := gitDirArg(cmd, ws)
+		c, err := ws.gitDir(cmd)
 		if err != nil {
 			return nil, err
 		}
@@ -186,18 +186,18 @@ func Wrap(o WrapOptions) int {
 	}
 	// The workspace as checked out, held: the report is read from this
 	// very directory, whatever takes its name while the engine runs.
-	wsDir, err := pinWorkspace(o.Dir)
+	held, err := pinWorkspace(o.Dir)
 	if err != nil {
 		return fail("workspace: %v", err)
 	}
-	defer wsDir.Close()
+	defer held.Close()
 	exit, sig, err := runEngine(o, ws)
 	if err != nil {
 		// The engine never ran (or was never waited for): no exit status
 		// to hand back, so no hand-back at all.
 		return fail("%v", err)
 	}
-	if err := o.handBack(ctx, exit, sig, wsDir); err != nil {
+	if err := o.handBack(ctx, exit, sig, held); err != nil {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: hand back: %v\n", err)
 		return WrapFailedExit
 	}
@@ -254,7 +254,11 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int, err error) {
 // complete). Every step is in the workspace as checked out (ws, held):
 // one the engine renamed, or replaced by another at its path, is still
 // the one handed back, its commits with its report.
-func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *os.File) error {
+func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace) error {
+	git := func(args ...string) ([]byte, error) { return o.gitIn(ctx, ws, args...) }
+	if err := ws.check(git, ""); err != nil {
+		return fmt.Errorf("workspace: %w", err)
+	}
 	if _, err := o.gitIn(ctx, ws, "add", "-A", "--", ".", ":(exclude).spawn"); err != nil {
 		return err
 	}
@@ -301,7 +305,14 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *os.File) 
 		}
 		h.BundleBytes, h.BundleSHA256 = n, hex.EncodeToString(sum.Sum(nil))
 	}
-	if err := writeReportFromDir(ws, filepath.Join(o.Out, ReportFile)); err != nil {
+	if err := ws.check(git, head); err != nil { // the bundle is that workspace's
+		return fmt.Errorf("workspace: %w", err)
+	}
+	report, err := ws.report()
+	if err != nil {
+		return err
+	}
+	if err := saveReport(report, filepath.Join(o.Out, ReportFile)); err != nil {
 		return err
 	}
 	b, err := json.Marshal(h)
@@ -314,9 +325,6 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *os.File) 
 	}
 	return os.Rename(tmp, filepath.Join(o.Out, HandoffFile))
 }
-
-// pinWorkspace opens dir/ws (pinLast).
-func pinWorkspace(dir string) (*os.File, error) { return pinLast(filepath.Join(dir, "ws")) }
 
 // pinLast opens the directory p: its parent as given (the node's own),
 // its last step never followed nor waited on (openDirAt).
@@ -352,6 +360,11 @@ func writeReportFromDir(ws *os.File, dst string) error {
 	if err != nil {
 		return err
 	}
+	return saveReport(b, dst)
+}
+
+// saveReport writes the report b to dst (see writeReportFromDir).
+func saveReport(b []byte, dst string) error {
 	for i := 0; i < utf8.UTFMax-1 && len(b) > 0 && !utf8.Valid(b); i++ {
 		b = b[:len(b)-1] // a sequence the cut split
 	}
@@ -372,6 +385,12 @@ func readReport(ws *os.File) ([]byte, error) {
 	if err != nil {
 		return nil, nil
 	}
+	return readRegular(f)
+}
+
+// readRegular is f's first MaxAgentReport bytes when f is a regular
+// file, nil otherwise; f is closed.
+func readRegular(f *os.File) ([]byte, error) {
 	defer f.Close()
 	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
 		return nil, nil

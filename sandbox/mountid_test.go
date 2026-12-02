@@ -178,3 +178,51 @@ func TestMountBelowFromInsideGuarded(t *testing.T) {
 		t.Error("sbHolds goes by path")
 	}
 }
+
+// Review round 20 (P1-1): another filesystem mounted below a guarded
+// directory (~/vol) is guarded on its own: an alias of a part of it below
+// an allowed path, or a kept path that is such an alias, is refused; a
+// kept path on it where it is, or the whole of it kept, is allowed.
+func TestGuardedMountsAcrossFilesystems(t *testing.T) {
+	base := "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n" +
+		"40 22 8:17 / /home rw - ext4 /dev/sdb1 rw\n" +
+		"43 22 0:45 / /tmp rw - tmpfs tmpfs rw\n" +
+		"70 40 0:60 / /home/u/vol rw - tmpfs tmpfs rw\n"
+	home := fileID{Path: "/home/u", SBDev: "8:17", SBPath: "/u"}
+	slot := fileID{Path: "/tmp/slot", SBDev: "0:45", SBPath: "/slot"}
+	vol := fileID{Path: "/home/u/vol", SBDev: "0:60", SBPath: "/"}
+	volBin := fileID{Path: "/home/u/vol/bin", SBDev: "0:60", SBPath: "/bin"}
+	keepAlias := fileID{Path: "/home/u/keep", SBDev: "0:60", SBPath: "/secret"}
+	leak := "71 43 0:60 /secret /tmp/slot/leak rw - tmpfs tmpfs rw\n"
+	for _, c := range []struct {
+		name    string
+		mounts  string
+		allowed []fileID
+		bad     bool
+	}{
+		{"~/vol/secret aliased below the slot", leak, []fileID{slot}, true},
+		{"a kept ~/keep that is a bind of ~/vol/secret", "72 40 0:60 /secret /home/u/keep rw - tmpfs tmpfs rw\n", []fileID{keepAlias}, true},
+		{"kept ~/vol/bin bound back where it is", "73 70 0:60 /bin /home/u/vol/bin rw - tmpfs tmpfs rw\n", []fileID{slot, volBin}, false},
+		{"kept ~/vol/bin, ~/vol/secret below the slot", leak, []fileID{slot, volBin}, true},
+		{"the whole of ~/vol kept, bound back", "74 40 0:60 / /home/u/vol rw - tmpfs tmpfs rw\n", []fileID{slot, vol}, false},
+	} {
+		ms, err := parseMountinfo(strings.NewReader(base + c.mounts))
+		if err != nil {
+			t.Fatal(err)
+		}
+		guarded := guardedMounts(ms, []fileID{home}, c.allowed)
+		if err := mountBelowConflict(ms, c.allowed, guarded, nil); (err != nil) != c.bad {
+			t.Errorf("%s: %v, want a conflict %v", c.name, err, c.bad)
+		}
+	}
+	ms, _ := parseMountinfo(strings.NewReader(base))
+	if g := guardedMounts(ms, []fileID{home}, []fileID{slot}); len(g) != 2 || g[1].Path != "/home/u/vol" || g[1].SBDev != "0:60" {
+		t.Fatalf("~/vol not guarded: %+v", g)
+	}
+	if g := guardedMounts(ms, []fileID{home}, []fileID{vol}); len(g) != 1 {
+		t.Fatalf("~/vol kept whole, still guarded: %+v", g)
+	}
+	if g := guardedMounts(ms, []fileID{{Path: "/home", SBDev: "8:17", SBPath: "/"}}, nil); len(g) != 2 {
+		t.Fatalf("the root's own mount counted below it: %+v", g)
+	}
+}
