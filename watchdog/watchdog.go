@@ -231,7 +231,9 @@ func (w *Watchdog) Baseline() error {
 	return nil
 }
 
-// Add starts watching j.
+// Add starts watching j. A watch of j from before it launched (Watch with
+// no charge: a gate preparing its inputs) is taken over: its charge is
+// counted once, from here, and a tier kill already sent marks it killed.
 func (w *Watchdog) Add(j Job) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -239,7 +241,12 @@ func (w *Watchdog) Add(j Job) {
 	// A charge is at most MaxTmpfsBudgetMB << 20 bytes; held within that
 	// range so the sums below cannot wrap.
 	j.ChargeBytes = min(max(j.ChargeBytes, 0), int64(proto.MaxTmpfsBudgetMB)<<20)
-	w.jobs[j.ID] = &entry{Job: j, added: w.Now(), seq: w.seq}
+	e := &entry{Job: j, added: w.Now(), seq: w.seq}
+	if k, ok := w.killers[j.ID]; ok && k.charge == 0 {
+		delete(w.killers, j.ID)
+		e.killed = w.victims[j.ID]
+	}
+	w.jobs[j.ID] = e
 }
 
 // Fill is the most of id's slot seen used, in percent (0: never

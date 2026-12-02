@@ -135,7 +135,14 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 			EventReloadRefused, gen, joinKeys(refused))
 		return ReloadResult{Event: EventReloadRefused, Generation: gen, Keys: refused}
 	}
-	st := &stagedReload{next: next, jailVersion: n.jailVersion, homes: canonicalHomes(next.AgentEngineHomes)}
+	st := &stagedReload{next: next, jailVersion: n.jailVersion}
+	st.homes, st.pins = pinHomes(canonicalHomes(next.AgentEngineHomes))
+	committed := false
+	defer func() {
+		if !committed {
+			closePins(st.pins) // never in force
+		}
+	}()
 	// Zero writes to "/" (§1.5) holds for every generation: a reload that
 	// offers unattended capacity (gates turned on through
 	// capacities_total, agent homes, ...) is checked as boot is.
@@ -180,6 +187,7 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 	if refusal != "" {
 		return n.reloadFailed(refusal)
 	}
+	committed = true
 	n.cfg = next
 	gen := n.reloads.generation.Add(1)
 	n.reloads.reloaded.Add(1)
@@ -198,9 +206,10 @@ type stagedReload struct {
 	swapJail    bool
 	jail        *agentexec.Jail
 	jailVersion string
-	// homes is next's engine homes resolved once (canonicalHomes): what
-	// is checked, jailed and committed.
+	// homes is next's engine homes resolved once (canonicalHomes) and
+	// pinned (pinHomes): what is checked, jailed and committed.
 	homes map[string]string
+	pins  map[string]agentexec.HomePin
 }
 
 // stageJail validates new engine homes before anything is applied: clear
@@ -298,11 +307,16 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	}
 	n.noteEngineHomes(next.AgentEngineHomes, st.homes) // committed: retired ones stay hidden
 	if st.swapJail {
-		n.AgentExecutor.UpdateRuntime(st.homes, st.jail)
+		n.AgentExecutor.UpdateRuntime(st.homes, st.pins, st.jail)
 		n.jailVersion = st.jailVersion
 	} else {
-		n.AgentExecutor.UpdateEngineHomes(st.homes)
+		n.AgentExecutor.UpdateEngineHomes(st.homes, st.pins)
 	}
+	n.homesMu.Lock()
+	old := n.homePins
+	n.homePins = st.pins // the generation in force holds them now
+	n.homesMu.Unlock()
+	closePins(old)
 	n.Executor.SetGateSlots(gateCap)
 	if routeAgent {
 		n.agentRouted = true

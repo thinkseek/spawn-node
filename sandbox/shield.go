@@ -30,6 +30,11 @@ type shieldLink struct {
 type shieldSet struct {
 	Links   []shieldLink
 	Targets []string
+	// Dirs are directories inside a shield, outside every target, that a
+	// link carried by a target's bind (kept as it was read) passes through
+	// on its way (hop in ../hop/../real): made again, empty, so the link
+	// resolves as on the host; nothing of the host's is bound there.
+	Dirs []string
 }
 
 // maxLinks is how many symlinks a kept path may pass through.
@@ -98,6 +103,7 @@ func planShields(roots, keep []string) (shieldSet, error) {
 		return set, nil
 	}
 	seenL := map[string]bool{}
+	raw := map[string]string{} // each link's target as read
 	for _, k := range keep {
 		links, real, err := walkChain(k)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -109,6 +115,7 @@ func planShields(roots, keep []string) (shieldSet, error) {
 		for _, l := range links {
 			if inRoots(roots, l.Path) && !seenL[l.Path] {
 				seenL[l.Path] = true
+				raw[l.Path] = l.Target
 				// The kept path resolved through it: so does it.
 				r, err := filepath.EvalSymlinks(l.Path)
 				if err != nil {
@@ -129,11 +136,56 @@ func planShields(roots, keep []string) (shieldSet, error) {
 		}
 	}
 	set.Targets = targets
+	inTarget := func(p string) bool {
+		return slices.ContainsFunc(targets, func(t string) bool { return WithinDir(t, p) })
+	}
 	set.Links = slices.DeleteFunc(set.Links, func(l shieldLink) bool {
-		return slices.ContainsFunc(targets, func(t string) bool { return WithinDir(t, l.Path) })
+		if !inTarget(l.Path) {
+			return false
+		}
+		// Carried by the bind as read: the directories its target
+		// passes through must be there.
+		for _, d := range traversed(l.Path, raw[l.Path]) {
+			if inRoots(roots, d) && !inTarget(d) && !slices.Contains(set.Dirs, d) {
+				set.Dirs = append(set.Dirs, d)
+			}
+		}
+		return true
 	})
 	sort.Slice(set.Links, func(a, b int) bool { return set.Links[a].Path < set.Links[b].Path })
+	sort.Strings(set.Dirs)
 	return set, nil
+}
+
+// traversed is every directory a link at path with target t passes
+// through, read lexically from its parent (or / for an absolute t): each
+// component but the last, a ".." going back up. Each is a real directory
+// on the host now (walkChain resolved through it), or left out.
+func traversed(path, t string) []string {
+	cur := filepath.Dir(path)
+	if filepath.IsAbs(t) {
+		cur = "/"
+	}
+	parts := strings.Split(t, "/")
+	var out []string
+	for i, c := range parts {
+		if i == len(parts)-1 {
+			break
+		}
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		cur = filepath.Join(cur, c)
+		if fi, err := os.Lstat(cur); err != nil || !fi.IsDir() {
+			return out // a link or nothing: the kernel goes elsewhere
+		}
+		out = append(out, cur)
+	}
+	return out
 }
 
 // within is set restricted to what lies strictly inside dir.
@@ -149,11 +201,16 @@ func (s shieldSet) within(dir string) shieldSet {
 			out.Targets = append(out.Targets, t)
 		}
 	}
+	for _, d := range s.Dirs {
+		if d != dir && WithinDir(dir, d) {
+			out.Dirs = append(out.Dirs, d)
+		}
+	}
 	return out
 }
 
 // empty reports nothing put back.
-func (s shieldSet) empty() bool { return len(s.Links) == 0 && len(s.Targets) == 0 }
+func (s shieldSet) empty() bool { return len(s.Links) == 0 && len(s.Targets) == 0 && len(s.Dirs) == 0 }
 
 // assertOnlyChain: below dir there is nothing but the paths of set (its
 // links and targets, inside dir) and the directories on the way to them;
@@ -171,6 +228,10 @@ func assertOnlyChain(dir string, set shieldSet) error {
 	in := set.within(dir)
 	for _, l := range in.Links {
 		add(l.Path)
+	}
+	for _, d := range in.Dirs {
+		add(d)
+		leaf[d] = false // made empty: looked into (nothing may be there)
 	}
 	for _, t := range in.Targets {
 		add(t)

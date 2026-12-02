@@ -65,16 +65,19 @@ type Jail struct {
 
 // Launch is one jailed engine start.
 type Launch struct {
-	Ask     tiers.Ask // L0 (its own tmpfs of Ask.MB MiB) or L1
-	Dir     string    // the job directory <L1>/spawn-node/agent/<job>.<epoch>
-	Home    string    // the engine's home (read-write)
-	Self    string    // the spawn-node binary (agent-wrap)
-	Mirror  string    // the bare mirror the workspace is cloned from
-	Base    string    // the commit the workspace starts at
-	Engine  []string  // the engine's argv
-	Extra   []string  // paths bound read-write besides (absolute)
-	Visible []string  // paths the launch needs to read: refused if a mask hides one
-	Masks   []string  // masks of this launch besides the jail's (the spawn-hc socket directory)
+	Ask  tiers.Ask // L0 (its own tmpfs of Ask.MB MiB) or L1
+	Dir  string    // the job directory <L1>/spawn-node/agent/<job>.<epoch>
+	Home string    // the engine's home (read-write)
+	// HomeDev, HomeIno are the home's directory as staged (HomePin): when
+	// set, agent-wrap checks the home is still it before the engine runs.
+	HomeDev, HomeIno uint64
+	Self             string   // the spawn-node binary (agent-wrap)
+	Mirror           string   // the bare mirror the workspace is cloned from
+	Base             string   // the commit the workspace starts at
+	Engine           []string // the engine's argv
+	Extra            []string // paths bound read-write besides (absolute)
+	Visible          []string // paths the launch needs to read: refused if a mask hides one
+	Masks            []string // masks of this launch besides the jail's (the spawn-hc socket directory)
 	// Env is the whole environment inside the jail: bwrap clears what it
 	// inherited (spawn-hc's own environment) and sets these, sorted;
 	// TMPDIR is always the scratch's.
@@ -94,8 +97,11 @@ func OutDir(dir string) string { return filepath.Join(dir, "out") }
 // WrapArgv is agent-wrap's command line for l (without the jail).
 func WrapArgv(l Launch) []string {
 	scratch := l.Scratch()
-	a := []string{l.Self, "agent-wrap", "--dir", scratch, "--out", OutDir(l.Dir), "--mirror", l.Mirror, "--base", l.Base, "--"}
-	return append(a, l.Engine...)
+	a := []string{l.Self, "agent-wrap", "--dir", scratch, "--out", OutDir(l.Dir), "--mirror", l.Mirror, "--base", l.Base}
+	if l.HomeDev != 0 || l.HomeIno != 0 {
+		a = append(a, "--home", l.Home, "--home-dev", strconv.FormatUint(l.HomeDev, 10), "--home-ino", strconv.FormatUint(l.HomeIno, 10))
+	}
+	return append(append(a, "--"), l.Engine...)
 }
 
 // ErrMaskHides: a mask would hide a path the launch must read.

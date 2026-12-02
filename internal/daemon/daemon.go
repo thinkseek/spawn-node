@@ -159,6 +159,9 @@ type Node struct {
 	// its transcripts). Never resolved again.
 	homesMu   sync.Mutex
 	homesSeen map[string][]string
+	// homePins pin the engine homes in force (homesMu): closed when a
+	// reload replaces them and when the daemon exits.
+	homePins map[string]agentexec.HomePin
 	// activeHomes is the engine homes in force, each engine with every
 	// form (as configured, as resolved when committed): reloadMu.
 	activeHomes []string
@@ -307,7 +310,22 @@ func Run(ctx context.Context, o Options) error {
 	// once (canonicalHomes): every check below, the jail, the masks and
 	// the agent executor use those (and the configured paths are checked
 	// too), never an alias resolved again later.
-	canon := canonicalHomes(c.AgentEngineHomes)
+	// Each is pinned too (pinHomes): its directory's inode, held open for
+	// as long as it is in force, checked again before every admission and
+	// launch.
+	canon, bootPins := pinHomes(canonicalHomes(c.AgentEngineHomes))
+	var n *Node
+	defer func() {
+		if n == nil {
+			closePins(bootPins)
+			return
+		}
+		n.homesMu.Lock()
+		pins := n.homePins
+		n.homePins = nil
+		n.homesMu.Unlock()
+		closePins(pins)
+	}()
 	// Zero writes to "/" (§1.5), before a boot or a store is written: a
 	// node that would offer unattended capacity (gates in the namespace
 	// sandbox, or agents in the jail) refuses to start with node data on
@@ -346,8 +364,8 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 
-	n := &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir,
-		cfg: c, enrolled: enrolled, tier: tierOf(base, c), logf: logf}
+	n = &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir,
+		cfg: c, enrolled: enrolled, tier: tierOf(base, c), logf: logf, homePins: bootPins}
 	launcher := o.Launcher
 	if launcher == nil {
 		switch c.Sandbox {
@@ -709,6 +727,7 @@ func Run(ctx context.Context, o Options) error {
 		Cursors:        n.AgentCursors,
 		Jail:           jail,
 		EngineHomes:    canon,
+		HomePins:       bootPins,
 		Tiers:          n.Tiers,
 		Mirrors:        n.Executor,
 		Watchdog:       n.Watchdog,
@@ -1274,6 +1293,28 @@ func canonicalHomes(homes map[string]string) map[string]string {
 		}
 	}
 	return out
+}
+
+// pinHomes pins each canonical engine home (agentexec.PinHome); one that
+// cannot be pinned (a symlink in its path since it resolved, gone) is
+// left out with its home: its engine has no home.
+func pinHomes(canon map[string]string) (map[string]string, map[string]agentexec.HomePin) {
+	homes, pins := map[string]string{}, map[string]agentexec.HomePin{}
+	for eng, h := range canon {
+		p, err := agentexec.PinHome(h)
+		if err != nil {
+			continue
+		}
+		homes[eng], pins[eng] = h, p
+	}
+	return homes, pins
+}
+
+// closePins lets go of pins' handles.
+func closePins(pins map[string]agentexec.HomePin) {
+	for _, p := range pins {
+		p.Close()
+	}
 }
 
 // specHomes is homes (configured) mapped to their canonical directories,
