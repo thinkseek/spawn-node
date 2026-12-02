@@ -62,14 +62,14 @@ func CheckHome(path string, dev, ino uint64) error {
 }
 
 // openNoFollowDir opens the directory path names, stepping from / one
-// component at a time: each a directory, never a symlink (checked with
-// Lstat, then the step opened and checked to be the very directory seen:
-// a swap in between is refused). It returns the handle and its inode.
+// component at a time relative to the directory before (openDirAt): each
+// a directory, never a symlink, never a FIFO waited on. It returns the
+// handle and its inode.
 func openNoFollowDir(path string) (*os.File, uint64, uint64, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, 0, 0, fmt.Errorf("engine home %q: not absolute and clean", path)
 	}
-	root, err := os.OpenRoot("/")
+	f, err := os.OpenFile("/", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -77,30 +77,12 @@ func openNoFollowDir(path string) (*os.File, uint64, uint64, error) {
 		if c == "" {
 			continue
 		}
-		fi, err := root.Lstat(c)
-		if err != nil {
-			root.Close()
-			return nil, 0, 0, fmt.Errorf("%w: %s: %v", ErrHomeMoved, path, err)
-		}
-		if !fi.IsDir() {
-			root.Close()
-			return nil, 0, 0, fmt.Errorf("%w: %s: %s is %v, not a directory", ErrHomeMoved, path, c, fi.Mode().Type())
-		}
-		next, err := root.OpenRoot(c)
-		root.Close()
+		next, err := openDirAt(f, c)
+		f.Close()
 		if err != nil {
 			return nil, 0, 0, fmt.Errorf("%w: %s: %v", ErrHomeMoved, path, err)
 		}
-		if nfi, err := next.Stat("."); err != nil || !os.SameFile(nfi, fi) {
-			next.Close()
-			return nil, 0, 0, fmt.Errorf("%w: %s: %s changed while opened", ErrHomeMoved, path, c)
-		}
-		root = next
-	}
-	f, err := root.Open(".")
-	root.Close()
-	if err != nil {
-		return nil, 0, 0, err
+		f = next
 	}
 	fi, err := f.Stat()
 	if err != nil {

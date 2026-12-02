@@ -159,3 +159,38 @@ func TestAddTakesOverPreLaunchWatch(t *testing.T) {
 		t.Fatalf("exits %d charge %d", exits, charge)
 	}
 }
+
+// Review round 18 (P2-5): the newest L0 entry a charge with no kill (a
+// recovered tainted job) is passed over: the older killable job is the
+// victim; the charge still counts for the Shmem rule.
+func TestTierRulesSkipNilKill(t *testing.T) {
+	ft := &fakeTiers{l1: map[string]string{}}
+	w := New(&shmem{})
+	w.Tiers = ft
+	w.Now = func() time.Time { return time.Unix(0, 0) }
+	killed := ""
+	w.Watch("old.1", 0, func(r string) { killed = r })
+	w.Watch("tainted.1", 64<<20, nil)
+	ft.preOOM, ft.l0, ft.l0Older = true, "tainted.1", []string{"old.1"}
+	if got := w.Tick(); got != "old.1" || killed != Reason {
+		t.Fatalf("W3: %q %q", got, killed)
+	}
+	w.mu.Lock()
+	charge := w.killers["tainted.1"].charge
+	w.mu.Unlock()
+	if charge != 64<<20 {
+		t.Fatalf("the tainted charge: %d", charge)
+	}
+	ft.l0Older = nil
+	if got := w.Tick(); got != "" {
+		t.Fatalf("killed a charge with no kill: %q", got)
+	}
+	// A launched job with no kill is passed over the same way.
+	killed = ""
+	w.Add(Job{ID: "nokill.1", Slot: "/nonexistent"})
+	w.Watch("old.2", 0, func(r string) { killed = r })
+	ft.l0, ft.l0Older = "nokill.1", []string{"old.2"}
+	if got := w.Tick(); got != "old.2" || killed != Reason {
+		t.Fatalf("a job with no kill: %q %q", got, killed)
+	}
+}

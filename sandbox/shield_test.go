@@ -223,3 +223,33 @@ func TestPlanShieldsCarriedLinkTraversalDirs(t *testing.T) {
 		t.Fatalf("traversed through nothing: %v", got)
 	}
 }
+
+// Review round 18 (P2-2): a carried link whose target goes through a
+// symlink hop, then a directory and back (pg/bin ->
+// ../hop1/mid/../real-bin, hop1 -> hopdir): mid, past the hop, is made
+// again (Dirs), and the hop itself is recreated (a link on the kept
+// path's chain).
+func TestPlanShieldsCarriedLinkThroughSymlinkHop(t *testing.T) {
+	base := realTemp(t)
+	home := filepath.Join(base, "home")
+	pg, hopdir := filepath.Join(home, "pg"), filepath.Join(home, "hopdir")
+	mustMkdir(t, pg, filepath.Join(hopdir, "mid"), filepath.Join(hopdir, "real-bin"))
+	mustLink(t, "hopdir", filepath.Join(home, "hop1"))
+	mustLink(t, "../hop1/mid/../real-bin", filepath.Join(pg, "bin"))
+	if got := traversed(filepath.Join(pg, "bin"), "../hop1/mid/../real-bin"); !slices.Equal(got, []string{hopdir, filepath.Join(hopdir, "mid")}) {
+		t.Fatalf("traversed %v", got)
+	}
+	set, err := planShields([]string{home}, []string{pg, filepath.Join(pg, "bin")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(set.Dirs, filepath.Join(hopdir, "mid")) || !slices.Contains(set.Targets, filepath.Join(hopdir, "real-bin")) ||
+		!slices.Contains(set.Links, shieldLink{filepath.Join(home, "hop1"), hopdir}) {
+		t.Fatalf("set %+v", set)
+	}
+	mustLink(t, "loop2", filepath.Join(home, "loop1"))
+	mustLink(t, "loop1", filepath.Join(home, "loop2"))
+	if got := traversed(filepath.Join(pg, "x"), "../loop1/a/b"); len(got) != 0 {
+		t.Fatalf("a loop: %v", got)
+	}
+}
