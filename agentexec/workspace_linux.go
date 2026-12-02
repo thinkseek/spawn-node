@@ -27,12 +27,15 @@ func (w *workspace) Close() error { return w.dir.Close() }
 // report is readReport on the descriptor (openat).
 func (w *workspace) report() ([]byte, error) { return readReport(w.dir) }
 
-// gitDir is the directory git is run in (-C): the descriptor handed to
-// git (cmd.ExtraFiles) and entered through /proc/self/fd, so git works in
-// that very directory whatever has been renamed or put at its path.
-func (w *workspace) gitDir(cmd *exec.Cmd) (string, error) {
+// start starts git (cmd) in the held directory: its descriptor handed to
+// git (cmd.ExtraFiles) and entered with -C through /proc/self/fd, so git
+// works in that very directory whatever has been renamed or put at its
+// path.
+func (w *workspace) start(cmd *exec.Cmd) error {
 	cmd.ExtraFiles = append(cmd.ExtraFiles, w.dir)
-	return "/proc/self/fd/" + strconv.Itoa(2+len(cmd.ExtraFiles)), nil
+	at := "/proc/self/fd/" + strconv.Itoa(2+len(cmd.ExtraFiles))
+	cmd.Args = append([]string{cmd.Args[0], "-C", at}, cmd.Args[1:]...)
+	return cmd.Start()
 }
 
 // check has nothing to compare here: git ran in the descriptor itself.

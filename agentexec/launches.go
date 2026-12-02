@@ -44,6 +44,10 @@ type launchRecord struct {
 	ScratchRoot  string           `json:"scratch_root,omitempty"` // the L1 root of its directory
 	ShmemBytes   int64            `json:"shmem_bytes,omitempty"`  // the watchdog charge
 	Tainted      bool             `json:"tainted,omitempty"`
+	// Jailed, JailComm: the launch ran under bwrap (see ReapQuery), so a
+	// scan after a restart reads the process table as the first did.
+	Jailed   bool   `json:"jailed,omitempty"`
+	JailComm string `json:"jail_comm,omitempty"`
 	// CreatedAtMs is when the launch was recorded, before terminal.run
 	// (UTC unix ms; 0: unknown, taken as within the pending window).
 	CreatedAtMs int64 `json:"created_at_ms,omitempty"`
@@ -54,6 +58,11 @@ func (r launchRecord) key() proto.JobEpoch {
 }
 
 func (r launchRecord) id() string { return r.JobID + "." + strconv.FormatUint(r.LeaseEpoch, 10) }
+
+// reapQuery is the scan for this launch (Job.reapQuery, as recorded).
+func (r launchRecord) reapQuery() ReapQuery {
+	return ReapQuery{Markers: r.markers(), MinStartTick: r.MinStartTick, Jailed: r.Jailed, JailComm: r.JailComm}
+}
 
 func (r launchRecord) markers() []string {
 	return []string{
@@ -78,6 +87,8 @@ func (j *Job) record() launchRecord {
 		MinStartTick: j.minStartTick, Charges: maps.Clone(j.charges), CreatedAtMs: j.launchedMs,
 	}
 	j.mu.Unlock()
+	q := j.reapQuery()
+	r.Jailed, r.JailComm = q.Jailed, q.JailComm
 	if st := j.r2; st != nil {
 		r.JobDir, r.ScratchRoot = st.dir, st.root
 		if st.ask.MB > 0 {
@@ -333,7 +344,7 @@ func (e *Executor) reconcileOne(ctx context.Context, client HerdrAPI, r launchRe
 				_ = e.cfg.KillProcessGroup(r.HerdrPID, r.HerdrStartID, syscall.SIGKILL)
 			}
 		}
-		found, err := e.cfg.ReapJobProcesses(ReapQuery{Markers: r.markers(), MinStartTick: r.MinStartTick})
+		found, err := e.cfg.ReapJobProcesses(r.reapQuery())
 		procsGone := (err == nil && found == 0) || errors.Is(err, ErrNoProcessScan)
 		inWindow := e.inPendingWindow(r)
 		pending := len(seen) == 0 && inWindow

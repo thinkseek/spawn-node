@@ -1,0 +1,297 @@
+package agentexec
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+// fakeProc writes a /proc/<pid> entry: its state and start tick, its
+// real/effective uid, and its environment (env "" with unreadable: mode
+// 0; a nil env: no environ file).
+func fakeProc(t *testing.T, root string, pid int, state string, start uint64, uid int, env []string, unreadable bool) {
+	t.Helper()
+	fakeProcess(t, root, fakeP{pid: pid, state: state, start: start, uid: uid, env: env, unreadable: unreadable})
+}
+
+// fakeP is a fake /proc/<pid>: fakeProc's fields, and its parent (PPid,
+// 0: none), command name ("" is "agent") and NSpid (nil: no such line).
+type fakeP struct {
+	pid, ppid  int
+	comm       string
+	state      string
+	start      uint64
+	uid        int
+	env        []string
+	unreadable bool
+	nspid      []int
+}
+
+func fakeProcess(t *testing.T, root string, p fakeP) {
+	t.Helper()
+	dir := filepath.Join(root, strconv.Itoa(p.pid))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	comm := p.comm
+	if comm == "" {
+		comm = "agent"
+	}
+	stat := fmt.Sprintf("%d (%s) %s%s %d 0 0\n", p.pid, comm, p.state, strings.Repeat(" 0", 18), p.start)
+	status := fmt.Sprintf("Name:\t%s\nUid:\t%d\t%d\t%d\t%d\n", comm, p.uid, p.uid, p.uid, p.uid)
+	if p.ppid > 0 {
+		status += fmt.Sprintf("PPid:\t%d\n", p.ppid)
+	}
+	if p.nspid != nil {
+		ids := make([]string, len(p.nspid))
+		for i, id := range p.nspid {
+			ids[i] = strconv.Itoa(id)
+		}
+		status += "NSpid:\t" + strings.Join(ids, "\t") + "\n"
+	}
+	for name, body := range map[string]string{"stat": stat, "status": status} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.env == nil {
+		return
+	}
+	mode := os.FileMode(0o600)
+	if p.unreadable {
+		mode = 0
+	}
+	if err := os.WriteFile(filepath.Join(dir, "environ"), []byte(strings.Join(p.env, "\x00")+"\x00"), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// P1-3: the scan is complete or an error. A process of the user that may
+// be the launch and whose environment cannot be read fails the scan (its
+// exit cannot be confirmed); one that predates the launch, another user's,
+// a zombie and one gone mid-scan are skipped.
+func TestReapJobProcessesAtCompleteness(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-0 files")
+	}
+	uid := os.Getuid()
+	ids := []string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}
+	const min = 50_000
+	scan := func(build func(root string)) (int, []int, error) {
+		root := t.TempDir()
+		build(root)
+		var killed []int
+		n, err := reapJobProcessesAt(root, uid, ReapQuery{Markers: ids, MinStartTick: min}, func(pid int) { killed = append(killed, pid) })
+		return n, killed, err
+	}
+	n, killed, err := scan(func(root string) {
+		fakeProc(t, root, 100, "S", min+10, uid, ids, false)                 // the launch
+		fakeProc(t, root, 101, "S", min+10, uid+1, ids, false)               // another user's
+		fakeProc(t, root, 102, "Z", min+10, uid, ids, false)                 // a zombie
+		fakeProc(t, root, 103, "S", min-10, uid, []string{"X=1"}, true)      // predates the launch, not dumpable
+		fakeProc(t, root, 104, "S", min+10, uid, nil, false)                 // gone before its environ was read
+		fakeProc(t, root, 105, "S", min+10, uid, []string{"OTHER=1"}, false) // not this launch
+		_ = os.MkdirAll(filepath.Join(root, "106"), 0o755)                   // gone before its stat was read
+		_ = os.MkdirAll(filepath.Join(root, "self"), 0o755)
+	})
+	if err != nil || n != 1 || len(killed) != 1 || killed[0] != 100 {
+		t.Fatalf("scan = %d %v %v; want only pid 100", n, killed, err)
+	}
+	for name, build := range map[string]func(string){
+		"unreadable environ of a process started after the watermark": func(root string) {
+			fakeProc(t, root, 200, "S", min+10, uid, ids, true)
+		},
+		"unreadable stat": func(root string) {
+			fakeProc(t, root, 201, "S", min+10, uid, ids, false)
+			_ = os.Chmod(filepath.Join(root, "201", "stat"), 0)
+		},
+		"unreadable status": func(root string) {
+			fakeProc(t, root, 202, "S", min+10, uid, ids, false)
+			_ = os.Chmod(filepath.Join(root, "202", "status"), 0)
+		},
+	} {
+		if n, _, err := scan(build); err == nil {
+			t.Errorf("%s: scan claimed complete (%d found)", name, n)
+		}
+	}
+	// No watermark (no /proc clock): an unreadable environ of the user's
+	// is never assumed to predate the launch.
+	root := t.TempDir()
+	fakeProc(t, root, 300, "S", 1, uid, ids, true)
+	if _, err := reapJobProcessesAt(root, uid, ReapQuery{Markers: ids}, nil); err == nil {
+		t.Fatal("without a watermark an unreadable process was skipped")
+	}
+}
+
+// P1-3: a process carrying all three launch markers whose stat then
+// cannot be read again for a reason other than its exit fails the scan:
+// its exit is not confirmed.
+func TestReapJobProcessesAtRecheckError(t *testing.T) {
+	uid := os.Getuid()
+	ids := []string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}
+	root := t.TempDir()
+	fakeProc(t, root, 400, "S", 100, uid, ids, false)
+	reads := 0
+	readStat = func(dir string) (string, uint64, error) {
+		if filepath.Base(dir) == "400" {
+			if reads++; reads == 2 {
+				return "", 0, syscall.EIO
+			}
+		}
+		return statAt(dir)
+	}
+	t.Cleanup(func() { readStat = statAt })
+	n, err := reapJobProcessesAt(root, uid, ReapQuery{Markers: ids}, nil)
+	if err == nil || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("recheck failure: %d %v, want an EIO error", n, err)
+	}
+	// Gone at the recheck (ENOENT) is no error: it exited.
+	reads = 0
+	readStat = func(dir string) (string, uint64, error) {
+		if filepath.Base(dir) == "400" {
+			if reads++; reads == 2 {
+				return "", 0, fs.ErrNotExist
+			}
+		}
+		return statAt(dir)
+	}
+	if n, err := reapJobProcessesAt(root, uid, ReapQuery{Markers: ids}, nil); err != nil || n != 0 {
+		t.Fatalf("exited at the recheck: %d %v", n, err)
+	}
+}
+
+// Soak F-17: a jailed launch (bwrap --unshare-pid) is settled although
+// processes of the user's that started after it cannot be read (not
+// dumpable): one whose parents show it is this launch's is killed; one
+// whose parents name another launch, or one in the host's PID namespace
+// under a name other than bwrap's, is not this launch's. bwrap itself, a
+// nested-namespace process of unknown parentage, and any of them for an
+// unjailed launch, still fail the scan (exit unconfirmed).
+func TestReapJailedUndumpableOwnership(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-0 files")
+	}
+	uid := os.Getuid()
+	ids := []string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}
+	other := []string{"SPAWN_JOB_ID=agent-b", "SPAWN_JOB_EPOCH=3", "SPAWN_LAUNCH=n2"}
+	const min = 50_000
+	undumpable := []string{"SECRET=x"}
+	host := func(pid int) []int { return []int{pid} }
+	jailed := func(pid, inner int) []int { return []int{pid, inner} }
+	scan := func(q ReapQuery, ps ...fakeP) (int, []int, error) {
+		root := t.TempDir()
+		fakeProcess(t, root, fakeP{pid: 9999, ppid: 1, state: "S", start: 1, uid: uid, nspid: host(9999)})
+		os.Rename(filepath.Join(root, "9999"), filepath.Join(root, "self"))
+		for _, p := range ps {
+			if p.state == "" {
+				p.state = "S"
+			}
+			p.uid = uid
+			fakeProcess(t, root, p)
+		}
+		var killed []int
+		n, err := reapJobProcessesAt(root, uid, q, func(pid int) { killed = append(killed, pid) })
+		return n, killed, err
+	}
+	q := ReapQuery{Markers: ids, MinStartTick: min, Jailed: true, JailComm: "bwrap"}
+	// 1. An unrelated undumpable host process (spawn, ssh-agent): skipped.
+	n, killed, err := scan(q, fakeP{pid: 30, ppid: 1, comm: "spawn", start: 70_000, env: undumpable, unreadable: true, nspid: host(30)})
+	if err != nil || n != 0 || len(killed) != 0 {
+		t.Fatalf("unrelated host process: n=%d killed=%v %v", n, killed, err)
+	}
+	// 2. A sibling jail's undumpable child: its parents name n2.
+	n, killed, err = scan(q,
+		fakeP{pid: 40, ppid: 1, start: 60_000, env: other, nspid: host(40)},
+		fakeP{pid: 41, ppid: 40, comm: "bwrap", start: 60_001, env: undumpable, unreadable: true, nspid: host(41)},
+		fakeP{pid: 42, ppid: 41, comm: "claude", start: 60_002, env: undumpable, unreadable: true, nspid: jailed(42, 2)})
+	if err != nil || n != 0 || len(killed) != 0 {
+		t.Fatalf("sibling jail: n=%d killed=%v %v", n, killed, err)
+	}
+	// 3. This jail's undumpable bwrap and inner child: found and killed.
+	n, killed, err = scan(q,
+		fakeP{pid: 20, ppid: 1, start: 60_000, env: ids, nspid: host(20)},
+		fakeP{pid: 21, ppid: 20, comm: "bwrap", start: 60_001, env: undumpable, unreadable: true, nspid: host(21)},
+		fakeP{pid: 22, ppid: 21, comm: "claude", start: 60_002, env: undumpable, unreadable: true, nspid: jailed(22, 2)})
+	if err != nil || n != 3 || !slices.Equal(killed, []int{20, 21, 22}) {
+		t.Fatalf("own jail: n=%d killed=%v %v", n, killed, err)
+	}
+	// 4. bwrap of unknown parentage in the host namespace: fails closed.
+	if _, _, err := scan(q, fakeP{pid: 50, ppid: 1, comm: "bwrap", start: 70_000, env: undumpable, unreadable: true, nspid: host(50)}); err == nil {
+		t.Fatal("an unknown bwrap passed")
+	}
+	// A nested-namespace process of unknown parentage: fails closed.
+	if _, _, err := scan(q, fakeP{pid: 51, ppid: 1, comm: "claude", start: 70_000, env: undumpable, unreadable: true, nspid: jailed(51, 2)}); err == nil {
+		t.Fatal("an unknown jailed process passed")
+	}
+	// A jail named otherwise (JailComm): its name, not bwrap's, fails closed.
+	qc := q
+	qc.JailComm = "bwrap-1.9"
+	if _, _, err := scan(qc, fakeP{pid: 52, ppid: 1, comm: "bwrap-1.9", start: 70_000, env: undumpable, unreadable: true, nspid: host(52)}); err == nil {
+		t.Fatal("the configured jail name passed")
+	}
+	// This launch's nonce on a parent without all of its markers: not
+	// proof either way (a nested-namespace child of it fails closed).
+	if _, _, err := scan(q,
+		fakeP{pid: 60, ppid: 1, start: 60_000, env: []string{"SPAWN_JOB_ID=agent-z", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}, nspid: host(60)},
+		fakeP{pid: 61, ppid: 60, comm: "claude", start: 60_001, env: undumpable, unreadable: true, nspid: jailed(61, 2)}); err == nil {
+		t.Fatal("a parent with this nonce but other markers decided")
+	}
+	// No JailComm: bwrap's own name, which fails closed.
+	qd := q
+	qd.JailComm = ""
+	if _, _, err := scan(qd, fakeP{pid: 53, ppid: 1, comm: "bwrap", start: 70_000, env: undumpable, unreadable: true, nspid: host(53)}); err == nil {
+		t.Fatal("bwrap passed with the default jail name")
+	}
+	// 5. Unjailed: the unrelated host process still fails the scan.
+	unjailed := ReapQuery{Markers: ids, MinStartTick: min}
+	if _, _, err := scan(unjailed, fakeP{pid: 30, ppid: 1, comm: "spawn", start: 70_000, env: undumpable, unreadable: true, nspid: host(30)}); err == nil {
+		t.Fatal("unjailed: an unreadable process after the watermark passed")
+	}
+	// Jailed but without NSpid (an old kernel, or no self entry): as unjailed.
+	root := t.TempDir()
+	fakeProcess(t, root, fakeP{pid: 30, ppid: 1, comm: "spawn", state: "S", start: 70_000, uid: uid, env: undumpable, unreadable: true})
+	if _, err := reapJobProcessesAt(root, uid, q, nil); err == nil {
+		t.Fatal("no NSpid: an unreadable process after the watermark passed")
+	}
+}
+
+// Soak F-17: the jail's command name is what the kernel keeps of the
+// bwrap binary's name (15 bytes), and a launch's record carries the jail
+// so a scan after a restart decides as the first did.
+func TestJailCommAndRecordedReapQuery(t *testing.T) {
+	if got := jailComm("/usr/bin/bwrap"); got != "bwrap" {
+		t.Fatalf("jailComm %q", got)
+	}
+	if got := jailComm("/opt/x/bubblewrap-sandboxed"); got != "bubblewrap-sand" {
+		t.Fatalf("jailComm cut %q", got)
+	}
+	if got := jailComm("/opt/x/abcdefghijklmnop"); got != "abcdefghijklmno" {
+		t.Fatalf("jailComm of 16 bytes %q", got)
+	}
+	j := &Job{g: &proto.Grant{JobID: "a", LeaseEpoch: 2}, launch: "n", r2: &r2{jail: &Jail{Bwrap: "/usr/bin/bwrap"}}}
+	if rec := j.record(); !rec.Jailed || rec.JailComm != "bwrap" {
+		t.Fatalf("a jailed job's record %+v", rec)
+	}
+	if rec := (&Job{g: &proto.Grant{JobID: "a", LeaseEpoch: 2}, launch: "n", r2: &r2{}}).record(); rec.Jailed || rec.JailComm != "" {
+		t.Fatalf("an unjailed job's record %+v", rec)
+	}
+	r := launchRecord{JobID: "a", LeaseEpoch: 2, Launch: "n", MinStartTick: 9, Jailed: true, JailComm: "bwrap"}
+	b, _ := json.Marshal(r)
+	var back launchRecord
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if q := back.reapQuery(); !q.Jailed || q.JailComm != "bwrap" || q.MinStartTick != 9 || len(q.Markers) != 3 {
+		t.Fatalf("recorded query %+v (%s)", q, b)
+	}
+}

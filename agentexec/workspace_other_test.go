@@ -138,3 +138,96 @@ func TestRootHeadFollowsRefs(t *testing.T) {
 		t.Fatalf("packed: %q %v", h, err)
 	}
 }
+
+// Review round 21 (P2-3, P2-4): while the workspace is renamed away and a
+// decoy checkout put at its path, again and again, git started in the
+// held directory never answers from the decoy; and while .spawn flips
+// between the real directory and a symlink to another one, the report is
+// never the other one's.
+func TestWorkspaceGitAndReportAmidReplacement(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "scratch")
+	ws := filepath.Join(dir, "ws")
+	head := gitRepo(t, ws)
+	decoy := filepath.Join(root, "decoy")
+	decoyHead := gitRepo(t, decoy)
+	os.MkdirAll(filepath.Join(ws, ".spawn"), 0o700)
+	os.WriteFile(filepath.Join(ws, ".spawn", "report.md"), []byte("ORIGINAL"), 0o600)
+	os.MkdirAll(filepath.Join(ws, "other"), 0o700)
+	os.WriteFile(filepath.Join(ws, "other", "report.md"), []byte("LEAK"), 0o600)
+	held, err := pinWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			// The held workspace and the decoy trade places.
+			os.Rename(ws, ws+".aside")
+			os.Rename(decoy, ws)
+			os.Rename(ws, decoy)
+			os.Rename(ws+".aside", ws)
+			// .spawn: the real directory, then a symlink to other/.
+			held := ws
+			if _, err := os.Stat(ws + ".aside"); err == nil {
+				held = ws + ".aside"
+			}
+			os.Rename(filepath.Join(held, ".spawn"), filepath.Join(held, ".spawn-real"))
+			os.Symlink("other", filepath.Join(held, ".spawn"))
+			os.Remove(filepath.Join(held, ".spawn"))
+			os.Rename(filepath.Join(held, ".spawn-real"), filepath.Join(held, ".spawn"))
+		}
+	}()
+	o := WrapOptions{}
+	ok := 0
+	for i := 0; i < 30; i++ {
+		out, err := o.gitIn(context.Background(), held, "rev-parse", "HEAD")
+		if got := strings.TrimSpace(string(out)); err == nil {
+			if got != head {
+				t.Fatalf("git answered %s (decoy %s), held %s", got, decoyHead, head)
+			}
+			ok++
+		}
+		if b, _ := held.report(); string(b) == "LEAK" {
+			t.Fatal("the report read through a symlinked .spawn")
+		}
+	}
+	close(stop)
+	<-done
+	if ok == 0 {
+		t.Fatal("git never ran in the held workspace")
+	}
+	if b, err := held.report(); err != nil || string(b) != "ORIGINAL" {
+		t.Fatalf("report %q %v", b, err)
+	}
+}
+
+// Review round 21 (P2-3): git started in the held workspace stays there: a
+// workspace whose .git is gone is an error, never the repository it sits
+// in.
+func TestWorkspaceGitNeverClimbs(t *testing.T) {
+	root := t.TempDir()
+	outer := gitRepo(t, root)
+	dir := filepath.Join(root, "scratch")
+	ws := filepath.Join(dir, "ws")
+	gitRepo(t, ws)
+	held, err := pinWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := os.Rename(filepath.Join(ws, ".git"), filepath.Join(ws, ".git-aside")); err != nil {
+		t.Fatal(err)
+	}
+	out, err := WrapOptions{}.gitIn(context.Background(), held, "rev-parse", "HEAD")
+	if err == nil || strings.TrimSpace(string(out)) == outer {
+		t.Fatalf("git without .git answered %q %v (outer %s)", out, err, outer)
+	}
+}

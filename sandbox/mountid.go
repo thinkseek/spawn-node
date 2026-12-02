@@ -80,12 +80,26 @@ func mountsBelow(ms []mountEntry, path string) []fileID {
 // is guarded as a whole on its own (its place in its filesystem is not
 // below the root's), unless kept whole.
 func guardedMounts(ms []mountEntry, roots, allowed []fileID) []fileID {
+	return withMountsBelow(ms, roots, func(m fileID) bool {
+		return slices.ContainsFunc(allowed, func(a fileID) bool { return WithinDir(a.Path, m.Path) })
+	})
+}
+
+// maskMounts is masks and, below each, every mount: another filesystem
+// below a masked directory is masked as a whole on its own, nothing below
+// a mask ever kept.
+func maskMounts(ms []mountEntry, masks []fileID) []fileID {
+	return withMountsBelow(ms, masks, func(fileID) bool { return false })
+}
+
+// withMountsBelow is roots and every mount strictly below one of them
+// (mountsBelow) that skip does not leave out.
+func withMountsBelow(ms []mountEntry, roots []fileID, skip func(fileID) bool) []fileID {
 	out := slices.Clone(roots)
-	for _, g := range roots {
-		for _, gm := range mountsBelow(ms, g.Path) {
-			kept := slices.ContainsFunc(allowed, func(a fileID) bool { return WithinDir(a.Path, gm.Path) })
-			if gm.Path != g.Path && !kept {
-				out = append(out, gm)
+	for _, r := range roots {
+		for _, m := range mountsBelow(ms, r.Path) {
+			if m.Path != r.Path && !skip(m) {
+				out = append(out, m)
 			}
 		}
 	}

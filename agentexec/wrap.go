@@ -119,36 +119,35 @@ func (o WrapOptions) git(ctx context.Context, dir string, args ...string) ([]byt
 	return o.runGit(ctx, dir, nil, args)
 }
 
-// gitIn runs git in the held workspace ws (gitDir), never by its path.
+// gitIn runs git in the held workspace ws (ws.start), never by its path.
 func (o WrapOptions) gitIn(ctx context.Context, ws *workspace, args ...string) ([]byte, error) {
 	return o.runGit(ctx, "", ws, args)
 }
 
 // runGit runs git with args in dir, or in the held workspace ws when
-// given.
+// given (started by ws.start).
 func (o WrapOptions) runGit(ctx context.Context, dir string, ws *workspace, args []string) ([]byte, error) {
 	bin := o.Git
 	if bin == "" {
 		bin = "git"
 	}
-	cmd := exec.CommandContext(ctx, bin)
-	if ws != nil {
-		c, err := ws.gitDir(cmd)
-		if err != nil {
-			return nil, err
-		}
-		cmd.Args = append(cmd.Args, "-C", c)
-	}
-	cmd.Args = append(cmd.Args, args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return out, fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, firstLineLimited(stderr.String(), 200))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	start := cmd.Start
+	if ws != nil {
+		start = func() error { return ws.start(cmd) }
 	}
-	return out, nil
+	err := start()
+	if err == nil {
+		err = cmd.Wait()
+	}
+	if err != nil {
+		return stdout.Bytes(), fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, firstLineLimited(stderr.String(), 200))
+	}
+	return stdout.Bytes(), nil
 }
 
 // Wrap runs the wrapper and returns the process status.
