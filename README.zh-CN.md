@@ -115,14 +115,52 @@ CGO_ENABLED=0 go build -trimpath \
 | `spawn-node-out.service` | `front --serve outbound`，监听 `%t/spawn/out.sock`；API key 经 `LoadCredential` 提供 | `GOMEMLIMIT=128MiB`、`MemoryMax=256M` |
 | `spawn-node.service` | `run`（工作守护进程）；`KillMode=mixed`、`TimeoutStopSec=360`、SIGHUP 重载配置 | `GOMEMLIMIT=512MiB`、`MemoryMax=infinity`（gate 由节点自行分配预算） |
 
-每个 unit 从 `~/.config/spawn/node-{edge,gw,out}.env` 读取可选覆盖配置。核心一侧随 `thinkseek/spawn` 发布。
+三个前端 unit 从 `~/.config/spawn/node-{edge,gw,out}.env`（即 `node-edge.env`、`node-gw.env`、`node-out.env`）读取可选覆盖；worker unit `spawn-node.service` 读取 `~/.config/spawn/node.env`。这四个文件均为可选（unit 使用 `EnvironmentFile=-...`）。核心一侧 `thinkseek/spawn` 发布的 Rust `spawn-node-gateway.service` 读取 `~/.config/spawn/node-gateway.env`（在该 unit 中为非可选的 `EnvironmentFile=` 指令）。
+
+## 环境变量
+
+[`deploy/systemd/`](./deploy/systemd/) 中的用户 unit 接线了下面这些面向运维的变量；也可以在可选的 `~/.config/spawn/node.env` 与 `node-{edge,gw,out}.env` 文件中设置同名变量（unit 注释称其为可选的非密覆盖）。它们全部是非密配置：凭据经 `LoadCredential` 或凭据文件投递，绝不经过这些变量。时长与 flag 的解析顺序为：显式 CLI flag → 环境变量 → `node.json` / 内建默认值。
+
+**网关与 worker 守护进程。**
+
+| 变量 | 默认值 / 随 unit 发布的值 | 语义与消费方 |
+| --- | --- | --- |
+| `SPAWN_NODE_GATEWAY` | `http://127.0.0.1:18096`（`spawn-node.service`） | `run` worker 心跳与拨号的节点网关基址；作为 `run --gateway` 消费（必填；生产使用签名 HTTPS）。 |
+| `SPAWN_NODE_ROOT` | `%h/.spawn-node`（`spawn-node.service`） | Worker 状态根目录（身份、租约、spec）；`run --root`；代码默认 `$HOME/.spawn-node`。 |
+| `SPAWN_NODE_CONFIG` | `%h/.config/spawn/node.json`（`spawn-node.service`） | 可选 JSON 节点配置文件路径；`run --config`；SIGHUP 在两次心跳之间将其作为一个事务重新读取。 |
+| `SPAWN_NODE_DRAIN_TIMEOUT` | `5m`（unit 与内建默认） | SIGTERM/SIGUSR1 时 gate 的排空预算；`run --drain-timeout`；`TimeoutStopSec=360` 必须至少为该值加 60 秒。 |
+| `SPAWN_NODE_SHUTDOWN_TIMEOUT` | `30s`（内建默认） | `front` 与 `coord` 中 HTTP/UDS 连接排空的宽限；`--shutdown-timeout`。 |
+| `SPAWN_NODE_GATEWAY_KEY_FILE` | `%h/.config/spawn/node-gateway.pk8`（`spawn-node-gw.service`） | `front --serve node` 的主 Ed25519 PKCS#8 密钥（权限 `0600`，缺失时首次启动生成）；`--node-key-file`；node 角色必填。 |
+| `SPAWN_NODE_GATEWAY_CELLS` | `c0`（`spawn-node-gw.service`；代码默认 `c0`） | 节点网关服务的逗号分隔 cell ID 列表；`--cells`；与 enroll 的 `--cell` 不同。 |
+| `SPAWN_HERDR_SOCKET` | 自动发现于 `$XDG_RUNTIME_DIR/herdr-core` 及同类路径 | 终端 RPC（`agentexec`）使用的显式 herdr-core UDS 端点；优先级高于 `HERDR_SOCKET` 与文件系统扫描；也可通过 `node.json` 的 `herdr_socket` 键设置。 |
+
+**存储与制品。**
+
+| 变量 | 默认值 / 随 unit 发布的值 | 语义与消费方 |
+| --- | --- | --- |
+| `SPAWN_CAS_DIR` | `%h/.local/share/spawn-rsi/cas`（`spawn-node-gw.service`） | 共享的 `d6-cas-v1` 内容寻址存储目录；`front --serve node --cas`。 |
+| `SPAWN_NODE_ARTIFACTS` | `%h/.local/share/spawn-rsi/node-artifacts`（`spawn-node-gw.service`） | 节点制品 / registry-manifest 目录；`--artifacts`。 |
+| `SPAWN_NODE_RESULTS` | `%h/.local/share/spawn-rsi/node-results`（`spawn-node-gw.service`） | 节点作业结果目录；`--results`。 |
+
+**Edge 与 outbound socket。**
+
+| 变量 | 默认值 / 随 unit 发布的值 | 语义与消费方 |
+| --- | --- | --- |
+| `SPAWN_SERVE_ADDRESS` | `127.0.0.1:8787`（`spawn-node-edge.service`；代码默认） | HTTP/SSE edge 前端的监听地址；`front --serve edge --listen`；默认仅回环。 |
+| `SPAWN_WEB_DIR` | `%h/.local/share/spawn-rsi/web`（`spawn-node-edge.service`） | edge 提供的可选静态 web 发行目录；`--web`。 |
+| `SPAWN_OUT_SOCK` | `$XDG_RUNTIME_DIR/spawn/out.sock`（out unit 传入 `%t/spawn/out.sock`） | 私有出站一元 RPC 中继的 UDS 路径；`front --serve outbound --out-sock`。 |
+| `SPAWN_OUT_ALLOWLIST` | `https://api.typesafe.ai/v1/systemone`（`spawn-node-out.service`） | `/out/v1/jev/call` 的逗号分隔严格出站 HTTPS URL 白名单；`--jev-allowlist`。 |
+
+授权与子进程环境变量名——`AGENT_GRANT_ENV` 允许列表与八个 `NODE_OWNED_ENV` 名称（`PATH`、`HOME`、`TMPDIR`、`CARGO_HOME`、`RUSTUP_HOME`、`SPAWN_TEST_DATABASE_URL`、`SPAWN_GATE_PG_IMAGE`、`SPAWN_GATE_PG_BIN`）——是由 Rust 核心强制的线协议/契约变量，而非运维 unit 设置；见 `thinkseek/spawn` 中的[节点协议 v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md)与 [AR-5B 远程 agent 契约](https://github.com/thinkseek/spawn/blob/main/docs/ar-5b-remote-agent-contract.md)。
 
 ## 构建与测试
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # 全部 33 个含测试的包（共 36 个）
+CGO_ENABLED=0 go test -count=1 ./...     # 34 个含测试的包（共 37 个），pin 4e11212b
 ```
+
+普查说明（2026-12-02，Stage 3 仲裁工单 `node-doc-1`）：计数依据受版本控制的 `.go` 文件用 `git ls-tree -r` 重新统计（排除 `testdata/` 与点/下划线路径段；目录内含 `_test.go` 即计为含测试包）：在 pin `4e11212b9ea8ce39b27e97212259d3008273749e` 上，树共有 **37 个 Go 包，其中 34 个含测试**（没有 `_test.go` 的三个是测试辅助包 `internal/fakegw`、`internal/fakehost` 与 `internal/testrepo`）。尚未合并的 `feat/ar5c-agent-runtime` PR [#35](https://github.com/thinkseek/spawn-node/pull/35)（`fb11f61dad45938102508772181388789decbb88`）达到 **38 个包 / 35 个含测试**；该 PR 合并后将再次刷新 README 计数（跟踪为延期项 D4）。
 
 竞态检测：macOS 上运行 `go test -race -count=1 ./...`。Linux 上 `-race` 需要 cgo，而沙箱拒绝 cgo，因此排除 `sandbox` 及导入它的包：
 
