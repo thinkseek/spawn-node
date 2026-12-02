@@ -1253,9 +1253,10 @@ func TestNamespaceExternalLinkThroughShieldHop(t *testing.T) {
 	}
 }
 
-// Review round 19 (P2-4): a mandatory mask that is a symlink through a
-// directory the sandbox may not enter (mode 0000): there, but nothing of
-// it readable; the sandbox runs.
+// Review rounds 19 (P2-4) and 24 (P1): a mandatory mask that is a symlink
+// through a directory the sandbox may not enter (mode 0000) cannot be
+// placed (where its files are, or are bound, cannot be known): the
+// sandbox fails closed (ErrMount) and runs nothing.
 func TestNamespaceMaskThroughUnreadableDir(t *testing.T) {
 	userNamespacesWork(t)
 	root := t.TempDir()
@@ -1277,7 +1278,7 @@ func TestNamespaceMaskThroughUnreadableDir(t *testing.T) {
 	os.MkdirAll(slot, 0o700)
 	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Mask: []string{mask},
 		Argv: []string{"sh", "-c", `cat "$M/token" 2>/dev/null; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "M=" + mask}, Verdict: "v"})
-	if !o.Started || o.WrapperError != "" || strings.Contains(s, "LEAK") || !strings.Contains(s, "RAN") {
+	if o.Started || o.WrapperError != ErrMount || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
 		t.Fatalf("%+v %q", o, s)
 	}
 }
@@ -1365,38 +1366,6 @@ func TestNamespaceBindSourceSubmountFailsClosed(t *testing.T) {
 		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
 			t.Fatalf("%s: %v %s", c.name, err, s)
 		}
-	}
-}
-
-// Review round 20 (P2-3): a mandatory mask not reachable (a link through
-// a mode-0000 directory) is not mounted but still checked as given: made
-// readable after, it fails the assertion.
-func TestResolveMasksKeepsUnreachableSpelling(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("run as a normal user: as root nothing is unreachable")
-	}
-	root := t.TempDir()
-	locked := filepath.Join(root, "locked")
-	os.MkdirAll(filepath.Join(locked, "inner"), 0o700)
-	os.WriteFile(filepath.Join(locked, "inner", "token"), []byte("x"), 0o600)
-	mask := filepath.Join(root, "mlink")
-	if err := os.Symlink(filepath.Join(locked, "inner"), mask); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(locked, 0); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(locked, 0o700) })
-	masks, check, unreachable, err := resolveMasks([]string{mask})
-	if err != nil || len(masks) != 0 || !slices.Equal(check, []string{mask}) || !slices.Equal(unreachable, []string{mask}) {
-		t.Fatalf("masks %v check %v %v", masks, check, err)
-	}
-	if p, err := assertMasked(check); err != nil {
-		t.Fatalf("unreachable, yet %s: %v", p, err)
-	}
-	os.Chmod(locked, 0o700)
-	if p, err := assertMasked(check); err == nil || p != mask {
-		t.Fatalf("made readable, still passed: %q %v", p, err)
 	}
 }
 
@@ -1627,11 +1596,13 @@ func TestNamespaceOptionalMaskAliasFailsClosed(t *testing.T) {
 	}
 }
 
-// Review round 23 (P1-3): a mandatory mask behind a mode-0000 directory,
-// bound elsewhere, fails the sandbox closed; with no alias it runs. (Under
-// mount-run the helper is root in its user namespace and reaches the
-// directory, so the mask is mounted as usual; the place given to a mask
-// it cannot reach is TestUnreachableMaskIDsMatchRealPlace's.)
+// Review rounds 23 (P1-3) and 24 (P1): a mandatory mask behind a mode-0000
+// directory, bound elsewhere, fails the sandbox closed; with no alias it
+// runs. Under mount-run the helper is root in its user namespace
+// (CAP_DAC_OVERRIDE over our files) and reaches through the mode-0000
+// directory: the mask is mounted as usual and the alias refused as any
+// other. A helper that cannot reach it fails closed before any mount:
+// TestPreflightUnreachableMandatoryMaskFailsClosed.
 func TestNamespaceUnreachableMaskAliasFailsClosed(t *testing.T) {
 	userNamespacesWork(t)
 	root := t.TempDir()
@@ -1688,11 +1659,11 @@ func TestOptionalMaskIDsHonorNeeded(t *testing.T) {
 	}
 }
 
-// Review round 23 (P1-3): a mandatory mask the helper cannot reach (behind
-// a mode-0000 directory, spelled through a symlink) is placed where it
-// really is in its filesystem: once reachable, the very place identify
-// reads, so any mount showing it there is an alias (maskAliases).
-func TestUnreachableMaskIDsMatchRealPlace(t *testing.T) {
+// Review round 24 (P1): a mandatory mask the helper cannot reach (behind a
+// mode-0000 directory, spelled directly or through a symlink) fails the
+// sandbox closed before any mount: resolveMasks and preflight return
+// ErrMount wrapping the permission error.
+func TestPreflightUnreachableMandatoryMaskFailsClosed(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("run as a normal user: as root nothing is unreachable")
 	}
@@ -1704,32 +1675,19 @@ func TestUnreachableMaskIDsMatchRealPlace(t *testing.T) {
 	if err := os.Symlink(inner, link); err != nil {
 		t.Fatal(err)
 	}
-	ms, err := readMountinfo()
-	if err != nil {
-		t.Fatal(err)
-	}
-	real, err := identify(inner, ms)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := os.Chmod(locked, 0); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(locked, 0o700) })
-	_, _, unreachable, err := resolveMasks([]string{link})
-	if err != nil || !slices.Equal(unreachable, []string{link}) {
-		t.Fatalf("unreachable %v %v", unreachable, err)
-	}
-	ids, err := unreachableIDs(unreachable, ms)
-	if err != nil || len(ids) != 1 {
-		t.Fatalf("ids %+v %v", ids, err)
-	}
-	if ids[0].SBDev != real.SBDev || ids[0].SBPath != real.SBPath || ids[0].Path != real.Path {
-		t.Fatalf("placed %+v, really %+v", ids[0], real)
-	}
-	// A mount of that place elsewhere is an alias of the mask.
-	alias := mountEntry{ID: "999", ParentID: "1", Dev: real.SBDev, Root: real.SBPath, MountPoint: "/var/alias"}
-	if al := maskAliases([]mountEntry{alias}, ids); len(al) != 1 || al[0].path != "/var/alias" {
-		t.Fatalf("aliases %+v", al)
+	slot := filepath.Join(root, "slot")
+	os.MkdirAll(slot, 0o700)
+	for _, mask := range []string{inner, link} {
+		if _, _, err := resolveMasks([]string{mask}); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("resolveMasks %s: %v, want a permission error", mask, err)
+		}
+		pre, code, err := preflight(&Plan{Slot: slot, Mask: []string{mask}}, slot, nil, "")
+		if code != ErrMount || !errors.Is(err, os.ErrPermission) || pre.held != nil {
+			t.Fatalf("preflight %s: %q %v (held %v)", mask, code, err, pre.held)
+		}
 	}
 }

@@ -44,10 +44,10 @@ func TestWorkspaceGitNeverClimbs(t *testing.T) {
 	}
 }
 
-// Review round 23 (P2-2), on every OS: a .git that is a file naming
-// another repository (gitdir:) never sends git there: git in the held
-// workspace fails, and a hand-back of a workspace whose engine put one
-// there fails, with no hand-back written.
+// Review rounds 23 (P2-2) and 24 (P2), on every OS: a .git that is a file
+// naming another repository (gitdir:), or a symlink, never sends git
+// there: git in the held workspace fails, and a hand-back of a workspace
+// whose engine put one there fails, with no hand-back written.
 func TestWorkspaceGitFileRedirectRefused(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "scratch")
@@ -69,6 +69,25 @@ func TestWorkspaceGitFileRedirectRefused(t *testing.T) {
 	out, err := WrapOptions{}.gitIn(context.Background(), held, "rev-parse", "HEAD")
 	if err == nil || strings.TrimSpace(string(out)) == otherHead {
 		t.Fatalf("git through a .git file answered %q %v (other %s)", out, err, otherHead)
+	}
+	// A .git that is a symlink to a directory inside the workspace (one a
+	// lookup below it would follow): refused too.
+	dir2 := filepath.Join(root, "scratch2")
+	ws2 := filepath.Join(dir2, "ws")
+	gitRepo(t, ws2)
+	if err := os.Rename(filepath.Join(ws2, ".git"), filepath.Join(ws2, "real-git")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real-git", filepath.Join(ws2, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	held2, err := pinWorkspace(dir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held2.Close()
+	if out, err := (WrapOptions{}).gitIn(context.Background(), held2, "rev-parse", "HEAD"); err == nil {
+		t.Fatalf("git through a .git symlink answered %q", out)
 	}
 	// The same, put there by the engine: the hand-back fails closed.
 	mirror, base := wrapMirror(t)

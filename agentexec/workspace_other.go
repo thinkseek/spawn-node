@@ -82,19 +82,21 @@ func (w *workspace) path() (string, error) {
 // one working directory is the held one only while a git starts.
 var cwdMu sync.Mutex
 
-// start starts git (cmd) with the held directory as its working
-// directory: this process enters the descriptor (fchdir), forks git, and
-// goes back, so no path is walked to get there. GIT_DIR=.git and
-// GIT_WORK_TREE=. keep git below it (no search upward for another
-// repository when .git is missing), and .git must be a directory, not a
-// symlink nor a .git file redirecting elsewhere (gitDirOK; check reads it
-// again after git ran).
+// start starts git (cmd) in the held workspace's .git directory, opened
+// below the Root as a directory, never through a symlink nor a .git file
+// (openDirNoFollow): this process enters that descriptor (fchdir),
+// checks that its parent is the held workspace, forks git and goes back,
+// so no path is walked to get there. GIT_DIR=. and GIT_WORK_TREE=.. keep
+// git on that repository and that work tree (no search for another);
+// check reads both again after git ran.
 func (w *workspace) start(cmd *exec.Cmd) error {
-	if err := w.gitDirOK(); err != nil {
-		return err
+	gitDir, err := openDirNoFollow(w.root, ".git")
+	if err != nil {
+		return fmt.Errorf("workspace .git: %w", err)
 	}
+	defer gitDir.Close()
 	cmd.Dir = ""
-	cmd.Env = append(cmd.Env, "GIT_DIR=.git", "GIT_WORK_TREE=.")
+	cmd.Env = append(cmd.Env, "GIT_DIR=.", "GIT_WORK_TREE=..")
 	cwdMu.Lock()
 	defer cwdMu.Unlock()
 	back, err := os.Open(".")
@@ -102,7 +104,7 @@ func (w *workspace) start(cmd *exec.Cmd) error {
 		return err
 	}
 	defer back.Close()
-	if err := syscall.Fchdir(int(w.dir.Fd())); err != nil {
+	if err := syscall.Fchdir(int(gitDir.Fd())); err != nil {
 		return err
 	}
 	defer func() {
@@ -110,17 +112,32 @@ func (w *workspace) start(cmd *exec.Cmd) error {
 			panic(fmt.Sprintf("agent-wrap: working directory not restored: %v", err))
 		}
 	}()
+	if err := w.same(os.Stat("..")); err != nil {
+		return fmt.Errorf("workspace .git: %w", err)
+	}
 	return cmd.Start()
 }
 
-// gitDirOK is nil when .git below the Root is a directory, opened without
-// following a symlink (openRootNoFollow).
-func (w *workspace) gitDirOK() error {
-	g, err := openRootNoFollow(w.root, ".git")
+// openDirNoFollow opens name (one component) below r as a directory,
+// read-only without blocking, refused unless name itself, not followed,
+// is that very directory (sameEntry): never a symlink nor a file.
+func openDirNoFollow(r *os.Root, name string) (*os.File, error) {
+	f, err := r.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return fmt.Errorf("workspace .git: %w", err)
+		return nil, err
 	}
-	return g.Close()
+	fi, err := f.Stat()
+	if err == nil && !fi.IsDir() {
+		err = fmt.Errorf("%s: not a directory", name)
+	}
+	if err == nil {
+		err = sameEntry(r, name, fi)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // openRootNoFollow opens name (one component) below r as an os.Root,
@@ -190,10 +207,10 @@ func (w *workspace) report() ([]byte, error) {
 	return readRegular(f)
 }
 
-// check fails unless git (started in the held directory) worked in it:
-// git's directory the held one's .git (a directory, not a symlink nor a
-// .git file) and, given head, HEAD as read below
-// the Root head.
+// check fails unless git (started in the held directory's .git) worked
+// there: git's directory the held one's .git (a directory, not a symlink
+// nor a .git file), its work tree the held directory and, given head,
+// HEAD as read below the Root head.
 func (w *workspace) check(git func(...string) ([]byte, error), head string) error {
 	out, err := git("rev-parse", "--absolute-git-dir")
 	if err != nil {
@@ -205,6 +222,13 @@ func (w *workspace) check(git func(...string) ([]byte, error), head string) erro
 	}
 	if rfi, err := w.root.Lstat(".git"); err != nil || !rfi.IsDir() || !os.SameFile(gfi, rfi) {
 		return fmt.Errorf("git ran in %s, not the workspace held", strings.TrimSpace(string(out)))
+	}
+	top, err := git("rev-parse", "--show-toplevel")
+	if err != nil {
+		return err
+	}
+	if err := w.same(os.Lstat(strings.TrimSpace(string(top)))); err != nil {
+		return fmt.Errorf("git's work tree %s: %w", strings.TrimSpace(string(top)), err)
 	}
 	if head == "" {
 		return nil
