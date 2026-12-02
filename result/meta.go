@@ -307,7 +307,7 @@ func (m Meta) marshal() ([]byte, error) {
 // carried in a JSON string: they are reported as no verdict, which
 // gate.rs::decide reads as "wrote no verdict".
 func VerdictString(b []byte, present bool) *string {
-	if !present || len(b) > MaxVerdict {
+	if !present || len(b) > MaxVerdict || bytes.IndexByte(b, 0) >= 0 {
 		return nil
 	}
 	s := string(b)

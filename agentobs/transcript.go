@@ -133,7 +133,7 @@ func (t *SessionTailer) find(cfg *os.File, deadline time.Time) (found, searched 
 		t.scan, t.pending = projects, nil
 	}
 	done := func(found, searched bool, err error) (bool, bool, error) {
-		t.Close()
+		t.ResetScan()
 		return found, searched, err
 	}
 	for {
@@ -173,14 +173,19 @@ func (t *SessionTailer) find(cfg *os.File, deadline time.Time) (found, searched 
 	}
 }
 
-// Close lets go of a search under way (the tailer can still poll: a new
-// search starts).
-func (t *SessionTailer) Close() {
+// ResetScan lets go of a search under way: the next poll searches
+// projects/ from its start, so a project passed before the transcript
+// appeared in it is looked at again (the drain after the engine exits).
+func (t *SessionTailer) ResetScan() {
 	if t.scan != nil {
 		t.scan.Close()
 	}
 	t.scan, t.pending = nil, nil
 }
+
+// Close lets go of what the tailer holds (it can still poll: a new search
+// starts).
+func (t *SessionTailer) Close() { t.ResetScan() }
 
 // errNotFile marks a transcript that is there but no regular file.
 var errNotFile = errors.New("not a regular file")
@@ -228,6 +233,9 @@ func (t *SessionTailer) open(cfg *os.File) (*os.File, os.FileInfo, error) {
 func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err error) {
 	cfg, err := t.openConfigDir()
 	if err != nil {
+		// A search under way is in a directory no longer reachable
+		// as configured: let it go.
+		t.ResetScan()
 		if errors.Is(err, fs.ErrNotExist) && t.project == "" {
 			return nil, true, nil
 		}

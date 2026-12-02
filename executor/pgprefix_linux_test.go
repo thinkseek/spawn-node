@@ -1,0 +1,154 @@
+//go:build linux
+
+package executor
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/thinkseek/spawn-node/sandbox"
+)
+
+// requireUserNS skips unless user and mount namespaces work, as a normal
+// user.
+func requireUserNS(t *testing.T) {
+	t.Helper()
+	if os.Getuid() == 0 {
+		t.Skip("run as a normal user")
+	}
+	ns := exec.Command("/bin/true")
+	ns.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
+	}
+	if err := ns.Run(); err != nil {
+		t.Skipf("user namespaces unavailable: %v", err)
+	}
+}
+
+// runGatePlan runs plan in the namespace helper; its outcome and output.
+func runGatePlan(t *testing.T, plan *sandbox.Plan) (sandbox.Outcome, string) {
+	t.Helper()
+	exe, _ := os.Executable()
+	var out bytes.Buffer
+	p, err := sandbox.Namespace{Exe: exe}.Start(context.Background(), plan, &out, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(60 * time.Second):
+		t.Fatal("helper hung")
+	}
+	return p.Outcome(), out.String()
+}
+
+// Review round 15 (P1-5): ~/.cargo/registry aliased to ~/.cargo is not
+// kept; its credentials.toml stays hidden through the alias and at its
+// place, while ~/.cargo/bin reads.
+func TestGateCargoSubdirAliasedToCargoHomeHidesCredentials(t *testing.T) {
+	requireUserNS(t)
+	home := filepath.Join(resolved(t.TempDir()), "home")
+	cargo := filepath.Join(home, ".cargo")
+	if err := os.MkdirAll(filepath.Join(cargo, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(cargo, "bin", "cargo"), []byte("CARGO-BIN"), 0o700)
+	os.WriteFile(filepath.Join(cargo, "credentials.toml"), []byte("LEAK-toml"), 0o600)
+	os.WriteFile(filepath.Join(cargo, "credentials"), []byte("LEAK-plain"), 0o600)
+	if err := os.Symlink(cargo, filepath.Join(cargo, "registry")); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(resolved(t.TempDir()), "g12")
+	os.MkdirAll(slot, 0o700)
+	script := `cat "$C/registry/credentials.toml" "$C/credentials.toml" "$C/registry/credentials" "$C/credentials" 2>/dev/null; cat "$C/bin/cargo"; echo; echo RAN`
+	plan := &sandbox.Plan{Slot: slot, TmpfsMB: 16, Argv: []string{"sh", "-c", script},
+		Env: []string{"PATH=/usr/bin:/bin", "C=" + cargo}, Verdict: "v"}
+	roots := shieldRoots(home, nil)
+	plan.Keep = gateKeep(plan, home, "", cargo, "", "", "", roots)
+	plan.Shields = gateShields(roots, plan.Slot, plan.Keep)
+	plan.OptionalMasks = gateOptionalMasks(home, nil, "", nil)
+	if slices.Contains(plan.Keep, filepath.Join(cargo, "registry")) || slices.Contains(plan.Keep, cargo) || !slices.Contains(plan.Keep, filepath.Join(cargo, "bin")) {
+		t.Fatalf("keep %v", plan.Keep)
+	}
+	if !slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, home) }) {
+		t.Fatalf("home not shielded: %v", plan.Shields)
+	}
+	o, s := runGatePlan(t, plan)
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "CARGO-BIN") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+	// Kept anyway (a plan from elsewhere): the alias is a link, its target
+	// bound whole, and the credentials masks still hide both files.
+	plan.Keep = append(plan.Keep, filepath.Join(cargo, "registry"))
+	plan.Shields = gateShields(roots, plan.Slot, plan.Keep)
+	o, s = runGatePlan(t, plan)
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "CARGO-BIN") || !strings.Contains(s, "RAN") {
+		t.Fatalf("registry kept: %+v %q", o, s)
+	}
+}
+
+// Review round 15 (P1-4): SPAWN_GATE_PG_BIN=/tmp/bin keeps /tmp/bin,
+// /tmp/lib and /tmp/share, never /tmp itself: /tmp stays shielded, a
+// socket made in it after the plan stays hidden, the three stay readable.
+func TestGatePGBinInTmpKeepsTmpShielded(t *testing.T) {
+	requireUserNS(t)
+	tag := strconv.Itoa(os.Getpid())
+	for _, d := range []string{"/tmp/bin", "/tmp/lib", "/tmp/share"} {
+		if _, err := os.Lstat(d); err == nil {
+			t.Skipf("%s exists on this host: not touched", d)
+		}
+	}
+	for _, d := range []string{"bin", "lib", "share"} {
+		p := filepath.Join("/tmp", d)
+		if err := os.Mkdir(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(p) })
+		if err := os.WriteFile(filepath.Join(p, "pg-"+tag), []byte("PG-"+strings.ToUpper(d)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home := filepath.Join(resolved(t.TempDir()), "home")
+	slot := filepath.Join(resolved(t.TempDir()), "g11")
+	for _, d := range []string{home, slot} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	late := "/tmp/late-hc-" + tag + ".sock"
+	script := `cat /tmp/bin/pg-$TAG /tmp/lib/pg-$TAG /tmp/share/pg-$TAG; echo; test -e "$LATE" && echo LATE-VISIBLE; echo RAN`
+	plan := &sandbox.Plan{Slot: slot, TmpfsMB: 16, Argv: []string{"sh", "-c", script},
+		Env: []string{"PATH=/usr/bin:/bin", "TAG=" + tag, "LATE=" + late}, Verdict: "v"}
+	roots := shieldRoots(home, nil)
+	plan.Keep = gateKeep(plan, home, "", "", "/tmp/bin", "", "", roots)
+	plan.Shields = gateShields(roots, plan.Slot, plan.Keep)
+	for _, want := range []string{"/tmp/bin", "/tmp/lib", "/tmp/share"} {
+		if !slices.Contains(plan.Keep, want) {
+			t.Fatalf("keep lacks %s: %v", want, plan.Keep)
+		}
+	}
+	if slices.Contains(plan.Keep, "/tmp") || !slices.Contains(plan.Shields, resolved("/tmp")) {
+		t.Fatalf("/tmp kept or not shielded: keep %v shields %v", plan.Keep, plan.Shields)
+	}
+	l, err := net.Listen("unix", late) // after the plan
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close(); os.Remove(late) })
+	o, s := runGatePlan(t, plan)
+	if !o.Started || !strings.Contains(s, "PG-BINPG-LIBPG-SHARE") || strings.Contains(s, "LATE-VISIBLE") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+}

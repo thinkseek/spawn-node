@@ -437,6 +437,12 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 // read and acknowledged. A failure or the lease ending marks the job
 // usageFailed: no completed result claims its usage.
 func (j *Job) drainUsage() bool {
+	// A search the live polls left under way may have passed the project
+	// before the transcript appeared in it: the drain searches afresh,
+	// once (its own polls go on where the last stopped).
+	if j.r2 != nil && j.r2.tailer != nil {
+		j.r2.tailer.ResetScan()
+	}
 	for {
 		complete, err := j.tailUsage(true)
 		if err != nil {

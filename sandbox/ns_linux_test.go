@@ -574,10 +574,13 @@ func TestNamespaceShieldTmpHidesExplicitAndLateSockets(t *testing.T) {
 	}
 }
 
-// Review round 14 (P1-2): /dev/shm is judged as the slot resolves: a slot
-// spelled outside /dev/shm whose target lies in it keeps working (its
-// /dev/shm is left); one spelled under /dev/shm whose target lies
-// elsewhere gets a private /dev/shm (a host entry stays hidden).
+// Review rounds 14-15 (P1-2; P1-3): /dev/shm is judged as the slot
+// resolves, and in both directions holds nothing of the host's but the
+// slot's path: (a) a slot spelled outside /dev/shm whose target lies in
+// it is writable, and /dev/shm lists only the directory on the way to it
+// (a host segment next to it hidden); (b) a slot spelled through an alias
+// in /dev/shm whose target lies elsewhere is writable through the alias's
+// literal path, and /dev/shm lists only the alias.
 func TestNamespaceShmJudgedByResolvedSlot(t *testing.T) {
 	userNamespacesWork(t)
 	tag := strconv.Itoa(os.Getpid())
@@ -586,21 +589,31 @@ func TestNamespaceShmJudgedByResolvedSlot(t *testing.T) {
 		t.Fatalf("host /dev/shm: %v", err)
 	}
 	t.Cleanup(func() { os.Remove(marker) })
-	script := `echo ok > o/w && echo SLOT-WRITABLE; ls -A /dev/shm 2>/dev/null | grep -q spawn-node-shm-marker && echo SHM-HOST-VISIBLE; echo RAN`
+	script := `echo ok > o/w && echo SLOT-WRITABLE; echo ok > "$S/o/w2" && echo SPELLED-WRITABLE; ` +
+		`test -e ` + marker + ` && echo SHM-HOST-VISIBLE; echo "SHM:$(ls -A /dev/shm | tr '\n' ' ')"; echo RAN`
 	run := func(slot string) (Outcome, string) {
 		return runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Mkdirs: []string{"o"}, Argv: []string{"sh", "-c", script},
-			Env: []string{"PATH=/usr/bin:/bin"}, Verdict: "o/verdict"})
+			Env: []string{"PATH=/usr/bin:/bin", "S=" + slot}, Verdict: "o/verdict"})
 	}
-	// (a) a link outside, its target in /dev/shm.
+	ok := func(s, shm string) bool {
+		return strings.Contains(s, "SLOT-WRITABLE") && strings.Contains(s, "SPELLED-WRITABLE") && strings.Contains(s, "RAN") &&
+			!strings.Contains(s, "SHM-HOST-VISIBLE") && strings.Contains(s, "SHM:"+shm+" \n")
+	}
+	// (a) a link outside, its target in /dev/shm (two levels down).
 	inShm := "/dev/shm/spawn-node-slot-" + tag
-	os.MkdirAll(inShm, 0o700)
+	os.MkdirAll(filepath.Join(inShm, "g"), 0o700)
+	os.WriteFile(filepath.Join(inShm, "host-seg"), []byte("x"), 0o600) // next to the slot
 	t.Cleanup(func() { os.RemoveAll(inShm) })
 	link := filepath.Join(t.TempDir(), "slot")
-	if err := os.Symlink(inShm, link); err != nil {
+	if err := os.Symlink(filepath.Join(inShm, "g"), link); err != nil {
 		t.Fatal(err)
 	}
-	if o, s := run(link); !o.Started || !strings.Contains(s, "SLOT-WRITABLE") || !strings.Contains(s, "RAN") {
+	if o, s := run(link); !o.Started || !ok(s, filepath.Base(inShm)) {
 		t.Fatalf("slot resolving into /dev/shm: %+v %q", o, s)
+	}
+	if o, s := runPlan(t, &Plan{Slot: link, TmpfsMB: 16, Argv: []string{"sh", "-c", `ls -A "$D"; echo RAN`},
+		Env: []string{"PATH=/usr/bin:/bin", "D=" + inShm}, Verdict: "v"}); !o.Started || strings.Contains(s, "host-seg") || !strings.Contains(s, "RAN") {
+		t.Fatalf("a host segment next to the slot: %+v %q", o, s)
 	}
 	// (b) spelled under /dev/shm, its target elsewhere.
 	target := filepath.Join(t.TempDir(), "slot")
@@ -610,8 +623,78 @@ func TestNamespaceShmJudgedByResolvedSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Remove(alias) })
-	if o, s := run(alias); !o.Started || !strings.Contains(s, "SLOT-WRITABLE") || strings.Contains(s, "SHM-HOST-VISIBLE") || !strings.Contains(s, "RAN") {
+	if o, s := run(alias); !o.Started || !ok(s, filepath.Base(alias)) {
 		t.Fatalf("slot spelled under /dev/shm: %+v %q", o, s)
+	}
+	// L1 through the alias: the writes are the target's.
+	if o, s := runPlan(t, &Plan{Slot: alias, TmpfsMB: 0, Argv: []string{"sh", "-c", `echo ok > "$S/out" && echo RAN`},
+		Env: []string{"PATH=/usr/bin:/bin", "S=" + alias}, Verdict: "v"}); !o.Started || !strings.Contains(s, "RAN") {
+		t.Fatalf("L1 slot through the alias: %+v %q", o, s)
+	}
+	if b, _ := os.ReadFile(filepath.Join(target, "out")); string(b) != "ok\n" {
+		t.Fatalf("the write through the alias is not the target's: %q", b)
+	}
+}
+
+// Review round 15 (P1-1): a slot spelled through an alias in one shield
+// (tmp/work_alias) resolving into another (home/real_slot), both
+// shielded: the alias is made again as a link, only the real slot is
+// bound back; L0 populates through the alias and L1 writes reach the
+// host's real slot; nothing else of either shield is visible.
+func TestNamespaceShieldSlotAliasInsideTempToHome(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	tmp, home := filepath.Join(root, "tmp"), filepath.Join(root, "home")
+	real := filepath.Join(home, "real_slot")
+	os.MkdirAll(real, 0o700)
+	os.MkdirAll(tmp, 0o700)
+	os.WriteFile(filepath.Join(home, ".netrc"), []byte("LEAK-home"), 0o600)
+	os.WriteFile(filepath.Join(tmp, "host-file"), []byte("LEAK-tmp"), 0o600)
+	alias := filepath.Join(tmp, "work_alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+	script := `test -L "$S" && echo ALIAS-IS-LINK; ls "$S/o" >/dev/null && echo POPULATED; echo ok > "$S/o/w" && echo ALIAS-WRITABLE; ` +
+		`cat "$H/.netrc" "$T/host-file" 2>/dev/null; echo "TMP:$(ls -A "$T" | tr '\n' ' ')"; echo "HOME:$(ls -A "$H" | tr '\n' ' ')"; echo RAN`
+	env := []string{"PATH=/usr/bin:/bin", "S=" + alias, "H=" + home, "T=" + tmp}
+	for _, mb := range []int64{16, 0} {
+		o, s := runPlan(t, &Plan{Slot: alias, TmpfsMB: mb, Mkdirs: []string{"o"}, Shields: []string{tmp, home},
+			Argv: []string{"sh", "-c", script}, Env: env, Verdict: "o/verdict"})
+		if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "ALIAS-IS-LINK") || !strings.Contains(s, "POPULATED") ||
+			!strings.Contains(s, "ALIAS-WRITABLE") || !strings.Contains(s, "TMP:work_alias \n") || !strings.Contains(s, "HOME:real_slot \n") ||
+			!strings.Contains(s, "RAN") {
+			t.Fatalf("tmpfs_mb %d: %+v %q", mb, o, s)
+		}
+	}
+	if b, _ := os.ReadFile(filepath.Join(real, "o", "w")); string(b) != "ok\n" {
+		t.Fatalf("the L1 write is not on the host's real slot: %q", b)
+	}
+}
+
+// Review round 15 (P1-2): a kept path that is an alias in a shield
+// (tmp/tools -> opt/tools) is made again as a link, never bound: a masked
+// descendant of its target (opt/tools/secret) is masked through the alias
+// too, the rest of the target reads through it.
+func TestNamespaceShieldKeptAliasHidesMaskedDescendant(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	tmp, opt := filepath.Join(root, "tmp"), filepath.Join(root, "opt", "tools")
+	os.MkdirAll(tmp, 0o700)
+	os.MkdirAll(opt, 0o700)
+	os.WriteFile(filepath.Join(opt, "secret"), []byte("LEAK-secret"), 0o600)
+	os.WriteFile(filepath.Join(opt, "ok"), []byte("TOOL-OK"), 0o600)
+	alias := filepath.Join(tmp, "tools")
+	if err := os.Symlink(opt, alias); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(root, "g10")
+	os.MkdirAll(slot, 0o700)
+	script := `test -L "$A" && echo ALIAS-IS-LINK; cat "$A/secret" "$O/secret" 2>/dev/null; cat "$A/ok"; echo RAN`
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{tmp}, Keep: []string{alias},
+		OptionalMasks: []string{filepath.Join(opt, "secret")}, Argv: []string{"sh", "-c", script},
+		Env: []string{"PATH=/usr/bin:/bin", "A=" + alias, "O=" + opt}, Verdict: "v"})
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "ALIAS-IS-LINK") || !strings.Contains(s, "TOOL-OK") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
 	}
 }
 

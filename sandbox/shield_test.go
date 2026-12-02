@@ -1,0 +1,159 @@
+package sandbox
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func realTemp(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func mustMkdir(t *testing.T, ps ...string) {
+	t.Helper()
+	for _, p := range ps {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func mustLink(t *testing.T, to, at string) {
+	t.Helper()
+	if err := os.Symlink(to, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Review round 15 (P1-1b): walkChain reads every symlink on the way
+// (absolute, relative, chained, with ..) and ends at the canonical path.
+func TestWalkChain(t *testing.T) {
+	base := realTemp(t)
+	mustMkdir(t, filepath.Join(base, "opt", "tools", "bin"), filepath.Join(base, "home", "real_slot"))
+	mustLink(t, filepath.Join(base, "opt", "tools"), filepath.Join(base, "tools")) // absolute
+	mustLink(t, "../home/real_slot", filepath.Join(base, "opt", "slot"))           // relative, ..
+	mustLink(t, "opt/slot", filepath.Join(base, "chain"))                          // to a link
+	links, real, err := walkChain(filepath.Join(base, "tools", "bin"))
+	if err != nil || real != filepath.Join(base, "opt", "tools", "bin") || len(links) != 1 || links[0].Path != filepath.Join(base, "tools") || links[0].Target != filepath.Join(base, "opt", "tools") {
+		t.Fatalf("absolute: %v %q %v", links, real, err)
+	}
+	links, real, err = walkChain(filepath.Join(base, "chain"))
+	if err != nil || real != filepath.Join(base, "home", "real_slot") || len(links) != 2 ||
+		links[0] != (shieldLink{filepath.Join(base, "chain"), "opt/slot"}) || links[1] != (shieldLink{filepath.Join(base, "opt", "slot"), "../home/real_slot"}) {
+		t.Fatalf("chained: %v %q %v", links, real, err)
+	}
+	if r, _ := filepath.EvalSymlinks(filepath.Join(base, "chain")); r != real {
+		t.Fatalf("walk %q, kernel %q", real, r)
+	}
+	if _, _, err := walkChain(filepath.Join(base, "missing", "x")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := walkChain(filepath.Join(base, "file", "x")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("below a file: %v", err)
+	}
+	mustLink(t, "loop", filepath.Join(base, "loop"))
+	if _, _, err := walkChain(filepath.Join(base, "loop")); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("loop: %v", err)
+	}
+}
+
+// Review round 15 (P1-1b): of a kept path through an alias in a shield,
+// the alias is recreated (a link) and only its real target is bound back,
+// at its real path, in whichever shield holds it; a target outside every
+// shield is not bound at all (the alias reaches it, masks and all).
+func TestPlanShieldsLinksAndRealTargets(t *testing.T) {
+	base := realTemp(t)
+	tmp, home, opt := filepath.Join(base, "tmp"), filepath.Join(base, "home"), filepath.Join(base, "opt")
+	mustMkdir(t, filepath.Join(home, "real_slot"), filepath.Join(opt, "tools", "secret"), filepath.Join(home, ".cargo", "bin"), tmp)
+	mustLink(t, filepath.Join(home, "real_slot"), filepath.Join(tmp, "work_alias"))
+	mustLink(t, filepath.Join(opt, "tools"), filepath.Join(tmp, "tools"))
+	roots := []string{tmp, home}
+	set, err := planShields(roots, []string{
+		filepath.Join(tmp, "work_alias"), filepath.Join(home, "real_slot"),
+		filepath.Join(tmp, "tools"), filepath.Join(home, ".cargo", "bin"), filepath.Join(home, ".cargo", "bin", "x-missing"),
+		filepath.Join(home, ".cargo"), // holds .cargo/bin: that one comes with it
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLinks := []shieldLink{{filepath.Join(tmp, "tools"), filepath.Join(opt, "tools")}, {filepath.Join(tmp, "work_alias"), filepath.Join(home, "real_slot")}}
+	if !slices.Equal(set.Links, wantLinks) {
+		t.Errorf("links %v, want %v", set.Links, wantLinks)
+	}
+	wantTargets := []string{filepath.Join(home, ".cargo"), filepath.Join(home, "real_slot")}
+	if !slices.Equal(set.Targets, wantTargets) {
+		t.Errorf("targets %v, want %v", set.Targets, wantTargets)
+	}
+	if in := set.within(tmp); len(in.Targets) != 0 || len(in.Links) != 2 {
+		t.Errorf("within tmp: %+v", in)
+	}
+	if in := set.within(home); len(in.Links) != 0 || len(in.Targets) != 2 {
+		t.Errorf("within home: %+v", in)
+	}
+	// A kept path resolving to a shield root (or above) binds nothing.
+	mustLink(t, tmp, filepath.Join(home, "to-tmp"))
+	mustLink(t, "/", filepath.Join(home, "to-root"))
+	set, err = planShields(roots, []string{filepath.Join(home, "to-tmp"), filepath.Join(home, "to-root"), tmp})
+	if err != nil || len(set.Targets) != 0 || len(set.Links) != 2 {
+		t.Fatalf("to a root: %+v %v", set, err)
+	}
+	// A link inside a bound target is there already.
+	mustLink(t, filepath.Join(home, "real_slot"), filepath.Join(home, ".cargo", "slot-link"))
+	set, err = planShields(roots, []string{filepath.Join(home, ".cargo"), filepath.Join(home, ".cargo", "slot-link")})
+	if err != nil || len(set.Links) != 0 || !slices.Equal(set.Targets, wantTargets) {
+		t.Fatalf("link in a target: %+v %v", set, err)
+	}
+	if set, _ := planShields(nil, []string{filepath.Join(tmp, "work_alias")}); !set.empty() {
+		t.Fatalf("no shield: %+v", set)
+	}
+}
+
+// Review round 15 (P1-3): only the slot's path, and the directories on the
+// way to it, may be in /dev/shm; its contents and a link's target are not
+// looked into.
+func TestAssertOnlyChain(t *testing.T) {
+	shm := realTemp(t)
+	slot := filepath.Join(shm, "a", "slot")
+	mustMkdir(t, filepath.Join(slot, "inside"))
+	other := realTemp(t)
+	mustLink(t, other, filepath.Join(shm, "alias"))
+	set := shieldSet{Links: []shieldLink{{filepath.Join(shm, "alias"), other}}, Targets: []string{slot}}
+	if err := assertOnlyChain(shm, set); err != nil {
+		t.Fatal(err)
+	}
+	if err := assertOnlyChain(shm, shieldSet{Targets: []string{slot}}); err == nil || !strings.Contains(err.Error(), "alias") {
+		t.Fatalf("an unlisted link passed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(shm, "a", "host-seg"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := assertOnlyChain(shm, set); err == nil || !strings.Contains(err.Error(), "host-seg") {
+		t.Fatalf("a sibling of the slot passed: %v", err)
+	}
+	empty := realTemp(t)
+	if err := assertOnlyChain(empty, shieldSet{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(empty, "x"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := assertOnlyChain(empty, shieldSet{}); err == nil {
+		t.Fatal("an entry in an empty shm passed")
+	}
+	if err := assertOnlyChain(filepath.Join(empty, "missing"), shieldSet{}); err != nil {
+		t.Fatalf("unlistable: %v", err)
+	}
+}
