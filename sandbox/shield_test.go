@@ -275,3 +275,28 @@ func TestPlanShieldsExternalLinkThroughSymlinkHop(t *testing.T) {
 		t.Fatalf("set %+v", set)
 	}
 }
+
+// Review round 23 (P1-3): walk stops where a component cannot be read
+// (a mode-0000 directory), each symlink before it followed: where it got
+// (the real directory) and what is left, so a mask behind it is placed
+// at its real target, not at the link.
+func TestWalkStopsWhereUnreachable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-0 directories")
+	}
+	base := realTemp(t)
+	locked := filepath.Join(base, "locked")
+	mustMkdir(t, filepath.Join(locked, "inner"))
+	mustLink(t, filepath.Join(locked, "inner", "x"), filepath.Join(base, "mlink"))
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	_, at, rest, err := walk(filepath.Join(base, "mlink"))
+	if !errors.Is(err, fs.ErrPermission) || at != locked || !slices.Equal(rest, []string{"inner", "x"}) {
+		t.Fatalf("at %q rest %q %v", at, rest, err)
+	}
+	if _, real, err := walkChain(filepath.Join(base, "mlink")); err == nil || real != "" {
+		t.Fatalf("walkChain: %q %v", real, err)
+	}
+}

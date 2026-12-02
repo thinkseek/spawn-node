@@ -245,6 +245,9 @@ func RunInit() int {
 	shmSet := pre.shmSet
 	need := needed(&plan, rawSlot)
 	optional, optionalCheck := resolveOptional(plan.OptionalMasks)
+	if pre.optionalIDs, err = optionalMaskIDs(optional, need); err != nil {
+		return fail(ErrMount, "%v", err)
+	}
 	// 2. The sized tmpfs on the slot (L0); a slot of tmpfs_mb 0 is the
 	// job's own directory on an L1 data mount, bound onto itself: a mount
 	// of its own, which stays writable when the data mount is made
@@ -484,10 +487,14 @@ type preflighted struct {
 	binds                     []heldTarget
 	// What the slot, kept paths and bind sources (allowed), the guarded
 	// paths with the mounts below them not kept (guarded: guardedMounts)
-	// and the masks with every mount below them (maskIDs: maskMounts)
-	// were before any mount: each tree bound is checked against them once
-	// bound (postBindCheck).
+	// and the masks with every mount below them (maskIDs: maskMounts; a
+	// mask not reachable where unreachableIDs places it) were before any
+	// mount: each tree bound is checked against them once bound
+	// (postBindCheck).
 	allowed, guarded, maskIDs []fileID
+	// optionalIDs are the optional masks mounted, as they were after the
+	// shields (optionalMaskIDs): checked for aliases (maskAliasCheck) only.
+	optionalIDs []fileID
 }
 
 // close closes every handle still held.
@@ -520,7 +527,8 @@ func (pre *preflighted) closeBinds() {
 // (mountinfo: a bind mount). On an error nothing is held; what it read is
 // kept for the checks after each bind (postBindCheck).
 func preflight(plan *Plan, rawSlot string, shields []string, shm string) (pre preflighted, code string, err error) {
-	if pre.masks, pre.maskCheck, err = resolveMasks(plan.Mask); err != nil {
+	var unreachable []string
+	if pre.masks, pre.maskCheck, unreachable, err = resolveMasks(plan.Mask); err != nil {
 		return pre, ErrMount, err
 	}
 	pre.sensitive, pre.sensitiveCheck = resolveOptional(plan.SensitiveMasks)
@@ -553,7 +561,11 @@ func preflight(plan *Plan, rawSlot string, shields []string, shm string) (pre pr
 	if err != nil {
 		return pre, ErrMount, err
 	}
-	pre.maskIDs = maskMounts(ms, maskRoots)
+	behind, err := unreachableIDs(unreachable, ms)
+	if err != nil {
+		return pre, ErrMount, err
+	}
+	pre.maskIDs = maskMounts(ms, append(maskRoots, behind...))
 	pre.allowed = append(slot, kept...)
 	pre.guarded = guardedMounts(ms, roots, pre.allowed)
 	if err = checkAllowed(kept, pre.allowed, roots, pre.maskIDs); err != nil {
@@ -570,8 +582,10 @@ func preflight(plan *Plan, rawSlot string, shields []string, shm string) (pre pr
 // mounted before that one's mode-000 tmpfs hides it), checked as given
 // and as resolved. One not there, or a dangling link, is left; one not
 // reachable (EACCES on the way) is unreadable already: not mounted, but
-// still checked as given, so one made readable since fails the sandbox.
-func resolveMasks(paths []string) (masks, check []string, err error) {
+// still checked as given, so one made readable since fails the sandbox,
+// and listed in unreachable (its files may be bound elsewhere:
+// unreachableIDs).
+func resolveMasks(paths []string) (masks, check, unreachable []string, err error) {
 	add := func(s *[]string, p string) {
 		if !slices.Contains(*s, p) {
 			*s = append(*s, p)
@@ -590,13 +604,14 @@ func resolveMasks(paths []string) (masks, check []string, err error) {
 		switch {
 		case errors.Is(err, os.ErrPermission):
 			add(&check, m)
+			add(&unreachable, m)
 			continue
 		case errors.Is(err, os.ErrNotExist):
 			continue
 		case err != nil:
-			return nil, nil, fmt.Errorf("mask %s: %w", m, err)
+			return nil, nil, nil, fmt.Errorf("mask %s: %w", m, err)
 		case !fi.IsDir():
-			return nil, nil, fmt.Errorf("mask %s: not a directory", m)
+			return nil, nil, nil, fmt.Errorf("mask %s: not a directory", m)
 		}
 		add(&masks, r)
 		add(&check, m)
@@ -605,7 +620,30 @@ func resolveMasks(paths []string) (masks, check []string, err error) {
 	sort.SliceStable(masks, func(a, b int) bool {
 		return strings.Count(masks[a], "/") > strings.Count(masks[b], "/")
 	})
-	return masks, check, nil
+	return masks, check, unreachable, nil
+}
+
+// unreachableIDs is where each mask of paths not reachable (resolveMasks)
+// is in its filesystem: walked from / as far as it goes (walk: each
+// symlink followed), the place of the last directory reached (identify)
+// joined with the components left. A mount showing it elsewhere is then a
+// mask alias like any other. One whose walk ends otherwise (not there) is
+// left.
+func unreachableIDs(paths []string, ms []mountEntry) ([]fileID, error) {
+	var out []fileID
+	for _, p := range paths {
+		_, at, rest, err := walk(p)
+		if !errors.Is(err, os.ErrPermission) {
+			continue // not there, or reachable now (resolved as a mask next run)
+		}
+		id, err := identify(at, ms)
+		if err != nil {
+			return nil, fmt.Errorf("mask %s: %s: %w", p, at, err)
+		}
+		below := filepath.Join(rest...)
+		out = append(out, fileID{Path: filepath.Join(id.Path, below), SBDev: id.SBDev, SBPath: filepath.Join(id.SBPath, below)})
+	}
+	return out, nil
 }
 
 // readMountinfo is this namespace's mounts, as they are now.
@@ -744,19 +782,48 @@ func postBindCheck(pre *preflighted) (string, error) {
 
 // maskAliasCheck reads this namespace's mounts once every shield, mask
 // and bind is made and fails ErrForbidden when a path where a mount shows
-// a mask's files (maskAliases: the mask roots and every mount below them,
-// as preflight read them) still reaches them (visibleMaskAlias, looked up
-// by reachable).
+// a mask's files (maskAliases: the mandatory and sensitive masks as
+// preflight read them, the optional ones mounted as read after the
+// shields, each with every mount below it) still reaches them
+// (visibleMaskAlias, looked up by reachable).
 func maskAliasCheck(pre *preflighted) (string, error) {
 	ms, err := readMountinfo()
 	if err != nil {
 		return ErrMount, err
 	}
 	lookup := func(p string) (fileID, error) { return reachable(p, ms) }
-	if err := visibleMaskAlias(maskAliases(ms, pre.maskIDs), lookup); err != nil {
+	masks := append(slices.Clone(pre.maskIDs), pre.optionalIDs...)
+	if err := visibleMaskAlias(maskAliases(ms, masks), lookup); err != nil {
 		return ErrForbidden, err
 	}
 	return "", nil
+}
+
+// optionalMaskIDs is what each optional mask maskOptional mounts (paths
+// as resolved, but one holding a needed path) is now, after the shields
+// and before any mask, with every mount below it (maskMounts). One not
+// there or not reachable (a shield, a masked parent) is hidden already
+// and left; any other failure fails closed.
+func optionalMaskIDs(paths, need []string) ([]fileID, error) {
+	ms, err := readMountinfo()
+	if err != nil {
+		return nil, err
+	}
+	var ids []fileID
+	for _, p := range paths {
+		if holdsNeeded(p, need) {
+			continue
+		}
+		id, err := identify(p, ms)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("optional mask %s: %w", p, err)
+		}
+		ids = append(ids, id)
+	}
+	return maskMounts(ms, ids), nil
 }
 
 // reachable is what p reaches now, the last step followed as the gate's

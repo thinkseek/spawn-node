@@ -45,16 +45,27 @@ const maxLinks = 40
 // met, in order, and real is where p ends, its canonical path. A missing
 // component is an error wrapping fs.ErrNotExist.
 func walkChain(p string) (links []shieldLink, real string, err error) {
-	if !filepath.IsAbs(p) {
-		return nil, "", fmt.Errorf("%s: not absolute", p)
+	links, real, _, err = walk(p)
+	if err != nil {
+		return nil, "", err
 	}
-	rest := strings.Split(p, "/")
+	return links, real, nil
+}
+
+// walk is walkChain's walk; on a failure it also returns how far it got:
+// the real directory reached (at) and the components still to walk from
+// there (rest, the one that failed first).
+func walk(p string) (links []shieldLink, at string, rest []string, err error) {
+	if !filepath.IsAbs(p) {
+		return nil, "", nil, fmt.Errorf("%s: not absolute", p)
+	}
+	rest = strings.Split(p, "/")
 	cur := "/"
 	for hops := 0; len(rest) > 0; {
 		c := rest[0]
-		rest = rest[1:]
 		switch c {
 		case "", ".":
+			rest = rest[1:]
 			continue
 		}
 		next := filepath.Join(cur, c) // ".." is cur's parent: cur is real
@@ -63,18 +74,19 @@ func walkChain(p string) (links []shieldLink, real string, err error) {
 			err = &fs.PathError{Op: "lstat", Path: next, Err: fs.ErrNotExist}
 		}
 		if err != nil {
-			return nil, "", err
+			return links, cur, rest, err
 		}
+		rest = rest[1:]
 		if fi.Mode()&fs.ModeSymlink == 0 {
 			cur = next
 			continue
 		}
 		if hops++; hops > maxLinks {
-			return nil, "", &fs.PathError{Op: "walk", Path: p, Err: syscall.ELOOP}
+			return links, cur, rest, &fs.PathError{Op: "walk", Path: p, Err: syscall.ELOOP}
 		}
 		t, err := os.Readlink(next)
 		if err != nil {
-			return nil, "", err
+			return links, cur, append([]string{c}, rest...), err
 		}
 		links = append(links, shieldLink{Path: next, Target: t})
 		if filepath.IsAbs(t) {
@@ -82,7 +94,7 @@ func walkChain(p string) (links []shieldLink, real string, err error) {
 		}
 		rest = append(strings.Split(t, "/"), rest...)
 	}
-	return links, cur, nil
+	return links, cur, nil, nil
 }
 
 // inRoots reports p strictly below one of roots.

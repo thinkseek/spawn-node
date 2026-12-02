@@ -69,6 +69,8 @@ func identifyFD(fd int, ms []mountEntry) (fileID, bool, error) {
 		if m.ID == mnt {
 			if sb, ok := superblockPath(m, kpath); ok {
 				id.SBDev, id.SBPath = m.Dev, sb
+			} else if sb, ok := deletedBindPlace(m, kpath); ok && st.Nlink == 0 {
+				id.SBDev, id.SBPath = m.Dev, sb
 			}
 			break
 		}

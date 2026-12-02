@@ -86,8 +86,13 @@ var cwdMu sync.Mutex
 // directory: this process enters the descriptor (fchdir), forks git, and
 // goes back, so no path is walked to get there. GIT_DIR=.git and
 // GIT_WORK_TREE=. keep git below it (no search upward for another
-// repository when .git is missing).
+// repository when .git is missing), and .git must be a directory, not a
+// symlink nor a .git file redirecting elsewhere (gitDirOK; check reads it
+// again after git ran).
 func (w *workspace) start(cmd *exec.Cmd) error {
+	if err := w.gitDirOK(); err != nil {
+		return err
+	}
 	cmd.Dir = ""
 	cmd.Env = append(cmd.Env, "GIT_DIR=.git", "GIT_WORK_TREE=.")
 	cwdMu.Lock()
@@ -106,6 +111,16 @@ func (w *workspace) start(cmd *exec.Cmd) error {
 		}
 	}()
 	return cmd.Start()
+}
+
+// gitDirOK is nil when .git below the Root is a directory, opened without
+// following a symlink (openRootNoFollow).
+func (w *workspace) gitDirOK() error {
+	g, err := openRootNoFollow(w.root, ".git")
+	if err != nil {
+		return fmt.Errorf("workspace .git: %w", err)
+	}
+	return g.Close()
 }
 
 // openRootNoFollow opens name (one component) below r as an os.Root,
@@ -176,7 +191,8 @@ func (w *workspace) report() ([]byte, error) {
 }
 
 // check fails unless git (started in the held directory) worked in it:
-// git's directory the held one's .git and, given head, HEAD as read below
+// git's directory the held one's .git (a directory, not a symlink nor a
+// .git file) and, given head, HEAD as read below
 // the Root head.
 func (w *workspace) check(git func(...string) ([]byte, error), head string) error {
 	out, err := git("rev-parse", "--absolute-git-dir")
@@ -187,7 +203,7 @@ func (w *workspace) check(git func(...string) ([]byte, error), head string) erro
 	if err != nil {
 		return err
 	}
-	if rfi, err := w.root.Lstat(".git"); err != nil || !os.SameFile(gfi, rfi) {
+	if rfi, err := w.root.Lstat(".git"); err != nil || !rfi.IsDir() || !os.SameFile(gfi, rfi) {
 		return fmt.Errorf("git ran in %s, not the workspace held", strings.TrimSpace(string(out)))
 	}
 	if head == "" {

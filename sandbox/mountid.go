@@ -199,6 +199,19 @@ func visibleMaskAlias(aliases []maskAlias, lookup func(string) (fileID, error)) 
 	return nil
 }
 
+// deletedBindPlace is the place in its filesystem of what a handle on
+// mount m names when the kernel calls it kpath, for a file bound at m's
+// mount point from a file unlinked since (an optional or sensitive file
+// mask's stub): the kernel names it "<mount point> (deleted)", and what
+// it shows is m's root itself.
+func deletedBindPlace(m mountEntry, kpath string) (string, bool) {
+	p, ok := strings.CutSuffix(kpath, " (deleted)")
+	if !ok || p != m.MountPoint {
+		return "", false
+	}
+	return filepath.Join("/", m.Root), true
+}
+
 // superblockPath is path (on mount m, in this namespace) as a path from
 // its filesystem's root: m's Root joined with path below m's mount point.
 func superblockPath(m mountEntry, path string) (string, bool) {
