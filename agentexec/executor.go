@@ -500,7 +500,6 @@ type Job struct {
 	runErr       error
 	minStartTick uint64 // /proc ticks just before terminal.run, less slack (0: none)
 	usageLost0   uint64 // Pusher.UsageLost of the terminal at start
-	handoffID    uint64 // the pusher's id of the drain_handoff queued (0: none)
 	usageFailed  bool   // usage evicted, refused or unacknowledged: no completed result
 	// agentReturnReady: the exit confirmed, the usage drained,
 	// acknowledged and usage.acked written. Only then may the result
@@ -1236,16 +1235,9 @@ loop:
 		j.appendLog("the pane ended without an exit code or a signal: no outcome")
 		wrapErr, handoff = result.WrapSandboxFailed, nil
 	}
-	// drain_handoff is the handoff's latest key only once the gateway
-	// acknowledged it (its ack true): never one evicted, refused or not
-	// delivered in time.
-	var handoffKey string
-	var handoffAck <-chan bool
-	if handoff != nil && handoff.HandoffReason == "drain" && j.e.cfg.Pusher != nil {
-		handoffKey, j.handoffID, handoffAck = j.emitDrainHandoff()
-	}
 	if j.e.cfg.Pusher != nil {
-		if j.r2 != nil && j.r2.usageSent && !j.usageFailed {
+		usedUsage := j.r2 != nil && j.r2.usageSent && !j.usageFailed
+		if usedUsage {
 			// The result is published only once the gateway acknowledged
 			// every usage entry, so the cost fold has seen each message
 			// before the job is consumed. A fence, revocation or drain
@@ -1257,26 +1249,45 @@ loop:
 				j.appendLog("usage not delivered: " + err.Error())
 				j.usageFailed = true
 			}
-		} else {
+		}
+		// drain_handoff is the handoff's latest key only once the gateway
+		// acknowledged it (its ack true): never one evicted, refused or not
+		// delivered in time. Its wait is bounded independently of billing
+		// usage so repeated control-event refusals never discard a graceful
+		// handoff after billing has settled.
+		if handoff != nil && handoff.HandoffReason == "drain" && !j.usageFailed {
+			handoffKey, handoffID, handoffAck := j.emitDrainHandoff()
+			if handoffID != 0 {
+				handoffTimeout := handoffRoomWait
+				if j.e.cfg.UsageAckTimeout > 0 && j.e.cfg.UsageAckTimeout < handoffTimeout {
+					handoffTimeout = j.e.cfg.UsageAckTimeout
+				}
+				hCtx, hCancel := context.WithTimeout(j.ctx, handoffTimeout)
+				if err := j.e.cfg.Pusher.FlushThrough(hCtx, j.localTerm, handoffID); err != nil && j.getReason() == "" {
+					j.logf("flush drain_handoff: %v", err)
+				}
+				hCancel()
+			}
+			if handoffAck != nil {
+				select {
+				case ok := <-handoffAck:
+					if ok {
+						j.mu.Lock()
+						j.latestKey = handoffKey
+						j.mu.Unlock()
+					} else {
+						j.logf("drain_handoff not delivered: the handoff names the job's last event before it")
+					}
+				default:
+					j.logf("drain_handoff not acknowledged in time: the handoff names the job's last event before it")
+				}
+			}
+		} else if !usedUsage {
 			flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
 			if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
 				j.logf("flush events on finish: %v", err)
 			}
 			flushCancel()
-		}
-		if handoffAck != nil {
-			select {
-			case ok := <-handoffAck:
-				if ok {
-					j.mu.Lock()
-					j.latestKey = handoffKey
-					j.mu.Unlock()
-				} else {
-					j.logf("drain_handoff not delivered: the handoff names the job's last event before it")
-				}
-			default:
-				j.logf("drain_handoff not acknowledged in time: the handoff names the job's last event before it")
-			}
 		}
 		if handoff != nil {
 			j.mu.Lock()
@@ -1336,16 +1347,17 @@ func (j *Job) finishEarly(wrapErr string) {
 var errUsageUnacked = errors.New("usage never acknowledged before the lease ended")
 
 // awaitUsageAck waits (UsageAckTimeout at most, j.ctx) until the gateway
-// settled every event queued on the job's terminal when it starts: its
-// usage (its last id) and its own events before the result (a drain's
-// handoff), never later ones another job on the terminal keeps queueing
-// (FlushThrough). It then checks none of the terminal's usage was evicted
-// or refused since the job started: delivered, or an error.
+// settled every usage entry queued on the job's terminal (never later
+// control events on the terminal). It then checks none of the terminal's
+// usage was evicted or refused since the job started: delivered, or an
+// error.
 func (j *Job) awaitUsageAck() error {
 	p := j.e.cfg.Pusher
-	last := max(p.LastQueuedID(j.localTerm), j.handoffID)
-	if j.r2 != nil {
-		last = max(last, j.r2.lastUsageID)
+	var last uint64
+	if j.r2 != nil && j.r2.lastUsageID != 0 {
+		last = j.r2.lastUsageID
+	} else {
+		last = p.LastQueuedID(j.localTerm)
 	}
 	return j.awaitUsage(func(ctx context.Context) error { return p.FlushThrough(ctx, j.localTerm, last) })
 }

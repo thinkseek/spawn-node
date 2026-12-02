@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -226,7 +227,7 @@ func Open(stateDir, resultsDir string, opt Options) (*Manager, error) {
 					}
 				}
 				opt.Logf("leases: %s@%d was running in boot %s; dropped", e.JobID, e.LeaseEpoch, e.BootID)
-				_ = os.RemoveAll(dir)
+				_ = safedir.RemovePath(dir, nil)
 			}
 		}
 		m.gc = f.GC
@@ -563,7 +564,7 @@ func (m *Manager) killLocked(l *lease, deleteWork bool, reason string) {
 			KillGroup(job, KillGraceForTTL(reason, m.opt.Grace, leaseTTL))
 		}
 		if deleteWork {
-			_ = os.RemoveAll(dir)
+			_ = safedir.RemovePath(dir, nil)
 		}
 		m.opt.Edge(proto.EdgeSlotFree)
 	}()

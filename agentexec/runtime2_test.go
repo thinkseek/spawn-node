@@ -1689,10 +1689,10 @@ func TestDrainHandoffKeyOnlyWhenDelivered(t *testing.T) {
 			if answer == "200" && (m.Handoff == nil || m.Handoff.LatestKey != key) {
 				t.Fatalf("delivered, yet the handoff names %+v, not %q: %s", m.Handoff, key, meta)
 			}
-			// Undelivered: a handoff (when one is published at all: no
-			// usage acknowledged fails the run) never names it.
-			if answer != "200" && m.Handoff != nil && m.Handoff.LatestKey == key {
-				t.Fatalf("%s: the handoff names the undelivered drain_handoff %q", answer, key)
+			// Undelivered: billing already settled, so a graceful drain handoff stays
+			// intact (non-nil) without naming the undelivered drain_handoff.
+			if answer != "200" && (m.Handoff == nil || m.Handoff.LatestKey == key) {
+				t.Fatalf("%s: handoff=%+v (must be preserved and must not name undelivered %q): %s", answer, m.Handoff, key, meta)
 			}
 		})
 	}
