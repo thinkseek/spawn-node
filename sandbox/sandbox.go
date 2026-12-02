@@ -107,8 +107,10 @@ type Plan struct {
 	OptionalMasks []string `json:"optional_masks,omitempty"`
 	// Shields are directories (the node's home, the temporary and runtime
 	// directories) each hidden whole behind an empty read-only tmpfs: of
-	// it only the slot and the Keep paths below it (each as spelled and
-	// as resolved) are bound back. Anything made in it later stays hidden.
+	// it only the way to the slot and the Keep paths is put back, each
+	// symlink met in it made again as it is and each one's real directory
+	// or file bound back at its real path. Anything made in it later stays
+	// hidden.
 	Shields []string `json:"shields,omitempty"`
 	// Keep are the paths the gate reads (its mirror, CAS root, toolchain,
 	// PATH): never hidden by Shield or an optional mask.

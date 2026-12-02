@@ -221,7 +221,7 @@ printf '{"v":1,"verdict":"accepted"}\n' > "$SPAWN_GATE_VERDICT"
 	if decoded.VerdictRaw == nil || !strings.Contains(*decoded.VerdictRaw, "accepted") || decoded.Inputs.ScenariosSHA256 != goldenScenario {
 		t.Fatalf("unexpected verdict/scenarios in meta=%s", meta)
 	}
-	slot := filepath.Join(h.exec.cfg.WorkRoot, "w", "g00")
+	slot := filepath.Join(resolved(h.exec.cfg.WorkRoot), "w", "g00")
 	if ents, _ := os.ReadDir(slot); len(ents) != 0 {
 		t.Fatalf("host slot %s not empty after namespace exit: %v", slot, ents)
 	}

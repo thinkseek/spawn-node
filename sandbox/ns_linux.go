@@ -197,14 +197,42 @@ func RunInit() int {
 	}
 	shm := shmDir()
 	// 1c. The shields (the node's home, the temporary and runtime
-	// directories): of each only the slot and the Keep paths (each
-	// spelling) are bound back; whatever else is there, or appears later,
-	// stays hidden. Then the optional masks, as they are after them.
+	// directories): of each only the slot and the Keep paths are put
+	// back, all found before any shield is mounted: each symlink met
+	// inside a shield on the way to one is made again as it is, and each
+	// one's real directory or file is bound back at its real path (never
+	// at an alias: a mask on the target covers every way to it). Whatever
+	// else is there, or appears later, stays hidden. Then /dev/shm: an
+	// empty tmpfs, or shielded the same way with only the slot's path
+	// (the slot in it, or spelled through an alias in it) put back. Then
+	// the optional masks, as they are after them.
 	keep := append([]string{rawSlot, plan.Slot}, plan.Keep...)
-	for _, d := range plan.Shields {
-		if err := shieldDir(d, keep); err != nil {
+	shields, err := shieldRoots(plan.Shields)
+	if err != nil {
+		return fail(ErrMount, "%v", err)
+	}
+	set, err := planShields(shields, keep)
+	if err != nil {
+		return fail(ErrMount, "shield: %v", err)
+	}
+	var shmSet shieldSet
+	if shm != "" {
+		if shmSet, err = planShields([]string{shm}, []string{rawSlot, plan.Slot}); err != nil {
+			return fail(ErrMount, "/dev/shm: %v", err)
+		}
+	}
+	held, err := openTargets(append(slices.Clone(set.Targets), shmSet.Targets...))
+	if err != nil {
+		return fail(ErrMount, "shield: %v", err)
+	}
+	defer held.close()
+	for _, d := range shields {
+		if err := mountShield(d, set.within(d), held); err != nil {
 			return fail(ErrMount, "shield %s: %v", d, err)
 		}
+	}
+	if err := privateShm(shm, shmSet, held); err != nil {
+		return fail(ErrMount, "/dev/shm: %v", err)
 	}
 	need := needed(&plan, rawSlot)
 	optional, optionalCheck := resolveOptional(plan.OptionalMasks)
@@ -241,13 +269,10 @@ func RunInit() int {
 		}
 	}
 	// 3b. The optional masks (credentials, spawn-hc's socket directories,
-	// engine homes), then a private empty /dev/shm: the host's POSIX
-	// shared memory is a filesystem a new IPC namespace does not hide.
+	// engine homes). (/dev/shm went private in 1c: the host's POSIX
+	// shared memory is a filesystem a new IPC namespace does not hide.)
 	if err := maskOptional(&plan, need, optional); err != nil {
 		return fail(ErrMount, "%v", err)
-	}
-	if err := privateShm(shm, plan.Slot); err != nil {
-		return fail(ErrMount, "/dev/shm: %v", err)
 	}
 	if p, err := assertMasked(plan.Mask); err != nil {
 		return fail(ErrForbidden, "%s: %v", p, err)
@@ -255,7 +280,7 @@ func RunInit() int {
 	if p, err := assertOptional(need, optionalCheck); err != nil {
 		return fail(ErrForbidden, "%s: %v", p, err)
 	}
-	if err := assertShm(shm, plan.Slot); err != nil {
+	if err := assertShm(shm, shmSet); err != nil {
 		return fail(ErrForbidden, "/dev/shm: %v", err)
 	}
 	// 4. Children get no capability; populate; bind node_modules.
@@ -293,7 +318,7 @@ func RunInit() int {
 	if p, err := assertOptional(need, optionalCheck); err != nil {
 		return fail(ErrForbidden, "%s (without capabilities): %v", p, err)
 	}
-	if err := assertShm(shm, plan.Slot); err != nil {
+	if err := assertShm(shm, shmSet); err != nil {
 		return fail(ErrForbidden, "/dev/shm (without capabilities): %v", err)
 	}
 	// Become subreaper so setsid()/daemonized descendants (e.g., ephemeral PG16
@@ -564,87 +589,115 @@ func createStub(path string) error {
 // oPath is O_PATH (amd64, arm64): a handle that binds, never reads.
 const oPath = 0x200000
 
-// shieldDir hides dir (as it resolves) behind an empty tmpfs, read-only
-// once each path of keep below it (each spelling: as given and as
-// resolved; one inside another kept path comes with it) is bound back at
-// its place, from a handle opened before the tmpfs. Mount points are
-// made in the fresh tmpfs only, never by opening a file there.
-func shieldDir(dir string, keep []string) error {
-	if r, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = r
-	} else if errors.Is(err, os.ErrNotExist) {
-		return nil // nothing there to hide
-	} else {
-		return err
-	}
-	var cands []string
-	for _, p := range keep {
-		for _, f := range []string{p, resolvedOr(p, "")} {
-			if f != "" && f != dir && WithinDir(dir, f) && !slices.Contains(cands, f) {
-				cands = append(cands, f)
-			}
-		}
-	}
-	sort.Strings(cands)
-	type held struct {
-		path string
-		fd   int
-		dir  bool
-	}
-	var hs []held
-	defer func() {
-		for _, h := range hs {
-			syscall.Close(h.fd)
-		}
-	}()
-	for _, p := range cands {
-		if slices.ContainsFunc(hs, func(h held) bool { return WithinDir(h.path, p) }) {
-			continue // visible through a kept path's bind
-		}
-		fd, err := syscall.Open(p, oPath|syscall.O_CLOEXEC, 0)
-		if errors.Is(err, syscall.ENOENT) {
+// shieldRoots are the shields as they resolve, outermost first; one
+// missing is left out (nothing there to hide).
+func shieldRoots(shields []string) ([]string, error) {
+	var out []string
+	for _, d := range shields {
+		r, err := filepath.EvalSymlinks(d)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("keep %s: %w", p, err)
+			return nil, fmt.Errorf("shield %s: %w", d, err)
+		}
+		if r != "/" && !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	sort.SliceStable(out, func(a, b int) bool { return strings.Count(out[a], "/") < strings.Count(out[b], "/") })
+	return out, nil
+}
+
+// heldTarget is a kept path's real directory or file, held by an O_PATH
+// handle opened before any shield is mounted.
+type heldTarget struct {
+	fd  int
+	dir bool
+}
+
+type heldTargets map[string]heldTarget
+
+func (h heldTargets) close() {
+	for _, t := range h {
+		syscall.Close(t.fd)
+	}
+}
+
+// openTargets opens each target (a real path: no symlink in it; the last
+// step not followed either) as an O_PATH handle.
+func openTargets(paths []string) (heldTargets, error) {
+	h := heldTargets{}
+	for _, p := range paths {
+		if _, ok := h[p]; ok {
+			continue
+		}
+		fd, err := syscall.Open(p, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			h.close()
+			return nil, fmt.Errorf("keep %s: %w", p, err)
 		}
 		var st syscall.Stat_t
-		if err := syscall.Fstat(fd, &st); err != nil {
+		if err := syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT == syscall.S_IFLNK {
 			syscall.Close(fd)
-			return fmt.Errorf("keep %s: %w", p, err)
+			h.close()
+			return nil, fmt.Errorf("keep %s: no longer what it resolved to (%v)", p, err)
 		}
-		hs = append(hs, held{p, fd, st.Mode&syscall.S_IFMT == syscall.S_IFDIR})
+		h[p] = heldTarget{fd, st.Mode&syscall.S_IFMT == syscall.S_IFDIR}
+	}
+	return h, nil
+}
+
+// mountShield hides dir behind an empty tmpfs, read-only once set (what
+// of it is put back, planShields) is there: each target bound back at its
+// real path from its handle, then each symlink made again as it was.
+// Mount points are made in the fresh tmpfs only, never by opening a file
+// there. A dir gone (inside a shield mounted before) is left.
+func mountShield(dir string, set shieldSet, held heldTargets) error {
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
 	if err := syscall.Mount("tmpfs", dir, "tmpfs", syscall.MS_NOSUID|syscall.MS_NODEV, "size=1m,mode=0755"); err != nil {
 		return err
 	}
-	for _, h := range hs {
-		if h.dir {
-			if err := os.MkdirAll(h.path, 0o755); err != nil {
-				return err
-			}
-		} else {
-			if err := os.MkdirAll(filepath.Dir(h.path), 0o755); err != nil {
-				return err
-			}
-			if err := createStub(h.path); err != nil {
-				return err
-			}
-		}
-		if err := syscall.Mount("/proc/self/fd/"+strconv.Itoa(h.fd), h.path, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
-			return fmt.Errorf("bind back %s: %w", h.path, err)
-		}
+	if err := restoreShield(set, held); err != nil {
+		return err
 	}
 	return remountReadOnly(dir, dir)
 }
 
-// resolvedOr is p with its symlinks followed, or `or` when it does not
-// resolve.
-func resolvedOr(p, or string) string {
-	if r, err := filepath.EvalSymlinks(p); err == nil {
-		return r
+// restoreShield puts set back on a fresh tmpfs.
+func restoreShield(set shieldSet, held heldTargets) error {
+	for _, t := range set.Targets {
+		h, ok := held[t]
+		if !ok {
+			return fmt.Errorf("keep %s: not held", t)
+		}
+		if h.dir {
+			if err := os.MkdirAll(t, 0o755); err != nil {
+				return err
+			}
+		} else {
+			if err := os.MkdirAll(filepath.Dir(t), 0o755); err != nil {
+				return err
+			}
+			if err := createStub(t); err != nil {
+				return err
+			}
+		}
+		if err := syscall.Mount("/proc/self/fd/"+strconv.Itoa(h.fd), t, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind back %s: %w", t, err)
+		}
 	}
-	return or
+	for _, l := range set.Links {
+		if err := os.MkdirAll(filepath.Dir(l.Path), 0o755); err != nil {
+			return err
+		}
+		if err := os.Symlink(l.Target, l.Path); err != nil {
+			return fmt.Errorf("link %s: %w", l.Path, err)
+		}
+	}
+	return nil
 }
 
 // shmDir is /dev/shm as it resolves ("" when there is none).
@@ -659,24 +712,27 @@ func shmDir() string {
 	return r
 }
 
-// privateShm mounts an empty ro000 tmpfs over /dev/shm, unless the slot
-// (as it resolves) lies in it: then it is left as it is.
-func privateShm(shm, slotReal string) error {
-	if shm == "" || WithinDir(shm, slotReal) {
+// privateShm hides /dev/shm (as it resolves): behind an empty ro000
+// tmpfs, or, when the slot's path passes through it (set: the slot in it,
+// or spelled through an alias in it), shielded with only that path put
+// back (mountShield).
+func privateShm(shm string, set shieldSet, held heldTargets) error {
+	if shm == "" {
 		return nil
 	}
-	return syscall.Mount("tmpfs", shm, "tmpfs", ro000Flags, ro000Data)
+	if set.empty() {
+		return syscall.Mount("tmpfs", shm, "tmpfs", ro000Flags, ro000Data)
+	}
+	return mountShield(shm, set, held)
 }
 
-// assertShm: /dev/shm (unless the slot lies in it) lists nothing.
-func assertShm(shm, slotReal string) error {
-	if shm == "" || WithinDir(shm, slotReal) {
+// assertShm: /dev/shm holds nothing but the slot's path (set) and the
+// directories on the way to it.
+func assertShm(shm string, set shieldSet) error {
+	if shm == "" {
 		return nil
 	}
-	if _, err := assertMasked([]string{shm}); err != nil {
-		return err
-	}
-	return nil
+	return assertOnlyChain(shm, set)
 }
 
 // assertMasked: each path must fail to open or list nothing.

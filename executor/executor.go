@@ -880,7 +880,8 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		// made empty now and removed when the job ends.
 		slotDir = b.Path
 		_ = cas.RemoveTree(slotDir)
-		*cleanups = append(*cleanups, func() { _ = cas.RemoveTree(slotDir) })
+		dir := slotDir
+		*cleanups = append(*cleanups, func() { _ = cas.RemoveTree(dir) })
 	}
 	if !filepath.IsAbs(slotDir) {
 		abs, err := filepath.Abs(slotDir)
@@ -898,8 +899,17 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		if err := os.MkdirAll(slotDir, 0o700); err != nil {
 			return nil, wrap(result.WrapSandboxFailed, err)
 		}
-		*cleanups = append(*cleanups, func() { _ = cas.RemoveTree(slotDir); _ = os.MkdirAll(slotDir, 0o700) })
+		dir := slotDir
+		*cleanups = append(*cleanups, func() { _ = cas.RemoveTree(dir); _ = os.MkdirAll(dir, 0o700) })
 	}
+	// The gate is handed its slot as it resolves (argv, HOME, TMPDIR, the
+	// verdict, the plan): never a path through an alias in a directory the
+	// sandbox shields.
+	canon, err := filepath.EvalSymlinks(slotDir)
+	if err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
+	}
+	slotDir = canon
 	scenariosDir := filepath.Join(slotDir, "c", filepath.FromSlash(in.ScenariosDir))
 	argv := []string{
 		"sh",
@@ -987,8 +997,9 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	// the gate reads below it bound back: its toolchain, PATH, mirror);
 	// credentials, spawn-hc's sockets and the engine homes are masked
 	// wherever they resolve when the gate starts.
-	plan.Keep = gateKeep(plan, e.cfg.Home, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git)
-	plan.Shields = gateShields(e.cfg.Home, os.Environ(), plan.Slot, plan.Keep)
+	roots := shieldRoots(e.cfg.Home, os.Environ())
+	plan.Keep = gateKeep(plan, e.cfg.Home, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git, roots)
+	plan.Shields = gateShields(roots, plan.Slot, plan.Keep)
 	if h := resolved(e.cfg.Home); h != "" && !slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, h) }) {
 		e.cfg.Logf("gate %s: the node's home %s is (below) a path the gate reads: not shielded (its credentials are masked)", g.JobID, e.cfg.Home)
 	}
@@ -1213,7 +1224,7 @@ func (j *Job) finishWith(meta result.Meta, code string, o *sandbox.Outcome, info
 // homeCredentials are what of the node's home a gate never reads (its own
 // HOME is in its slot; the home is shielded too where it can be).
 var homeCredentials = []string{".ssh", ".gnupg", ".aws", ".docker", ".kube", ".config/gh", ".claude", ".claude.json", ".codex",
-	".spawn-node", ".netrc", ".git-credentials", ".pgpass", ".t3"}
+	".spawn-node", ".netrc", ".git-credentials", ".pgpass", ".t3", ".cargo/credentials", ".cargo/credentials.toml"}
 
 // gateOptionalMasks are the paths a gate masks if they exist when it
 // starts (resolved then, by the sandbox): the node home's credentials,
@@ -1274,11 +1285,12 @@ func gateOptionalMasks(home string, environ []string, herdrSock string, extra []
 // gateKeep is what a gate reads outside its slot: the mirror, the CAS
 // roots, the tarballs, the bound directories, the toolchain (RUSTUP_HOME;
 // CARGO_HOME, of which only bin, registry and git when it is in the
-// node's home, never its credentials; SPAWN_GATE_PG_BIN and, for a .../bin,
-// its install prefix with lib and share, unless that holds the home),
-// PATH's directories and git; each clean and absolute, as given and as
-// resolved.
-func gateKeep(plan *sandbox.Plan, home, rustup, cargoHome, pgBin, path, git string) []string {
+// node's home, each only when it resolves strictly below CARGO_HOME,
+// never its credentials; SPAWN_GATE_PG_BIN and, for a .../bin, its install
+// prefix: pgPrefixKeep), PATH's directories and git; each clean and
+// absolute, as given and as resolved. roots are the shield roots
+// (shieldRoots).
+func gateKeep(plan *sandbox.Plan, home, rustup, cargoHome, pgBin, path, git string, roots []string) []string {
 	var cands []string
 	if plan.Clone != nil {
 		cands = append(cands, plan.Clone.Mirror)
@@ -1294,18 +1306,20 @@ func gateKeep(plan *sandbox.Plan, home, rustup, cargoHome, pgBin, path, git stri
 	}
 	cands = append(cands, rustup, pgBin, git)
 	if inHome(home, cargoHome) {
+		// A subdirectory aliased to ~/.cargo itself (or above it) would
+		// bind back its credentials: only one resolving strictly below.
+		rc := resolved(cargoHome)
 		for _, d := range []string{"bin", "registry", "git"} {
-			cands = append(cands, filepath.Join(cargoHome, d))
+			sub := filepath.Join(cargoHome, d)
+			rs := resolved(sub)
+			if rc != "" && rs != "" && sandbox.WithinDir(rc, rs) && !holdsHome(rs, cargoHome) && !holdsHome(rs, home) {
+				cands = append(cands, sub)
+			}
 		}
 	} else {
 		cands = append(cands, cargoHome)
 	}
-	if pgBin != "" && filepath.IsAbs(pgBin) {
-		clean := filepath.Clean(pgBin)
-		if prefix := filepath.Dir(clean); filepath.Base(clean) == "bin" && prefix != "/" && !holdsHome(prefix, home) {
-			cands = append(cands, prefix)
-		}
-	}
+	cands = append(cands, pgPrefixKeep(pgBin, home, roots)...)
 	cands = append(cands, filepath.SplitList(path)...)
 	seen := map[string]bool{}
 	var out []string
@@ -1321,6 +1335,51 @@ func gateKeep(plan *sandbox.Plan, home, rustup, cargoHome, pgBin, path, git stri
 		}
 	}
 	return out
+}
+
+// pgPrefixKeep is what of SPAWN_GATE_PG_BIN's install prefix (for a
+// .../bin) a gate reads: the prefix whole when it is not /, not a system
+// root (systemRoot) and neither is nor holds a shield root (as given or as
+// resolved); otherwise its bin, lib and share, each that exists and does
+// not resolve to a shield root or above one.
+func pgPrefixKeep(pgBin, home string, roots []string) []string {
+	if pgBin == "" || !filepath.IsAbs(pgBin) {
+		return nil
+	}
+	clean := filepath.Clean(pgBin)
+	if filepath.Base(clean) != "bin" {
+		return nil
+	}
+	prefix := filepath.Dir(clean)
+	// holdsHome looks at dir and each root as given and as resolved.
+	holdsRoot := func(dir string) bool {
+		return holdsHome(dir, home) || slices.ContainsFunc(roots, func(r string) bool { return holdsHome(dir, r) })
+	}
+	rp := resolved(prefix)
+	if !systemRoot(prefix) && !systemRoot(rp) && !holdsRoot(prefix) {
+		return []string{prefix}
+	}
+	var out []string
+	for _, d := range []string{"bin", "lib", "share"} {
+		sub := filepath.Join(prefix, d)
+		if rs := resolved(sub); rs != "" && !holdsRoot(rs) {
+			out = append(out, sub)
+		}
+	}
+	return out
+}
+
+// systemRoot reports / or a directory right below it (/usr, /var, /opt,
+// /home; on macOS also /private/var and the like): never kept whole.
+func systemRoot(p string) bool {
+	if p == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	if rest, ok := strings.CutPrefix(p, "/private/"); ok {
+		p = "/" + rest
+	}
+	return strings.Count(p, "/") <= 1
 }
 
 // resolved is p with its symlinks followed, "" when it does not resolve.
@@ -1358,19 +1417,30 @@ func holdsHome(dir, home string) bool {
 	return rd != "" && rh != "" && sandbox.WithinDir(rd, rh)
 }
 
-// gateShields are the directories a gate hides whole (of each only its
-// slot and kept paths bound back): the node's home, /tmp, the temporary
-// directory, $TMPDIR, $XDG_RUNTIME_DIR and /run/user/<uid>; each as it
-// resolves, one already inside another left out, and none that is the
-// slot, a kept path or below one (it cannot be hidden whole).
-func gateShields(home string, environ []string, slot string, keep []string) []string {
+// shieldRoots are the directories a gate may hide whole: the node's home,
+// /tmp, the temporary directory, $TMPDIR, $XDG_RUNTIME_DIR and
+// /run/user/<uid> (as given; "" left out).
+func shieldRoots(home string, environ []string) []string {
 	env := map[string]string{}
 	for _, kv := range environ {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			env[k] = v
 		}
 	}
-	cands := []string{home, "/tmp", os.TempDir(), env["TMPDIR"], env["XDG_RUNTIME_DIR"], filepath.Join("/run/user", strconv.Itoa(os.Getuid()))}
+	var out []string
+	for _, c := range []string{home, "/tmp", os.TempDir(), env["TMPDIR"], env["XDG_RUNTIME_DIR"], filepath.Join("/run/user", strconv.Itoa(os.Getuid()))} {
+		if c != "" && filepath.IsAbs(c) {
+			out = append(out, filepath.Clean(c))
+		}
+	}
+	return out
+}
+
+// gateShields are the directories a gate hides whole (of each only its
+// slot and kept paths bound back): the roots (shieldRoots), each as it
+// resolves, one already inside another left out, and none that is the
+// slot, a kept path or below one (it cannot be hidden whole).
+func gateShields(roots []string, slot string, keep []string) []string {
 	needs := []string{slot}
 	for _, k := range append([]string{slot}, keep...) {
 		if r := resolved(k); r != "" {
@@ -1379,7 +1449,7 @@ func gateShields(home string, environ []string, slot string, keep []string) []st
 	}
 	needs = append(needs, keep...)
 	var rs []string
-	for _, c := range cands {
+	for _, c := range roots {
 		if c == "" || !filepath.IsAbs(c) {
 			continue
 		}

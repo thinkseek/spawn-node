@@ -211,7 +211,7 @@ func (n *Node) stageJail(ctx context.Context, st *stagedReload) (reason string) 
 	// Checked and jailed: the homes as resolved once (st.homes), so an
 	// alias retargeted meanwhile changes nothing of what is committed.
 	next := withHomes(st.next, st.homes)
-	if n.homeConflict != nil && (n.homeConflict(st.next) != nil || n.homeConflict(next) != nil) {
+	if n.homeConflict != nil && n.homeConflict(next) != nil {
 		return reasonHomesOverlap
 	}
 	if n.buildJail == nil {
@@ -296,8 +296,7 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	if st.eff != nil {
 		n.AgentExecutor.UpdateEngines(st.engines)
 	}
-	n.noteEngineHomes(next.AgentEngineHomes) // committed: retired ones stay hidden
-	n.noteEngineHomes(st.homes)
+	n.noteEngineHomes(next.AgentEngineHomes, st.homes) // committed: retired ones stay hidden
 	if st.swapJail {
 		n.AgentExecutor.UpdateRuntime(st.homes, st.jail)
 		n.jailVersion = st.jailVersion

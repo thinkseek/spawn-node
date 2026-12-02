@@ -355,7 +355,7 @@ func TestReloadEngineHomesReprobesJail(t *testing.T) {
 	_, d, path := reloadNode(t, cfg(h1))
 	d.reloadMu.Lock()
 	wired := d.buildJail != nil && d.unattended != nil && d.rootPaths != nil && slices.Contains(d.rootPaths(d.cfg), h1) &&
-		d.homeConflict != nil && d.homeConflict(d.cfg) == nil
+		d.homeConflict != nil && d.homeConflict(withHomes(d.cfg, d.canonHomes)) == nil
 	d.reloadMu.Unlock()
 	if !wired {
 		t.Fatal("Run left a reload hook unset (jail build, unattended check or root paths)")
@@ -1012,4 +1012,71 @@ func TestReloadRefusesEngineHomeChangeWhileJobsInFlight(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Review round 15 (P2-1): an alias retargeted to / after the reload staged
+// its homes changes nothing committed: neither the active homes nor the
+// homes seen (retired ones masked) record /, nothing re-resolves it, and
+// later reloads still apply.
+func TestReloadAliasRetargetedToRootAfterStagingRecordsNoRoot(t *testing.T) {
+	ta := filepath.Join(t.TempDir(), "claude-a")
+	if err := os.MkdirAll(ta, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ra, _ := filepath.EvalSymlinks(ta)
+	alias := filepath.Join(t.TempDir(), "claude-home")
+	retarget := func(to string) {
+		_ = os.Remove(alias)
+		if err := os.Symlink(to, alias); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retarget(ta)
+	_, d, path := reloadNode(t, homesCfg(alias))
+	var forbid [][]string
+	race := true
+	d.reloadMu.Lock()
+	d.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
+		forbid = append(forbid, d.jailMasks(c).ForbidReadable)
+		if race {
+			race = false
+			retarget("/")
+		}
+		return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, "bwrap 0.11.0"
+	}
+	d.unattended = func(*spec.Spec, *Config) bool { return false }
+	d.rootPaths = func(*Config) []string { return nil }
+	d.reloadMu.Unlock()
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("reload: %+v", res)
+	}
+	check := func(when string) {
+		t.Helper()
+		d.reloadMu.Lock()
+		active := slices.Clone(d.activeHomes)
+		d.reloadMu.Unlock()
+		retired := d.retiredEngineHomes(withHomes(&Config{AgentEngineHomes: map[string]string{"claude": alias}}, map[string]string{"claude": ra}))
+		for _, set := range [][]string{active, d.engineHomesSeen(), retired} {
+			if slices.ContainsFunc(set, func(s string) bool { return s == "/" || strings.HasSuffix(s, "=/") }) {
+				t.Fatalf("%s: / recorded: active %v seen %v retired %v", when, active, d.engineHomesSeen(), retired)
+			}
+		}
+		for _, f := range forbid {
+			if slices.Contains(f, "/") {
+				t.Fatalf("%s: / masked in a jail: %v", when, f)
+			}
+		}
+		if got := d.AgentExecutor.EngineHomes()["claude"]; got != ra {
+			t.Fatalf("%s: home in force %q, want %q", when, got, ra)
+		}
+		if !slices.Equal(active, []string{"claude=" + ra}) {
+			t.Fatalf("%s: active homes %v", when, active)
+		}
+	}
+	check("committed")
+	retarget(ta)
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("later reload: %+v", res)
+	}
+	check("later reload")
 }

@@ -351,3 +351,82 @@ func TestSessionTailerFindResumesAcrossPolls(t *testing.T) {
 		t.Fatal("the search was not let go once found")
 	}
 }
+
+// pauseAfterLooks makes polls look at n entries (one deadline check before
+// the batch read, one per entry) and then stop, as if out of time.
+func pauseAfterLooks(t *testing.T, n int) {
+	t.Helper()
+	ticks := 0
+	findNow = func() time.Time {
+		ticks++
+		if ticks > n+1 {
+			return time.Now().Add(time.Hour)
+		}
+		return time.Time{}
+	}
+	t.Cleanup(func() { findNow = time.Now })
+}
+
+// Review round 15 (P2-2): a live poll that passed projA before the
+// transcript appeared in it, and stopped there, leaves its search under
+// way; once the engine exits, ResetScan and the drain find the transcript.
+func TestSessionTailerDrainAfterResetScanFindsLateTranscript(t *testing.T) {
+	cfg := t.TempDir()
+	session := "0b4c3e5a-6f1d-4a3b-9c7e-2d5f8a1b0c9d"
+	const fillers = 9
+	for i := 0; i < fillers; i++ {
+		if err := os.MkdirAll(filepath.Join(cfg, "projects", "d"+strconv.Itoa(i)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	projA := filepath.Join(cfg, "projects", "projA")
+	if err := os.Mkdir(projA, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tl := NewSessionTailer(cfg, session, func(u UsageLine) string { return u.MessageID })
+	t.Cleanup(tl.Close)
+	pauseAfterLooks(t, fillers+1) // every entry, projA too, looked at
+	got, complete, err := tl.Poll(false)
+	if err != nil || complete || len(got) != 0 || tl.scan == nil || len(tl.pending) != 0 {
+		t.Fatalf("live poll: got=%v complete=%v err=%v scan=%v pending=%d", got, complete, err, tl.scan != nil, len(tl.pending))
+	}
+	if err := os.WriteFile(filepath.Join(projA, session+".jsonl"), []byte(usageLine("msg_late")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	findNow = time.Now
+	tl.ResetScan()
+	if tl.scan != nil || tl.pending != nil {
+		t.Fatal("ResetScan kept the search")
+	}
+	got, complete, err = tl.Poll(true)
+	if err != nil || !complete || len(got) != 1 || got[0].MessageID != "msg_late" {
+		t.Fatalf("drain: got=%+v complete=%v err=%v", got, complete, err)
+	}
+}
+
+// Review round 15 (P2-2): when the config directory cannot be opened, a
+// search under way is let go (its directory is no longer reachable as
+// configured).
+func TestSessionTailerConfigDirGoneLetsSearchGo(t *testing.T) {
+	cfg := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cfg, "projects", "a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cfg, "projects", "b"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tl := NewSessionTailer(cfg, "0b4c3e5a-6f1d-4a3b-9c7e-2d5f8a1b0c9d", func(u UsageLine) string { return u.MessageID })
+	t.Cleanup(tl.Close)
+	pauseAfterLooks(t, 1)
+	if _, complete, err := tl.Poll(false); err != nil || complete || tl.scan == nil {
+		t.Fatalf("live poll: complete=%v err=%v scan=%v", complete, err, tl.scan != nil)
+	}
+	if err := os.Rename(cfg, cfg+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Rename(cfg+".gone", cfg) })
+	tl.Poll(false)
+	if tl.scan != nil || tl.pending != nil {
+		t.Fatal("search kept after the config directory went away")
+	}
+}

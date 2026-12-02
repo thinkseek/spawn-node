@@ -74,6 +74,9 @@ type Config struct {
 	// the engine's HOME, a login made on this machine. Reloadable.
 	AgentEngineHomes   map[string]string `json:"agent_engine_homes,omitempty"`
 	parsedDrainTimeout time.Duration     // populated by LoadConfig
+	// configuredHomes is the engine homes as configured when
+	// AgentEngineHomes holds them as resolved (withHomes).
+	configuredHomes map[string]string
 }
 
 // maxFloorGB bounds a readiness floor (1 PiB).

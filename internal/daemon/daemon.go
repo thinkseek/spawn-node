@@ -153,10 +153,12 @@ type Node struct {
 	reprobe     func(ctx context.Context, base *spec.Spec, c *Config, jailVersion string) (*spec.Spec, map[string]string)
 	buildJail   func(ctx context.Context, c *Config) (*agentexec.Jail, string)
 	jailMasks   func(c *Config) agentexec.MaskSet // what buildJail's jail hides for c
-	// homesSeen is every engine home in force since boot (homesMu): one a
-	// reload retired stays hidden (its logins, its transcripts).
+	// homesSeen is every engine home in force since boot, as configured
+	// (with the directories it resolved to at boot or when staged) and as
+	// resolved (homesMu): one a reload retired stays hidden (its logins,
+	// its transcripts). Never resolved again.
 	homesMu   sync.Mutex
-	homesSeen map[string]bool
+	homesSeen map[string][]string
 	// activeHomes is the engine homes in force, each engine with every
 	// form (as configured, as resolved when committed): reloadMu.
 	activeHomes []string
@@ -169,7 +171,7 @@ type Node struct {
 	gatesInFlight, agentsInFlight func() int
 	unattended                    func(base *spec.Spec, c *Config) bool
 	rootPaths                     func(c *Config) []string
-	homeConflict                  func(c *Config) error // engine homes overlapping protected paths
+	homeConflict                  func(c *Config) error // engine homes (withHomes) overlapping protected paths
 	beforeClaim                   func()                // tests: between the lease snapshot and the claim
 	jailVersion                   string                // versions["agent-jail"] of the jail in force (reloadMu)
 	reloads                       reloadCounters
@@ -390,8 +392,7 @@ func Run(ctx context.Context, o Options) error {
 	for _, r := range c.L1Roots {
 		baseMasks.EngineHomeRoots = append(baseMasks.EngineHomeRoots, filepath.Join(r, "spawn-node"))
 	}
-	n.noteEngineHomes(c.AgentEngineHomes)
-	n.noteEngineHomes(canon)
+	n.noteEngineHomes(c.AgentEngineHomes, canon)
 	n.activeHomes = engineHomeForms(canon)
 	n.canonHomes = canon
 	// jailMasks is what the jail hides for a configuration whose engine
@@ -406,7 +407,7 @@ func Run(ctx context.Context, o Options) error {
 		for _, h := range c.AgentEngineHomes {
 			masks.EngineHomeRoots = append(masks.EngineHomeRoots, filepath.Dir(h))
 		}
-		masks.ForbidReadable = append(masks.ForbidReadable, n.retiredEngineHomes(c.AgentEngineHomes)...)
+		masks.ForbidReadable = append(masks.ForbidReadable, n.retiredEngineHomes(c)...)
 		return masks
 	}
 	// buildJail builds and probes the jail for a configuration's engine
@@ -418,15 +419,22 @@ func Run(ctx context.Context, o Options) error {
 		return unattendedOffered(base, c, nsSupported, o.Launcher == nil)
 	}
 	n.rootPaths = func(c *Config) []string { return rootWritePaths(st.Dir, o.Root, c) }
-	// A reload's engine homes also never overlap a home retired since boot
-	// (an active home over or under it would bind it back writable); a
-	// retired home configured again is in force, not retired.
+	// A reload's engine homes (c's as resolved when staged, withHomes:
+	// checked as configured and as resolved) also never overlap a home
+	// retired since boot (an active home over or under it would bind it
+	// back writable); a retired home configured again is in force, not
+	// retired.
 	n.homeConflict = func(c *Config) error {
-		if err := homeConflict(c); err != nil {
-			return err
-		}
-		if retired := n.retiredEngineHomes(c.AgentEngineHomes); len(retired) > 0 {
-			return engineHomeConflict(c.AgentEngineHomes, nil, retired, nil)
+		retired := n.retiredEngineHomes(c)
+		for _, homes := range []map[string]string{c.configuredHomes, c.AgentEngineHomes} {
+			if err := homeConflict(withHomes(c, homes)); err != nil {
+				return err
+			}
+			if len(retired) > 0 {
+				if err := engineHomeConflict(homes, nil, retired, nil); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	}
@@ -1248,17 +1256,6 @@ func ExitCode(err error) (int, bool) {
 	return 0, false
 }
 
-// homeForms are the forms of an engine home a mask must cover: its clean
-// path and, when it resolves, its real one (a symlink alias of a retired
-// home, or a home configured through one, is the same directory).
-func homeForms(h string) []string {
-	forms := []string{filepath.Clean(h)}
-	if r, err := filepath.EvalSymlinks(h); err == nil && r != forms[0] {
-		forms = append(forms, r)
-	}
-	return forms
-}
-
 // canonicalHomes is each engine home as the directory it resolves to
 // now; one that does not resolve to a directory is left out (its engine
 // has no home: runtime 2 refuses its grants).
@@ -1292,24 +1289,25 @@ func specHomes(homes, canon map[string]string) map[string]string {
 	return out
 }
 
-// withHomes is a copy of c with homes as its engine homes.
+// withHomes is a copy of c with homes (c's, as resolved) as its engine
+// homes; the configured ones are kept beside them (configuredHomes).
 func withHomes(c *Config, homes map[string]string) *Config {
 	cc := *c
+	if cc.configuredHomes == nil {
+		cc.configuredHomes = c.AgentEngineHomes
+	}
 	cc.AgentEngineHomes = homes
 	return &cc
 }
 
-// engineHomeForms is homes as "engine=form" for every form of each (the
-// path and the directory it resolves to now), sorted: two sets differ when
-// a home moved or a symlinked one now resolves elsewhere.
+// engineHomeForms is homes (canonical: resolved at boot or when staged,
+// never again here) as "engine=home", sorted: two sets differ when a home
+// moved or a symlinked one resolved elsewhere when staged.
 func engineHomeForms(homes map[string]string) []string {
 	var out []string
 	for eng, h := range homes {
-		if h == "" {
-			continue
-		}
-		for _, f := range homeForms(h) {
-			out = append(out, eng+"="+f)
+		if h != "" {
+			out = append(out, eng+"="+filepath.Clean(h))
 		}
 	}
 	slices.Sort(out)
@@ -1344,36 +1342,60 @@ func (n *Node) engineHomesSeen() []string {
 	return slices.Sorted(maps.Keys(n.homesSeen))
 }
 
-// noteEngineHomes adds homes (every form) to the engine homes seen since
-// boot.
-func (n *Node) noteEngineHomes(homes map[string]string) {
+// noteEngineHomes adds the engine homes as configured and canon (each
+// resolved at boot or when staged: nothing is resolved here) to the homes
+// seen since boot, a configured one with the directory it resolved to.
+func (n *Node) noteEngineHomes(configured, canon map[string]string) {
 	n.homesMu.Lock()
 	defer n.homesMu.Unlock()
 	if n.homesSeen == nil {
-		n.homesSeen = map[string]bool{}
+		n.homesSeen = map[string][]string{}
 	}
-	for _, h := range homes {
-		for _, f := range homeForms(h) {
-			n.homesSeen[f] = true
+	note := func(f, twin string) {
+		twins, ok := n.homesSeen[f]
+		if !ok {
+			n.homesSeen[f] = nil
+		}
+		if twin != "" && twin != f && !slices.Contains(twins, twin) {
+			n.homesSeen[f] = append(twins, twin)
+		}
+	}
+	for eng, h := range configured {
+		if h == "" {
+			continue
+		}
+		c, r := filepath.Clean(h), ""
+		if canon[eng] != "" {
+			r = filepath.Clean(canon[eng])
+			note(r, "")
+		}
+		note(c, r)
+	}
+	for eng, r := range canon {
+		if _, ok := configured[eng]; !ok && r != "" {
+			note(filepath.Clean(r), "")
 		}
 	}
 }
 
-// retiredEngineHomes are the engine homes seen since boot of which no
-// form (the path, the directory it resolves to) is a form of an active
-// home, sorted: an alias of a home in force is never masked over it.
-func (n *Node) retiredEngineHomes(active map[string]string) []string {
+// retiredEngineHomes are the engine homes seen since boot of which
+// neither the home nor a directory it resolved to is one of c's engine
+// homes (as given, and as configured when given resolved: never resolved
+// here), sorted: an alias of a home in force is never masked over it.
+func (n *Node) retiredEngineHomes(c *Config) []string {
 	inUse := map[string]bool{}
-	for _, a := range active {
-		for _, f := range homeForms(a) {
-			inUse[f] = true
+	for _, homes := range []map[string]string{c.AgentEngineHomes, c.configuredHomes} {
+		for _, a := range homes {
+			if a != "" {
+				inUse[filepath.Clean(a)] = true
+			}
 		}
 	}
 	n.homesMu.Lock()
 	defer n.homesMu.Unlock()
 	var out []string
-	for h := range n.homesSeen {
-		if !slices.ContainsFunc(homeForms(h), func(f string) bool { return inUse[f] }) {
+	for h, twins := range n.homesSeen {
+		if !inUse[h] && !slices.ContainsFunc(twins, func(f string) bool { return inUse[f] }) {
 			out = append(out, h)
 		}
 	}
