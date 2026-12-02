@@ -135,6 +135,10 @@ type Tiers struct {
 	roots []string
 	held  map[string]Lease
 	seq   uint64
+	// retained are former L1 roots (no longer configured) whose job
+	// directories are still there: kept in L1Roots (masked) until swept,
+	// never in roots (never chosen, never evicted from).
+	retained map[string]bool
 }
 
 // New makes the tiers of cfg (a nil L0 is an empty budget).
@@ -164,8 +168,8 @@ func (t *Tiers) Roots() []string {
 }
 
 // L1Roots are every L1 root a job may sit under, sorted: the roots in
-// force and the roots of leases still held (a reload keeps their root). A
-// nil Tiers has none.
+// force, the roots of leases still held (a reload keeps their root) and
+// the retained former roots (RetainRoot). A nil Tiers has none.
 func (t *Tiers) L1Roots() []string {
 	if t == nil {
 		return nil
@@ -177,12 +181,43 @@ func (t *Tiers) L1Roots() []string {
 			out = append(out, l.Root)
 		}
 	}
+	for r := range t.retained {
+		out = append(out, r)
+	}
 	t.mu.Unlock()
 	if len(out) == 0 {
 		return nil
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// RetainRoot keeps root, a former L1 root still holding job directories,
+// in L1Roots until ReleaseRetainedRoot (never a root jobs are placed on).
+func (t *Tiers) RetainRoot(root string) {
+	if t == nil || root == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.retained == nil {
+		t.retained = map[string]bool{}
+	}
+	t.retained[filepath.Clean(root)] = true
+}
+
+// ReleaseRetainedRoot drops root from the retained roots (RetainRoot),
+// reporting whether it was one.
+func (t *Tiers) ReleaseRetainedRoot(root string) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	root = filepath.Clean(root)
+	was := t.retained[root]
+	delete(t.retained, root)
+	return was
 }
 
 // JobDirs are where L1 jobs live under each root, made now (0o700) so a

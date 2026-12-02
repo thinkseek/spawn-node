@@ -430,3 +430,49 @@ func TestSessionTailerConfigDirGoneLetsSearchGo(t *testing.T) {
 		t.Fatal("search kept after the config directory went away")
 	}
 }
+
+// Review round 28 (P2-2): a poll returns at most MaxPollLines usage lines;
+// 1,200 lines (with non-usage lines among them) come back across several
+// polls, each once, in order, with complete only once all are read.
+func TestSessionTailerPollLineBound(t *testing.T) {
+	for _, drain := range []bool{false, true} {
+		_, file, tl := tailerFixture(t)
+		var b strings.Builder
+		for i := range 1200 {
+			b.WriteString(usageLine("msg_" + strconv.Itoa(i)))
+			if i%7 == 0 {
+				b.WriteString(`{"type":"user","message":{"content":"x"}}` + "\n")
+			}
+		}
+		if err := os.WriteFile(file, []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for polls := 0; ; polls++ {
+			if polls > 20 {
+				t.Fatalf("drain %v: no end after %d polls (%d lines)", drain, polls, len(ids))
+			}
+			got, complete, err := tl.Poll(drain)
+			if err != nil || len(got) > MaxPollLines {
+				t.Fatalf("drain %v: %d lines, %v", drain, len(got), err)
+			}
+			for _, u := range got {
+				ids = append(ids, u.MessageID)
+			}
+			if complete {
+				break
+			}
+			if len(got) == 0 {
+				t.Fatalf("drain %v: an incomplete poll with nothing", drain)
+			}
+		}
+		if len(ids) != 1200 {
+			t.Fatalf("drain %v: %d lines", drain, len(ids))
+		}
+		for i, id := range ids {
+			if id != "msg_"+strconv.Itoa(i) {
+				t.Fatalf("drain %v: line %d is %s", drain, i, id)
+			}
+		}
+	}
+}

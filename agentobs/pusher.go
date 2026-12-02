@@ -222,6 +222,10 @@ func (p *Pusher) loseUsageLocked(terminal string, items []queuedItem) {
 	}
 }
 
+// QueueCap is the events a terminal's queue holds before the oldest are
+// evicted (MaxQueuePerTerminal).
+func (p *Pusher) QueueCap() int { return p.cfg.MaxQueuePerTerminal }
+
 // Pending returns how many unsent events are queued for terminal.
 func (p *Pusher) Pending(terminal string) int {
 	p.mu.Lock()

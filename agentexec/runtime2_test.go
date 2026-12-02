@@ -1154,3 +1154,79 @@ func TestOneshotNeedsWorkspaceAndJail(t *testing.T) {
 		t.Fatalf("a refusal kept a slot: %v", e.used)
 	}
 }
+
+// Review round 28 (P2-2): the final drain of a transcript longer than the
+// pusher's queue (60 usage lines, a queue of 16, a poll of up to
+// MaxPollLines) waits for the gateway's acknowledgement whenever the
+// queue is full: every line delivered, none evicted (UsageLost 0).
+func TestDrainUsageNeverOverrunsQueue(t *testing.T) {
+	cfgDir := t.TempDir()
+	session := "0b4c3e5a-6f1d-4a3b-9c7e-2d5f8a1b0c9d"
+	if err := os.MkdirAll(filepath.Join(cfgDir, "projects", "p"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for i := range 60 {
+		b.WriteString(`{"type":"assistant","timestamp":"2026-11-04T05:46:12.345Z","message":{"id":"msg_` + strconv.Itoa(i) +
+			`","model":"m","usage":{"input_tokens":1}}}` + "\n")
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "projects", "p", session+".jsonl"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, primPriv, _ := ed25519.GenerateKey(rand.Reader)
+	_, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
+	signer := &r2Signer{priv: nodePriv, nodeID: proto.KeyID(nodePriv.Public().(ed25519.PublicKey)), bootID: strings.Repeat("a", 32)}
+	var mu sync.Mutex
+	var delivered, maxBatch int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var push proto.AgentEventsPush
+		_ = json.Unmarshal(body, &push)
+		mu.Lock()
+		delivered += len(push.Events)
+		maxBatch = max(maxBatch, len(push.Events))
+		mu.Unlock()
+		seq, _ := proto.ParseDecimal(r.Header.Get(proto.HeaderNodeSeq))
+		env := proto.Envelope{NodeID: signer.nodeID, BootID: signer.bootID, Seq: seq}
+		ans, _ := json.Marshal(proto.AgentEventsAnswer{V: 1, ServerTimeMs: uint64(time.Now().UnixMilli()), TerminalAddress: "n1/" + push.Terminal,
+			Received: uint64(len(push.Events)), Inserted: uint64(len(push.Events))})
+		hdr, _ := proto.SignResponse(primPriv, env, 200, uint64(time.Now().UnixMilli()), ans)
+		for k, v := range hdr {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write(ans)
+	}))
+	t.Cleanup(srv.Close)
+	tgw, _ := transport.ParseGateway(srv.URL, srv.Client())
+	cs, err := agentobs.OpenCursorStore(filepath.Join(t.TempDir(), agentobs.CursorsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pusher, err := agentobs.NewPusher(agentobs.PusherConfig{Gateway: tgw, Signer: signer, Primary: primPriv.Public().(ed25519.PublicKey), Cursors: cs,
+		FlushInterval: time.Hour, MaxQueuePerTerminal: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(Config{WorkRoot: t.TempDir(), Node: "n1", BootID: signer.bootID, Capacities: map[string]int64{"agent_claude": 1},
+		Herdr: &procHerdr{}, Pusher: pusher, Cursors: cs, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	j := &Job{e: e, g: &proto.Grant{JobID: "agent-0123456789", LeaseEpoch: 2}, in: proto.AgentGrantInputs{Engine: "claude"},
+		localTerm: LocalTerminalName("agent-0123456789"), ctx: ctx,
+		r2: &r2{configDir: cfgDir, tailDir: cfgDir, session: session}}
+	if !j.drainUsage() {
+		t.Fatalf("drain failed: %s", j.logBuf.buf)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if lost := pusher.UsageLost(j.localTerm); lost != 0 || delivered != 60 || j.usageFailed {
+		t.Fatalf("lost %d, delivered %d, failed %v", lost, delivered, j.usageFailed)
+	}
+	if maxBatch > 16 {
+		t.Fatalf("a push of %d events: the queue went over its cap", maxBatch)
+	}
+}

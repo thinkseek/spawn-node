@@ -8,15 +8,20 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/identity"
+	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/leases"
+	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/spec"
 	"github.com/thinkseek/spawn-node/tiers"
 )
@@ -311,5 +316,52 @@ func TestRejailReprobesFromConfiguredSpec(t *testing.T) {
 	}
 	if n.AgentExecutor.Jail() == nil {
 		t.Fatal("the executor kept no jail")
+	}
+}
+
+// Review round 28 (P2-1): an agent-launches.json that cannot be decoded
+// stops startup: which agents may still run, and where, is unknown. No
+// job directory is swept, no beat sent, no job admitted.
+func TestStartupFailsOnCorruptLaunches(t *testing.T) {
+	n := newNode(t)
+	l1 := t.TempDir()
+	n.cfg.L1Roots, n.cfg.L1CapMB = []string{l1}, 1024
+	dir := filepath.Join(l1, "spawn-node", "agent", "agent-0123456789.1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(n.root, "state")
+	if err := os.WriteFile(filepath.Join(state, agentexec.LaunchesFile), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var beats atomic.Int64
+	n.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
+		beats.Add(1)
+		return n.gw.Ack(proto.Ack{NextBeatMs: 30, LeaseTTLS: 90})
+	}
+	st, err := identity.Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	o := Options{Gateway: n.g, Root: n.root, State: st, Config: n.cfg,
+		MinNextBeat: 20 * time.Millisecond, EdgeSpacing: 20 * time.Millisecond,
+		Ready: func(*Node) { t.Error("ready with an unreadable launches file") }}
+	n.hermetic(&o)
+	done := make(chan error, 1)
+	go func() { done <- Run(context.Background(), o) }()
+	select {
+	case err = <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatal("startup did not stop")
+	}
+	if err == nil || !strings.Contains(err.Error(), "reconcile agents") {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("a job directory was swept: %v", err)
+	}
+	if b := beats.Load(); b != 0 {
+		t.Fatalf("%d beats sent", b)
 	}
 }

@@ -533,6 +533,18 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	defer n.Leases.Close()
+	// Former L1 roots still holding job directories (a lease's, a
+	// launch's, or left unswept) stay masked: by every gate and every
+	// agent jail (the jail is rebuilt over them after reconcile).
+	persistedRoots, err := loadL1Roots(st.Dir)
+	if err != nil {
+		return fmt.Errorf("startup: %w", err)
+	}
+	jobDirs := n.Leases.JobDirs()
+	for _, d := range launchDirs {
+		jobDirs = append(jobDirs, d)
+	}
+	n.retainFormerRoots(c.L1Roots, persistedRoots, jobDirs, logf)
 	// Before the leases close (defers run last-first): agents still
 	// settling stop waiting at once (their charges withheld), so a lease
 	// kill waiting on a settling job's Done never holds up shutdown.
@@ -750,7 +762,10 @@ func Run(ctx context.Context, o Options) error {
 		running, _ := n.Leases.Snapshot()
 		return slices.ContainsFunc(running, func(h leases.Held) bool { return h.JobEpoch == je })
 	}); err != nil {
-		logf("startup: reconcile agents left by the last run: %v", err)
+		// The launches file unreadable: which agents may still run, and
+		// whose directories they use, is unknown. Nothing is swept and no
+		// job admitted.
+		return fmt.Errorf("startup: reconcile agents left by the last run: %w", err)
 	}
 	// A job restored on an L1 root no longer configured still sits there:
 	// every jail from the first beat masks that root too.
@@ -763,6 +778,7 @@ func Run(ctx context.Context, o Options) error {
 		agentCaps = agentCapacitiesFromSpec(effSpec)
 		agentPoll = len(agentCaps) > 0 || len(c.AgentEngines) > 0 || o.HerdrClient != nil
 	}
+	n.persistL1Roots()
 	if rm := n.sweepJobDirs(); len(rm) > 0 {
 		logf("startup: removed %d job directories no lease holds", len(rm))
 	}
@@ -1120,7 +1136,10 @@ func (n *Node) sweepJobDirs() []string {
 	if n.Leases == nil || n.Tiers == nil {
 		return nil
 	}
-	roots := n.Tiers.Roots()
+	// Every L1 root a job directory may be on: the configured ones, those
+	// of leases held and the retained former ones (swept once their
+	// leases are acknowledged, then released).
+	roots := n.Tiers.L1Roots()
 	if len(roots) == 0 {
 		return nil
 	}
@@ -1144,6 +1163,9 @@ func (n *Node) sweepJobDirs() []string {
 		claimed = ClaimJobDirs(roots, func(name string) bool { return leased[name] || reserved(name) || agents[name] })
 	})
 	RemoveClaimed(roots)
+	if n.releaseDrainedRoots() {
+		n.persistL1Roots()
+	}
 	return claimed
 }
 

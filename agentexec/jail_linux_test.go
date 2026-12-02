@@ -481,16 +481,19 @@ func TestJailRefusesMaskAliases(t *testing.T) {
 	}
 }
 
-// Review rounds 26 (P2-1) and 27: in the real jail (bwrap --unshare-pid
-// --proc /proc), an engine that leaves detached background processes
-// behind and exits at once does not keep them running through the
-// hand-back: agent-wrap (pid 2 there) kills and waits for them first. One
-// writes late.txt into the workspace from 100 ms on (every 20 ms) and
-// touches out/beat every 10 ms: on an L1 job (its workspace kept after
-// the jail) late.txt is in neither the workspace nor the commit handed
-// back (HEAD is the base), and the last beat is before handoff.json.
+// Review rounds 26 (P2-1), 27 and 28 (P2-3): in the real jail (bwrap
+// --unshare-pid --proc /proc), an engine that leaves a detached process
+// behind and exits at once does not keep it alive into the hand-back:
+// agent-wrap (pid 2 there) kills and waits for it first. Checked without
+// timing: agent-wrap's git is a wrapper that, at the first git once the
+// engine recorded its leftover's pid (the hand-back's first git), records
+// whether that process is still alive (and fails the hand-back if so).
 func TestJailQuiescesLeftoverEngineChild(t *testing.T) {
 	bwrap := bwrapOrSkip(t)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git")
+	}
 	base := os.Getenv("SPAWN_JAIL_TEST_ROOT") // outside /tmp, which the jail masks
 	if base == "" {
 		base, _ = os.UserHomeDir()
@@ -510,7 +513,7 @@ func TestJailQuiescesLeftoverEngineChild(t *testing.T) {
 	state, homes := mk("state"), mk("homes")
 	home := mk("homes/claude")
 	dir := mk("l1/spawn-node/agent/job-0000000002.1")
-	mk("l1/spawn-node/agent/job-0000000002.1/l1/tmp")
+	mk("l1/spawn-node/agent/job-0000000002.1/l0")
 	out := mk("l1/spawn-node/agent/job-0000000002.1/out")
 	src := mk("src")
 	for _, a := range [][]string{{"init", "-q"}, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "b"}} {
@@ -536,20 +539,39 @@ func TestJailQuiescesLeftoverEngineChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	self := filepath.Join(mk("bin"), "spawn-node")
+	binDir := mk("bin")
+	self := filepath.Join(binDir, "spawn-node")
 	if err := os.WriteFile(self, bin, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// The probe: before the engine recorded its leftover, plain git (the
+	// clone and checkout); at the first git after, the leftover's state.
+	probe := filepath.Join(out, "quiesce-probe")
+	gitWrap := filepath.Join(binDir, "git-probe")
+	script := `#!/bin/sh
+out='` + out + `'
+if [ -f "$out/child.pid" ] && [ ! -e "$out/quiesce-probe" ]; then
+  pid=$(cat "$out/child.pid")
+  if [ -r "/proc/$pid/stat" ] && [ "$(sed 's/^.*) //' "/proc/$pid/stat" | cut -d' ' -f1)" != Z ]; then
+    echo ALIVE_AT_HANDBACK >"$out/quiesce-probe"
+    exit 99
+  fi
+  echo DEAD_BEFORE_HANDBACK >"$out/quiesce-probe"
+fi
+exec '` + realGit + `' "$@"
+`
+	if err := os.WriteFile(gitWrap, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	engine := `o=$1
-nohup sh -c 'while :; do touch "$1/beat"; sleep 0.01; done' sh "$o" </dev/null >/dev/null 2>&1 &
-nohup sh -c 'sleep 0.1; while :; do echo late >>late.txt; sleep 0.02; done' </dev/null >/dev/null 2>&1 &
 nohup sleep 60 </dev/null >/dev/null 2>&1 &
-while [ ! -e "$o/beat" ]; do sleep 0.01; done
+echo $! >"$o/child.pid.part" && mv "$o/child.pid.part" "$o/child.pid"
+while [ ! -e "/proc/$(cat "$o/child.pid")" ]; do sleep 0.01; done
 exit 0
 `
 	j := Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: []string{state, "/tmp", "/dev/shm", homes}}
-	argv, err := j.Argv(Launch{Ask: tiers.Ask{Tier: tiers.L1, MB: 4}, Dir: dir, Home: home, Self: self, Mirror: mirror, Base: baseCommit,
-		Engine: []string{"/bin/sh", "-c", engine, "sh", out},
+	argv, err := j.Argv(Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 4}, Dir: dir, Home: home, Self: self, Mirror: mirror, Base: baseCommit,
+		Git: gitWrap, Engine: []string{"/bin/sh", "-c", engine, "sh", out}, Visible: []string{gitWrap, realGit},
 		Env: map[string]string{"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@a",
 			"GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@a"}})
 	if err != nil {
@@ -559,42 +581,20 @@ exit 0
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
-	start := time.Now()
 	o, err := cmd.CombinedOutput()
+	got, _ := os.ReadFile(probe)
+	if strings.TrimSpace(string(got)) != "DEAD_BEFORE_HANDBACK" {
+		t.Fatalf("the leftover at the hand-back's first git: %q (%v)\n%s", got, err, o)
+	}
 	if err != nil {
 		t.Fatalf("jailed agent-wrap: %v\n%s", err, o)
 	}
-	if time.Since(start) > 30*time.Second {
-		t.Fatalf("waited on the leftover sleep: %v", time.Since(start))
-	}
-	hi, err := os.Stat(filepath.Join(out, HandoffFile))
+	b, err = os.ReadFile(filepath.Join(out, HandoffFile))
 	if err != nil {
 		t.Fatalf("no hand-back: %v\n%s", err, o)
 	}
-	bi, err := os.Stat(filepath.Join(out, "beat"))
-	if err != nil {
-		t.Fatalf("the leftover never ran: %v\n%s", err, o)
-	}
-	if !bi.ModTime().Before(hi.ModTime()) {
-		t.Fatalf("the leftover ran on through the hand-back: beat %v, handoff %v", bi.ModTime(), hi.ModTime())
-	}
-	time.Sleep(100 * time.Millisecond)
-	if bi2, err := os.Stat(filepath.Join(out, "beat")); err != nil || !bi2.ModTime().Equal(bi.ModTime()) {
-		t.Fatalf("the leftover outlived the jail: %v", err)
-	}
-	ws := filepath.Join(ScratchDir(dir, tiers.L1), "ws")
-	if _, err := os.Stat(filepath.Join(ws, ".git")); err != nil {
-		t.Fatalf("the L1 workspace is gone: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(ws, "late.txt")); !os.IsNotExist(err) {
-		t.Fatalf("a leftover wrote the workspace after the engine exited: %v", err)
-	}
-	b, err = os.ReadFile(filepath.Join(out, HandoffFile))
-	if err != nil {
-		t.Fatal(err)
-	}
 	var h Handoff
-	if err := json.Unmarshal(b, &h); err != nil || h.Head != baseCommit || h.BundleBytes != 0 {
+	if err := json.Unmarshal(b, &h); err != nil || h.Head != baseCommit {
 		t.Fatalf("handed back %s %v (base %s)", b, err, baseCommit)
 	}
 }
