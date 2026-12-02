@@ -380,6 +380,12 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	if err := proto.CheckGrantEnvForKind(proto.JobKindAgent, g.Env); err != nil {
 		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
 	}
+	// An unattended (oneshot) grant runs only in a workspace, jailed:
+	// never in runtime 1, whatever the jail's state (a failed rebuild
+	// leaves none).
+	if in.PromptMode == "oneshot" && (in.Workspace == nil || e.Jail() == nil) {
+		return nil, refuse("%s: an unattended (oneshot) grant needs a workspace and the agent jail", proto.UnreadyExecutorMissing)
+	}
 	if in.Workspace != nil {
 		client, sock, err := e.herdrEndpoint()
 		if err != nil {

@@ -1173,3 +1173,23 @@ func masksOf(d *Node, c *Config) agentexec.MaskSet {
 	}
 	return m
 }
+
+// Review round 27 (P2-2): a relative agent_work_root is made absolute once
+// at startup: the jail masks it (and every job directory goes under it)
+// by an absolute path.
+func TestRelativeAgentWorkRootMaskedAbsolute(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	want, err := filepath.Abs("rel-agent-work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, d, _ := reloadNode(t, `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_work_root":"rel-agent-work"}`)
+	d.reloadMu.Lock()
+	m := masksOf(d, d.cfg)
+	work := d.agentWork
+	d.reloadMu.Unlock()
+	if m.AgentRoot != want || work != want {
+		t.Fatalf("agent root %q, agent work %q, want %q", m.AgentRoot, work, want)
+	}
+}

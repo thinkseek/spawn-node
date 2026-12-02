@@ -55,6 +55,10 @@ func TestPrepareShieldsL1GateRootsAndMasksAgentRoots(t *testing.T) {
 	}
 	h.exec.cfg.Tiers = tiers.New(tiers.Config{L0: watchdog.NewBudget(65536), NoRAMBound: true,
 		L1CapMB: 1 << 20, L1Roots: []string{l1b, l1a}, Statfs: statfs})
+	// An L0 agent restored after a restart, its job directory on an L1
+	// root since removed (round 27, P1-1): still shielded and masked.
+	removed := filepath.Join(base, "data09")
+	h.exec.cfg.Tiers.ForceHold("agent-0ld0000001.2", tiers.Ask{Tier: tiers.L0, MB: 1}, removed)
 	lc := &planCapture{}
 	h.exec.cfg.Launcher = lc
 	ctl := h.controller(fakeGate{}, nil)
@@ -77,7 +81,7 @@ func TestPrepareShieldsL1GateRootsAndMasksAgentRoots(t *testing.T) {
 	if filepath.Dir(plan.Slot) != gate(l1b) {
 		t.Fatalf("slot %s not under %s", plan.Slot, gate(l1b))
 	}
-	for _, d := range []string{gate(l1a), gate(l1b), filepath.Join(h.exec.cfg.WorkRoot, "w")} {
+	for _, d := range []string{gate(l1a), gate(l1b), gate(removed), filepath.Join(h.exec.cfg.WorkRoot, "w")} {
 		if !slices.Contains(plan.Guarded, d) {
 			t.Errorf("%s not guarded: %v", d, plan.Guarded)
 		}
@@ -85,7 +89,7 @@ func TestPrepareShieldsL1GateRootsAndMasksAgentRoots(t *testing.T) {
 			t.Errorf("%s not shielded: %v", d, plan.Shields)
 		}
 	}
-	for _, r := range []string{l1a, l1b} {
+	for _, r := range []string{l1a, l1b, removed} {
 		if !slices.Contains(plan.Mask, agent(r)) {
 			t.Errorf("%s not masked: %v", agent(r), plan.Mask)
 		}
@@ -164,5 +168,35 @@ func TestPrepareMasksAgentWorkRootWithoutL1(t *testing.T) {
 	}
 	if fi, err := os.Stat(agentWork); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
 		t.Fatalf("%s: %v %v", agentWork, fi, err)
+	}
+}
+
+// Review round 27 (P2-2): a relative AgentWorkRoot (a direct caller's) is
+// masked by its absolute path.
+func TestPrepareMasksRelativeAgentWorkRootAbsolute(t *testing.T) {
+	h := newHarness(t)
+	ctl := h.controller(fakeGate{}, nil) // its fixtures are relative to the package
+	t.Chdir(t.TempDir())
+	want, err := filepath.Abs("rel-agent-work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.exec.cfg.AgentWorkRoot = "rel-agent-work"
+	lc := &planCapture{}
+	h.exec.cfg.Launcher = lc
+	g := h.grant(1, ctl, 60, nil)
+	jj, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(jj.(*Job))
+	lc.mu.Lock()
+	plans := slices.Clone(lc.plans)
+	lc.mu.Unlock()
+	if len(plans) != 1 || !slices.Contains(plans[0].Mask, want) || slices.Contains(plans[0].Mask, "rel-agent-work") {
+		t.Fatalf("masks %v, want %s\n%s", plans, want, h.logs.String())
+	}
+	if fi, err := os.Stat(want); err != nil || !fi.IsDir() {
+		t.Fatalf("%s: %v", want, err)
 	}
 }

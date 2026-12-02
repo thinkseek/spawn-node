@@ -4,6 +4,7 @@ package agentexec
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -480,12 +481,14 @@ func TestJailRefusesMaskAliases(t *testing.T) {
 	}
 }
 
-// Review round 26 (P2-1): in the real jail (bwrap --unshare-pid --proc
-// /proc), an engine that leaves a detached background process behind and
-// exits at once does not keep it running through the hand-back:
-// agent-wrap (pid 2 there) kills and waits for it first. The leftover
-// touches out/beat every 10 ms: its last touch is before handoff.json is
-// written, and the hand-back completes.
+// Review rounds 26 (P2-1) and 27: in the real jail (bwrap --unshare-pid
+// --proc /proc), an engine that leaves detached background processes
+// behind and exits at once does not keep them running through the
+// hand-back: agent-wrap (pid 2 there) kills and waits for them first. One
+// writes late.txt into the workspace from 100 ms on (every 20 ms) and
+// touches out/beat every 10 ms: on an L1 job (its workspace kept after
+// the jail) late.txt is in neither the workspace nor the commit handed
+// back (HEAD is the base), and the last beat is before handoff.json.
 func TestJailQuiescesLeftoverEngineChild(t *testing.T) {
 	bwrap := bwrapOrSkip(t)
 	base := os.Getenv("SPAWN_JAIL_TEST_ROOT") // outside /tmp, which the jail masks
@@ -507,7 +510,7 @@ func TestJailQuiescesLeftoverEngineChild(t *testing.T) {
 	state, homes := mk("state"), mk("homes")
 	home := mk("homes/claude")
 	dir := mk("l1/spawn-node/agent/job-0000000002.1")
-	mk("l1/spawn-node/agent/job-0000000002.1/l0")
+	mk("l1/spawn-node/agent/job-0000000002.1/l1/tmp")
 	out := mk("l1/spawn-node/agent/job-0000000002.1/out")
 	src := mk("src")
 	for _, a := range [][]string{{"init", "-q"}, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "b"}} {
@@ -539,12 +542,13 @@ func TestJailQuiescesLeftoverEngineChild(t *testing.T) {
 	}
 	engine := `o=$1
 nohup sh -c 'while :; do touch "$1/beat"; sleep 0.01; done' sh "$o" </dev/null >/dev/null 2>&1 &
+nohup sh -c 'sleep 0.1; while :; do echo late >>late.txt; sleep 0.02; done' </dev/null >/dev/null 2>&1 &
 nohup sleep 60 </dev/null >/dev/null 2>&1 &
 while [ ! -e "$o/beat" ]; do sleep 0.01; done
 exit 0
 `
 	j := Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: []string{state, "/tmp", "/dev/shm", homes}}
-	argv, err := j.Argv(Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 4}, Dir: dir, Home: home, Self: self, Mirror: mirror, Base: baseCommit,
+	argv, err := j.Argv(Launch{Ask: tiers.Ask{Tier: tiers.L1, MB: 4}, Dir: dir, Home: home, Self: self, Mirror: mirror, Base: baseCommit,
 		Engine: []string{"/bin/sh", "-c", engine, "sh", out},
 		Env: map[string]string{"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@a",
 			"GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@a"}})
@@ -577,5 +581,20 @@ exit 0
 	time.Sleep(100 * time.Millisecond)
 	if bi2, err := os.Stat(filepath.Join(out, "beat")); err != nil || !bi2.ModTime().Equal(bi.ModTime()) {
 		t.Fatalf("the leftover outlived the jail: %v", err)
+	}
+	ws := filepath.Join(ScratchDir(dir, tiers.L1), "ws")
+	if _, err := os.Stat(filepath.Join(ws, ".git")); err != nil {
+		t.Fatalf("the L1 workspace is gone: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(ws, "late.txt")); !os.IsNotExist(err) {
+		t.Fatalf("a leftover wrote the workspace after the engine exited: %v", err)
+	}
+	b, err = os.ReadFile(filepath.Join(out, HandoffFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h Handoff
+	if err := json.Unmarshal(b, &h); err != nil || h.Head != baseCommit || h.BundleBytes != 0 {
+		t.Fatalf("handed back %s %v (base %s)", b, err, baseCommit)
 	}
 }

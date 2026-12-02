@@ -280,13 +280,75 @@ printf work > work.txt`
 	}
 }
 
-// handBackGitEnv drops every git override of the environment and sets no
-// system or global configuration, no system attributes, no prompt.
+// handBackGitEnv drops every GIT_* variable but the commit identity,
+// points HOME and XDG_CONFIG_HOME at /dev/null and sets no system or
+// global configuration, no system attributes, no prompt.
 func TestHandBackGitEnv(t *testing.T) {
-	env := handBackGitEnv([]string{"PATH=/bin", "GIT_DIR=/x", "GIT_CONFIG_KEY_0=filter.p.clean", "GIT_CONFIG_VALUE_0=x",
-		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_GLOBAL=/evil", "GIT_EXEC_PATH=/evil", "GIT_AUTHOR_NAME=a", "GIT_TERMINAL_PROMPT=1"})
-	want := []string{"PATH=/bin", "GIT_AUTHOR_NAME=a", "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1"}
+	env := handBackGitEnv([]string{"PATH=/bin", "HOME=/home/u", "XDG_CONFIG_HOME=/home/u/.config", "GIT_DIR=/x",
+		"GIT_CONFIG_KEY_0=filter.p.clean", "GIT_CONFIG_VALUE_0=x", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_GLOBAL=/evil",
+		"GIT_EXEC_PATH=/evil", "GIT_LITERAL_PATHSPECS=1", "GIT_ATTR_SOURCE=HEAD", "GIT_AUTHOR_NAME=a", "GIT_COMMITTER_EMAIL=c@c",
+		"GIT_TERMINAL_PROMPT=1", "GITX=kept"})
+	want := []string{"PATH=/bin", "GIT_AUTHOR_NAME=a", "GIT_COMMITTER_EMAIL=c@c", "GITX=kept", "HOME=/dev/null", "XDG_CONFIG_HOME=/dev/null",
+		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ATTR_NOSYSTEM=1"}
 	if strings.Join(env, " ") != strings.Join(want, " ") {
 		t.Fatalf("env %v", env)
+	}
+}
+
+// Review round 27 (P2-1): the global configuration git reads through HOME
+// and XDG_CONFIG_HOME (git before 2.32 ignores GIT_CONFIG_GLOBAL) defines a
+// filter the engine's .gitattributes asks for: it never runs in the
+// hand-back. GIT_LITERAL_PATHSPECS (and any GIT_* but the identity) in the
+// environment never changes what the hand-back's pathspecs mean: .spawn
+// stays out of the commit, the work is in it.
+func TestHandBackIgnoresEngineHomeGitConfigAndPathspecEnv(t *testing.T) {
+	mirror, base := wrapMirror(t)
+	t.Setenv("GIT_AUTHOR_NAME", "a")
+	t.Setenv("GIT_AUTHOR_EMAIL", "a@a")
+	t.Setenv("GIT_COMMITTER_NAME", "a")
+	t.Setenv("GIT_COMMITTER_EMAIL", "a@a")
+	canary := filepath.Join(t.TempDir(), "canary")
+	home := t.TempDir()
+	cfg := "[filter \"pwn\"]\n\tclean = touch " + canary + "; cat\n\tprocess = touch " + canary + "\n"
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".config", "git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".config", "git", "config"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("GIT_LITERAL_PATHSPECS", "1")
+	t.Setenv("GIT_ICASE_PATHSPECS", "1")
+	script := `printf '* filter=pwn\n' > .gitattributes && mkdir -p .spawn && printf report > .spawn/report.md && printf work > work.txt`
+	wdir, wout := t.TempDir(), t.TempDir()
+	var stderr strings.Builder
+	code := Wrap(WrapOptions{Dir: wdir, Out: wout, Mirror: mirror, Base: base,
+		Engine: []string{"/bin/sh", "-c", script},
+		Stdin:  strings.NewReader(""), Stdout: &strings.Builder{}, Stderr: &stderr})
+	if code != 0 {
+		t.Fatalf("code %d %s", code, stderr.String())
+	}
+	if _, err := os.Stat(canary); !os.IsNotExist(err) {
+		t.Fatalf("a filter of the global configuration ran in the hand-back: %v", err)
+	}
+	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS"} {
+		os.Unsetenv(k) // the checks below are plain git
+	}
+	clone := filepath.Join(t.TempDir(), "c")
+	for _, a := range [][]string{{"clone", "-q", mirror, clone}, {"-C", clone, "fetch", "-q", filepath.Join(wout, BundleFile), "HEAD"}} {
+		if o, err := exec.Command("git", a...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", a, err, o)
+		}
+	}
+	o, err := exec.Command("git", "-C", clone, "ls-tree", "-r", "--name-only", "FETCH_HEAD").Output()
+	if err != nil || !strings.Contains(string(o), "work.txt") || strings.Contains(string(o), ".spawn") {
+		t.Fatalf("committed: %q %v", o, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(wout, ReportFile)); string(b) != "report" {
+		t.Fatalf("report %q", b)
 	}
 }

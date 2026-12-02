@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/leases"
@@ -1115,5 +1117,40 @@ func TestRuntime2WatchdogKillWritesNoUsageAck(t *testing.T) {
 	defer gw.mu.Unlock()
 	if gw.acked || strings.Contains(meta, `"agent_return"`) || !strings.Contains(meta, `"wrapper_error":"`+result.WrapTmpfsBudgetExceeded+`"`) {
 		t.Fatalf("acked=%v meta=%s", gw.acked, meta)
+	}
+}
+
+// Review round 27 (P1-3): an unattended (oneshot) grant without a
+// workspace is refused before any runtime is chosen, with the jail in
+// force or none (a failed rebuild): never admitted to runtime 1,
+// unjailed. One with a workspace is refused while there is no jail.
+func TestOneshotNeedsWorkspaceAndJail(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	_ = os.MkdirAll(home, 0o700)
+	e, err := New(Config{WorkRoot: root, Capacities: map[string]int64{"agent_claude": 2, "agent_session": 2}, Herdr: &procHerdr{},
+		EngineHomes: map[string]string{"claude": home}, Engines: map[string]string{"claude": "claude"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := func(ws *proto.AgentWorkspace) *proto.Grant {
+		in, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: ws, PromptMode: "oneshot", InitialPrompt: "do it"})
+		return &proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 1, Kind: proto.JobKindAgent,
+			Cost: map[string]int64{"agent_claude": 1}, Inputs: in}
+	}
+	check := func(name string, g *proto.Grant) {
+		t.Helper()
+		_, err := e.Start(g, filepath.Join(root, "r"))
+		if !errors.Is(err, heartbeat.ErrRefused) || !strings.Contains(err.Error(), "oneshot") ||
+			!strings.Contains(err.Error(), string(proto.UnreadyExecutorMissing)) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	check("no workspace, no jail", grant(nil))
+	check("a workspace, no jail", grant(&proto.AgentWorkspace{Repo: "spawn", Base: strings.Repeat("a", 40)}))
+	e.UpdateRuntime(map[string]string{"claude": home}, nil, &Jail{Bwrap: "/usr/bin/bwrap"})
+	check("no workspace, jailed", grant(nil))
+	if len(e.used) != 0 {
+		t.Fatalf("a refusal kept a slot: %v", e.used)
 	}
 }

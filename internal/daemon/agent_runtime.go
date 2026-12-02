@@ -448,3 +448,26 @@ func (n *Node) rejailHeldRoots(ctx context.Context, c *Config, built []string) (
 	jail, version = n.buildJail(ctx, c)
 	return true, jail, version
 }
+
+// rejailAfterReconcile rebuilds the jail when a restored job holds an L1
+// root it was not built over (rejailHeldRoots: built), takes it with
+// homes and pins, and probes the spec again for its version from
+// configured, the configured spec never probed (a probe that failed
+// before, transiently, is not kept): the result is n.base, the agent
+// executor's engines and capacities. ok reports a rebuild.
+func (n *Node) rejailAfterReconcile(ctx context.Context, c *Config, homes map[string]string, pins map[string]agentexec.HomePin,
+	built []string, configured *spec.Spec, probe func(context.Context, *spec.Spec, string) (*spec.Spec, map[string]string)) (*spec.Spec, bool) {
+	ok, jail, version := n.rejailHeldRoots(ctx, c, built)
+	if !ok {
+		return nil, false
+	}
+	n.jailVersion = version
+	n.AgentExecutor.UpdateRuntime(homes, pins, jail)
+	n.baseMu.Lock()
+	eff, engines := probe(ctx, configured, version)
+	n.base = eff
+	n.baseMu.Unlock()
+	n.AgentExecutor.UpdateEngines(engines)
+	n.AgentExecutor.UpdateCapacities(agentCapacitiesFromSpec(eff))
+	return eff, true
+}
