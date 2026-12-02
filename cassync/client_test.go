@@ -42,16 +42,18 @@ type hubStats struct {
 }
 
 type testHub struct {
-	mu         sync.Mutex
-	store      *cas.Store
-	server     *httptest.Server
-	primary    ed25519.PrivateKey
-	nodes      map[string]ed25519.PublicKey
-	lastSeq    map[string]uint64
-	stats      hubStats
-	replace    map[cas.Digest][]byte
-	tamperHave bool
-	failPut    bool
+	mu               sync.Mutex
+	store            *cas.Store
+	server           *httptest.Server
+	primary          ed25519.PrivateKey
+	nodes            map[string]ed25519.PublicKey
+	lastSeq          map[string]uint64
+	stats            hubStats
+	replace          map[cas.Digest][]byte
+	tamperHave       bool
+	failPut          bool
+	badPutAck        bool
+	badCheckpointAck bool
 }
 
 func newTestHub(t *testing.T) *testHub {
@@ -186,7 +188,20 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request, env proto.Envel
 			return err
 		}
 		h.stats.checkpoints = append(h.stats.checkpoints, req)
-		return h.reply(w, env, map[string]int{"server_time_ms": 4567}, false)
+		ack := proto.CheckpointResponse{
+			V:            proto.CASProtocolVersion,
+			JobID:        testLease.JobID,
+			LeaseEpoch:   req.LeaseEpoch,
+			TurnSeq:      req.TurnSeq,
+			Snapshot:     req.Snapshot,
+			TreeDigest:   snap.Tree.String(),
+			RecordedAtMs: 4567,
+			ServerTimeMs: 4567,
+		}
+		if h.badCheckpointAck {
+			ack.Snapshot = "sha256:" + strings.Repeat("c", 64)
+		}
+		return h.reply(w, env, ack, false)
 
 	case strings.HasPrefix(r.URL.Path, proto.CASObjectsPath):
 		if r.URL.Query().Get("job_id") != testLease.JobID || r.URL.Query().Get("lease_epoch") != fmt.Sprint(testLease.LeaseEpoch) {
@@ -204,16 +219,29 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request, env proto.Envel
 				return errors.New("wrong upload content type")
 			}
 			if h.failPut {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, "lease epoch fencing conflict\n")
 				return nil
 			}
-			if err := h.put(id, proto.CASObjectKind(r.URL.Query().Get("kind")), raw); err != nil {
+			kind := proto.CASObjectKind(r.URL.Query().Get("kind"))
+			if err := h.put(id, kind, raw); err != nil {
 				return err
 			}
 			h.stats.puts++
 			h.stats.putBytes += len(raw)
-			w.WriteHeader(http.StatusNoContent)
-			return nil
+			ack := proto.CASObjectPutResponse{
+				V:            proto.CASProtocolVersion,
+				Digest:       id.String(),
+				Stored:       true,
+				Bytes:        uint64(len(raw)),
+				ServerTimeMs: 4567,
+			}
+			if h.badPutAck {
+				ack.Digest = "sha256:" + strings.Repeat("b", 64)
+				ack.Bytes = uint64(len(raw)) + 1
+			}
+			return h.writeJSON(w, http.StatusOK, ack)
 		}
 	}
 	return errors.New("unexpected method or target")
@@ -326,6 +354,19 @@ func (h *testHub) reply(w http.ResponseWriter, env proto.Envelope, body any, tam
 	return err
 }
 
+// writeJSON writes an unsigned JSON response (used for PUT acks, whose
+// payloads are authenticated by their content-addressed object bytes).
+func (h *testHub) writeJSON(w http.ResponseWriter, status int, body any) error {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, err = w.Write(raw)
+	return err
+}
+
 func writeFile(t *testing.T, path string, raw []byte, mode os.FileMode) {
 	t.Helper()
 	if err := os.WriteFile(path, raw, mode); err != nil {
@@ -417,6 +458,13 @@ func TestDeltaCheckpointAndBlankNodeTakeover(t *testing.T) {
 	}
 	if report.Files != 4 || report.Dirs != 1 || report.Symlinks != 1 || report.Dest != dest {
 		t.Fatalf("materialize report: %+v", report)
+	}
+	// Restored workspace directories are explicitly 0o700 regardless of umask.
+	for _, dir := range []string{".", "nested"} {
+		fi, err := os.Stat(filepath.Join(dest, dir))
+		if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("restored dir %q: fi=%v err=%v, want perm 0700", dir, fi, err)
+		}
 	}
 	for _, file := range []struct {
 		path string
@@ -612,7 +660,14 @@ func TestPushRequiresValidHaveAndSuccessfulUploads(t *testing.T) {
 	hub.mu.Unlock()
 	_, err = node.CaptureAndPushDelta(t.Context(), testLease.JobID, testLease.LeaseEpoch, dir, nil, turn(1))
 	if err == nil || !strings.Contains(err.Error(), "HTTP 409") {
-		t.Fatalf("expected failed PUT, got %v", err)
+		t.Fatalf("expected failed PUT with HTTP 409, got %v", err)
+	}
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusConflict {
+		t.Fatalf("expected typed *HTTPError status 409, got %T %v", err, err)
+	}
+	if !strings.Contains(httpErr.Body, "fencing") {
+		t.Fatalf("HTTPError body not bounded/preserved: %q", httpErr.Body)
 	}
 	if stats := hub.takeStats(); len(stats.checkpoints) != 0 {
 		t.Fatalf("committed despite a failed upload: %+v", stats)
@@ -645,20 +700,304 @@ func TestHaveBatchesAreBounded(t *testing.T) {
 	}
 }
 
-func TestMaterializeRejectsSymlinkEscapeWithoutPublishing(t *testing.T) {
+func TestCaptureAndPushRejectsUnsafeSymlinks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		link   string
+		target string
+	}{
+		{name: "absolute_root_link", link: "python", target: "/usr/bin/python3"},
+		{name: "root_parent_escape", link: "link", target: "../outside"},
+		{name: "nested_absolute", link: "venv/bin/python", target: "/usr/bin/python3"},
+		{name: "nested_parent_escape", link: "venv/bin/python", target: "../../../etc/passwd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := newTestHub(t)
+			node := hub.client(t, openTestStore(t))
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "file"), []byte("hello"), 0o644)
+			linkPath := filepath.Join(dir, filepath.FromSlash(tc.link))
+			if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(tc.target, linkPath); err != nil {
+				t.Fatal(err)
+			}
+			_, err := node.CaptureAndPushDelta(t.Context(), testLease.JobID, testLease.LeaseEpoch, dir, nil, turn(1))
+			if err == nil {
+				t.Fatal("capture/push accepted an unrestorable symlink")
+			}
+			if !cas.IsErrSymlinkEscape(err) {
+				t.Fatalf("expected cas.ErrSymlinkEscape, got %v", err)
+			}
+			if stats := hub.takeStats(); stats.probes != 0 || stats.puts != 0 || len(stats.checkpoints) != 0 {
+				t.Fatalf("unsafe workspace reached the hub: %+v", stats)
+			}
+		})
+	}
+}
+
+func TestCaptureRejectsSymlinkChainLoop(t *testing.T) {
+	hub := newTestHub(t)
+	node := hub.client(t, openTestStore(t))
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Each raw target is lexically contained, but the two links form a loop
+	// that restore's chain verifier rejects; capture must reject it too.
+	if err := os.Symlink("2", filepath.Join(dir, "d", "1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("1", filepath.Join(dir, "d", "2")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := node.CaptureAndPushDelta(t.Context(), testLease.JobID, testLease.LeaseEpoch, dir, nil, turn(1))
+	if err == nil || !cas.IsErrSymlinkEscape(err) {
+		t.Fatalf("expected symlink loop rejection, got %v", err)
+	}
+	if stats := hub.takeStats(); stats.puts != 0 || len(stats.checkpoints) != 0 {
+		t.Fatalf("chain loop reached the hub: %+v", stats)
+	}
+}
+
+func TestCaptureRejectsTreeDeeperThanMaxDepth(t *testing.T) {
+	hub := newTestHub(t)
+	node := hub.client(t, openTestStore(t))
+	dir := t.TempDir()
+	// cas.MaxMaterializeDepth+1 nested directory components: the capture walk
+	// reaches depth 129 and must fail exactly like materialization does.
+	deep := filepath.Join(dir, strings.Repeat("d/", cas.MaxMaterializeDepth+1))
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(deep, "leaf"), []byte("deep"), 0o644)
+	_, err := node.CaptureAndPushDelta(t.Context(), testLease.JobID, testLease.LeaseEpoch, dir, nil, turn(1))
+	if err == nil {
+		t.Fatalf("accepted tree deeper than %d", cas.MaxMaterializeDepth)
+	}
+	if !strings.Contains(err.Error(), "depth exceeds 128") {
+		t.Fatalf("expected depth bound error, got %v", err)
+	}
+	if stats := hub.takeStats(); stats.probes != 0 || stats.puts != 0 || len(stats.checkpoints) != 0 {
+		t.Fatalf("deep tree reached the hub: %+v", stats)
+	}
+}
+
+func TestCaptureAndPushRejectsInvalidCheckpointMeta(t *testing.T) {
 	hub := newTestHub(t)
 	node := hub.client(t, openTestStore(t))
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "file"), []byte("hello"), 0o644)
-	if err := os.Symlink("../outside", filepath.Join(dir, "link")); err != nil {
+	for _, meta := range []CheckpointMeta{
+		{TurnSeq: 0, SourceEventID: "event-0", IdempotencyKey: "key-0"},
+		{TurnSeq: 1, SourceEventID: " event-1", IdempotencyKey: "key-1"},
+		{TurnSeq: 1, SourceEventID: "event-1", IdempotencyKey: "key-1\n"},
+		{TurnSeq: 1, SourceEventID: "event-1\t", IdempotencyKey: "key-1"},
+	} {
+		if _, err := node.CaptureAndPushDelta(t.Context(), testLease.JobID, testLease.LeaseEpoch, dir, nil, meta); err == nil {
+			t.Fatalf("invalid meta %+v was accepted", meta)
+		}
+	}
+	if stats := hub.takeStats(); stats.probes != 0 || stats.puts != 0 || len(stats.checkpoints) != 0 {
+		t.Fatalf("invalid meta reached the hub: %+v", stats)
+	}
+	// A valid caller with TurnSeq >= 1 and trimmed keys pushes cleanly.
+	push(t, node, dir, nil, 1)
+}
+
+// TestMaterializeRejectsCraftedSymlinkInCAS keeps the restore-side fail-closed
+// check covered at the cassync layer: a bad symlink is injected directly into
+// the local CAS (bypassing capture) and Materialize must reject it and leave
+// the caller's destination empty.
+func TestMaterializeRejectsCraftedSymlinkInCAS(t *testing.T) {
+	hub := newTestHub(t)
+	node := hub.client(t, openTestStore(t))
+	for _, tc := range []struct {
+		name   string
+		subdir string
+		target string
+	}{
+		{name: "absolute", target: "/etc/passwd"},
+		{name: "root_parent_escape", target: "../outside"},
+		{name: "nested_parent_escape", subdir: "sub", target: "../../outside"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targetID, err := node.store.PutBytes(cas.NSBlob, []byte(tc.target))
+			if err != nil {
+				t.Fatal(err)
+			}
+			targetLen := uint64(len(tc.target))
+			var treeID cas.Digest
+			if tc.subdir == "" {
+				tr, err := cas.NewTree([]cas.TreeEntry{
+					cas.NewSymlinkEntry([]byte("bad"), targetID, targetLen),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				treeID, err = node.store.PutTree(tr)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				sub, err := cas.NewTree([]cas.TreeEntry{
+					cas.NewSymlinkEntry([]byte("bad"), targetID, targetLen),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				subID, err := node.store.PutTree(sub)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tr, err := cas.NewTree([]cas.TreeEntry{cas.NewDirEntry([]byte(tc.subdir), subID)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				treeID, err = node.store.PutTree(tr)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			snap, err := node.store.PutSnapshot(&cas.Snapshot{Tree: treeID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dest := t.TempDir()
+			if _, err := node.Materialize(snap, dest); !cas.IsErrSymlinkEscape(err) {
+				t.Fatalf("Materialize crafted %s = %v, want ErrSymlinkEscape", tc.name, err)
+			}
+			if entries, err := os.ReadDir(dest); err != nil || len(entries) != 0 {
+				t.Fatalf("failed restore published entries: %d entries, err=%v", len(entries), err)
+			}
+		})
+	}
+}
+
+// TestMaterializeRejectsCraftedSymlinkChainLoopInCAS injects a lexically
+// clean but cyclic pair of symlinks directly into CAS. The per-link checks
+// pass while walking, so only ValidateSymlinkChains catches the loop; the
+// restore must fail closed and publish nothing.
+func TestMaterializeRejectsCraftedSymlinkChainLoopInCAS(t *testing.T) {
+	hub := newTestHub(t)
+	node := hub.client(t, openTestStore(t))
+	loop1, err := node.store.PutBytes(cas.NSBlob, []byte("loop2"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	id := push(t, node, dir, nil, 1)
-	dest := t.TempDir()
-	if _, err := node.Materialize(id, dest); !cas.IsErrSymlinkEscape(err) {
-		t.Fatalf("expected symlink escape rejection, got %v", err)
+	loop2, err := node.store.PutBytes(cas.NSBlob, []byte("loop1"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if children, err := os.ReadDir(dest); err != nil || len(children) != 0 {
-		t.Fatalf("failed materialization published entries: %v, %v", children, err)
+	tr, err := cas.NewTree([]cas.TreeEntry{
+		cas.NewSymlinkEntry([]byte("loop1"), loop1, uint64(len("loop2"))),
+		cas.NewSymlinkEntry([]byte("loop2"), loop2, uint64(len("loop1"))),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	treeID, err := node.store.PutTree(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := node.store.PutSnapshot(&cas.Snapshot{Tree: treeID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := t.TempDir()
+	if _, err := node.Materialize(snap, dest); !cas.IsErrSymlinkEscape(err) {
+		t.Fatalf("Materialize crafted chain loop = %v, want ErrSymlinkEscape", err)
+	}
+	if entries, err := os.ReadDir(dest); err != nil || len(entries) != 0 {
+		t.Fatalf("failed loop restore published entries: %d entries, err=%v", len(entries), err)
+	}
+}
+
+func TestHTTPErrorClassifiesStatusAndBoundedBody(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		wantStatus int
+		wantBody   string
+	}{
+		{name: "lease fencing 409", status: http.StatusConflict, body: "lease epoch fenced\n", wantStatus: http.StatusConflict, wantBody: "fenced"},
+		{name: "staging limit 413", status: http.StatusRequestEntityTooLarge, body: "cas staging quota exceeded\n", wantStatus: http.StatusRequestEntityTooLarge, wantBody: "staging"},
+		{name: "transient 503 oversized body", status: http.StatusServiceUnavailable, body: strings.Repeat("x", maxHTTPErrorBody*3), wantStatus: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			_, key, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw, err := transport.ParseGateway(srv.URL, srv.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := New(Config{Store: openTestStore(t), Gateway: gw, Signer: &testSigner{key: key, boot: strings.Repeat("a", 32)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqBody := []byte(`{"job_id":"job-cas-0001","lease_epoch":7,"digests":["sha256:` + strings.Repeat("a", 64) + `"]}`)
+			_, err = c.do(t.Context(), http.MethodPost, proto.CASHavePath, reqBody, proto.MaxCASHaveBody, false)
+			if err == nil {
+				t.Fatal("expected non-2xx error")
+			}
+			var httpErr *HTTPError
+			if !errors.As(err, &httpErr) {
+				t.Fatalf("error type %T is not *HTTPError: %v", err, err)
+			}
+			if httpErr.StatusCode != tc.wantStatus {
+				t.Fatalf("StatusCode = %d, want %d", httpErr.StatusCode, tc.wantStatus)
+			}
+			if len(httpErr.Body) > maxHTTPErrorBody {
+				t.Fatalf("error body not bounded: %d bytes", len(httpErr.Body))
+			}
+			if !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", tc.wantStatus)) {
+				t.Fatalf("Error() does not report status: %v", err)
+			}
+			if tc.wantBody != "" && !strings.Contains(httpErr.Body, tc.wantBody) {
+				t.Fatalf("error body %q does not contain %q", httpErr.Body, tc.wantBody)
+			}
+		})
+	}
+}
+
+func TestPushRejectsMismatchedPutAck(t *testing.T) {
+	hub := newTestHub(t)
+	hub.mu.Lock()
+	hub.badPutAck = true
+	hub.mu.Unlock()
+	node := hub.client(t, openTestStore(t))
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "file"), []byte("hello"), 0o644)
+	_, err := node.CaptureAndPushDelta(t.Context(), testLease.JobID, testLease.LeaseEpoch, dir, nil, turn(1))
+	if err == nil || !strings.Contains(err.Error(), "does not match uploaded") {
+		t.Fatalf("expected PUT ack echo mismatch, got %v", err)
+	}
+	if stats := hub.takeStats(); len(stats.checkpoints) != 0 {
+		t.Fatalf("checkpoint committed after a bad PUT ack: %+v", stats)
+	}
+}
+
+func TestPushRejectsMismatchedCheckpointAck(t *testing.T) {
+	hub := newTestHub(t)
+	node := hub.client(t, openTestStore(t))
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "file"), []byte("hello"), 0o644)
+	push(t, node, dir, nil, 1)
+	hub.mu.Lock()
+	hub.badCheckpointAck = true
+	hub.mu.Unlock()
+	_, err := node.CaptureAndPushDelta(t.Context(), testLease.JobID, testLease.LeaseEpoch, dir, nil, turn(2))
+	if err == nil || !strings.Contains(err.Error(), "snapshot digest does not match request") {
+		t.Fatalf("expected checkpoint ack shape/echo rejection, got %v", err)
 	}
 }

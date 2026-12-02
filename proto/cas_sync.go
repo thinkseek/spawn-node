@@ -16,6 +16,10 @@ const (
 	MaxCASHaveBody    = 80 * 1024
 	MaxCASObjectBytes = 4 * 1024 * 1024
 	MaxCheckpointBody = 4 * 1024
+	// CASProtocolVersion is the wire protocol version of the CAS sync
+	// contract implemented by spawn-node-gateway (thinkseek/spawn#399,
+	// node_proto::VERSION = 1). Response acks must echo it.
+	CASProtocolVersion uint64 = 1
 )
 
 const checkpointSuffix = "/checkpoint"
@@ -68,15 +72,97 @@ type CheckpointRequest struct {
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
-func (r CheckpointRequest) Validate() error {
-	if r.LeaseEpoch == 0 || r.LeaseEpoch >= maxSafeInteger || r.TurnSeq >= maxSafeInteger {
+// ValidateIdentity checks the lease, monotonic turn sequence and event-key
+// fields that are known before the captured snapshot digest is available.
+// It mirrors CheckpointRequest::validate_for_job in thinkseek/spawn#399,
+// which requires turn_seq >= 1.
+func (r CheckpointRequest) ValidateIdentity() error {
+	if r.LeaseEpoch == 0 || r.LeaseEpoch >= maxSafeInteger ||
+		r.TurnSeq == 0 || r.TurnSeq >= maxSafeInteger {
 		return errors.New("checkpoint: invalid lease_epoch or turn_seq")
+	}
+	if !ValidEventKey(r.SourceEventID) || !ValidEventKey(r.IdempotencyKey) {
+		return errors.New("checkpoint: invalid source_event_id or idempotency_key")
+	}
+	return nil
+}
+
+func (r CheckpointRequest) Validate() error {
+	if err := r.ValidateIdentity(); err != nil {
+		return err
 	}
 	if !validCASDigest(r.Snapshot) || (r.ParentSnapshot != "" && !validCASDigest(r.ParentSnapshot)) {
 		return errors.New("checkpoint: invalid snapshot digest")
 	}
-	if !ValidEventKey(r.SourceEventID) || !ValidEventKey(r.IdempotencyKey) {
-		return errors.New("checkpoint: invalid source_event_id or idempotency_key")
+	return nil
+}
+
+// CASObjectPutResponse is the signed JSON acknowledgement returned by
+// PUT /node/v1/cas/objects/<digest> (spawn-node-gateway
+// CasObjectPutResponse). The object bytes themselves are authenticated by
+// their D6 content address; the ack is checked for an exact echo.
+type CASObjectPutResponse struct {
+	V            uint64 `json:"v"`
+	Digest       string `json:"digest"`
+	Stored       bool   `json:"stored"`
+	Bytes        uint64 `json:"bytes"`
+	ServerTimeMs uint64 `json:"server_time_ms"`
+}
+
+// ValidateAck verifies the protocol version and that the echoed digest and
+// byte count match the object that was uploaded. Stored may be false when the
+// hub already held the object (deduplication).
+func (r CASObjectPutResponse) ValidateAck(wantDigest string, wantBytes uint64) error {
+	if r.V != CASProtocolVersion {
+		return fmt.Errorf("cas object put response: unsupported protocol version %d", r.V)
+	}
+	if !validCASDigest(r.Digest) {
+		return errors.New("cas object put response: invalid echoed digest")
+	}
+	if r.Digest != wantDigest {
+		return fmt.Errorf("cas object put response: echoed digest %s does not match uploaded %s", r.Digest, wantDigest)
+	}
+	if r.Bytes != wantBytes {
+		return fmt.Errorf("cas object put response: echoed bytes %d do not match uploaded %d", r.Bytes, wantBytes)
+	}
+	return nil
+}
+
+// CheckpointResponse is the signed JSON body returned by
+// POST /node/v1/jobs/<job_id>/checkpoint (spawn-node-gateway
+// CheckpointResponse).
+type CheckpointResponse struct {
+	V            uint64 `json:"v"`
+	JobID        string `json:"job_id"`
+	LeaseEpoch   uint64 `json:"lease_epoch"`
+	TurnSeq      uint64 `json:"turn_seq"`
+	Snapshot     string `json:"snapshot"`
+	TreeDigest   string `json:"tree_digest"`
+	RecordedAtMs uint64 `json:"recorded_at_ms"`
+	Dedup        bool   `json:"dedup"`
+	ServerTimeMs uint64 `json:"server_time_ms"`
+}
+
+// ValidateFor checks the response shape and every echoed field against the
+// checkpoint request and the job id from the request target.
+func (r CheckpointResponse) ValidateFor(req CheckpointRequest, jobID string) error {
+	if r.V != CASProtocolVersion {
+		return fmt.Errorf("checkpoint response: unsupported protocol version %d", r.V)
+	}
+	if !ValidJobID(r.JobID) || r.JobID != jobID {
+		return fmt.Errorf("checkpoint response: job_id %q does not match target %q", r.JobID, jobID)
+	}
+	if r.LeaseEpoch != req.LeaseEpoch {
+		return fmt.Errorf("checkpoint response: lease_epoch %d does not match request %d", r.LeaseEpoch, req.LeaseEpoch)
+	}
+	if r.TurnSeq != req.TurnSeq {
+		return fmt.Errorf("checkpoint response: turn_seq %d does not match request %d", r.TurnSeq, req.TurnSeq)
+	}
+	if !validCASDigest(r.Snapshot) || r.Snapshot != req.Snapshot {
+		return errors.New("checkpoint response: snapshot digest does not match request")
+	}
+	if !validCASDigest(r.TreeDigest) {
+		return errors.New("checkpoint response: invalid tree_digest")
 	}
 	return nil
 }

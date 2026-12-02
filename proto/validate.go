@@ -282,9 +282,13 @@ func ValidNodeLocalTerminal(raw string) bool {
 }
 
 // ValidEventKey validates `source_event_id` and `latest_key` bounds:
-// 1..=256 UTF-8 bytes with zero control characters.
+// 1..=256 UTF-8 bytes with zero control characters and no leading or
+// trailing Unicode whitespace (matching the gateway's trimmed token rule).
 func ValidEventKey(s string) bool {
 	if len(s) == 0 || len(s) > MaxEventKeyBytes || !utf8.ValidString(s) {
+		return false
+	}
+	if strings.TrimSpace(s) != s {
 		return false
 	}
 	for _, r := range s {

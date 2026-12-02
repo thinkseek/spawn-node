@@ -41,7 +41,9 @@ func (c *Client) Materialize(snapshot cas.Digest, destDir string) (cas.Materiali
 	}
 
 	parent := filepath.Dir(dest)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	// Newly created state parents are private too; existing directories are
+	// left untouched (MkdirAll never chmods them).
+	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return cas.MaterializeReport{}, err
 	}
 	stage, err := os.MkdirTemp(parent, ".cassync-*")
@@ -51,7 +53,9 @@ func (c *Client) Materialize(snapshot cas.Digest, destDir string) (cas.Materiali
 	defer os.RemoveAll(stage)
 
 	workspace := filepath.Join(stage, "workspace")
-	report, err := c.store.MaterializeTreeWithFiles(snap.Tree, workspace, c.installFile)
+	// Restore the whole tree with 0o700 directories (explicit Chmod, so the
+	// process umask cannot make the workspace world-readable).
+	report, err := c.store.MaterializeTreeWithFilesAndDirMode(snap.Tree, workspace, c.installFile, 0o700)
 	if err != nil {
 		return cas.MaterializeReport{}, err
 	}
