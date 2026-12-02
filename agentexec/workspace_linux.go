@@ -30,8 +30,10 @@ func (w *workspace) report() ([]byte, error) { return readReport(w.dir) }
 // start starts git (cmd) in the held directory: its descriptor handed to
 // git (cmd.ExtraFiles) and entered with -C through /proc/self/fd, so git
 // works in that very directory whatever has been renamed or put at its
-// path.
+// path. GIT_DIR=.git and GIT_WORK_TREE=. keep git below it (no search
+// upward for another repository when .git is missing).
 func (w *workspace) start(cmd *exec.Cmd) error {
+	cmd.Env = append(cmd.Env, "GIT_DIR=.git", "GIT_WORK_TREE=.")
 	cmd.ExtraFiles = append(cmd.ExtraFiles, w.dir)
 	at := "/proc/self/fd/" + strconv.Itoa(2+len(cmd.ExtraFiles))
 	cmd.Args = append([]string{cmd.Args[0], "-C", at}, cmd.Args[1:]...)

@@ -24,8 +24,9 @@ func fakeProc(t *testing.T, root string, pid int, state string, start uint64, ui
 	fakeProcess(t, root, fakeP{pid: pid, state: state, start: start, uid: uid, env: env, unreadable: unreadable})
 }
 
-// fakeP is a fake /proc/<pid>: fakeProc's fields, and its parent (PPid,
-// 0: none), command name ("" is "agent") and NSpid (nil: no such line).
+// fakeP is a fake /proc/<pid>: fakeProc's fields, and its parent (stat
+// field 4 and status PPid:, 0: none), command name ("" is "agent") and
+// NSpid (nil: no such line).
 type fakeP struct {
 	pid, ppid  int
 	comm       string
@@ -47,7 +48,7 @@ func fakeProcess(t *testing.T, root string, p fakeP) {
 	if comm == "" {
 		comm = "agent"
 	}
-	stat := fmt.Sprintf("%d (%s) %s%s %d 0 0\n", p.pid, comm, p.state, strings.Repeat(" 0", 18), p.start)
+	stat := fmt.Sprintf("%d (%s) %s %d%s %d 0 0\n", p.pid, comm, p.state, p.ppid, strings.Repeat(" 0", 17), p.start)
 	status := fmt.Sprintf("Name:\t%s\nUid:\t%d\t%d\t%d\t%d\n", comm, p.uid, p.uid, p.uid, p.uid)
 	if p.ppid > 0 {
 		status += fmt.Sprintf("PPid:\t%d\n", p.ppid)
@@ -142,10 +143,10 @@ func TestReapJobProcessesAtRecheckError(t *testing.T) {
 	root := t.TempDir()
 	fakeProc(t, root, 400, "S", 100, uid, ids, false)
 	reads := 0
-	readStat = func(dir string) (string, uint64, error) {
+	readStat = func(dir string) (procStatus, error) {
 		if filepath.Base(dir) == "400" {
 			if reads++; reads == 2 {
-				return "", 0, syscall.EIO
+				return procStatus{}, syscall.EIO
 			}
 		}
 		return statAt(dir)
@@ -157,10 +158,10 @@ func TestReapJobProcessesAtRecheckError(t *testing.T) {
 	}
 	// Gone at the recheck (ENOENT) is no error: it exited.
 	reads = 0
-	readStat = func(dir string) (string, uint64, error) {
+	readStat = func(dir string) (procStatus, error) {
 		if filepath.Base(dir) == "400" {
 			if reads++; reads == 2 {
-				return "", 0, fs.ErrNotExist
+				return procStatus{}, fs.ErrNotExist
 			}
 		}
 		return statAt(dir)
@@ -293,5 +294,94 @@ func TestJailCommAndRecordedReapQuery(t *testing.T) {
 	}
 	if q := back.reapQuery(); !q.Jailed || q.JailComm != "bwrap" || q.MinStartTick != 9 || len(q.Markers) != 3 {
 		t.Fatalf("recorded query %+v (%s)", q, b)
+	}
+}
+
+// Review round 22 (P2-1): a parent's pid may be reused while the scan
+// walks up. A "parent" younger than its child is a reused pid: no
+// decision (an undumpable child of it fails closed, never killed nor
+// left). A decision stands only if the parent and every child walked
+// read the same again after the environment was read.
+func TestReapAncestryRefusesReusedParents(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-0 files")
+	}
+	uid := os.Getuid()
+	ids := []string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}
+	other := []string{"SPAWN_JOB_ID=agent-b", "SPAWN_JOB_EPOCH=3", "SPAWN_LAUNCH=n2"}
+	undumpable := []string{"SECRET=x"}
+	q := ReapQuery{Markers: ids, MinStartTick: 50_000, Jailed: true}
+	build := func(parentEnv []string, parentStart uint64) string {
+		root := t.TempDir()
+		fakeProcess(t, root, fakeP{pid: 9999, ppid: 1, state: "S", start: 1, uid: uid, nspid: []int{9999}})
+		os.Rename(filepath.Join(root, "9999"), filepath.Join(root, "self"))
+		fakeProcess(t, root, fakeP{pid: 20, ppid: 1, state: "S", start: parentStart, uid: uid, env: parentEnv, nspid: []int{20}})
+		fakeProcess(t, root, fakeP{pid: 21, ppid: 20, comm: "bwrap", state: "S", start: 60_001, uid: uid, env: undumpable, unreadable: true, nspid: []int{21}})
+		fakeProcess(t, root, fakeP{pid: 22, ppid: 21, comm: "claude", state: "S", start: 60_002, uid: uid, env: undumpable, unreadable: true, nspid: []int{22, 2}})
+		return root
+	}
+	want := [][]byte{[]byte(ids[0]), []byte(ids[1]), []byte(ids[2])}
+	// The parents as they are: decided.
+	if o := ancestry(build(ids, 60_000), 22, 60_002, want); o != ours {
+		t.Fatalf("own launch: %v", o)
+	}
+	if o := ancestry(build(other, 60_000), 22, 60_002, want); o != notOurs {
+		t.Fatalf("sibling launch: %v", o)
+	}
+	// The process itself not the one the scan read (its start differs), or
+	// its parent a zombie: undecided.
+	if o := ancestry(build(ids, 60_000), 22, 60_001, want); o != undecided {
+		t.Fatalf("another process at the pid decided %v", o)
+	}
+	zroot := build(ids, 60_000)
+	zstat := fmt.Sprintf("21 (bwrap) Z 20%s 60001 0 0\n", strings.Repeat(" 0", 17))
+	if err := os.WriteFile(filepath.Join(zroot, "21", "stat"), []byte(zstat), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if o := ancestry(zroot, 22, 60_002, want); o != undecided {
+		t.Fatalf("a zombie parent decided %v", o)
+	}
+	// A reused parent pid (started after its child): undecided either
+	// way, and the scan fails closed (no kill, no skip).
+	for _, env := range [][]string{ids, other} {
+		root := build(env, 70_000)
+		if o := ancestry(root, 22, 60_002, want); o != undecided {
+			t.Fatalf("a reused parent decided %v", o)
+		}
+		var killed []int
+		if _, err := reapJobProcessesAt(root, uid, q, func(pid int) { killed = append(killed, pid) }); err == nil || slices.Contains(killed, 22) {
+			t.Fatalf("a reused parent: killed %v, %v", killed, err)
+		}
+	}
+	// Changed at the recheck: the deciding parent's start, an
+	// intermediate child's parent or start.
+	// (Reads before the recheck: 20 once, 21 twice, 22 once.)
+	for _, c := range []struct {
+		name  string
+		pid   string
+		after int
+		edit  func(procStatus) procStatus
+	}{
+		{"the parent's start", "20", 1, func(s procStatus) procStatus { s.start++; return s }},
+		{"the parent a zombie", "20", 1, func(s procStatus) procStatus { s.state = "Z"; return s }},
+		{"a child's parent", "21", 2, func(s procStatus) procStatus { s.ppid = 77; return s }},
+		{"a child's start", "21", 2, func(s procStatus) procStatus { s.start++; return s }},
+		{"the process's own parent", "22", 1, func(s procStatus) procStatus { s.ppid = 77; return s }},
+	} {
+		root := build(ids, 60_000)
+		reads := map[string]int{}
+		readStat = func(dir string) (procStatus, error) {
+			st, err := statAt(dir)
+			b := filepath.Base(dir)
+			if reads[b]++; b == c.pid && reads[b] > c.after && err == nil {
+				st = c.edit(st)
+			}
+			return st, err
+		}
+		o := ancestry(root, 22, 60_002, want)
+		readStat = statAt
+		if o != undecided {
+			t.Errorf("%s changed at the recheck: %v", c.name, o)
+		}
 	}
 }

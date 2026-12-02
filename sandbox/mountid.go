@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // fileID is what a path is, as the kernel sees it through a handle: its
@@ -136,6 +138,62 @@ func mountBelowConflict(ms []mountEntry, allowed, guarded, masks []fileID) error
 					return fmt.Errorf("the mount %s below %s is over or under the mask %s", d.Path, k.Path, m.Path)
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// maskAlias is a path where a mount shows a mask's files.
+type maskAlias struct {
+	path string
+	mask fileID
+}
+
+// maskAliases is every place a mount of ms shows (a part of) a mask of
+// masks: a mount of the mask's filesystem rooted at or above the mask's
+// place in it shows the mask below its mount point; one rooted inside
+// the mask shows it at its mount point. The mask's own directory is among
+// them (and hidden once the mask is mounted over it).
+func maskAliases(ms []mountEntry, masks []fileID) []maskAlias {
+	var out []maskAlias
+	for _, e := range ms {
+		root := filepath.Join("/", e.Root)
+		for _, m := range masks {
+			if m.SBDev == "" || e.Dev != m.SBDev || m.SBPath == "" {
+				continue
+			}
+			switch {
+			case WithinDir(root, m.SBPath):
+				rel, err := filepath.Rel(root, m.SBPath)
+				if err != nil {
+					continue
+				}
+				out = append(out, maskAlias{path: filepath.Join(e.MountPoint, rel), mask: m})
+			case WithinDir(m.SBPath, root):
+				out = append(out, maskAlias{path: e.MountPoint, mask: m})
+			}
+		}
+	}
+	return out
+}
+
+// visibleMaskAlias is an error naming the first alias whose path, looked
+// up as the gate would (lookup), reaches its mask's files (by place in
+// their filesystem). An alias that cannot be reached (not there under a
+// shield, below a mode-000 mask: ENOENT, ENOTDIR, EACCES, EPERM, ELOOP)
+// or reaches something else (the mask mounted over it) is hidden; any
+// other lookup failure fails closed.
+func visibleMaskAlias(aliases []maskAlias, lookup func(string) (fileID, error)) error {
+	for _, a := range aliases {
+		id, err := lookup(a.path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist), errors.Is(err, fs.ErrPermission),
+			errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ELOOP):
+			continue
+		case err != nil:
+			return fmt.Errorf("mask alias %s: %w", a.path, err)
+		case a.mask.sbHolds(id):
+			return fmt.Errorf("%s shows the mask %s inside the sandbox", a.path, a.mask.Path)
 		}
 	}
 	return nil

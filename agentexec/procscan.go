@@ -57,14 +57,15 @@ func reapJobProcessesAt(procDir string, uid int, q ReapQuery, kill func(pid int)
 			continue
 		}
 		dir := filepath.Join(procDir, e.Name())
-		state, start, err := readStat(dir)
+		st, err := readStat(dir)
+		state, start := st.state, st.start
 		if vanished(err) {
 			continue
 		}
 		if err != nil {
 			return n, fmt.Errorf("reap: pid %d stat: %w", pid, err)
 		}
-		if state == "Z" || state == "X" || state == "x" {
+		if exited(state) {
 			continue
 		}
 		mine, err := ownedBy(dir, uid)
@@ -84,7 +85,7 @@ func reapJobProcessesAt(procDir string, uid int, q ReapQuery, kill func(pid int)
 		case errors.Is(err, fs.ErrPermission) && q.MinStartTick > 0 && start < q.MinStartTick:
 			continue // predates the launch (a non-dumpable agent of the user's)
 		case errors.Is(err, fs.ErrPermission):
-			switch undumpable(procDir, pid, q, want, selfDepth) {
+			switch undumpable(procDir, pid, start, q, want, selfDepth) {
 			case notOurs:
 				continue
 			case undecided:
@@ -95,13 +96,13 @@ func reapJobProcessesAt(procDir string, uid int, q ReapQuery, kill func(pid int)
 		case !hasEnv(env, want):
 			continue
 		}
-		_, again, err := readStat(dir)
+		again, err := readStat(dir)
 		switch {
 		case vanished(err):
 			continue // exited meanwhile
 		case err != nil:
 			return n, fmt.Errorf("reap: pid %d recheck stat: %w", pid, err)
-		case again != start:
+		case again.start != start:
 			continue // the pid was reused meanwhile
 		}
 		n++
@@ -134,14 +135,14 @@ const maxAncestors = 64
 //     so one under another name is not ours; bwrap itself, or one in a
 //     nested PID namespace, stays undecided;
 //   - else undecided (an unjailed launch, or no NSpid to read).
-func undumpable(procDir string, pid int, q ReapQuery, want [][]byte, selfDepth int) ownership {
-	if o := ancestry(procDir, pid, want); o != undecided {
+func undumpable(procDir string, pid int, start uint64, q ReapQuery, want [][]byte, selfDepth int) ownership {
+	if o := ancestry(procDir, pid, start, want); o != undecided {
 		return o
 	}
 	if !q.Jailed || selfDepth == 0 {
 		return undecided
 	}
-	dir := filepath.Join(procDir, strconv.Itoa(pid))
+	dir := procPath(procDir, pid)
 	comm, err := commAt(dir)
 	if err != nil {
 		return undecided
@@ -156,36 +157,83 @@ func undumpable(procDir string, pid int, q ReapQuery, want [][]byte, selfDepth i
 	return undecided
 }
 
-// ancestry walks pid's parents (PPid, at most maxAncestors, no cycle) to
-// the nearest whose environment can be read and names a launch: ours
-// when it holds every entry of want, notOurs when its SPAWN_LAUNCH is
-// another; undecided when none does.
-func ancestry(procDir string, pid int, want [][]byte) ownership {
+// ancestry walks pid's parents (stat's ppid, at most maxAncestors, no
+// cycle) to the nearest whose environment can be read and names a
+// launch: ours when it holds every entry of want, notOurs when its
+// SPAWN_LAUNCH is another; undecided when none does. pid is the process
+// that started at start. A pid read for a parent may have been reused:
+// a parent is trusted only while not a zombie and not started after its
+// child, and a decision only if every hop walked (each child's start and
+// parent, the deciding parent's start) reads the same again after its
+// environment was read (stableChain).
+func ancestry(procDir string, pid int, start uint64, want [][]byte) ownership {
 	launch := launchEntry(want)
 	seen := map[int]bool{pid: true}
+	var chain []ancestryHop
 	for i := 0; i < maxAncestors; i++ {
-		p, err := ppidAt(filepath.Join(procDir, strconv.Itoa(pid)))
-		if err != nil || p <= 1 || seen[p] {
+		cur, err := readStat(procPath(procDir, pid))
+		if err != nil || cur.start != start || cur.ppid <= 1 || seen[cur.ppid] {
 			return undecided
 		}
-		seen[p], pid = true, p
-		env, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(pid), "environ"))
+		p := cur.ppid
+		par, err := readStat(procPath(procDir, p))
+		if err != nil || exited(par.state) || par.start > start {
+			return undecided // gone, dying, or a reused pid (younger than its child)
+		}
+		chain = append(chain, ancestryHop{child: pid, parent: p, childStart: start})
+		seen[p], pid, start = true, p, par.start
+		env, err := os.ReadFile(filepath.Join(procPath(procDir, p), "environ"))
 		if err != nil {
 			continue // not dumpable either (or gone): look further up
 		}
+		var o ownership
 		switch got := envValue(env, "SPAWN_LAUNCH="); {
 		case got == nil:
 			continue
 		case hasEnv(env, want):
-			return ours
+			o = ours
 		case launch != nil && !bytes.Equal(got, launch):
-			return notOurs
+			o = notOurs
 		default:
 			return undecided // this launch's nonce, not all of its markers
 		}
+		if !stableChain(procDir, chain, p, par.start) {
+			return undecided
+		}
+		return o
 	}
 	return undecided
 }
+
+// ancestryHop is one step of ancestry: child, started at childStart, had
+// parent as its parent.
+type ancestryHop struct {
+	child, parent int
+	childStart    uint64
+}
+
+// stableChain reports every hop of chain still as read (each child's
+// start and parent) and the deciding parent p still alive with its start.
+func stableChain(procDir string, chain []ancestryHop, p int, pStart uint64) bool {
+	again, err := readStat(procPath(procDir, p))
+	if err != nil || exited(again.state) || again.start != pStart {
+		return false
+	}
+	for _, h := range chain {
+		c, err := readStat(procPath(procDir, h.child))
+		if err != nil || c.start != h.childStart || c.ppid != h.parent {
+			return false
+		}
+	}
+	return true
+}
+
+// procPath is pid's directory in procDir.
+func procPath(procDir string, pid int) string { return filepath.Join(procDir, strconv.Itoa(pid)) }
+
+// exited reports a stat state of a process that runs nothing (a zombie,
+// or one being torn down).
+func exited(state string) bool { return state == "Z" || state == "X" || state == "x" }
 
 // launchEntry is want's SPAWN_LAUNCH= value (nil without one).
 func launchEntry(want [][]byte) []byte {
@@ -223,18 +271,6 @@ func statusField(dir, key string) (string, bool, error) {
 	return "", false, nil
 }
 
-// ppidAt is the process's parent (status PPid:).
-func ppidAt(dir string) (int, error) {
-	v, ok, err := statusField(dir, "PPid:")
-	if err != nil {
-		return 0, err
-	}
-	if !ok {
-		return 0, errors.New("no PPid")
-	}
-	return strconv.Atoi(strings.TrimSpace(v))
-}
-
 // nsDepth is how many PID namespaces the process is seen in (status
 // NSpid:, one pid per namespace from this /proc's down); 0 when unknown.
 func nsDepth(dir string) int {
@@ -258,28 +294,39 @@ func commAt(dir string) (string, error) {
 	return string(b[l+1 : r]), nil
 }
 
+// procStatus is what statAt reads of a process.
+type procStatus struct {
+	state string // field 3
+	ppid  int    // field 4
+	start uint64 // field 22, starttime
+}
+
 // readStat is statAt (a test replaces it to fail one read).
 var readStat = statAt
 
-// statAt reads <dir>/stat: the state (field 3) and starttime (field 22).
-func statAt(dir string) (string, uint64, error) {
+// statAt reads <dir>/stat: the state, parent and starttime.
+func statAt(dir string) (procStatus, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "stat"))
 	if err != nil {
-		return "", 0, err
+		return procStatus{}, err
 	}
 	rparen := bytes.LastIndexByte(b, ')')
 	if rparen < 0 {
-		return "", 0, errors.New("malformed stat")
+		return procStatus{}, errors.New("malformed stat")
 	}
 	f := strings.Fields(string(b[rparen+1:]))
 	if len(f) <= 19 {
-		return "", 0, errors.New("malformed stat")
+		return procStatus{}, errors.New("malformed stat")
+	}
+	ppid, err := strconv.Atoi(f[1])
+	if err != nil {
+		return procStatus{}, errors.New("malformed stat ppid")
 	}
 	start, err := strconv.ParseUint(f[19], 10, 64)
 	if err != nil {
-		return "", 0, errors.New("malformed stat starttime")
+		return procStatus{}, errors.New("malformed stat starttime")
 	}
-	return f[0], start, nil
+	return procStatus{state: f[0], ppid: ppid, start: start}, nil
 }
 
 // ownedBy reports whether the process's real or effective uid (status

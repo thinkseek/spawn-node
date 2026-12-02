@@ -1,8 +1,10 @@
 package sandbox
 
 import (
+	"io/fs"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -260,5 +262,100 @@ func TestMaskMountsBelowMasks(t *testing.T) {
 	}
 	if got := guardedMounts(ms, []fileID{creds}, []fileID{keep}); len(got) != 1 {
 		t.Fatalf("guarded mounts: a kept mount still guarded: %+v", got)
+	}
+}
+
+// Review round 22 (P1): every place a mount shows a mask's files, anywhere
+// in the namespace, is looked up as the gate would: hidden (the mask
+// mounted over it, under a shield, unreachable) it passes; reaching the
+// mask's files (an alias outside the slot, kept paths and shields, or a
+// bind of a parent exposing it, or a shield re-exposed) it fails.
+func TestVisibleMaskAliases(t *testing.T) {
+	rootfs := "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+	secret := fileID{Path: "/etc/secret", SBDev: "8:1", SBPath: "/etc/secret"}
+	ssh := fileID{Path: "/home/u/.ssh", SBDev: "8:1", SBPath: "/home/u/.ssh"}
+	vault := fileID{Path: "/etc/secret/vault", SBDev: "0:70", SBPath: "/"}
+	maskTmpfs := fileID{Path: "/etc/secret", SBDev: "0:99", SBPath: "/"}
+	// lookup is the final namespace: each path to what it reaches, or
+	// ENOENT/EACCES (no entry).
+	lookup := func(reach map[string]fileID, denied ...string) func(string) (fileID, error) {
+		return func(p string) (fileID, error) {
+			if slices.Contains(denied, p) {
+				return fileID{}, &fs.PathError{Op: "open", Path: p, Err: syscall.EACCES}
+			}
+			if id, ok := reach[p]; ok {
+				return id, nil
+			}
+			return fileID{}, &fs.PathError{Op: "open", Path: p, Err: syscall.ENOENT}
+		}
+	}
+	parse := func(mi string) []mountEntry {
+		ms, err := parseMountinfo(strings.NewReader(mi))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ms
+	}
+	// 1. "/" holds the mask, mounted over (ro000): hidden.
+	ms := parse(rootfs)
+	al := maskAliases(ms, []fileID{secret})
+	if len(al) != 1 || al[0].path != "/etc/secret" {
+		t.Fatalf("aliases %+v", al)
+	}
+	if err := visibleMaskAlias(al, lookup(map[string]fileID{"/etc/secret": maskTmpfs})); err != nil {
+		t.Fatalf("a covered mask: %v", err)
+	}
+	// 2. "/" holds ~/.ssh under the shield of ~: not there (hidden); the
+	// same, re-exposed (the shield binding it back): visible.
+	al = maskAliases(ms, []fileID{ssh})
+	if err := visibleMaskAlias(al, lookup(nil)); err != nil {
+		t.Fatalf("a shielded mask: %v", err)
+	}
+	if err := visibleMaskAlias(al, lookup(map[string]fileID{"/home/u/.ssh": ssh})); err == nil {
+		t.Fatal("a re-exposed mask passed")
+	}
+	// 3. A bind of a masked filesystem's part at /var/alias, outside slot,
+	// kept paths and shields: visible; at its own place below the mask
+	// (mode 000): unreachable.
+	ms = parse(rootfs +
+		"70 22 0:70 / /etc/secret/vault rw - tmpfs tmpfs rw\n" +
+		"71 22 0:70 /k /var/alias rw - tmpfs tmpfs rw\n")
+	al = maskAliases(ms, []fileID{secret, vault})
+	if !slices.ContainsFunc(al, func(a maskAlias) bool { return a.path == "/var/alias" && a.mask == vault }) {
+		t.Fatalf("/var/alias not an alias of the vault: %+v", al)
+	}
+	reach := map[string]fileID{"/etc/secret": maskTmpfs, "/var/alias": {Path: "/var/alias", SBDev: "0:70", SBPath: "/k"}}
+	if err := visibleMaskAlias(al, lookup(reach, "/etc/secret/vault")); err == nil || !strings.Contains(err.Error(), "/var/alias") {
+		t.Fatalf("an external alias of a masked submount: %v", err)
+	}
+	delete(reach, "/var/alias")
+	if err := visibleMaskAlias(al, lookup(reach, "/etc/secret/vault")); err != nil {
+		t.Fatalf("the alias hidden: %v", err)
+	}
+	// 4. A bind of /etc at /mnt/etc exposes the masked /etc/secret at
+	// /mnt/etc/secret.
+	ms = parse(rootfs + "72 22 8:1 /etc /mnt/etc rw - ext4 /dev/sda1 rw\n")
+	al = maskAliases(ms, []fileID{secret})
+	if !slices.ContainsFunc(al, func(a maskAlias) bool { return a.path == "/mnt/etc/secret" }) {
+		t.Fatalf("/mnt/etc/secret not an alias: %+v", al)
+	}
+	reach = map[string]fileID{"/etc/secret": maskTmpfs, "/mnt/etc/secret": {Path: "/mnt/etc/secret", SBDev: "8:1", SBPath: "/etc/secret"}}
+	if err := visibleMaskAlias(al, lookup(reach)); err == nil {
+		t.Fatal("a parent bind exposing the mask passed")
+	}
+	// The alias path reaching another directory of that filesystem (the
+	// directory there replaced): not the mask's files.
+	reach["/mnt/etc/secret"] = fileID{Path: "/mnt/etc/secret", SBDev: "8:1", SBPath: "/etc/other"}
+	if err := visibleMaskAlias(al, lookup(reach)); err != nil {
+		t.Fatalf("another directory of the filesystem: %v", err)
+	}
+	// Another filesystem, or another part of this one: no alias.
+	ms = parse(rootfs + "73 22 8:1 /var/lib /srv rw - ext4 /dev/sda1 rw\n" + "74 22 0:45 / /tmp rw - tmpfs tmpfs rw\n")
+	if al := maskAliases(ms, []fileID{secret}); len(al) != 1 {
+		t.Fatalf("unrelated mounts taken for aliases: %+v", al)
+	}
+	// A lookup failing otherwise fails closed.
+	if err := visibleMaskAlias([]maskAlias{{path: "/x", mask: secret}}, func(string) (fileID, error) { return fileID{}, syscall.EIO }); err == nil {
+		t.Fatal("an EIO lookup passed")
 	}
 }
