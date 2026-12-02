@@ -1,10 +1,10 @@
 package daemon
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,19 +16,20 @@ import (
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/spec"
 	"github.com/thinkseek/spawn-node/tiers"
 )
 
 // l1Node is a node's tiers over kept, its leases in state, and its
 // former L1 roots retained as startup does (persisted, the leases' and
 // launches' job directories), L1RootsFile saved as the boot saves it;
-// devOf, when set, reads devices (n.devOf).
-func l1Node(t *testing.T, state, kept string, m *leases.Manager, devOf devFunc) *Node {
+// fsOf, when set, reads filesystems and mounts (n.fsOf).
+func l1Node(t *testing.T, state, kept string, m *leases.Manager, fsOf fsIDFunc) *Node {
 	t.Helper()
 	statfs := func(string) (hostdisk.Usage, error) {
 		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
 	}
-	n := &Node{stateDir: state, logf: t.Logf, Leases: m, devOf: devOf, Tiers: tiers.New(tiers.Config{L1CapMB: 1 << 20, L1Roots: []string{kept},
+	n := &Node{stateDir: state, logf: t.Logf, Leases: m, fsOf: fsOf, Tiers: tiers.New(tiers.Config{L1CapMB: 1 << 20, L1Roots: []string{kept},
 		Statfs: statfs, FloorL1: func() uint64 { return 0 }})}
 	persisted, err := loadL1Roots(state)
 	if err != nil {
@@ -41,6 +42,9 @@ func l1Node(t *testing.T, state, kept string, m *leases.Manager, devOf devFunc) 
 	dirs := m.JobDirs()
 	for _, d := range launchDirs {
 		dirs = append(dirs, d)
+	}
+	if err := n.checkConfiguredRoots([]string{kept}, persisted); err != nil {
+		t.Fatal(err)
 	}
 	if err := n.retainFormerRoots([]string{kept}, persisted, dirs, t.Logf); err != nil {
 		t.Fatal(err)
@@ -357,8 +361,8 @@ func TestRootIDSurvivesDeviceRenumbering(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	boot := func(dev uint64) devFunc {
-		return func(string, fs.FileInfo) (uint64, error) { return dev, nil }
+	boot := func(dev uint64) fsIDFunc {
+		return func(string, *os.Root) (fsID, error) { return fsID{dev: dev, mnt: 1}, nil }
 	}
 	je := addFinished(t, m, "agent-0123456789", 3, left)
 	l1Node(t, state, kept, m, boot(64769))
@@ -379,53 +383,64 @@ func TestRootIDSurvivesDeviceRenumbering(t *testing.T) {
 	}
 }
 
-// Review round 31 (P1-1), (b): a separate mount at a former root's gate
-// or agent directory (another device than its spawn-node directory) is
-// never swept, and keeps the root retained; one at a job directory itself
-// is never claimed (left at its name).
+// Review rounds 31 and 32 (P1-1, P1-2), (b)/(a): a separate mount at a
+// former root's gate or agent directory, or at a job directory itself,
+// is never swept, and keeps the root retained: on another device, and
+// as a bind mount on the same device (only its mount differs), nothing
+// in it is removed, nothing claimed.
 func TestSweepRefusesSeparateMountAtJobKind(t *testing.T) {
-	for _, kind := range []string{"gate", "agent", "agent/agent-0123456789.3"} {
-		t.Run(kind, func(t *testing.T) {
-			root := t.TempDir()
-			state := filepath.Join(root, "state")
-			kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data07")
-			_ = os.MkdirAll(state, 0o700)
-			left := filepath.Join(former, "spawn-node", "agent", "agent-0123456789.3")
-			if kind == "gate" {
-				left = filepath.Join(former, "spawn-node", "gate", "gate-0123456789.3")
-			}
-			mkdirs(t, left)
-			id := stampID(t, former)
-			if err := saveL1Roots(state, []persistedL1Root{{Path: former, ID: id}}); err != nil {
-				t.Fatal(err)
-			}
-			m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer m.Close()
-			mount := filepath.Join(former, "spawn-node", kind)
-			devOf := func(p string, fi fs.FileInfo) (uint64, error) {
-				if p == mount || strings.HasPrefix(p, mount+"/") {
-					return 2, nil
+	for _, how := range []string{"another device", "bind mount"} {
+		for _, kind := range []string{"gate", "agent", "agent/agent-0123456789.3"} {
+			t.Run(how+" "+kind, func(t *testing.T) {
+				root := t.TempDir()
+				state := filepath.Join(root, "state")
+				kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data07")
+				_ = os.MkdirAll(state, 0o700)
+				left := filepath.Join(former, "spawn-node", "agent", "agent-0123456789.3")
+				if kind == "gate" {
+					left = filepath.Join(former, "spawn-node", "gate", "gate-0123456789.3")
 				}
-				return 1, nil
-			}
-			n := l1Node(t, state, kept, m, devOf)
-			if rm := n.sweepJobDirs(); len(rm) != 0 {
-				t.Fatalf("swept %v across a mount", rm)
-			}
-			if _, err := os.Stat(left); err != nil {
-				t.Fatalf("the directory on the mount: %v", err)
-			}
-			masked(t, n, kept, former, true)
-			if !slices.Contains(persistedPaths(t, state), former) {
-				t.Fatalf("released: %v", persistedPaths(t, state))
-			}
-			if ents, _ := os.ReadDir(filepath.Dir(left)); len(ents) != 1 || ents[0].Name() != filepath.Base(left) {
-				t.Fatalf("claimed across a mount: %v", ents)
-			}
-		})
+				mkdirs(t, left)
+				inside := filepath.Join(left, "data")
+				if err := os.WriteFile(inside, []byte("the mount's"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				id := stampID(t, former)
+				if err := saveL1Roots(state, []persistedL1Root{{Path: former, ID: id}}); err != nil {
+					t.Fatal(err)
+				}
+				m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer m.Close()
+				mount := filepath.Join(former, "spawn-node", kind)
+				other := fsID{dev: 2, mnt: 1}
+				if how == "bind mount" {
+					other = fsID{dev: 1, mnt: 2}
+				}
+				fsOf := func(p string, _ *os.Root) (fsID, error) {
+					if p == mount || strings.HasPrefix(p, mount+"/") {
+						return other, nil
+					}
+					return fsID{dev: 1, mnt: 1}, nil
+				}
+				n := l1Node(t, state, kept, m, fsOf)
+				if rm := n.sweepJobDirs(); len(rm) != 0 {
+					t.Fatalf("swept %v across a mount", rm)
+				}
+				if b, err := os.ReadFile(inside); err != nil || string(b) != "the mount's" {
+					t.Fatalf("the mount's file: %q %v", b, err)
+				}
+				masked(t, n, kept, former, true)
+				if !slices.Contains(persistedPaths(t, state), former) {
+					t.Fatalf("released: %v", persistedPaths(t, state))
+				}
+				if ents, _ := os.ReadDir(filepath.Dir(left)); len(ents) != 1 || ents[0].Name() != filepath.Base(left) {
+					t.Fatalf("claimed across a mount: %v", ents)
+				}
+			})
+		}
 	}
 }
 
@@ -478,8 +493,8 @@ func TestUnknownRootAdoptsIDOnceMounted(t *testing.T) {
 // through the directories it opened: a spawn-node directory moved away
 // and replaced at its path between the open and the claim (a remount)
 // has its own job directory removed where it now is, and the one put at
-// the path is never touched. A filesystem mounted inside a claimed job
-// directory is never descended into nor removed.
+// the path is never touched. A bind mount inside a claimed job directory
+// (the same device, another mount) is never descended into nor removed.
 func TestSweepWorksThroughHeldDirectories(t *testing.T) {
 	root := t.TempDir()
 	state := filepath.Join(root, "state")
@@ -503,13 +518,13 @@ func TestSweepWorksThroughHeldDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	devOf := func(p string, fi fs.FileInfo) (uint64, error) {
+	fsOf := func(p string, _ *os.Root) (fsID, error) {
 		if strings.HasSuffix(filepath.Dir(p), sweepPrefix+name) && filepath.Base(p) == "mnt" || strings.Contains(p, "/mnt/") {
-			return 2, nil
+			return fsID{dev: 1, mnt: 2}, nil // a bind mount: the same device
 		}
-		return 1, nil
+		return fsID{dev: 1, mnt: 1}, nil
 	}
-	n := l1Node(t, state, kept, m, devOf)
+	n := l1Node(t, state, kept, m, fsOf)
 	moved := filepath.Join(root, "moved")
 	n.beforeClaim = func() {
 		if err := os.Rename(filepath.Join(former, "spawn-node"), moved); err != nil {
@@ -589,7 +604,8 @@ func TestLeaseKeepsFormerRootWithoutItsDirectory(t *testing.T) {
 func TestL1RootsFileStrict(t *testing.T) {
 	state := t.TempDir()
 	for _, body := range []string{"{", "null", `{"path":"/x"}`, `[{"path":""}]`, `[{"path":"rel"}]`, `["/x"]`,
-		`[null]`, `[{"path":"/x"},null]`, `[[]]`, `[{"path":"/x"},{"path":"/x/"}]`, `[{"path":"/x","id":"nothex"}]`} {
+		`[null]`, `[{"path":"/x"},null]`, `[[]]`, `[{"path":"/x"},{"path":"/x/"}]`, `[{"path":"/x","id":"nothex"}]`,
+		`[{"path":"/x","id":null}]`, `[{"path":"/x","id":""}]`, `[{"path":"/x","id":7}]`} {
 		if err := os.WriteFile(filepath.Join(state, L1RootsFile), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -647,5 +663,139 @@ func TestRootIDFile(t *testing.T) {
 	}
 	if _, err := openL1(other, nil); err == nil {
 		t.Fatal("a symlinked spawn-node opened")
+	}
+}
+
+// Review round 32 (P1-2), (b): the release asks the spawn-node directory
+// the sweep holds, never one opened again by path: swapped (between the
+// open and the claim) for an empty directory with the same id, a former
+// root whose own directory still holds something stays retained.
+func TestReleaseAsksHeldDirectory(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data04")
+	_ = os.MkdirAll(state, 0o700)
+	mkdirs(t, filepath.Join(former, "spawn-node", "agent", "not-a-job")) // never claimed: occupied
+	id := stampID(t, former)
+	if err := saveL1Roots(state, []persistedL1Root{{Path: former, ID: id}}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	n := l1Node(t, state, kept, m, nil)
+	n.beforeClaim = func() {
+		if err := os.Rename(filepath.Join(former, "spawn-node"), filepath.Join(root, "moved")); err != nil {
+			t.Fatal(err)
+		}
+		mkdirs(t, filepath.Join(former, "spawn-node", "agent"))
+		writeID(t, former, id)
+	}
+	n.sweepJobDirs()
+	masked(t, n, kept, former, true)
+	if !slices.Contains(persistedPaths(t, state), former) {
+		t.Fatalf("released over an empty stand-in: %v", persistedPaths(t, state))
+	}
+}
+
+// Review round 32 (P2-3): an id learnt that a sweep could not save (the
+// state directory not writable then) stays unsaved and is saved by the
+// next sweep.
+func TestUnsavedRootIDSavedByNextSweep(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data03")
+	_ = os.MkdirAll(state, 0o700)
+	m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	jobDir := filepath.Join(former, "spawn-node", "agent", "agent-0123456789.4")
+	addFinished(t, m, "agent-0123456789", 4, jobDir)
+	n := l1Node(t, state, kept, m, nil)
+	if n.l1Unsaved() {
+		t.Fatal("unsaved after the boot's save")
+	}
+	mkdirs(t, jobDir) // its disk mounted: the id is adopted at the sweep
+	block := filepath.Join(state, L1RootsFile+".part", "x")
+	mkdirs(t, block)
+	n.sweepJobDirs()
+	id := n.rootID(former)
+	if !validRootID(id) || persisted(t, state)[former] != "" || !n.l1Unsaved() {
+		t.Fatalf("id %q, persisted %v, unsaved %v", id, persisted(t, state), n.l1Unsaved())
+	}
+	_ = os.RemoveAll(filepath.Dir(block))
+	n.sweepJobDirs()
+	if persisted(t, state)[former] != id || n.l1Unsaved() {
+		t.Fatalf("persisted %v, unsaved %v", persisted(t, state), n.l1Unsaved())
+	}
+}
+
+// Review round 32 (P2-4): a jail that could not be built at boot (a
+// former root's mount point missing: unattended agents off) is rebuilt
+// once a sweep releases that root: the agent executor gets the jail, the
+// spec its agent capacity again.
+func TestReleasedRootRebuildsJail(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data02")
+	_ = os.MkdirAll(state, 0o700)
+	m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	jobDir := filepath.Join(former, "spawn-node", "agent", "agent-0123456789.6")
+	je := addFinished(t, m, "agent-0123456789", 6, jobDir)
+	n := l1Node(t, state, kept, m, nil)
+	n.cfg = &Config{L1Roots: []string{kept}, AgentEngineHomes: map[string]string{"claude": filepath.Join(root, "homes", "claude")}}
+	n.AgentExecutor, err = agentexec.New(agentexec.Config{WorkRoot: t.TempDir(), Capacities: map[string]int64{"agent_claude": 0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The probe fails while a former root cannot be masked (its path
+	// missing), as the real jail's does (ErrFormerRootUnmasked).
+	n.buildJail = func(_ context.Context, c *Config) (*agentexec.Jail, string) {
+		return n.jailFor(c, func(ms agentexec.MaskSet) (*agentexec.Jail, string) {
+			for _, r := range ms.FormerRoots {
+				if _, err := os.Stat(r); err != nil {
+					return nil, ""
+				}
+			}
+			return &agentexec.Jail{Bwrap: "/usr/bin/bwrap", FormerRoots: ms.FormerRoots}, "bwrap 0.11.0"
+		}, t.Logf)
+	}
+	configured := &spec.Spec{CapacitiesTotal: spec.Ordered[int64]{{K: "agent_claude", V: 2}}}
+	n.specBase = func(*Config) (*spec.Spec, error) { return configured, nil }
+	n.reprobe = func(_ context.Context, base *spec.Spec, _ *Config, version string) (*spec.Spec, map[string]string) {
+		eff := base.Clone()
+		if version == "" {
+			eff.CapacitiesTotal = spec.Ordered[int64]{{K: "agent_claude", V: 0}}
+		}
+		return eff, map[string]string{"claude": "/bin/claude"}
+	}
+	jail, version := n.buildJail(context.Background(), n.cfg)
+	if jail != nil {
+		t.Fatal("built over a missing former root")
+	}
+	n.base, _ = n.reprobe(context.Background(), configured, n.cfg, version)
+	n.sweepJobDirs() // the root still missing, its lease held: nothing changes
+	if n.AgentExecutor.Jail() != nil || agentCapacitiesFromSpec(n.base)["agent_claude"] != 0 {
+		t.Fatal("rebuilt while the root is still retained")
+	}
+	mkdirs(t, filepath.Join(jobDir, "out")) // the disk back
+	m.AckResult(je)
+	if rm := n.sweepJobDirs(); !slices.Equal(rm, []string{jobDir}) {
+		t.Fatalf("swept %v", rm)
+	}
+	masked(t, n, kept, former, false)
+	if j := n.AgentExecutor.Jail(); j == nil || len(j.FormerRoots) != 0 || n.jailVersion != "bwrap 0.11.0" {
+		t.Fatalf("jail %+v, version %q", j, n.jailVersion)
+	}
+	if got := agentCapacitiesFromSpec(n.base)["agent_claude"]; got != 2 {
+		t.Fatalf("agent capacity %d", got)
 	}
 }

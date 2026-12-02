@@ -1259,43 +1259,43 @@ func (j *Job) finishEarly(wrapErr string) {
 	j.finishResult(nil, wrapErr, nil)
 }
 
-// UsageRetry spaces flush attempts while usage waits for its
-// acknowledgement (a beat_first or a transient failure).
-const UsageRetry = time.Second
-
 // errUsageUnacked: the lease ended before the gateway acknowledged the
 // job's usage.
 var errUsageUnacked = errors.New("usage never acknowledged before the lease ended")
 
-// awaitUsageAck flushes the terminal's queue until the gateway acknowledged
-// all of it with a signed 200, retrying beat_first and transient failures,
-// until j.ctx ends. An empty queue is not enough: an entry the pusher
-// evicted at its cap or the gateway refused (400/413) left it
-// unacknowledged (Pusher.UsageLost), and then the usage was not delivered.
+// awaitUsageAck waits (UsageAckTimeout at most, j.ctx) until the gateway
+// settled every event queued on the job's terminal when it starts: its
+// usage (its last id) and its own events before the result (a drain's
+// handoff), never later ones another job on the terminal keeps queueing
+// (FlushThrough). It then checks none of the terminal's usage was evicted
+// or refused since the job started: delivered, or an error.
 func (j *Job) awaitUsageAck() error {
+	p := j.e.cfg.Pusher
+	last := p.LastQueuedID(j.localTerm)
+	if j.r2 != nil {
+		last = max(last, j.r2.lastUsageID)
+	}
+	return j.awaitUsage(func(ctx context.Context) error { return p.FlushThrough(ctx, j.localTerm, last) })
+}
+
+// awaitUsageRoom waits, as awaitUsageAck does, until the terminal's queue
+// holds fewer than its cap of usage events (one more can be queued).
+func (j *Job) awaitUsageRoom() error {
+	p := j.e.cfg.Pusher
+	return j.awaitUsage(func(ctx context.Context) error { return p.FlushForUsageRoom(ctx, j.localTerm, p.QueueCap()) })
+}
+
+func (j *Job) awaitUsage(flush func(context.Context) error) error {
 	ackCtx, cancel := context.WithTimeout(j.ctx, j.e.cfg.UsageAckTimeout)
 	defer cancel()
-	for attempt := 0; ; attempt++ {
-		err := j.e.cfg.Pusher.FlushTerminal(ackCtx, j.localTerm)
-		if j.e.cfg.Pusher.Pending(j.localTerm) == 0 {
-			if lost := j.e.cfg.Pusher.UsageLost(j.localTerm) - j.usageLost0; lost > 0 {
-				return fmt.Errorf("%d usage entries were evicted or refused, never acknowledged", lost)
-			}
-			if err != nil {
-				j.logf("usage flush settled with: %v", err)
-			}
-			return nil
-		}
-		if attempt == 0 || attempt%30 == 0 {
-			j.logf("usage not acknowledged yet (%v): the result waits", err)
-		}
-		select {
-		case <-ackCtx.Done():
-			j.logf("usage never acknowledged (the lease ended, or UsageAckTimeout passed): not delivered")
-			return errUsageUnacked
-		case <-time.After(UsageRetry):
-		}
+	if err := flush(ackCtx); err != nil {
+		j.logf("usage never acknowledged (the lease ended, or UsageAckTimeout passed): not delivered")
+		return errUsageUnacked
 	}
+	if lost := j.e.cfg.Pusher.UsageLost(j.localTerm) - j.usageLost0; lost > 0 {
+		return fmt.Errorf("%d usage entries were evicted or refused, never acknowledged", lost)
+	}
+	return nil
 }
 
 func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentHandoff) {

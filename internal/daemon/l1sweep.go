@@ -26,40 +26,60 @@ const sweepPrefix = ".swept-"
 // jobKinds are the job directories of an L1 root's spawn-node directory.
 var jobKinds = []string{"gate", "agent"}
 
-// devFunc is the device of the file fi, found at path (the hook tests
-// replace: path names what it is).
-type devFunc func(path string, fi fs.FileInfo) (uint64, error)
+// fsID is the filesystem a directory is on as mounted: its device and,
+// where the system says (Linux: mnt_id), its mount. A bind mount shares
+// its source's device: only the mount tells it apart.
+type fsID struct{ dev, mnt uint64 }
 
-// fileDev reads fi's device.
-func fileDev(path string, fi fs.FileInfo) (uint64, error) {
+// fsIDFunc is the fsID of the directory dir holds open, found at path
+// (the hook tests replace: path names what it is).
+type fsIDFunc func(path string, dir *os.Root) (fsID, error)
+
+// openedFS reads the fsID of the directory dir holds open, through a
+// descriptor opened from it (never a path resolved again): fstat's
+// device, and its mount (mountID).
+func openedFS(path string, dir *os.Root) (fsID, error) {
+	f, err := dir.Open(".")
+	if err != nil {
+		return fsID{}, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return fsID{}, err
+	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
-		return 0, fmt.Errorf("%s: no device", path)
+		return fsID{}, fmt.Errorf("%s: no device", path)
 	}
-	return uint64(st.Dev), nil
+	mnt, err := mountID(f)
+	if err != nil {
+		return fsID{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return fsID{dev: uint64(st.Dev), mnt: mnt}, nil
 }
 
 // l1Handle is an L1 root's spawn-node directory held open (os.Root), with
 // its gate and agent directories (those there) held open too, each
-// checked to be on the spawn-node directory's filesystem: everything the
-// sweep reads, renames or removes goes through these handles, never a
-// path resolved again (a disk unmounted or mounted meanwhile is never
-// touched, nor a filesystem mounted below).
+// checked to be on the spawn-node directory's filesystem and mount:
+// everything the sweep reads, renames or removes goes through these
+// handles, never a path resolved again (a disk unmounted or mounted
+// meanwhile is never touched, nor a filesystem or bind mount below).
 type l1Handle struct {
 	path  string // <root>/spawn-node, as opened
-	dev   uint64
-	devOf devFunc
+	fs    fsID
+	fsOf  fsIDFunc
 	spawn *os.Root
 	kinds map[string]*os.Root
 }
 
 // openL1 opens root's spawn-node directory: a real directory (no
 // symlink), held, and each of its gate and agent directories there on
-// its filesystem (one on another, a separate mount, is an error: the
-// root is not swept).
-func openL1(root string, devOf devFunc) (*l1Handle, error) {
-	if devOf == nil {
-		devOf = fileDev
+// its filesystem and mount (one on another, a separate or bind mount, is
+// an error: the root is not swept).
+func openL1(root string, fsOf fsIDFunc) (*l1Handle, error) {
+	if fsOf == nil {
+		fsOf = openedFS
 	}
 	sn := filepath.Join(root, "spawn-node")
 	fi, err := os.Lstat(sn)
@@ -73,13 +93,13 @@ func openL1(root string, devOf devFunc) (*l1Handle, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := &l1Handle{path: sn, devOf: devOf, spawn: sr, kinds: map[string]*os.Root{}}
+	h := &l1Handle{path: sn, fsOf: fsOf, spawn: sr, kinds: map[string]*os.Root{}}
 	held, err := sr.Stat(".")
 	if err == nil && !os.SameFile(fi, held) {
 		err = fmt.Errorf("%s: replaced while opened", sn)
 	}
 	if err == nil {
-		h.dev, err = devOf(sn, held)
+		h.fs, err = fsOf(sn, sr)
 	}
 	for _, kind := range jobKinds {
 		if err != nil {
@@ -102,8 +122,15 @@ func openL1(root string, devOf devFunc) (*l1Handle, error) {
 	return h, nil
 }
 
-// openDir opens parent's directory name (no symlink), on h's filesystem.
+// openDir opens parent's directory name (no symlink followed: the one
+// looked at), on h's filesystem and mount.
 func (h *l1Handle) openDir(parent *os.Root, name, path string) (*os.Root, error) {
+	return openSameFS(parent, name, path, h.fs, h.fsOf)
+}
+
+// openSameFS opens parent's directory name, checked to be the directory
+// Lstat saw (no symlink) and on want (its filesystem and mount).
+func openSameFS(parent *os.Root, name, path string, want fsID, fsOf fsIDFunc) (*os.Root, error) {
 	fi, err := parent.Lstat(name)
 	if err != nil {
 		return nil, err
@@ -120,9 +147,9 @@ func (h *l1Handle) openDir(parent *os.Root, name, path string) (*os.Root, error)
 		err = fmt.Errorf("%s: replaced while opened", path)
 	}
 	if err == nil {
-		var d uint64
-		if d, err = h.devOf(path, held); err == nil && d != h.dev {
-			err = fmt.Errorf("%s: on another filesystem", path)
+		var got fsID
+		if got, err = fsOf(path, r); err == nil && got != want {
+			err = fmt.Errorf("%s: on another filesystem or mount", path)
 		}
 	}
 	if err != nil {
@@ -280,13 +307,11 @@ func (h *l1Handle) claim(held func(name string) bool) []string {
 				continue
 			}
 			p := filepath.Join(h.path, kind, name)
-			fi, err := kr.Lstat(name)
-			if err != nil || !fi.IsDir() {
-				continue
+			jr, err := h.openDir(kr, name, p)
+			if err != nil {
+				continue // not a directory, or a mount there: never ours to remove
 			}
-			if d, err := h.devOf(p, fi); err != nil || d != h.dev {
-				continue // a mount there: never ours to remove
-			}
+			jr.Close()
 			if kr.Rename(name, sweepPrefix+name) == nil {
 				claimed = append(claimed, p)
 			}
@@ -296,7 +321,7 @@ func (h *l1Handle) claim(held func(name string) bool) []string {
 }
 
 // removeClaimed removes every claimed job directory (this pass's, or one
-// a crash left mid-removal) through the held directories (removeOnDev).
+// a crash left mid-removal) through the held directories (removeOnFS).
 func (h *l1Handle) removeClaimed() {
 	for _, kind := range jobKinds {
 		kr := h.kinds[kind]
@@ -306,41 +331,32 @@ func (h *l1Handle) removeClaimed() {
 		ns, _ := names(kr)
 		for _, name := range ns {
 			if strings.HasPrefix(name, sweepPrefix) {
-				_ = removeOnDev(kr, name, filepath.Join(h.path, kind, name), h.dev, h.devOf)
+				_ = removeOnFS(kr, name, filepath.Join(h.path, kind, name), h.fs, h.fsOf)
 			}
 		}
 	}
 }
 
-// removeOnDev removes parent's entry name and, when a directory, all of
-// it, through handles only: each entry is looked at (Lstat) before it is
-// removed or descended into, and nothing on another filesystem (a mount
-// below) is either; a directory is opened (no symlink followed) and
-// checked to be the one looked at before its entries go.
-func removeOnDev(parent *os.Root, name, path string, dev uint64, devOf devFunc) error {
+// removeOnFS removes parent's entry name and, when a directory, all of
+// it, through handles only: a directory is opened (no symlink followed),
+// checked to be the one looked at and on want (its filesystem and mount)
+// before anything in it goes; one that is not (a mount below, a bind
+// mount among them) is left whole. Anything else is unlinked (a file
+// bind-mounted there refuses: EBUSY).
+func removeOnFS(parent *os.Root, name, path string, want fsID, fsOf fsIDFunc) error {
 	fi, err := parent.Lstat(name)
 	if err != nil {
 		return err
 	}
-	if d, err := devOf(path, fi); err != nil || d != dev {
-		return fmt.Errorf("%s: on another filesystem", path)
-	}
 	if fi.IsDir() {
-		sub, err := parent.OpenRoot(name)
+		sub, err := openSameFS(parent, name, path, want, fsOf)
 		if err != nil {
 			return err
 		}
-		held, err := sub.Stat(".")
-		if err == nil && !os.SameFile(fi, held) {
-			err = fmt.Errorf("%s: replaced while opened", path)
-		}
-		var ns []string
-		if err == nil {
-			ns, err = names(sub)
-		}
+		ns, err := names(sub)
 		var first error
 		for _, n := range ns {
-			if e := removeOnDev(sub, n, filepath.Join(path, n), dev, devOf); e != nil && first == nil {
+			if e := removeOnFS(sub, n, filepath.Join(path, n), want, fsOf); e != nil && first == nil {
 				first = e
 			}
 		}

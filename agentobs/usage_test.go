@@ -286,7 +286,8 @@ func TestTryEnqueueUsageNeverEvictsUsage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return p.TryEnqueueUsage("t1", ev.SourceEventID, ev)
+		_, ok, err := p.TryEnqueueUsage("t1", ev.SourceEventID, ev)
+		return ok, err
 	}
 	for _, k := range []string{"a", "b"} {
 		if err := p.Enqueue("t1", "screen_only", k, proto.AgentEventEntry{SourceEventID: k}); err != nil {

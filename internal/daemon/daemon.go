@@ -114,12 +114,17 @@ type Node struct {
 	results       string
 	stateDir      string
 	// l1IDs is each known L1 root's id (RootIDFile; "": not known yet),
-	// under l1Mu; l1Dirty: one learnt since L1RootsFile was saved. devOf
-	// replaces the device read (tests).
-	l1Mu    sync.Mutex
-	l1IDs   map[string]string
-	l1Dirty bool
-	devOf   devFunc
+	// under l1Mu; l1Gen counts its changes, l1SavedGen the last one
+	// L1RootsFile was saved at (a failed save leaves them apart: saved
+	// again at the next sweep). fsOf replaces the filesystem read (tests).
+	l1Mu       sync.Mutex
+	l1IDs      map[string]string
+	l1Gen      uint64
+	l1SavedGen uint64
+	fsOf       fsIDFunc
+	// specBase is the configured spec for c (BaseSpec; tests replace it):
+	// what a jail rebuilt after a sweep probes again from.
+	specBase func(c *Config) (*spec.Spec, error)
 
 	// Host storage, for the beat, readiness and the GC.
 	disks     hostdisk.Host
@@ -377,6 +382,16 @@ func Run(ctx context.Context, o Options) error {
 
 	n = &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir,
 		cfg: c, enrolled: enrolled, tier: tierOf(base, c), logf: logf, homePins: bootPins}
+	// The L1 roots known last, read (strictly) before anything touches an
+	// L1 root or the leases open; each configured root checked to be its
+	// own disk (its persisted id there) before anything is made on it.
+	persistedRoots, err := loadL1Roots(st.Dir)
+	if err != nil {
+		return fmt.Errorf("startup: %w", err)
+	}
+	if err := n.checkConfiguredRoots(c.L1Roots, persistedRoots); err != nil {
+		return fmt.Errorf("startup: %w", err)
+	}
 	launcher := o.Launcher
 	if launcher == nil {
 		switch c.Sandbox {
@@ -519,15 +534,11 @@ func Run(ctx context.Context, o Options) error {
 		OnTelemetry: n.MarkTelemetryDirty,
 	}
 	// Each launch's job directory as the launches file recorded it (a
-	// lease from before Entry.JobDir, or one recorded before its Add), and
-	// the L1 roots known last: both read before the leases open (their
-	// recovery drops what it cannot recover), an unreadable one stopping
-	// startup with nothing changed.
+	// lease from before Entry.JobDir, or one recorded before its Add):
+	// read, as the L1 roots known last were, before the leases open
+	// (their recovery drops what it cannot recover), an unreadable one
+	// stopping startup with nothing changed.
 	launchDirs, err := agentexec.LaunchJobDirs(filepath.Join(st.Dir, agentexec.LaunchesFile))
-	if err != nil {
-		return fmt.Errorf("startup: %w", err)
-	}
-	persistedRoots, err := loadL1Roots(st.Dir)
 	if err != nil {
 		return fmt.Errorf("startup: %w", err)
 	}
@@ -1168,11 +1179,12 @@ func (n *Node) sweepJobDirs() []string {
 	// Every L1 root a job directory may be on: the configured ones, those
 	// of leases held and the retained former ones (swept once their
 	// leases are acknowledged, then released), each only as its own disk
-	// (openRoot: its id), held open from the claim through the removal.
-	var handles []*l1Handle
+	// (openRoot: its id), held open from the claim through the removal
+	// and the release (never opened again by path).
+	handles := map[string]*l1Handle{}
 	for _, r := range n.Tiers.L1Roots() {
 		if h, err := n.openRoot(r); err == nil {
-			handles = append(handles, h)
+			handles[r] = h
 		} else if !errors.Is(err, os.ErrNotExist) && n.logf != nil {
 			n.logf("l1 roots: %s not swept: %v", r, err)
 		}
@@ -1199,19 +1211,26 @@ func (n *Node) sweepJobDirs() []string {
 		if n.AgentExecutor != nil {
 			agents = n.AgentExecutor.HeldJobDirs()
 		}
-		for _, h := range handles {
-			claimed = append(claimed, h.claim(func(name string) bool { return leased[name] || reserved(name) || agents[name] })...)
+		for _, r := range slices.Sorted(maps.Keys(handles)) {
+			claimed = append(claimed, handles[r].claim(func(name string) bool { return leased[name] || reserved(name) || agents[name] })...)
 		}
 	})
 	for _, h := range handles {
 		h.removeClaimed()
 	}
-	if n.releaseDrainedRoots() || n.takeL1Dirty() {
+	released := n.releaseDrainedRoots(handles)
+	if released || n.l1Unsaved() {
 		if err := n.persistL1Roots(); err != nil && n.logf != nil {
-			// The released root left in the file: masked again after a
+			// Unsaved (l1Unsaved): saved again at the next sweep; a
+			// released root left in the file is masked again after a
 			// restart until swept again (fail closed).
 			n.logf("l1 roots: save %s: %v", L1RootsFile, err)
 		}
+	}
+	if released {
+		// The roots a jail masks changed: one that could not be built
+		// over a root then missing may be now.
+		n.rejailAfterRelease(context.Background())
 	}
 	return claimed
 }

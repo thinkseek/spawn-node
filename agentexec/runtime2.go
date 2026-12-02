@@ -145,6 +145,9 @@ type r2 struct {
 	// pending are usage lines read but not queued yet (the terminal's
 	// queue full of usage, perhaps another job's): queued first, in order.
 	pending []agentobs.UsageLine
+	// lastUsageID is the pusher's id of the last usage event queued: the
+	// result waits for the gateway to settle up to it (awaitUsageAck).
+	lastUsageID uint64
 }
 
 func refuse(format string, a ...any) error {
@@ -426,7 +429,8 @@ func (j *Job) usageKey(u agentobs.UsageLine) string {
 // terminal's queue holds fewer than QueueCap usage events
 // (TryEnqueueUsage; screen events never count, jobs sharing the terminal
 // do). A line that finds no room waits in r2.pending: a live tick leaves
-// it for the next, the drain waits for the gateway's acknowledgement.
+// it for the next, the drain waits for one usage slot to free
+// (awaitUsageRoom).
 // Nothing more is read while one waits.
 func (j *Job) tailUsage(drain bool) (bool, error) {
 	st := j.r2
@@ -458,15 +462,16 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 	}
 	for len(st.pending) > 0 {
 		ev, berr := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, st.session, st.pending[0])
+		var id uint64
 		ok := false
 		if berr == nil {
-			ok, berr = p.TryEnqueueUsage(j.localTerm, ev.SourceEventID, ev)
+			id, ok, berr = p.TryEnqueueUsage(j.localTerm, ev.SourceEventID, ev)
 		}
 		if berr == nil && !ok {
 			if !drain {
 				return false, err // the rest waits for the next tick
 			}
-			berr = j.awaitUsageAck() // room made, or the lease over
+			berr = j.awaitUsageRoom() // one usage slot free, or the lease over
 		}
 		if berr != nil {
 			j.usageFailed = true
@@ -476,6 +481,7 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 			continue // try the same line again
 		}
 		st.pending = st.pending[1:]
+		st.lastUsageID = id
 		j.mu.Lock()
 		j.latestKey = ev.SourceEventID
 		j.mu.Unlock()

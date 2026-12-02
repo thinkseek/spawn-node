@@ -284,7 +284,7 @@ func jobDirCandidates(c *Config, agentWorkRoot string, e leases.Entry, launchDir
 	// clean, named <job>.<epoch> (a state file never points recovery
 	// elsewhere).
 	recorded := func(d string) {
-		if jobDirRE.MatchString(id) && filepath.IsAbs(d) && filepath.Clean(d) == d && filepath.Base(d) == id {
+		if agentexec.ValidRecordedJobDir(e.JobID, e.LeaseEpoch, d) {
 			add(d)
 		}
 	}
@@ -440,4 +440,56 @@ func (n *Node) rejailAfterReconcile(ctx context.Context, c *Config, homes map[st
 	n.AgentExecutor.UpdateEngines(engines)
 	n.AgentExecutor.UpdateCapacities(agentCapacitiesFromSpec(eff))
 	return eff, true
+}
+
+// rejailAfterRelease rebuilds the agent jail after a sweep released a
+// former L1 root (the roots it masks changed: one whose missing mount
+// point failed the jail may be gone now), probes the spec again from the
+// configured one for the new jail's version, and puts both in force
+// between two beats: jail, engines and agent capacities in the agent
+// executor, the spec published. Serialized with reloads (reloadMu); a
+// node without a jail builder, an agent executor or engine homes has
+// none to rebuild.
+func (n *Node) rejailAfterRelease(ctx context.Context) {
+	if n.buildJail == nil || n.reprobe == nil || n.AgentExecutor == nil {
+		return
+	}
+	n.reloadMu.Lock()
+	defer n.reloadMu.Unlock()
+	c := n.cfg
+	if c == nil || len(c.AgentEngineHomes) == 0 {
+		return
+	}
+	homes := n.canonHomes
+	jail, version := n.buildJail(ctx, withHomes(c, homes))
+	base := n.specBase
+	if base == nil {
+		base = func(c *Config) (*spec.Spec, error) { return BaseSpec(n.enrolled, c) }
+	}
+	configured, err := base(c)
+	if err != nil {
+		n.logf("agent jail: after a released L1 root: %v", err)
+		return
+	}
+	eff, engines := n.reprobe(ctx, configured, withHomes(c, specHomes(c.AgentEngineHomes, homes)), version)
+	n.homesMu.Lock()
+	pins := n.homePins
+	n.homesMu.Unlock()
+	apply := func() {
+		n.jailVersion = version
+		n.AgentExecutor.UpdateRuntime(homes, pins, jail)
+		n.baseMu.Lock()
+		n.base = eff
+		n.baseMu.Unlock()
+		n.AgentExecutor.UpdateEngines(engines)
+		n.AgentExecutor.UpdateCapacities(agentCapacitiesFromSpec(eff))
+	}
+	if n.Loop == nil {
+		apply()
+		return
+	}
+	n.Loop.Between(apply)
+	if err := n.refreshSpec(); err != nil {
+		n.logf("agent jail: after a released L1 root: publish the spec: %v", err)
+	}
 }
