@@ -196,6 +196,11 @@ func Wrap(o WrapOptions) int {
 		// to hand back, so no hand-back at all.
 		return fail("%v", err)
 	}
+	// Nothing the engine left behind runs on while the hand-back reads
+	// and commits the workspace.
+	if err := quiesceChildren(); err != nil {
+		return fail("%v", err)
+	}
 	if err := o.handBack(ctx, exit, sig, held); err != nil {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: hand back: %v\n", err)
 		return WrapFailedExit

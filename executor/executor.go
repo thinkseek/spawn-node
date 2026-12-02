@@ -1018,6 +1018,19 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	plan.SensitiveMasks = gateSensitiveMasks(e.cfg.Home, os.Environ(), e.cfg.HerdrSocket, extra)
 	plan.OptionalMasks = gateOptionalMasks(os.Environ())
 	roots := shieldRoots(e.cfg.Home, os.Environ())
+	// Every other gate's slot is hidden: the slot's parent, the tmpfs slots
+	// (<WorkRoot>/w) and the L1 gates' directories are shielded (only this
+	// slot put back); the L1 agent jobs' directories are masked.
+	l1Gate, l1Agent, err := tiers.JobDirs(e.cfg.Tiers.L1Roots())
+	if err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
+	}
+	roots = append(roots, filepath.Dir(slotDir))
+	if e.cfg.WorkRoot != "" {
+		roots = append(roots, filepath.Join(e.cfg.WorkRoot, "w"))
+	}
+	roots = append(roots, l1Gate...)
+	plan.Mask = append(plan.Mask, l1Agent...)
 	plan.Keep = gateKeep(plan, e.cfg.Home, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git, roots)
 	plan.Shields = gateShields(roots, plan.Slot)
 	plan.Guarded = gateGuarded(e.cfg.Home, cargoHome, roots)

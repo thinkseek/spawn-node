@@ -66,10 +66,12 @@ func TestWorkspaceRootReportAndGitCheck(t *testing.T) {
 	if err := held.check(git, decoyHead); err == nil {
 		t.Fatal("another HEAD passed")
 	}
-	// git's repository the held one's, its work tree another: refused.
+	// git's repository the held one's, its work tree another (a real
+	// directory): refused.
+	other := t.TempDir()
 	elsewhere := func(args ...string) ([]byte, error) {
 		if slices.Contains(args, "--show-toplevel") {
-			return []byte(filepath.Join(root, "decoy") + "\n"), nil
+			return []byte(other + "\n"), nil
 		}
 		return git(args...)
 	}

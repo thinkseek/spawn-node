@@ -9,7 +9,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
+	"github.com/thinkseek/spawn-node/sandbox"
 	"github.com/thinkseek/spawn-node/tiers"
 )
 
@@ -113,15 +115,20 @@ type mask struct {
 	dir  bool
 }
 
-// resolve resolves j.Masks now, skipping (and logging) a missing path or
-// one that is neither a directory nor a regular file.
-func (j Jail) resolve() []mask {
+// resolve resolves j.Masks now, skipping (and logging) one not there
+// (ENOENT, ENOTDIR, a dangling link) or one that is neither a directory
+// nor a regular file; one not reachable (EACCES on the way) fails it:
+// where its files are, and so what would show them, cannot be known.
+func (j Jail) resolve() ([]mask, error) {
 	return resolveMasks(j.Masks, j.Logf)
 }
 
-func resolveMasks(paths []string, logf func(string, ...any)) []mask {
+func resolveMasks(paths []string, logf func(string, ...any)) ([]mask, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
+	}
+	missing := func(err error) bool {
+		return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 	}
 	var out []mask
 	seen := map[string]bool{}
@@ -131,14 +138,15 @@ func resolveMasks(paths []string, logf func(string, ...any)) []mask {
 			continue
 		}
 		real, err := filepath.EvalSymlinks(p)
-		if err != nil {
-			logf("jail: skip %s: %v", p, err)
-			continue
+		var st os.FileInfo
+		if err == nil {
+			st, err = os.Lstat(real)
 		}
-		st, err := os.Lstat(real)
 		switch {
+		case missing(err):
+			logf("jail: skip %s: %v", p, err)
 		case err != nil:
-			logf("jail: skip %s: %v", real, err)
+			return nil, fmt.Errorf("agent jail: mask %s: %w", p, err)
 		case seen[real]:
 		case st.IsDir():
 			seen[real] = true
@@ -150,7 +158,7 @@ func resolveMasks(paths []string, logf func(string, ...any)) []mask {
 			logf("jail: skip %s: %v", real, st.Mode().Type())
 		}
 	}
-	return out
+	return out, nil
 }
 
 // Argv is the bwrap command line that runs l jailed.
@@ -183,10 +191,22 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	if l.Ask.Tier == tiers.L0 && l.Ask.MB <= 0 {
 		return nil, errors.New("agent jail: an L0 job needs its tmpfs size")
 	}
-	masks := Jail{Masks: append(append([]string(nil), j.Masks...), l.Masks...), Logf: j.Logf}.resolve()
+	masks, err := Jail{Masks: append(append([]string(nil), j.Masks...), l.Masks...), Logf: j.Logf}.resolve()
+	if err != nil {
+		return nil, err
+	}
 	// The launch must still read these through the masks (the writable
 	// binds re-expose only the job's own paths).
 	writable := append([]string{l.Dir, l.Home}, l.Extra...)
+	// No mount may show a mask's files where the jail shows them: outside
+	// every mask, or in a writable bind.
+	maskPaths := make([]string, len(masks))
+	for i, m := range masks {
+		maskPaths[i] = m.path
+	}
+	if err := sandbox.CheckJailMaskAliases(maskPaths, writable); err != nil {
+		return nil, fmt.Errorf("agent jail: %w", err)
+	}
 	for _, need := range append([]string{l.Self, l.Mirror}, l.Visible...) {
 		real, err := filepath.EvalSymlinks(need)
 		if err != nil {
@@ -311,6 +331,7 @@ type MaskSet struct {
 	AgentRoot       string   // every agent job directory (this job's is bound back)
 	EngineHomeRoots []string // the parents of the engine homes (this engine's is bound back)
 	GateJobs        string   // the gate executor's per-job slots (<work_root>/w), never its mirror
+	L1JobDirs       []string // every L1 root's gate and agent job directories (this job's is bound back)
 	ConfigFile      string   // the node configuration
 	ForbidReadable  []string // forbid_readable_paths
 	Home            string   // the node user's home
@@ -333,6 +354,7 @@ func (s MaskSet) Masks() []string {
 	}
 	add(s.StateDir, s.CAS, s.Results, s.AgentRoot, s.GateJobs, s.ConfigFile, s.XDGRuntimeDir)
 	add(s.EngineHomeRoots...)
+	add(s.L1JobDirs...)
 	add(s.ForbidReadable...)
 	add("/tmp", "/dev/shm")
 	add(HerdrMaskDirs(s.HerdrSocket, s.Environ)...)

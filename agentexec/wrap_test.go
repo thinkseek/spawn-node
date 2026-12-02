@@ -164,6 +164,7 @@ func TestReportReadFromPinnedWorkspace(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "scratch")
 	ws := filepath.Join(dir, "ws")
+	gitRepo(t, ws) // a checkout: pinWorkspace pins its .git
 	_ = os.MkdirAll(filepath.Join(ws, ".spawn"), 0o700)
 	_ = os.WriteFile(filepath.Join(ws, ".spawn", "report.md"), []byte("ORIGINAL"), 0o600)
 	other := filepath.Join(root, "other")

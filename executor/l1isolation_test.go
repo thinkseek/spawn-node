@@ -1,0 +1,135 @@
+package executor
+
+import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/thinkseek/spawn-node/internal/hostdisk"
+	"github.com/thinkseek/spawn-node/sandbox"
+	"github.com/thinkseek/spawn-node/tiers"
+	"github.com/thinkseek/spawn-node/watchdog"
+)
+
+// planCapture is the direct launcher, keeping each plan it starts.
+type planCapture struct {
+	sandbox.Direct
+	mu    sync.Mutex
+	plans []sandbox.Plan
+}
+
+func (c *planCapture) Start(ctx context.Context, plan *sandbox.Plan, stdout, stderr io.Writer) (*sandbox.Process, error) {
+	c.mu.Lock()
+	c.plans = append(c.plans, *plan)
+	c.mu.Unlock()
+	return c.Direct.Start(ctx, plan, stdout, stderr)
+}
+
+// TestPrepareShieldsL1GateRootsAndMasksAgentRoots: an L1 gate's plan
+// shields (and guards) its slot's parent, every L1 root's gate directory
+// and the tmpfs slots (<WorkRoot>/w), so only its own slot is put back;
+// and masks every L1 root's agent directory. Both directories exist before
+// the gate starts, on a root no job has used yet too.
+func TestPrepareShieldsL1GateRootsAndMasksAgentRoots(t *testing.T) {
+	h := newHarness(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1a, l1b := filepath.Join(base, "data00"), filepath.Join(base, "data01")
+	for _, r := range []string{l1a, l1b} {
+		if err := os.MkdirAll(r, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	statfs := func(p string) (hostdisk.Usage, error) {
+		u := uint64(1 << 30)
+		if p == l1b {
+			u = 1 << 40 // the root the job goes to
+		}
+		return hostdisk.Usage{TotalBytes: u, FreeBytes: u, AvailBytes: u}, nil
+	}
+	h.exec.cfg.Tiers = tiers.New(tiers.Config{L0: watchdog.NewBudget(65536), NoRAMBound: true,
+		L1CapMB: 1 << 20, L1Roots: []string{l1b, l1a}, Statfs: statfs})
+	lc := &planCapture{}
+	h.exec.cfg.Launcher = lc
+	ctl := h.controller(fakeGate{}, nil)
+	g := h.grant(1, ctl, 60, nil)
+	g.Cost = map[string]int64{"gate_sandbox": 1, tiers.KeyL1: 2048}
+	jj, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(jj.(*Job))
+	lc.mu.Lock()
+	plans := slices.Clone(lc.plans)
+	lc.mu.Unlock()
+	if len(plans) != 1 {
+		t.Fatalf("plans: %d\n%s", len(plans), h.logs.String())
+	}
+	plan := plans[0]
+	gate := func(r string) string { return filepath.Join(r, "spawn-node", "gate") }
+	agent := func(r string) string { return filepath.Join(r, "spawn-node", "agent") }
+	if filepath.Dir(plan.Slot) != gate(l1b) {
+		t.Fatalf("slot %s not under %s", plan.Slot, gate(l1b))
+	}
+	for _, d := range []string{gate(l1a), gate(l1b), filepath.Join(h.exec.cfg.WorkRoot, "w")} {
+		if !slices.Contains(plan.Guarded, d) {
+			t.Errorf("%s not guarded: %v", d, plan.Guarded)
+		}
+		if !slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, resolved(d)) }) {
+			t.Errorf("%s not shielded: %v", d, plan.Shields)
+		}
+	}
+	for _, r := range []string{l1a, l1b} {
+		if !slices.Contains(plan.Mask, agent(r)) {
+			t.Errorf("%s not masked: %v", agent(r), plan.Mask)
+		}
+		for _, d := range []string{gate(r), agent(r)} {
+			if fi, err := os.Stat(d); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+				t.Errorf("%s: %v %v", d, fi, err)
+			}
+		}
+	}
+	for _, k := range plan.Keep {
+		for _, r := range []string{l1a, l1b} {
+			if sandbox.WithinDir(k, gate(r)) || sandbox.WithinDir(k, agent(r)) {
+				t.Errorf("kept %s holds %s's job directories", k, r)
+			}
+		}
+	}
+}
+
+// TestL1RootsNilSafeSorted: L1Roots is nil on a nil Tiers, and otherwise
+// the roots in force and those of leases held, sorted, once each.
+func TestL1RootsNilSafeSorted(t *testing.T) {
+	var none *tiers.Tiers
+	if r := none.L1Roots(); r != nil {
+		t.Fatalf("nil tiers: %v", r)
+	}
+	if r := tiers.New(tiers.Config{}).L1Roots(); r != nil {
+		t.Fatalf("no roots: %v", r)
+	}
+	u := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 40, AvailBytes: 1 << 40}, nil
+	}
+	tr := tiers.New(tiers.Config{L1CapMB: 4096, L1Roots: []string{"/z", "/a", "/z"}, Statfs: u})
+	if got := tr.L1Roots(); !slices.Equal(got, []string{"/a", "/z"}) {
+		t.Fatalf("roots: %v", got)
+	}
+	l, err := tr.Reserve("j.1", tiers.Ask{Tier: tiers.L1, MB: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A reload drops the lease's root: its job is still there.
+	tr.SetL1(4096, []string{"/m"})
+	want := []string{"/m", l.Root}
+	slices.Sort(want)
+	if got := tr.L1Roots(); !slices.Equal(got, want) {
+		t.Fatalf("roots after a reload: %v, want %v", got, want)
+	}
+}
