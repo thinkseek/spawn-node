@@ -583,11 +583,22 @@ func TestReconcileKeepsPanesOfFirstListing(t *testing.T) {
 // directory; no file is none.
 func TestLaunchJobDirs(t *testing.T) {
 	path := writeRecord(t, map[string]any{"job_dir": "/removed/spawn-node/agent/agent-old01.2"})
-	got := agentexec.LaunchJobDirs(path)
-	if len(got) != 1 || got[proto.JobEpoch{JobID: "agent-old01", LeaseEpoch: 2}] != "/removed/spawn-node/agent/agent-old01.2" {
-		t.Fatalf("LaunchJobDirs = %v", got)
+	got, err := agentexec.LaunchJobDirs(path)
+	if err != nil || len(got) != 1 || got[proto.JobEpoch{JobID: "agent-old01", LeaseEpoch: 2}] != "/removed/spawn-node/agent/agent-old01.2" {
+		t.Fatalf("LaunchJobDirs = %v %v", got, err)
 	}
-	if got := agentexec.LaunchJobDirs(filepath.Join(t.TempDir(), "none.json")); len(got) != 0 {
-		t.Fatalf("no file: %v", got)
+	if got, err := agentexec.LaunchJobDirs(filepath.Join(t.TempDir(), "none.json")); err != nil || len(got) != 0 {
+		t.Fatalf("no file: %v %v", got, err)
+	}
+	// Review round 29 (P2-2): one that cannot be decoded, or null (never
+	// written: none is []), is an error, never none.
+	for _, body := range []string{"{not json", "null", " null\n", `{"job_id":"x"}`} {
+		bad := filepath.Join(t.TempDir(), agentexec.LaunchesFile)
+		if err := os.WriteFile(bad, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := agentexec.LaunchJobDirs(bad); err == nil {
+			t.Errorf("%q read as %v", body, got)
+		}
 	}
 }

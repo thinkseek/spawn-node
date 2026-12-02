@@ -319,34 +319,95 @@ func TestRejailReprobesFromConfiguredSpec(t *testing.T) {
 	}
 }
 
-// Review round 28 (P2-1): an agent-launches.json that cannot be decoded
-// stops startup: which agents may still run, and where, is unknown. No
-// job directory is swept, no beat sent, no job admitted.
+// Review rounds 28 (P2-1) and 29 (P2-2): an agent-launches.json that
+// cannot be decoded, or is null, stops startup before the leases open:
+// the lease table and its result directory are left as they are, no job
+// directory is swept, no beat sent. Repaired, the next boot starts.
 func TestStartupFailsOnCorruptLaunches(t *testing.T) {
-	n := newNode(t)
-	l1 := t.TempDir()
-	n.cfg.L1Roots, n.cfg.L1CapMB = []string{l1}, 1024
-	dir := filepath.Join(l1, "spawn-node", "agent", "agent-0123456789.1")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
+	for _, body := range []string{"{not json", "null"} {
+		t.Run(body, func(t *testing.T) {
+			n := newNode(t)
+			l1 := t.TempDir()
+			n.cfg.L1Roots, n.cfg.L1CapMB = []string{l1}, 1024
+			dir := filepath.Join(l1, "spawn-node", "agent", "agent-0123456789.1")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			state := filepath.Join(n.root, "state")
+			m, err := leases.Open(state, filepath.Join(n.root, "results"), leases.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			addFinished(t, m, "agent-0123456789", 1, dir) // a result not acknowledged yet
+			// And one running when the node stopped: the leases' recovery
+			// would drop it (its result directory too), so none opens
+			// before the launches are read.
+			je := addFinished(t, m, "agent-0123456789", 2, dir)
+			var res []string
+			for _, e := range []uint64{1, 2} {
+				r := m.ResultDir("agent-0123456789", e)
+				if err := os.MkdirAll(r, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(r, "log"), []byte("done\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				res = append(res, r)
+			}
+			m.Close()
+			markRunning(t, state, je)
+			table, err := os.ReadFile(filepath.Join(state, leases.FileName))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(state, agentexec.LaunchesFile), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err, beats := startupFails(t, n)
+			if err == nil || !strings.Contains(err.Error(), agentexec.LaunchesFile) {
+				t.Fatalf("Run: %v", err)
+			}
+			if after, _ := os.ReadFile(filepath.Join(state, leases.FileName)); string(after) != string(table) {
+				t.Fatalf("the lease table changed:\n%s\n%s", table, after)
+			}
+			for _, r := range res {
+				if _, err := os.Stat(filepath.Join(r, "log")); err != nil {
+					t.Fatalf("the result directory: %v", err)
+				}
+			}
+			if _, err := os.Stat(dir); err != nil || beats != 0 {
+				t.Fatalf("swept %v, %d beats", err, beats)
+			}
+			// Repaired: the next boot starts, the result still pending.
+			if err := os.WriteFile(filepath.Join(state, agentexec.LaunchesFile), []byte("[]\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			n.gw.OnBeat = nil
+			d := n.start()
+			if _, pending := d.Leases.Snapshot(); len(pending) != 1 {
+				t.Fatalf("pending after the repair: %v", pending)
+			}
+		})
 	}
-	state := filepath.Join(n.root, "state")
-	if err := os.WriteFile(filepath.Join(state, agentexec.LaunchesFile), []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+}
+
+// startupFails runs the daemon of n to its end (it must not get ready)
+// and returns its error, and how many beats it sent.
+func startupFails(t *testing.T, n *node) (error, int64) {
+	t.Helper()
 	var beats atomic.Int64
 	n.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
 		beats.Add(1)
 		return n.gw.Ack(proto.Ack{NextBeatMs: 30, LeaseTTLS: 90})
 	}
-	st, err := identity.Open(state)
+	st, err := identity.Open(filepath.Join(n.root, "state"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 	o := Options{Gateway: n.g, Root: n.root, State: st, Config: n.cfg,
 		MinNextBeat: 20 * time.Millisecond, EdgeSpacing: 20 * time.Millisecond,
-		Ready: func(*Node) { t.Error("ready with an unreadable launches file") }}
+		Ready: func(*Node) { t.Error("ready") }}
 	n.hermetic(&o)
 	done := make(chan error, 1)
 	go func() { done <- Run(context.Background(), o) }()
@@ -355,13 +416,89 @@ func TestStartupFailsOnCorruptLaunches(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("startup did not stop")
 	}
-	if err == nil || !strings.Contains(err.Error(), "reconcile agents") {
+	return err, beats.Load()
+}
+
+// Review round 29 (P1-2): l1-roots.json that cannot be saved stops
+// startup before any sweep, route or beat.
+func TestStartupFailsWhenL1RootsUnsaved(t *testing.T) {
+	n := newNode(t)
+	l1 := t.TempDir()
+	n.cfg.L1Roots, n.cfg.L1CapMB = []string{l1}, 1024
+	dir := filepath.Join(l1, "spawn-node", "agent", "agent-0123456789.1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The temporary file's name taken by a non-empty directory.
+	if err := os.MkdirAll(filepath.Join(n.root, "state", L1RootsFile+".part", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err, beats := startupFails(t, n)
+	if err == nil || !strings.Contains(err.Error(), "save "+L1RootsFile) {
 		t.Fatalf("Run: %v", err)
 	}
-	if _, err := os.Stat(dir); err != nil {
-		t.Fatalf("a job directory was swept: %v", err)
+	if _, err := os.Stat(dir); err != nil || beats != 0 {
+		t.Fatalf("swept %v, %d beats", err, beats)
 	}
-	if b := beats.Load(); b != 0 {
-		t.Fatalf("%d beats sent", b)
+}
+
+// Review round 29 (P2-1), (a): an engine home inside a retained former L1
+// root's job directories (that root no longer configured, a job directory
+// left on it) stops startup: nothing swept, no beat.
+func TestBootRefusesEngineHomeInRetainedRoot(t *testing.T) {
+	n := newNode(t)
+	former := t.TempDir()
+	left := filepath.Join(former, "spawn-node", "agent", "agent-0123456789.1")
+	home := filepath.Join(former, "spawn-node", "homes", "claude")
+	for _, d := range []string{left, home} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dev, err := (&Node{}).statRootDev(former)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveL1Roots(filepath.Join(n.root, "state"), []persistedL1Root{{Path: former, Dev: &dev}}); err != nil {
+		t.Fatal(err)
+	}
+	n.cfg.AgentEngineHomes = map[string]string{"claude": home}
+	err, beats := startupFails(t, n)
+	if err == nil || !strings.Contains(err.Error(), "overlaps node data") {
+		t.Fatalf("Run: %v", err)
+	}
+	if _, err := os.Stat(left); err != nil || beats != 0 {
+		t.Fatalf("swept %v, %d beats", err, beats)
+	}
+}
+
+// markRunning rewrites je's lease in state's lease table as running (as
+// a node stopping mid-job leaves it).
+func markRunning(t *testing.T, state string, je proto.JobEpoch) {
+	t.Helper()
+	path := filepath.Join(state, leases.FileName)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f map[string]any
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, l := range f["leases"].([]any) {
+		e := l.(map[string]any)
+		if e["job_id"] == je.JobID && uint64(e["lease_epoch"].(float64)) == je.LeaseEpoch {
+			e["state"], found = string(leases.Running), true
+		}
+	}
+	if !found {
+		t.Fatalf("%v not in %s", je, b)
+	}
+	if b, err = json.Marshal(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

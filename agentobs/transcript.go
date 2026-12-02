@@ -230,11 +230,19 @@ func (t *SessionTailer) open(cfg *os.File) (*os.File, os.FileInfo, error) {
 
 // Poll reads what the engine appended since the last call (all of it when
 // drain, within the poll's budget) and returns each new usage line in file
-// order, at most MaxPollLines. complete says the transcript was read to
+// order, at most MaxPollLines (PollLimit with that limit). complete says the transcript was read to
 // its end: no error, the offset at its size, nothing left over for want of
 // budget or lines (no transcript yet is complete). With drain, a last line without its '\n' at the end is
 // read too.
 func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err error) {
+	return t.PollLimit(drain, MaxPollLines)
+}
+
+// PollLimit is Poll returning at most maxLines usage lines, clamped to
+// [1, MaxPollLines]: a caller with room for n queued events reads no more
+// than n, and the offset stops right after the last line returned.
+func (t *SessionTailer) PollLimit(drain bool, maxLines int) (lines []UsageLine, complete bool, err error) {
+	maxLines = min(max(maxLines, 1), MaxPollLines)
 	cfg, err := t.openConfigDir()
 	if err != nil {
 		// A search under way is in a directory no longer reachable
@@ -284,6 +292,9 @@ func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err 
 	}
 	buf := make([]byte, min(int64(MaxUsageLineBytes), max(fi.Size()-t.offset, 0)))
 	for budget > 0 && time.Now().Before(deadline) && fi.Size() > t.offset {
+		if len(out) >= maxLines {
+			return out, false, nil
+		}
 		n := min(int64(len(buf)), budget, fi.Size()-t.offset)
 		got, err := f.ReadAt(buf[:n], t.offset)
 		if err != nil && !errors.Is(err, io.EOF) {
@@ -323,7 +334,7 @@ func (t *SessionTailer) Poll(drain bool) (lines []UsageLine, complete bool, err 
 			i := bytes.IndexByte(chunk[pos:lastNL+1], '\n')
 			add(chunk[pos : pos+i])
 			pos += i + 1
-			if len(out) >= MaxPollLines {
+			if len(out) >= maxLines {
 				t.offset = base + int64(pos) // up to this line's '\n'
 				return out, false, nil
 			}

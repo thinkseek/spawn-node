@@ -419,9 +419,9 @@ func (j *Job) usageKey(u agentobs.UsageLine) string {
 // tailUsage emits the model_usage entries the transcript gained and
 // reports whether it was read to its end. Usage it cannot build or queue
 // is never dropped silently: the job is marked usageFailed and the error
-// returned. The pusher's queue is never overrun: a live tick with it half
-// full reads nothing; the drain waits for its acknowledgement whenever it
-// is full.
+// returned. The pusher's queue is never overrun: a live tick reads at most
+// the room it has left; the drain waits for its acknowledgement whenever
+// it is full.
 func (j *Job) tailUsage(drain bool) (bool, error) {
 	st := j.r2
 	if st == nil || st.configDir == "" || j.e.cfg.Pusher == nil {
@@ -432,17 +432,24 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 	}
 	p := j.e.cfg.Pusher
 	maxQ := p.QueueCap()
-	if !drain && maxQ > 0 && p.Pending(j.localTerm) >= maxQ/2 {
-		// The queue half full: this tick reads nothing (the transcript
-		// waits where it is), so no usage is ever evicted.
-		return false, nil
+	limit := agentobs.MaxPollLines
+	if maxQ > 0 {
+		limit = maxQ
+		if !drain {
+			// A live tick reads no more than the queue has room for (the
+			// transcript waits where it is), so no usage is ever evicted.
+			avail := maxQ - p.Pending(j.localTerm)
+			if avail <= 0 {
+				return false, nil
+			}
+			limit = avail
+		}
 	}
-	lines, complete, err := st.tailer.Poll(drain)
+	lines, complete, err := st.tailer.PollLimit(drain, limit)
 	for _, u := range lines {
 		ev, berr := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, st.session, u)
 		if berr == nil && drain && maxQ > 0 && p.Pending(j.localTerm) >= maxQ {
-			// Full: acknowledged first, never evicted (MaxPollLines may be
-			// over the cap).
+			// Full: acknowledged first, never evicted.
 			berr = j.awaitUsageAck()
 		}
 		if berr == nil {

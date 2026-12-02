@@ -160,8 +160,11 @@ func (t *Tiers) SetL1(capMB int64, roots []string) {
 	t.mu.Unlock()
 }
 
-// Roots are the L1 roots in force.
+// Roots are the L1 roots in force (a nil Tiers has none).
 func (t *Tiers) Roots() []string {
+	if t == nil {
+		return nil
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return slices.Clone(t.roots)
@@ -218,6 +221,17 @@ func (t *Tiers) ReleaseRetainedRoot(root string) bool {
 	was := t.retained[root]
 	delete(t.retained, root)
 	return was
+}
+
+// JobDirPaths are JobDirs' paths for roots, made nowhere: for a root
+// that is not configured (held or retained), whose disk may not be
+// mounted (a directory made on whatever is at its path would be wrong).
+func JobDirPaths(roots []string) (gate, agent []string) {
+	for _, r := range roots {
+		gate = append(gate, filepath.Join(r, "spawn-node", "gate"))
+		agent = append(agent, filepath.Join(r, "spawn-node", "agent"))
+	}
+	return gate, agent
 }
 
 // JobDirs are where L1 jobs live under each root, made now (0o700) so a

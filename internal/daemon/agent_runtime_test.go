@@ -662,7 +662,10 @@ func TestRecoverFindsJobDirOnRemovedRoot(t *testing.T) {
 			m.Close()
 
 			cfg := &Config{L1Roots: []string{filepath.Join(root, "l1-now")}} // the removed root is not configured
-			launchDirs := agentexec.LaunchJobDirs(filepath.Join(state, agentexec.LaunchesFile))
+			launchDirs, err := agentexec.LaunchJobDirs(filepath.Join(state, agentexec.LaunchesFile))
+			if err != nil {
+				t.Fatal(err)
+			}
 			m, err = leases.Open(state, results, leases.Options{Recover: func(e leases.Entry, resultDir string) (int, bool) {
 				je := proto.JobEpoch{JobID: e.JobID, LeaseEpoch: e.LeaseEpoch}
 				return recoverAgentResult(e, resultDir, pub, "node-1", jobDirCandidates(cfg, filepath.Join(root, "work"), e, launchDirs[je]), result.Env{}, t.Logf)

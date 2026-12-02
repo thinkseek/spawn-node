@@ -199,6 +199,9 @@ func loadLaunches(path string) (map[proto.JobEpoch]launchRecord, error) {
 	if err := json.Unmarshal(b, &recs); err != nil {
 		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
 	}
+	if recs == nil { // null: never what the node writes ([] for none)
+		return nil, fmt.Errorf("%s: expected JSON array, got null", filepath.Base(path))
+	}
 	for _, r := range recs {
 		out[r.key()] = r
 	}
@@ -206,13 +209,14 @@ func loadLaunches(path string) (map[proto.JobEpoch]launchRecord, error) {
 }
 
 // LaunchJobDirs reads the job directory each launch recorded in the
-// launches file at path (none, or unreadable: none): a restart looks there
-// for a lease's usage acknowledgement, its root possibly no longer in
-// l1_roots, before the lease itself recorded its directory.
-func LaunchJobDirs(path string) map[proto.JobEpoch]string {
+// launches file at path (none: none; one that cannot be read or decoded:
+// an error): a restart looks there for a lease's usage acknowledgement,
+// its root possibly no longer in l1_roots, before the lease itself
+// recorded its directory.
+func LaunchJobDirs(path string) (map[proto.JobEpoch]string, error) {
 	recs, err := loadLaunches(path)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	out := map[proto.JobEpoch]string{}
 	for je, r := range recs {
@@ -220,7 +224,7 @@ func LaunchJobDirs(path string) map[proto.JobEpoch]string {
 			out[je] = r.JobDir
 		}
 	}
-	return out
+	return out, nil
 }
 
 // ReconcileDetached settles, at startup and before any sweep or beat, every
