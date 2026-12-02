@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -112,5 +113,68 @@ func TestMountBelowKeptConflicts(t *testing.T) {
 	}
 	if mountBelowConflict(ms, kept("/data00/work/keep"), nil, []fileID{cargo}) == nil {
 		t.Error("a mount over a mask below a kept path passed")
+	}
+}
+
+// Review round 19 (P1-2): a mount below an allowed path (the slot or a
+// kept one) bound from inside a guarded directory, whatever its path, is
+// refused unless what it shows is allowed: the slot's own bind back, or a
+// kept directory shown again below another; an alias of an unkept part
+// of the home is not.
+func TestMountBelowFromInsideGuarded(t *testing.T) {
+	mi := "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n" +
+		"40 22 8:17 / /home rw - ext4 /dev/sdb1 rw\n" +
+		"43 22 0:45 / /tmp rw - tmpfs tmpfs rw\n" +
+		"60 40 8:17 /u/.ssh /home/u/.cargo/bin/x rw - ext4 /dev/sdb1 rw\n" +
+		"61 43 0:45 /secret /tmp/slot/x rw - tmpfs tmpfs rw\n" +
+		"62 43 0:45 /slot /tmp/slot rw - tmpfs tmpfs rw\n" +
+		"63 40 8:17 /u/shared /home/u/dir/s rw - ext4 /dev/sdb1 rw\n" +
+		"64 22 8:17 /u/.ssh /opt/alias rw - ext4 /dev/sdb1 rw\n" +
+		"65 22 8:17 /u/.ssh /opt/alias2 rw - ext4 /dev/sdb1 rw\n" +
+		"66 40 8:17 /u/.ssh /home/u/dir2 rw - ext4 /dev/sdb1 rw\n"
+	ms, err := parseMountinfo(strings.NewReader(mi))
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := fileID{Path: "/home/u", SBDev: "8:17", SBPath: "/u"}
+	tmp := fileID{Path: "/tmp", SBDev: "0:45", SBPath: "/"}
+	guarded := []fileID{home, tmp}
+	cargoBin := fileID{Path: "/home/u/.cargo/bin", SBDev: "8:17", SBPath: "/u/.cargo/bin"}
+	slot := fileID{Path: "/tmp/slot", SBDev: "0:45", SBPath: "/slot"}
+	dir := fileID{Path: "/home/u/dir", SBDev: "8:17", SBPath: "/u/dir"}
+	shared := fileID{Path: "/home/u/shared", SBDev: "8:17", SBPath: "/u/shared"}
+	alias := fileID{Path: "/opt/alias", SBDev: "8:17", SBPath: "/u/.ssh"}
+	alias2 := fileID{Path: "/opt/alias2", SBDev: "8:17", SBPath: "/u/.ssh"}
+	sshAsDir := fileID{Path: "/home/u/dir2", SBDev: "8:17", SBPath: "/u/.ssh"}
+	ssh := fileID{Path: "/home/u/.ssh", SBDev: "8:17", SBPath: "/u/.ssh"}
+	for _, c := range []struct {
+		name    string
+		allowed []fileID
+		bad     bool
+	}{
+		{"unkept ~/.ssh bound inside kept ~/.cargo/bin", []fileID{cargoBin}, true},
+		{"unkept /tmp/secret bound inside the slot", []fileID{slot}, true},
+		{"kept ~/shared bound inside kept ~/dir", []fileID{dir, shared}, false},
+		{"~/dir without ~/shared kept", []fileID{dir}, true},
+		{"/opt/alias bound from unkept ~/.ssh", []fileID{alias}, true},
+		{"two kept aliases of unkept ~/.ssh", []fileID{alias, alias2}, true},
+		{"a kept home dir that is a bind of ~/.ssh", []fileID{sshAsDir}, true},
+		{"the alias with ~/.ssh kept where it is", []fileID{alias, ssh}, false},
+	} {
+		err := mountBelowConflict(ms, c.allowed, guarded, nil)
+		if (err != nil) != c.bad {
+			t.Errorf("%s: %v, want a conflict %v", c.name, err, c.bad)
+		}
+	}
+	// The slot's own bind back, alone (the mount at /tmp/slot/x left out).
+	if err := mountBelowConflict(append(slices.Clone(ms[:3]), ms[5]), []fileID{slot}, guarded, nil); err != nil {
+		t.Errorf("the slot bound back at its own path: %v", err)
+	}
+	if !ssh.placedIn(home) || alias.placedIn(home) || sshAsDir.placedIn(home) || !slot.placedIn(tmp) ||
+		(fileID{Path: "/home/x", SBDev: "8:17", SBPath: "/x"}).placedIn(home) {
+		t.Error("placedIn")
+	}
+	if !home.sbHolds(fileID{Path: "/elsewhere", SBDev: "8:17", SBPath: "/u/.ssh"}) || home.sbHolds(fileID{Path: "/home/u/x", SBDev: "8:1", SBPath: "/x"}) {
+		t.Error("sbHolds goes by path")
 	}
 }

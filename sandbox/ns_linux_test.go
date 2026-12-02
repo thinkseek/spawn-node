@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -1142,6 +1143,107 @@ func TestNamespaceShieldCarriedLinkThroughSymlinkHop(t *testing.T) {
 	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home}, Keep: []string{pg, filepath.Join(pg, "bin")},
 		Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin", "P=" + pg, "H=" + home}, Verdict: "v"})
 	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "PG-CTL") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+}
+
+// Review round 19 (P1-2): a mount below a kept path bound from inside the
+// guarded home, at whatever path: an unkept ~/.ssh bound inside a kept
+// directory of the home, or a kept directory outside it that is itself a
+// bind of ~/.ssh, fails closed; a kept ~/shared bound inside another kept
+// directory of the home runs.
+func TestNamespaceKeptBindFromInsideGuardedFailsClosed(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	ssh, shared, keepIn := filepath.Join(home, ".ssh"), filepath.Join(home, "shared"), filepath.Join(home, "keepdir")
+	sub, alias := filepath.Join(keepIn, "sub"), filepath.Join(root, "alias")
+	for _, d := range []string{ssh, shared, sub, alias} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(ssh, "token"), []byte("LEAK-ssh"), 0o600)
+	os.WriteFile(filepath.Join(shared, "token"), []byte("SHARED"), 0o600)
+	slot := filepath.Join(root, "g23")
+	os.MkdirAll(slot, 0o700)
+	for _, c := range []struct {
+		name, src, dst string
+		keep           []string
+		ok             bool
+	}{
+		{"unkept ~/.ssh bound inside a kept home dir", ssh, sub, []string{keepIn}, false},
+		{"a kept alias of ~/.ssh", ssh, alias, []string{alias}, false},
+		{"kept ~/shared bound inside a kept home dir", shared, sub, []string{keepIn, shared}, true},
+	} {
+		plan := &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home}, Guarded: []string{home}, Keep: c.keep,
+			Argv: []string{"sh", "-c", `cat "$D/token"; echo; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "D=" + c.dst}, Verdict: "v"}
+		s, err := bindRun(t, c.src, c.dst, plan)
+		if c.ok {
+			if err != nil || !strings.Contains(s, `"started":true`) || !strings.Contains(s, "SHARED") || !strings.Contains(s, "RAN") {
+				t.Fatalf("%s: %v %s", c.name, err, s)
+			}
+			continue
+		}
+		if err != nil || !strings.Contains(s, `"wrapper_error":"`+ErrForbidden+`"`) || strings.Contains(s, "LEAK") || strings.Contains(s, "RAN") {
+			t.Fatalf("%s: %v %s", c.name, err, s)
+		}
+	}
+}
+
+// Review round 19 (P2-3): a kept link outside the shield, read as
+// written, through a symlink hop inside the shield, into a directory
+// there and back out with "..": it resolves in the sandbox, and what else
+// is in that directory on the host stays hidden.
+func TestNamespaceExternalLinkThroughShieldHop(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	home, ext := filepath.Join(root, "home"), filepath.Join(root, "ext")
+	hopdir := filepath.Join(home, "hopdir")
+	for _, d := range []string{ext, filepath.Join(hopdir, "mid"), filepath.Join(hopdir, "real-bin")} {
+		os.MkdirAll(d, 0o700)
+	}
+	os.WriteFile(filepath.Join(hopdir, "real-bin", "pg_ctl"), []byte("PG-CTL"), 0o600)
+	os.WriteFile(filepath.Join(hopdir, "mid", "secret"), []byte("LEAK-mid"), 0o600)
+	if err := os.Symlink("hopdir", filepath.Join(home, "hop1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home+"/hop1/mid/../real-bin", filepath.Join(ext, "bin")); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(root, "g24")
+	os.MkdirAll(slot, 0o700)
+	script := `cat "$E/bin/pg_ctl"; echo; cat "$H/hopdir/mid/secret" 2>/dev/null; echo RAN`
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Shields: []string{home}, Keep: []string{filepath.Join(ext, "bin")},
+		Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin", "E=" + ext, "H=" + home}, Verdict: "v"})
+	if !o.Started || strings.Contains(s, "LEAK") || !strings.Contains(s, "PG-CTL") || !strings.Contains(s, "RAN") {
+		t.Fatalf("%+v %q", o, s)
+	}
+}
+
+// Review round 19 (P2-4): a mandatory mask that is a symlink through a
+// directory the sandbox may not enter (mode 0000): there, but nothing of
+// it readable; the sandbox runs.
+func TestNamespaceMaskThroughUnreadableDir(t *testing.T) {
+	userNamespacesWork(t)
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	os.MkdirAll(filepath.Join(locked, "inner"), 0o700)
+	os.WriteFile(filepath.Join(locked, "inner", "token"), []byte("LEAK-locked"), 0o600)
+	mask := filepath.Join(root, "mlink")
+	if err := os.Symlink(filepath.Join(locked, "inner"), mask); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o700) })
+	if _, err := filepath.EvalSymlinks(mask); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("the mask resolves here: %v", err)
+	}
+	slot := filepath.Join(root, "g25")
+	os.MkdirAll(slot, 0o700)
+	o, s := runPlan(t, &Plan{Slot: slot, TmpfsMB: 16, Mask: []string{mask},
+		Argv: []string{"sh", "-c", `cat "$M/token" 2>/dev/null; echo RAN`}, Env: []string{"PATH=/usr/bin:/bin", "M=" + mask}, Verdict: "v"})
+	if !o.Started || o.WrapperError != "" || strings.Contains(s, "LEAK") || !strings.Contains(s, "RAN") {
 		t.Fatalf("%+v %q", o, s)
 	}
 }

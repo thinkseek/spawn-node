@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -26,10 +27,23 @@ type fileID struct {
 // compare), or by place in one filesystem (a bind mount of b or of a
 // directory above it).
 func (a fileID) holds(b fileID) bool {
-	if WithinDir(a.Path, b.Path) || a.Ino != 0 && a.Dev == b.Dev && a.Ino == b.Ino {
-		return true
-	}
+	return WithinDir(a.Path, b.Path) || a.Ino != 0 && a.Dev == b.Dev && a.Ino == b.Ino || a.sbHolds(b)
+}
+
+// sbHolds reports a is b or above it by place in one filesystem only,
+// never by path: a mount below a kept path shows, whatever its path, the
+// directory of its filesystem it was bound from.
+func (a fileID) sbHolds(b fileID) bool {
 	return a.SBDev != "" && a.SBDev == b.SBDev && a.SBPath != "" && b.SBPath != "" && WithinDir(a.SBPath, b.SBPath)
+}
+
+// placedIn reports a inside g by path and showing what that path names
+// in g's filesystem (its place there is g's joined with its path below
+// g): a directory of g where it is, not an alias of another one.
+func (a fileID) placedIn(g fileID) bool {
+	rel, err := filepath.Rel(g.Path, a.Path)
+	return err == nil && WithinDir(g.Path, a.Path) && g.SBDev != "" && a.SBDev == g.SBDev && g.SBPath != "" &&
+		a.SBPath == filepath.Join(g.SBPath, rel)
 }
 
 // overlaps reports a over or under b (holds either way).
@@ -61,20 +75,34 @@ func mountsBelow(ms []mountEntry, path string) []fileID {
 	return out
 }
 
-// mountBelowConflict is an error naming the first mount at or below a
-// kept path (mountsBelow: a recursive bind of it brings each along) that
-// is or holds a guarded path, or is over or under a mask; nil if none.
-func mountBelowConflict(ms []mountEntry, kept, guarded, masks []fileID) error {
-	for _, k := range kept {
+// mountBelowConflict is an error naming the first mount at or below an
+// allowed path (the slot and the kept paths: a recursive bind of one
+// brings each mount below it along) that is or holds a guarded path; that
+// shows a directory from inside a guarded one (sbHolds) not itself
+// allowed; or that is over or under a mask. nil if none. A mount from
+// inside a guarded directory is allowed when it shows (is or is below,
+// by place) an allowed path placed in that directory (placedIn: a kept
+// path of the home where it is, bound back there or shown again below
+// another). An alias of the guarded directory's contents is not: an
+// allowed path that is itself one covers nothing, so two aliases of one
+// unkept directory do not cover each other.
+func mountBelowConflict(ms []mountEntry, allowed, guarded, masks []fileID) error {
+	covered := func(d, g fileID) bool {
+		return slices.ContainsFunc(allowed, func(a fileID) bool { return a.placedIn(g) && a.sbHolds(d) })
+	}
+	for _, k := range allowed {
 		for _, d := range mountsBelow(ms, k.Path) {
 			for _, g := range guarded {
 				if d.holds(g) {
-					return fmt.Errorf("the mount %s below kept %s is or holds %s (guarded)", d.Path, k.Path, g.Path)
+					return fmt.Errorf("the mount %s below %s is or holds %s (guarded)", d.Path, k.Path, g.Path)
+				}
+				if g.sbHolds(d) && !covered(d, g) {
+					return fmt.Errorf("the mount %s below %s shows %s from inside %s (guarded), not kept", d.Path, k.Path, d.SBPath, g.Path)
 				}
 			}
 			for _, m := range masks {
 				if d.overlaps(m) {
-					return fmt.Errorf("the mount %s below kept %s is over or under the mask %s", d.Path, k.Path, m.Path)
+					return fmt.Errorf("the mount %s below %s is over or under the mask %s", d.Path, k.Path, m.Path)
 				}
 			}
 		}

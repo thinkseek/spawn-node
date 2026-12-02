@@ -2,11 +2,11 @@ package agentexec
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -184,17 +184,67 @@ func TestReportReadFromPinnedWorkspace(t *testing.T) {
 	if err := writeReportFromDir(held, dst); err != nil {
 		t.Fatal(err)
 	}
-	// Linux (openat on the held descriptor): the original report; where
-	// openat is missing the step is refused (an empty report). Never the
-	// replacement's.
-	want := "ORIGINAL"
-	if runtime.GOOS != "linux" {
-		want = ""
-	}
-	if b, _ := os.ReadFile(dst); string(b) != want {
-		t.Fatalf("report %q, want %q", b, want)
+	// The held directory's report (openat on Linux; elsewhere by where
+	// the kernel says it is now): never the replacement's.
+	if b, _ := os.ReadFile(dst); string(b) != "ORIGINAL" {
+		t.Fatalf("report %q, want ORIGINAL", b)
 	}
 	if _, err := pinWorkspace(dir); err == nil {
 		t.Fatal("a symlinked workspace pinned")
+	}
+}
+
+// Review round 19 (P2-5): an engine that renames its workspace away,
+// alone or with another checkout (its own commit and report) put at its
+// path: the hand-back is still the workspace as checked out, its commit
+// bundled with its report.
+func TestWrapHandsBackRenamedWorkspace(t *testing.T) {
+	mirror, base := wrapMirror(t)
+	t.Setenv("GIT_AUTHOR_NAME", "a")
+	t.Setenv("GIT_AUTHOR_EMAIL", "a@a")
+	t.Setenv("GIT_COMMITTER_NAME", "a")
+	t.Setenv("GIT_COMMITTER_EMAIL", "a@a")
+	for _, decoy := range []bool{false, true} {
+		dir, out := t.TempDir(), t.TempDir()
+		ws := filepath.Join(dir, "ws")
+		script := `set -e
+mkdir -p .spawn && printf ORIGINAL > .spawn/report.md && printf work > work.txt
+mv "$W" "$W.moved"
+if [ "$DECOY" = 1 ]; then
+  git clone -q --shared "$M" "$W" && cd "$W" && printf decoy > decoy.txt && git add decoy.txt && git commit -qm decoy
+  mkdir .spawn && printf DECOY > .spawn/report.md
+fi`
+		d := "0"
+		if decoy {
+			d = "1"
+		}
+		var stderr bytes.Buffer
+		code := Wrap(WrapOptions{Dir: dir, Out: out, Mirror: mirror, Base: base,
+			Engine: []string{"/usr/bin/env", "W=" + ws, "M=" + mirror, "DECOY=" + d, "/bin/sh", "-c", script},
+			Stdin:  strings.NewReader(""), Stdout: &bytes.Buffer{}, Stderr: &stderr})
+		if code != 0 {
+			t.Fatalf("decoy %v: code %d %s", decoy, code, stderr.String())
+		}
+		hb, err := os.ReadFile(filepath.Join(out, HandoffFile))
+		if err != nil {
+			t.Fatalf("decoy %v: %v %s", decoy, err, stderr.String())
+		}
+		var h Handoff
+		if err := json.Unmarshal(hb, &h); err != nil {
+			t.Fatal(err)
+		}
+		moved, _ := exec.Command("git", "-C", ws+".moved", "rev-parse", "HEAD").Output()
+		if h.Head != strings.TrimSpace(string(moved)) || h.Head == base {
+			t.Fatalf("decoy %v: head %s, the original workspace at %s", decoy, h.Head, moved)
+		}
+		if heads, err := exec.Command("git", "bundle", "list-heads", filepath.Join(out, BundleFile)).Output(); err != nil || !strings.Contains(string(heads), h.Head) {
+			t.Fatalf("decoy %v: bundle heads %s %v", decoy, heads, err)
+		}
+		if tree, _ := exec.Command("git", "-C", ws+".moved", "ls-tree", "--name-only", h.Head).Output(); !strings.Contains(string(tree), "work.txt") || strings.Contains(string(tree), "decoy") {
+			t.Fatalf("decoy %v: tree %s", decoy, tree)
+		}
+		if r, _ := os.ReadFile(filepath.Join(out, ReportFile)); string(r) != "ORIGINAL" {
+			t.Fatalf("decoy %v: report %q", decoy, r)
+		}
 	}
 }

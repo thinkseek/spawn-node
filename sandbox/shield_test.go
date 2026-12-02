@@ -253,3 +253,25 @@ func TestPlanShieldsCarriedLinkThroughSymlinkHop(t *testing.T) {
 		t.Fatalf("a loop: %v", got)
 	}
 }
+
+// Review round 19 (P2-3): a kept link outside every shield, read on the
+// host's side as written, whose target goes through a symlink hop inside
+// a shield, into a directory there and back out with "..": that
+// directory is made again in the shield (the link resolves in the
+// sandbox), the hop recreated, the real directory bound back.
+func TestPlanShieldsExternalLinkThroughSymlinkHop(t *testing.T) {
+	base := realTemp(t)
+	home, ext := filepath.Join(base, "home"), filepath.Join(base, "ext")
+	hopdir := filepath.Join(home, "hopdir")
+	mustMkdir(t, ext, filepath.Join(hopdir, "mid"), filepath.Join(hopdir, "real-bin"))
+	mustLink(t, "hopdir", filepath.Join(home, "hop1"))
+	mustLink(t, home+"/hop1/mid/../real-bin", filepath.Join(ext, "bin"))
+	set, err := planShields([]string{home}, []string{filepath.Join(ext, "bin")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(set.Dirs, []string{hopdir, filepath.Join(hopdir, "mid")}) || !slices.Equal(set.Targets, []string{filepath.Join(hopdir, "real-bin")}) ||
+		!slices.Equal(set.Links, []shieldLink{{filepath.Join(home, "hop1"), hopdir}}) {
+		t.Fatalf("set %+v", set)
+	}
+}
