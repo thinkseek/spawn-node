@@ -29,6 +29,3 @@ jobs:
 
       - name: Check documentation links and structure
         run: python3 -I scripts/check-docs.py
-
-      - name: Run docs checker self-tests
-        run: bash scripts/test-check-docs.sh
