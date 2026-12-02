@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -986,9 +987,9 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	// the gate reads below it bound back: its toolchain, PATH, mirror);
 	// credentials, spawn-hc's sockets and the engine homes are masked
 	// wherever they resolve when the gate starts.
-	plan.Keep = gateKeep(plan, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git)
-	plan.Shield = gateShield(e.cfg.Home, plan.Slot, plan.Keep)
-	if plan.Shield == "" && e.cfg.Home != "" {
+	plan.Keep = gateKeep(plan, e.cfg.Home, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git)
+	plan.Shields = gateShields(e.cfg.Home, os.Environ(), plan.Slot, plan.Keep)
+	if h := resolved(e.cfg.Home); h != "" && !slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, h) }) {
 		e.cfg.Logf("gate %s: the node's home %s is (below) a path the gate reads: not shielded (its credentials are masked)", g.JobID, e.cfg.Home)
 	}
 	var extra []string
@@ -1240,6 +1241,9 @@ func gateOptionalMasks(home string, environ []string, herdrSock string, extra []
 	if xdgConfig != "" {
 		cands = append(cands, filepath.Join(xdgConfig, "herdr"), filepath.Join(xdgConfig, "gh"))
 	}
+	if herdrSock != "" {
+		cands = append(cands, herdrSock) // the socket itself, wherever it is
+	}
 	cands = append(cands, agentexec.HerdrMaskDirs(herdrSock, environ)...)
 	if x := env["XDG_RUNTIME_DIR"]; x != "" {
 		cands = append(cands, x)
@@ -1268,10 +1272,13 @@ func gateOptionalMasks(home string, environ []string, herdrSock string, extra []
 }
 
 // gateKeep is what a gate reads outside its slot: the mirror, the CAS
-// roots, the tarballs, the bound directories, the toolchain (RUSTUP_HOME,
-// CARGO_HOME, SPAWN_GATE_PG_BIN), PATH's directories and git; each clean
-// and absolute, as given and as resolved.
-func gateKeep(plan *sandbox.Plan, rustup, cargoHome, pgBin, path, git string) []string {
+// roots, the tarballs, the bound directories, the toolchain (RUSTUP_HOME;
+// CARGO_HOME, of which only bin, registry and git when it is in the
+// node's home, never its credentials; SPAWN_GATE_PG_BIN and, for a .../bin,
+// its install prefix with lib and share, unless that holds the home),
+// PATH's directories and git; each clean and absolute, as given and as
+// resolved.
+func gateKeep(plan *sandbox.Plan, home, rustup, cargoHome, pgBin, path, git string) []string {
 	var cands []string
 	if plan.Clone != nil {
 		cands = append(cands, plan.Clone.Mirror)
@@ -1285,7 +1292,20 @@ func gateKeep(plan *sandbox.Plan, rustup, cargoHome, pgBin, path, git string) []
 	for _, b := range plan.Binds {
 		cands = append(cands, b.Src)
 	}
-	cands = append(cands, rustup, cargoHome, pgBin, git)
+	cands = append(cands, rustup, pgBin, git)
+	if inHome(home, cargoHome) {
+		for _, d := range []string{"bin", "registry", "git"} {
+			cands = append(cands, filepath.Join(cargoHome, d))
+		}
+	} else {
+		cands = append(cands, cargoHome)
+	}
+	if pgBin != "" && filepath.IsAbs(pgBin) {
+		clean := filepath.Clean(pgBin)
+		if prefix := filepath.Dir(clean); filepath.Base(clean) == "bin" && prefix != "/" && !holdsHome(prefix, home) {
+			cands = append(cands, prefix)
+		}
+	}
 	cands = append(cands, filepath.SplitList(path)...)
 	seen := map[string]bool{}
 	var out []string
@@ -1312,21 +1332,72 @@ func resolved(p string) string {
 	return r
 }
 
-// gateShield is the node's home to shield; "" when there is none, or
-// when it is the slot or a kept path or below one (it cannot be hidden
-// whole then). A slot or kept path below it is bound back.
-func gateShield(home, slot string, keep []string) string {
+// inHome reports p (as given or as resolved) in the node's home.
+func inHome(home, p string) bool {
+	if home == "" || p == "" || !filepath.IsAbs(home) || !filepath.IsAbs(p) {
+		return false
+	}
+	h, c := filepath.Clean(home), filepath.Clean(p)
+	if sandbox.WithinDir(h, c) {
+		return true
+	}
+	rh, rc := resolved(h), resolved(c)
+	return rh != "" && rc != "" && sandbox.WithinDir(rh, rc)
+}
+
+// holdsHome reports dir is the node's home or above it (as given or as
+// resolved).
+func holdsHome(dir, home string) bool {
 	if home == "" || !filepath.IsAbs(home) {
-		return ""
+		return false
 	}
-	home = filepath.Clean(home)
-	if home == "/" {
-		return ""
+	if sandbox.WithinDir(dir, filepath.Clean(home)) {
+		return true
 	}
-	for _, k := range append([]string{slot}, keep...) {
-		if sandbox.WithinDir(k, home) {
-			return ""
+	rd, rh := resolved(dir), resolved(home)
+	return rd != "" && rh != "" && sandbox.WithinDir(rd, rh)
+}
+
+// gateShields are the directories a gate hides whole (of each only its
+// slot and kept paths bound back): the node's home, /tmp, the temporary
+// directory, $TMPDIR, $XDG_RUNTIME_DIR and /run/user/<uid>; each as it
+// resolves, one already inside another left out, and none that is the
+// slot, a kept path or below one (it cannot be hidden whole).
+func gateShields(home string, environ []string, slot string, keep []string) []string {
+	env := map[string]string{}
+	for _, kv := range environ {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
 		}
 	}
-	return home
+	cands := []string{home, "/tmp", os.TempDir(), env["TMPDIR"], env["XDG_RUNTIME_DIR"], filepath.Join("/run/user", strconv.Itoa(os.Getuid()))}
+	needs := []string{slot}
+	for _, k := range append([]string{slot}, keep...) {
+		if r := resolved(k); r != "" {
+			needs = append(needs, r)
+		}
+	}
+	needs = append(needs, keep...)
+	var rs []string
+	for _, c := range cands {
+		if c == "" || !filepath.IsAbs(c) {
+			continue
+		}
+		r := resolved(c)
+		if r == "" || r == "/" || slices.Contains(rs, r) {
+			continue
+		}
+		if slices.ContainsFunc(needs, func(n string) bool { return sandbox.WithinDir(n, r) }) {
+			continue
+		}
+		rs = append(rs, r)
+	}
+	slices.SortFunc(rs, func(a, b string) int { return len(a) - len(b) })
+	var out []string
+	for _, r := range rs {
+		if !slices.ContainsFunc(out, func(o string) bool { return sandbox.WithinDir(o, r) }) {
+			out = append(out, r)
+		}
+	}
+	return out
 }

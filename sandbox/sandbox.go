@@ -105,11 +105,11 @@ type Plan struct {
 	// socket) behind an empty read-only file. One that holds the slot or a
 	// Keep path is not masked whole (a gate needs what is below it).
 	OptionalMasks []string `json:"optional_masks,omitempty"`
-	// Shield, when set, is a directory (the node's home) hidden whole
-	// behind an empty read-only tmpfs: of it only the slot and the Keep
-	// paths below it are bound back. Anything made below it later stays
-	// hidden.
-	Shield string `json:"shield,omitempty"`
+	// Shields are directories (the node's home, the temporary and runtime
+	// directories) each hidden whole behind an empty read-only tmpfs: of
+	// it only the slot and the Keep paths below it (each as spelled and
+	// as resolved) are bound back. Anything made in it later stays hidden.
+	Shields []string `json:"shields,omitempty"`
 	// Keep are the paths the gate reads (its mirror, CAS root, toolchain,
 	// PATH): never hidden by Shield or an optional mask.
 	Keep        []string      `json:"keep,omitempty"`
@@ -178,13 +178,13 @@ func (p *Plan) Validate() error {
 			return fmt.Errorf("plan: keep %q", k)
 		}
 	}
-	if p.Shield != "" {
-		if !filepath.IsAbs(p.Shield) || filepath.Clean(p.Shield) != p.Shield || p.Shield == "/" {
-			return fmt.Errorf("plan: shield %q", p.Shield)
+	for _, sh := range p.Shields {
+		if !filepath.IsAbs(sh) || filepath.Clean(sh) != sh || sh == "/" {
+			return fmt.Errorf("plan: shield %q", sh)
 		}
 		for _, k := range append([]string{p.Slot}, p.Keep...) {
-			if WithinDir(k, p.Shield) {
-				return fmt.Errorf("plan: shield %q is %q or below it", p.Shield, k)
+			if WithinDir(k, sh) {
+				return fmt.Errorf("plan: shield %q is %q or below it", sh, k)
 			}
 		}
 	}

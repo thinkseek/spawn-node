@@ -3,12 +3,14 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -609,8 +611,9 @@ func TestReloadRefusesHomeOverlappingRetiredHome(t *testing.T) {
 	}
 }
 
-// Review round 11 (P1-4): an engine home named through a symlink (its last
-// component) masks both the link's parent and its target's parent.
+// Review rounds 11 (P1-4) and 14 (P1-4): an engine home named through a
+// symlink (its last component) is in force as its target: the jail masks
+// the target's parent, from the canonical homes (never resolved again).
 func TestJailMasksSymlinkedHomeTargetParent(t *testing.T) {
 	parentA, links := t.TempDir(), t.TempDir()
 	real := filepath.Join(parentA, "claude")
@@ -628,10 +631,11 @@ func TestJailMasksSymlinkedHomeTargetParent(t *testing.T) {
 	cfg := `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{"claude":"` + alias + `"}}`
 	_, d, _ := reloadNode(t, cfg)
 	d.reloadMu.Lock()
-	roots := d.jailMasks(d.cfg).EngineHomeRoots
+	homes := d.AgentExecutor.EngineHomes()
+	roots := d.jailMasks(withHomes(d.cfg, homes)).EngineHomeRoots
 	d.reloadMu.Unlock()
-	if !slices.Contains(roots, links) || !slices.Contains(roots, filepath.Dir(realResolved)) {
-		t.Fatalf("engine home roots %v lack %s or %s", roots, links, filepath.Dir(realResolved))
+	if homes["claude"] != realResolved || !slices.Contains(roots, filepath.Dir(realResolved)) {
+		t.Fatalf("home %q, engine home roots %v lack %s", homes["claude"], roots, filepath.Dir(realResolved))
 	}
 }
 
@@ -872,5 +876,140 @@ func TestReloadCommitsHomesAsResolvedAtStaging(t *testing.T) {
 	}
 	if got := d.AgentExecutor.EngineHomes()["claude"]; got != rb || jailed[len(jailed)-1] != rb {
 		t.Fatalf("committed %q, jailed %v; want %q", got, jailed, rb)
+	}
+}
+
+// Review round 14 (P1-4): a reload checks the engine homes as resolved
+// when staged: an alias retargeted into a forbidden path is refused as an
+// overlap, one retargeted onto the root device (of a node offering
+// unattended capacity) as data on root; the homes in force are kept.
+func TestReloadRefusesRetargetedAliasIntoForbiddenOrRoot(t *testing.T) {
+	forbid, safe, onRootDir := t.TempDir(), t.TempDir(), t.TempDir()
+	for _, d := range []string{filepath.Join(forbid, "claude"), filepath.Join(safe, "claude"), filepath.Join(onRootDir, "claude")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rSafe, _ := filepath.EvalSymlinks(filepath.Join(safe, "claude"))
+	rRoot, _ := filepath.EvalSymlinks(onRootDir)
+	alias := filepath.Join(t.TempDir(), "claude-home")
+	retarget := func(to string) {
+		_ = os.Remove(alias)
+		if err := os.Symlink(to, alias); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retarget(filepath.Join(safe, "claude"))
+	cfg := `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"forbid_readable_paths":["` + forbid + `"],"agent_engine_homes":{"claude":"` + alias + `"}}`
+	d, path, _ := homesReloadNode(t, cfg)
+	d.reloadMu.Lock()
+	d.unattended = func(*spec.Spec, *Config) bool { return true }
+	d.rootPaths = func(c *Config) []string {
+		var out []string
+		for _, h := range c.AgentEngineHomes {
+			if strings.HasPrefix(h, rRoot+"/") {
+				out = append(out, "/") // a home on the root device
+			}
+		}
+		return out
+	}
+	d.reloadMu.Unlock()
+	writeConfig(t, path, cfg)
+	retarget(filepath.Join(forbid, "claude"))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonHomesOverlap {
+		t.Fatalf("alias into a forbidden path: %+v", res)
+	}
+	retarget(filepath.Join(onRootDir, "claude"))
+	if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonDataOnRoot {
+		t.Fatalf("alias onto the root device: %+v", res)
+	}
+	if got := d.AgentExecutor.EngineHomes()["claude"]; got != rSafe {
+		t.Fatalf("home in force %q, want %q", got, rSafe)
+	}
+}
+
+// Review round 14 (P2-4): two engines, one whose home is missing (its pool
+// zeroed), the jail version unchanged: once the home is there, a reload of
+// the same configuration publishes the spec again with both pools.
+func TestReloadRepublishesSpecWhenMissingHomeAppears(t *testing.T) {
+	hc, hx := filepath.Join(t.TempDir(), "claude"), filepath.Join(t.TempDir(), "codex")
+	if err := os.MkdirAll(hc, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{"claude":"` + hc + `","codex":"` + hx + `"}}`
+	d, path, _ := homesReloadNode(t, cfg)
+	var probed []map[string]string
+	d.reloadMu.Lock()
+	reprobe := d.reprobe
+	d.reprobe = func(ctx context.Context, base *spec.Spec, c *Config, v string) (*spec.Spec, map[string]string) {
+		probed = append(probed, maps.Clone(c.AgentEngineHomes))
+		return reprobe(ctx, base, c, v)
+	}
+	d.reloadMu.Unlock()
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+		t.Fatalf("first reload: %+v", res)
+	}
+	n0 := len(probed) // the jail version may differ from boot's once
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded || len(probed) != n0 {
+		t.Fatalf("nothing changed: %+v, probed %d -> %d", res, n0, len(probed))
+	}
+	if err := os.MkdirAll(hx, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rx, _ := filepath.EvalSymlinks(hx)
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded || len(probed) != n0+1 {
+		t.Fatalf("home appeared: %+v, probed %d -> %d", res, n0, len(probed))
+	}
+	if got := probed[len(probed)-1]; got["codex"] != rx || got["claude"] == "" {
+		t.Fatalf("spec probed with homes %v", got)
+	}
+	if got := d.AgentExecutor.EngineHomes(); got["codex"] != rx {
+		t.Fatalf("homes in force %v", got)
+	}
+	// Committed: the same homes again publish nothing.
+	if res := d.Reload(context.Background(), path); res.Event != EventReloaded || len(probed) != n0+1 {
+		t.Fatalf("after the home appeared: %+v, probed %d", res, len(probed))
+	}
+}
+
+// Review rounds 13-14 (P1-5): with no lease running, a gate still holding
+// its slot, or an agent still holding charges (settling after its lease,
+// or tainted), blocks moving an engine home; once none does, it applies.
+// The counts default to the executors' own.
+func TestReloadRefusesEngineHomeChangeWhileJobsInFlight(t *testing.T) {
+	for _, which := range []string{"gate", "agent"} {
+		t.Run(which, func(t *testing.T) {
+			h1, h2 := filepath.Join(t.TempDir(), "claude"), filepath.Join(t.TempDir(), "claude")
+			for _, h := range []string{h1, h2} {
+				if err := os.MkdirAll(h, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d, path, _ := homesReloadNode(t, homesCfg(h1))
+			if d.jobsActive() || d.Executor.InFlight() != 0 || d.AgentExecutor.InFlight() != 0 {
+				t.Fatal("jobs in flight on an idle node")
+			}
+			var inFlight atomic.Int64
+			inFlight.Store(1)
+			count := func() int { return int(inFlight.Load()) }
+			d.reloadMu.Lock()
+			if which == "gate" {
+				d.gatesInFlight = count
+			} else {
+				d.agentsInFlight = count
+			}
+			d.reloadMu.Unlock()
+			if running, _ := d.Leases.Snapshot(); len(running) != 0 {
+				t.Fatalf("leases running: %v", running)
+			}
+			writeConfig(t, path, homesCfg(h2))
+			if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != reasonHomesInUse {
+				t.Fatalf("home moved under a %s in flight: %+v", which, res)
+			}
+			inFlight.Store(0)
+			if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+				t.Fatalf("home moved with nothing in flight: %+v", res)
+			}
+		})
 	}
 }

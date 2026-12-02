@@ -281,17 +281,17 @@ func TestPlanOptionalMasksAndShieldValidated(t *testing.T) {
 		"unclean mask":      base(func(p *Plan) { p.OptionalMasks = []string{"/a/../.netrc"} }),
 		"root mask":         base(func(p *Plan) { p.OptionalMasks = []string{"/"} }),
 		"relative keep":     base(func(p *Plan) { p.Keep = []string{"bin"} }),
-		"root shield":       base(func(p *Plan) { p.Shield = "/" }),
-		"shield the slot":   base(func(p *Plan) { p.Shield = "/home/u/w/g00" }),
-		"shield below slot": base(func(p *Plan) { p.Shield = "/home/u/w/g00/c" }),
-		"shield below keep": base(func(p *Plan) { p.Shield, p.Keep = "/home/u/.cargo/x", []string{"/home/u/.cargo"} }),
+		"root shield":       base(func(p *Plan) { p.Shields = []string{"/"} }),
+		"shield the slot":   base(func(p *Plan) { p.Shields = []string{"/home/u/w/g00"} }),
+		"shield below slot": base(func(p *Plan) { p.Shields = []string{"/tmp", "/home/u/w/g00/c"} }),
+		"shield below keep": base(func(p *Plan) { p.Shields, p.Keep = []string{"/home/u/.cargo/x"}, []string{"/home/u/.cargo"} }),
 	} {
 		if err := p.Validate(); err == nil {
 			t.Errorf("%s validated", name)
 		}
 	}
 	ok := base(func(p *Plan) {
-		p.OptionalMasks, p.Shield, p.Keep = []string{"/home/u/.netrc"}, "/home/u", []string{"/home/u/.cargo", "/usr/bin"}
+		p.OptionalMasks, p.Shields, p.Keep = []string{"/home/u/.netrc"}, []string{"/home/u", "/tmp"}, []string{"/home/u/.cargo", "/usr/bin"}
 	})
 	if err := ok.Validate(); err != nil {
 		t.Fatal(err)

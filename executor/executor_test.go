@@ -547,19 +547,36 @@ func TestGatePlanMasksNodeCredentialsAndEngineHomes(t *testing.T) {
 	if plan == nil {
 		t.Fatal("no plan launched")
 	}
-	// The home is shielded whole; a slot below it is bound back (still
-	// shielded). A home that is a kept path, or below one, cannot be.
-	if plan.Shield != home {
-		t.Errorf("shield %q, want %q", plan.Shield, home)
+	// Review round 14 (P1-1): the home and the temporary and runtime
+	// directories are shielded (each as it resolves, a nested one left to
+	// its parent); a slot below one is bound back. A directory that is a
+	// kept path, or below one, cannot be shielded.
+	covered := func(shields []string, p string) bool {
+		return slices.ContainsFunc(shields, func(sh string) bool { return sandbox.WithinDir(sh, p) })
 	}
-	if got := gateShield(home, filepath.Join(home, "w", "g00"), nil); got != home {
-		t.Errorf("shield %q for a slot below the home", got)
+	for _, p := range []string{home, filepath.Join(home, "run"), resolved(os.TempDir()), resolved("/tmp")} {
+		if !covered(plan.Shields, p) {
+			t.Errorf("%s not shielded: %v", p, plan.Shields)
+		}
 	}
-	if got := gateShield(home, "/data/w/g00", []string{home}); got != "" {
-		t.Errorf("shield %q over a kept home", got)
+	for i, a := range plan.Shields {
+		for j, b := range plan.Shields {
+			if i != j && sandbox.WithinDir(a, b) {
+				t.Errorf("shield %s nested in %s", b, a)
+			}
+		}
 	}
-	if got := gateShield(home, "/data/w/g00", []string{"/", "/usr/bin"}); got != "" {
-		t.Errorf("shield %q below a kept path", got)
+	if got := gateShields(home, nil, filepath.Join(home, "w", "g00"), nil); !covered(got, home) {
+		t.Errorf("shields %v for a slot below the home", got)
+	}
+	if got := gateShields(home, nil, "/data/w/g00", []string{home}); slices.ContainsFunc(got, func(sh string) bool { return sandbox.WithinDir(home, sh) }) {
+		t.Errorf("shields %v at or below a kept home", got)
+	}
+	if tmp := resolved(os.TempDir()); slices.Contains(gateShields("", nil, "/data/w/g00", []string{tmp}), tmp) {
+		t.Errorf("a kept temporary directory %s is shielded", tmp)
+	}
+	if !slices.Contains(plan.OptionalMasks, h.exec.cfg.HerdrSocket) {
+		t.Errorf("the explicit socket is not masked: %v", plan.OptionalMasks)
 	}
 	for _, want := range []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".netrc"), filepath.Join(home, ".git-credentials"),
 		filepath.Join(home, ".claude"), claudeReal, filepath.Join(home, ".config", "gh") /* missing: masked if it appears */, filepath.Join(xdg, "herdr"),
@@ -569,10 +586,15 @@ func TestGatePlanMasksNodeCredentialsAndEngineHomes(t *testing.T) {
 			t.Errorf("optional masks lack %s: %v", want, plan.OptionalMasks)
 		}
 	}
-	for _, keep := range []string{filepath.Join(home, ".rustup"), filepath.Join(home, ".cargo")} {
+	// Review round 14 (P1-3b): of ~/.cargo only bin, registry and git
+	// are kept, never ~/.cargo itself (its credentials).
+	for _, keep := range []string{filepath.Join(home, ".rustup"), filepath.Join(home, ".cargo", "bin"), filepath.Join(home, ".cargo", "registry"), filepath.Join(home, ".cargo", "git")} {
 		if slices.Contains(plan.OptionalMasks, keep) || !slices.Contains(plan.Keep, keep) {
 			t.Errorf("the toolchain %s: masked or not kept (keep %v)", keep, plan.Keep)
 		}
+	}
+	if slices.Contains(plan.Keep, filepath.Join(home, ".cargo")) {
+		t.Errorf("~/.cargo kept whole: %v", plan.Keep)
 	}
 	if plan.Clone == nil || !slices.Contains(plan.Keep, plan.Clone.Mirror) {
 		t.Errorf("the mirror is not kept: %v", plan.Keep)
@@ -604,5 +626,37 @@ func TestGateInFlightUntilRelease(t *testing.T) {
 	h.wait(j.(*Job))
 	if atRelease != 1 || h.exec.InFlight() != 0 {
 		t.Fatalf("in flight at release %d, after %d", atRelease, h.exec.InFlight())
+	}
+}
+
+// Review round 14 (P1-3b, P1-3c): CARGO_HOME outside the node's home is
+// kept whole, inside it only bin, registry and git; SPAWN_GATE_PG_BIN
+// ending in bin keeps its prefix (lib, share), unless the prefix holds
+// the home.
+func TestGateKeepCargoAndPGPrefix(t *testing.T) {
+	home := "/home/u"
+	plan := &sandbox.Plan{}
+	k := gateKeep(plan, home, "", "/data/cargo-homes/r1", "/home/u/pg/bin", "", "")
+	for _, want := range []string{"/data/cargo-homes/r1", "/home/u/pg/bin", "/home/u/pg"} {
+		if !slices.Contains(k, want) {
+			t.Errorf("keep lacks %s: %v", want, k)
+		}
+	}
+	k = gateKeep(plan, home, "", "/home/u/.cargo", "/opt/pg16/bin", "", "")
+	for _, want := range []string{"/home/u/.cargo/bin", "/home/u/.cargo/registry", "/home/u/.cargo/git", "/opt/pg16"} {
+		if !slices.Contains(k, want) {
+			t.Errorf("keep lacks %s: %v", want, k)
+		}
+	}
+	if slices.Contains(k, "/home/u/.cargo") {
+		t.Errorf("~/.cargo kept whole: %v", k)
+	}
+	for _, pg := range []string{"/home/bin", "/bin", "/home/u/pgsql"} {
+		k = gateKeep(plan, home, "", "", pg, "", "")
+		for _, bad := range []string{"/home", "/", "/home/u"} {
+			if slices.Contains(k, bad) {
+				t.Errorf("pg %s keeps %s: %v", pg, bad, k)
+			}
+		}
 	}
 }
