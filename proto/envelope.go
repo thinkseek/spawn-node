@@ -43,7 +43,7 @@ const (
 
 // Envelope is the eight signed fields of a request, in signing order.
 type Envelope struct {
-	Method        string // GET or POST
+	Method        string // GET, POST, or PUT for CAS objects
 	Path          string // path and query, exactly as sent
 	NodeID        string // 64 lowercase hex
 	BootID        string // 32 lowercase hex
@@ -55,7 +55,9 @@ type Envelope struct {
 // Validate applies every rule of section 2.2 to the envelope's fields.
 func (e Envelope) Validate() error {
 	if e.Method != "GET" && e.Method != "POST" {
-		return fmt.Errorf("method %q: only GET and POST", e.Method)
+		if _, ok := CapFor(e.Method, e.Path); !ok {
+			return fmt.Errorf("method %q is invalid for target %q", e.Method, e.Path)
+		}
 	}
 	if err := ValidateTarget(e.Path); err != nil {
 		return err
