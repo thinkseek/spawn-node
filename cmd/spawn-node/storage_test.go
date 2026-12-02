@@ -42,6 +42,35 @@ func hermeticProbes(o *daemon.Options) {
 	o.ProbeGate = func() []string { return nil }
 }
 
+// rootDeviceTempDir is a fresh directory on the scripted host's "/" (and
+// TMPDIR there too): N252's own TMPDIR=/data01 is /data01 on its script,
+// so a plain t.TempDir() would not stand for node data on the root disk.
+func rootDeviceTempDir(t *testing.T, h *fakehost.Host) string {
+	t.Helper()
+	rootDev, err := h.Dev("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	for _, base := range []string{os.TempDir(), "/tmp", "/var/tmp", home} {
+		if base == "" || !filepath.IsAbs(base) {
+			continue
+		}
+		if d, err := h.Dev(base); err != nil || d != rootDev {
+			continue
+		}
+		dir, err := os.MkdirTemp(base, "spawn-node-doctor-")
+		if err != nil {
+			continue
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		t.Setenv("TMPDIR", base)
+		return dir
+	}
+	t.Skip("no writable directory on the scripted host's root device")
+	return ""
+}
+
 func useHost(t *testing.T, h *fakehost.Host) {
 	t.Helper()
 	prevDisks, prevMemory := probeDisks, probeMemory
@@ -59,8 +88,9 @@ func useHost(t *testing.T, h *fakehost.Host) {
 // off the full root disk to /data01; the root disk under its floor makes
 // the node unhealthy, so doctor --strict fails.
 func TestDoctorStorageN252(t *testing.T) {
-	useHost(t, fakehost.N252())
-	root := t.TempDir()
+	h := fakehost.N252()
+	useHost(t, h)
+	root := rootDeviceTempDir(t, h)
 	casDir := filepath.Join(root, "cas")
 	if _, err := d6cas.Open(casDir); err != nil {
 		t.Fatal(err)

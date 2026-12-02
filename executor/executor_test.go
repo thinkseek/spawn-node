@@ -2,18 +2,24 @@ package executor
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/heartbeat"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/testrepo"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/sandbox"
 )
 
 // The gate gets the argv of section 9.2 and a cleared environment: the
@@ -50,11 +56,16 @@ exit 0
 	}
 	h.wait(j.(*Job))
 	_, log := h.read(g)
-	slot := filepath.Join(h.exec.cfg.WorkRoot, "w", "g00")
+	slot := filepath.Join(resolved(h.exec.cfg.WorkRoot), "w", "g00")
 	for _, want := range []string{
 		"script: " + filepath.Join(slot, "c", "scripts", "rsi", "gate.sh") + "\n",
 		"argv: " + filepath.Join(slot, "r.git") + " " + h.repo.Base + " " + h.repo.Candidate + " " + filepath.Join(slot, "c", "rsi", "scenarios") + " " + filepath.Join(slot, "c", "rsi", "scenarios", "007-x") + "\n",
 		"TMPDIR=" + slot + "/t\n",
+		"HOME=" + slot + "/h\n",
+		"XDG_CACHE_HOME=" + slot + "/h/.cache\n",
+		"XDG_CONFIG_HOME=" + slot + "/h/.config\n",
+		"XDG_STATE_HOME=" + slot + "/h/.state\n",
+		"RUSTUP_HOME=" + filepath.Join(h.exec.cfg.Home, ".rustup") + "\n",
 		"SPAWN_GATE_VERDICT=" + slot + "/o/verdict\n",
 		"CARGO_HOME=" + h.syncer.RegistryDir(r) + "\n",
 		"SPAWN_GATE_PG_BIN=/data00/spawn-toolchain/bin\n",
@@ -69,6 +80,156 @@ exit 0
 	}
 	if strings.Contains(log, "SPAWN_NODE_DAEMON_ONLY") {
 		t.Error("the daemon's environment leaked into the gate")
+	}
+}
+
+// Review round 11 (P1-3): the gate's HOME and XDG directories (where
+// the controller keeps $XDG_CACHE_HOME/spawn/gate-base and gate-pg) are
+// directories in its slot, made before it starts; RUSTUP_HOME and, with no
+// registry, CARGO_HOME still name the host's toolchain under the node's
+// home.
+func TestGateHomeAndCachesInSlot(t *testing.T) {
+	h := newHarness(t)
+	script := `#!/bin/sh
+set -eu
+test -d "$HOME"
+mkdir -p "$XDG_CACHE_HOME/spawn/gate-base" && echo cached > "$XDG_CACHE_HOME/spawn/gate-base/x"
+echo "home: $HOME"
+echo "cache: $XDG_CACHE_HOME"
+echo "rustup: $RUSTUP_HOME"
+echo "cargo: $CARGO_HOME"
+exit 0
+`
+	ctl := h.controller(fakeGate{}, map[string]testrepo.File{"scripts/rsi/gate.sh": {Body: script, Exec: true}})
+	g := h.grant(1, ctl, 60, nil)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	meta, log := h.read(g)
+	slot := filepath.Join(resolved(h.exec.cfg.WorkRoot), "w", "g00")
+	for _, want := range []string{
+		"home: " + slot + "/h\n",
+		"cache: " + slot + "/h/.cache\n",
+		"rustup: " + filepath.Join(h.exec.cfg.Home, ".rustup") + "\n",
+		"cargo: " + filepath.Join(h.exec.cfg.Home, ".cargo") + "\n",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("log lacks %q:\n%s\nmeta %s", want, log, meta)
+		}
+	}
+	if !strings.Contains(meta, `"exit_code":0`) {
+		t.Errorf("meta %s\nlog %s", meta, log)
+	}
+	if _, err := os.Stat(filepath.Join(h.exec.cfg.Home, ".cache")); !os.IsNotExist(err) {
+		t.Errorf("the node's home got a cache: %v", err)
+	}
+}
+
+// Review round 15 (P1-1a): a slot reached through a symlink (the work
+// root an alias) is handed to the gate as it resolves: argv, HOME, TMPDIR
+// and the verdict path name the real directory, never the alias.
+func TestGateSlotHandedOutResolved(t *testing.T) {
+	h := newHarness(t)
+	real := resolved(h.exec.cfg.WorkRoot)
+	alias := filepath.Join(t.TempDir(), "work-alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+	h.exec.cfg.WorkRoot = alias
+	spy := &planSpy{}
+	h.exec.cfg.Launcher = spy
+	ctl := h.controller(fakeGate{}, nil)
+	g := h.grant(1, ctl, 60, nil)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	spy.mu.Lock()
+	plan := spy.plan
+	spy.mu.Unlock()
+	if plan == nil {
+		t.Fatal("no plan")
+	}
+	slot := filepath.Join(real, "w", "g00")
+	if plan.Slot != slot {
+		t.Fatalf("plan slot %s, want %s", plan.Slot, slot)
+	}
+	all := strings.Join(append(append([]string(nil), plan.Argv...), plan.Env...), "\n")
+	if strings.Contains(all, alias) {
+		t.Errorf("the alias handed out: %s", all)
+	}
+	for _, want := range []string{"HOME=" + slot + "/h", "TMPDIR=" + slot + "/t", "SPAWN_GATE_VERDICT=" + slot + "/o/verdict", filepath.Join(slot, "r.git")} {
+		if !strings.Contains(all, want) {
+			t.Errorf("lacks %s: %s", want, all)
+		}
+	}
+}
+
+// Review round 15 (P2-3): a verdict file holding a NUL is reported as no
+// verdict; the gate's exit status and its log are still carried.
+func TestGateVerdictWithNULKeepsStatusAndLog(t *testing.T) {
+	h := newHarness(t)
+	script := `#!/bin/sh
+echo "gate-log-line"
+printf '{"v":1,"verdict":"accepted"}\000\n' >"$SPAWN_GATE_VERDICT"
+exit 3
+`
+	ctl := h.controller(fakeGate{}, map[string]testrepo.File{"scripts/rsi/gate.sh": {Body: script, Exec: true}})
+	g := h.grant(1, ctl, 60, nil)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	meta, log := h.read(g)
+	var m struct {
+		ExitCode     *int    `json:"exit_code"`
+		VerdictRaw   *string `json:"verdict_raw"`
+		WrapperError string  `json:"wrapper_error"`
+		LogBytes     int64   `json:"log_bytes"`
+	}
+	if err := json.Unmarshal([]byte(meta), &m); err != nil {
+		t.Fatalf("meta %s: %v", meta, err)
+	}
+	if m.ExitCode == nil || *m.ExitCode != 3 || m.VerdictRaw != nil || m.WrapperError != "" || m.LogBytes == 0 {
+		t.Errorf("meta %s", meta)
+	}
+	if !strings.Contains(log, "gate-log-line\n") {
+		t.Errorf("log lost: %q", log)
+	}
+}
+
+// Review round 16 (P2-4): a verdict of 64 KiB of control bytes (escaping
+// past the 256 KiB metadata limit) is dropped; the gate's exit status and
+// its log are still carried.
+func TestGateControlByteVerdictKeepsStatusAndLog(t *testing.T) {
+	h := newHarness(t)
+	script := `#!/bin/sh
+echo "gate-log-line"
+head -c 65536 /dev/zero | tr '\000' '\001' >"$SPAWN_GATE_VERDICT"
+exit 3
+`
+	ctl := h.controller(fakeGate{}, map[string]testrepo.File{"scripts/rsi/gate.sh": {Body: script, Exec: true}})
+	g := h.grant(1, ctl, 60, nil)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	meta, log := h.read(g)
+	var m struct {
+		ExitCode   *int    `json:"exit_code"`
+		VerdictRaw *string `json:"verdict_raw"`
+		LogBytes   int64   `json:"log_bytes"`
+	}
+	if err := json.Unmarshal([]byte(meta), &m); err != nil {
+		t.Fatalf("meta %.300s: %v", meta, err)
+	}
+	if m.ExitCode == nil || *m.ExitCode != 3 || m.VerdictRaw != nil || m.LogBytes == 0 || !strings.Contains(log, "gate-log-line\n") {
+		t.Errorf("meta %.300s log %q", meta, log)
 	}
 }
 
@@ -140,7 +301,7 @@ printf '{"v":1,"verdict":"accepted","base":"%s","candidate":"%s"}\n' "$2" "$3" >
 	h.wait(jNamed.(*Job))
 	metaNamed, logNamed := h.read(gNamed)
 	exitNamed, verdictNamed, wrapNamed := parseMeta(metaNamed)
-	wantScenario := filepath.Join(h.exec.cfg.WorkRoot, "w", "g00", "c", "rsi", "scenarios", "001.sh")
+	wantScenario := filepath.Join(resolved(h.exec.cfg.WorkRoot), "w", "g00", "c", "rsi", "scenarios", "001.sh")
 	if exitNamed == nil || *exitNamed != 0 || verdictNamed != "accepted" || wrapNamed != "" || !strings.Contains(logNamed, "scenario: "+wantScenario+"\n") {
 		t.Fatalf("scenario=001.sh failed: meta=%s log=%s", metaNamed, logNamed)
 	}
@@ -198,7 +359,7 @@ printf '{"v":1,"verdict":"accepted","base":"%s","candidate":"%s"}\n' "$2" "$3" >
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantSlot := filepath.Join(wantWorkRoot, "w", "g00")
+	wantSlot := filepath.Join(resolved(wantWorkRoot), "w", "g00")
 
 	j, err := h.exec.Start(g, h.dir(g))
 	if err != nil {
@@ -433,4 +594,310 @@ func TestChargeOverByteRangeRefused(t *testing.T) {
 	if h.exec.cfg.Budget.Used() != 0 {
 		t.Fatalf("reserved %d MB for a refused grant", h.exec.cfg.Budget.Used())
 	}
+}
+
+// planSpy is the Direct launcher, keeping the last plan it was given.
+type planSpy struct {
+	sandbox.Direct
+	mu   sync.Mutex
+	plan *sandbox.Plan
+}
+
+func (s *planSpy) Start(ctx context.Context, p *sandbox.Plan, stdout, stderr io.Writer) (*sandbox.Process, error) {
+	s.mu.Lock()
+	cp := *p
+	s.plan = &cp
+	s.mu.Unlock()
+	return s.Direct.Start(ctx, p, stdout, stderr)
+}
+
+// Review rounds 12-13 (P1-1, P1-3): a gate's plan shields the node's
+// home whole (keeping what the gate reads below it: its toolchain), and
+// masks, as given and as they resolve, the home's credentials (a
+// symlinked one at its target too), $XDG_CONFIG_HOME's herdr and gh,
+// spawn-hc's socket directories, $XDG_RUNTIME_DIR, /run/user/<uid>, the
+// temporary directories and every engine home the node reports (active
+// and retired); the toolchain (RUSTUP_HOME, CARGO_HOME) is never masked.
+func TestGatePlanMasksNodeCredentialsAndEngineHomes(t *testing.T) {
+	h := newHarness(t)
+	home, _ := filepath.EvalSymlinks(t.TempDir())
+	elsewhere, _ := filepath.EvalSymlinks(t.TempDir())
+	xdg := filepath.Join(home, "xdg")
+	for _, d := range []string{".ssh", ".rustup", ".cargo/bin", ".cargo/registry", ".cargo/git", "xdg/herdr", "run"} {
+		if err := os.MkdirAll(filepath.Join(home, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claudeReal := filepath.Join(elsewhere, "claude-real")
+	_ = os.MkdirAll(claudeReal, 0o700)
+	if err := os.Symlink(claudeReal, filepath.Join(home, ".claude")); err != nil {
+		t.Fatal(err)
+	}
+	active, retired := filepath.Join(elsewhere, "active"), filepath.Join(elsewhere, "retired")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(home, "run"))
+	spy := &planSpy{}
+	h.exec.cfg.Launcher, h.exec.cfg.Home = spy, home
+	h.exec.cfg.HerdrSocket = filepath.Join(elsewhere, "hc", "herdr.sock")
+	h.exec.cfg.ExtraMasks = func() []string { return []string{active, retired} }
+	ctl := h.controller(fakeGate{}, nil)
+	g := h.grant(1, ctl, 60, nil)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	spy.mu.Lock()
+	plan := spy.plan
+	spy.mu.Unlock()
+	if plan == nil {
+		t.Fatal("no plan launched")
+	}
+	// Review round 14 (P1-1): the home and the temporary and runtime
+	// directories are shielded (each as it resolves, a nested one left to
+	// its parent); a slot below one is bound back. A directory that is a
+	// kept path, or below one, cannot be shielded.
+	covered := func(shields []string, p string) bool {
+		return slices.ContainsFunc(shields, func(sh string) bool { return sandbox.WithinDir(sh, p) })
+	}
+	for _, p := range []string{home, filepath.Join(home, "run"), resolved(os.TempDir()), resolved("/tmp")} {
+		if !covered(plan.Shields, p) {
+			t.Errorf("%s not shielded: %v", p, plan.Shields)
+		}
+	}
+	for i, a := range plan.Shields {
+		for j, b := range plan.Shields {
+			if i != j && sandbox.WithinDir(a, b) {
+				t.Errorf("shield %s nested in %s", b, a)
+			}
+		}
+	}
+	if got := gateShields(shieldRoots(home, nil), filepath.Join(home, "w", "g00")); !covered(got, home) {
+		t.Errorf("shields %v for a slot below the home", got)
+	}
+	if got := gateShields(shieldRoots(home, nil), home); slices.ContainsFunc(got, func(sh string) bool { return sandbox.WithinDir(home, sh) }) {
+		t.Errorf("shields %v at or below the slot", got)
+	}
+	// Review round 17 (P1-1): credentials, spawn-hc's socket and its
+	// directories and the engine homes are sensitive masks (no exception);
+	// the temporary and runtime directories optional ones.
+	for _, want := range []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".netrc"), filepath.Join(home, ".git-credentials"),
+		filepath.Join(home, ".claude"), claudeReal, filepath.Join(home, ".config", "gh"), filepath.Join(xdg, "herdr"),
+		filepath.Join(xdg, "gh"), h.exec.cfg.HerdrSocket, filepath.Join(elsewhere, "hc"), filepath.Join(home, "run", "herdr-core"), active, retired} {
+		if !slices.Contains(plan.SensitiveMasks, want) || slices.Contains(plan.OptionalMasks, want) {
+			t.Errorf("not a sensitive mask: %s (sensitive %v)", want, plan.SensitiveMasks)
+		}
+	}
+	for _, want := range []string{filepath.Join(home, "run"), "/run/user/" + strconv.Itoa(os.Getuid()), filepath.Clean(os.TempDir()), "/tmp"} {
+		if !slices.Contains(plan.OptionalMasks, want) || slices.Contains(plan.SensitiveMasks, want) {
+			t.Errorf("not an optional mask: %s (optional %v)", want, plan.OptionalMasks)
+		}
+	}
+	for _, g := range []string{home, filepath.Join(home, ".cargo")} {
+		if !slices.Contains(plan.Guarded, g) {
+			t.Errorf("not guarded: %s (%v)", g, plan.Guarded)
+		}
+	}
+	// Review round 14 (P1-3b): of ~/.cargo only bin, registry and git
+	// are kept, never ~/.cargo itself (its credentials).
+	for _, keep := range []string{filepath.Join(home, ".rustup"), filepath.Join(home, ".cargo", "bin"), filepath.Join(home, ".cargo", "registry"), filepath.Join(home, ".cargo", "git")} {
+		if slices.Contains(plan.SensitiveMasks, keep) || slices.Contains(plan.OptionalMasks, keep) || !slices.Contains(plan.Keep, keep) {
+			t.Errorf("the toolchain %s: masked or not kept (keep %v)", keep, plan.Keep)
+		}
+	}
+	if slices.Contains(plan.Keep, filepath.Join(home, ".cargo")) {
+		t.Errorf("~/.cargo kept whole: %v", plan.Keep)
+	}
+	// Review round 15 (P1-5): cargo's credentials are masked wherever they
+	// resolve, should a kept subdirectory reach them.
+	for _, c := range []string{filepath.Join(home, ".cargo", "credentials"), filepath.Join(home, ".cargo", "credentials.toml")} {
+		if !slices.Contains(plan.SensitiveMasks, c) {
+			t.Errorf("sensitive masks lack %s: %v", c, plan.SensitiveMasks)
+		}
+	}
+	if plan.Clone == nil || !slices.Contains(plan.Keep, plan.Clone.Mirror) {
+		t.Errorf("the mirror is not kept: %v", plan.Keep)
+	}
+	env := strings.Join(plan.Env, "\n")
+	if !strings.Contains(env, "RUSTUP_HOME="+filepath.Join(home, ".rustup")) || !strings.Contains(env, "CARGO_HOME="+filepath.Join(home, ".cargo")) {
+		t.Errorf("toolchain env: %s", env)
+	}
+	if err := plan.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Review round 13 (P1-5): a gate is in flight from its start until its
+// slot is released (its plan's masks are those of its start).
+func TestGateInFlightUntilRelease(t *testing.T) {
+	h := newHarness(t)
+	var atRelease int
+	h.exec.beforeRelease = func(*Job) { atRelease = h.exec.InFlight() }
+	ctl := h.controller(fakeGate{}, map[string]testrepo.File{"scripts/rsi/gate.sh": {Body: "#!/bin/sh\nexit 0\n", Exec: true}})
+	g := h.grant(1, ctl, 60, nil)
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := h.exec.InFlight(); n != 1 {
+		t.Fatalf("in flight after Start: %d", n)
+	}
+	h.wait(j.(*Job))
+	if atRelease != 1 || h.exec.InFlight() != 0 {
+		t.Fatalf("in flight at release %d, after %d", atRelease, h.exec.InFlight())
+	}
+}
+
+// Review rounds 14-15 (P1-3b, P1-3c; P1-4, P1-5): CARGO_HOME outside the
+// node's home is kept whole, inside it only bin, registry and git, each
+// only when it resolves strictly below CARGO_HOME; SPAWN_GATE_PG_BIN
+// ending in bin keeps its prefix whole unless the prefix is a system root
+// or is or holds a shield root (as given or resolved): then only its bin,
+// lib and share that exist and do not resolve to a shield root or above.
+func TestGateKeepCargoAndPGPrefix(t *testing.T) {
+	base := resolved(t.TempDir())
+	mk := func(ps ...string) {
+		for _, p := range ps {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	link := func(to, at string) {
+		if err := os.Symlink(to, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home, cargo, fakeTmp := filepath.Join(base, "home"), filepath.Join(base, "home", ".cargo"), filepath.Join(base, "tmp")
+	mk(filepath.Join(cargo, "bin"), filepath.Join(cargo, "registry"), filepath.Join(cargo, "git"), fakeTmp)
+	roots := []string{home, fakeTmp}
+	plan := &sandbox.Plan{}
+	has := func(k []string, want ...string) {
+		t.Helper()
+		for _, w := range want {
+			if !slices.Contains(k, w) {
+				t.Errorf("keep lacks %s: %v", w, k)
+			}
+		}
+	}
+	lacks := func(k []string, bad ...string) {
+		t.Helper()
+		for _, b := range bad {
+			if slices.Contains(k, b) {
+				t.Errorf("keep has %s: %v", b, k)
+			}
+		}
+	}
+
+	// Cargo outside the home: whole.
+	other := filepath.Join(base, "cargo-homes", "r1")
+	mk(other)
+	has(gateKeep(plan, home, "", other, "", "", "", roots), other)
+	// In the home: bin, registry, git, never ~/.cargo.
+	k := gateKeep(plan, home, "", cargo, "", "", "", roots)
+	has(k, filepath.Join(cargo, "bin"), filepath.Join(cargo, "registry"), filepath.Join(cargo, "git"))
+	lacks(k, cargo, home)
+	// A subdirectory aliased to ~/.cargo, the home or above: not kept.
+	os.RemoveAll(filepath.Join(cargo, "registry"))
+	os.RemoveAll(filepath.Join(cargo, "git"))
+	link(cargo, filepath.Join(cargo, "registry"))
+	link(home, filepath.Join(cargo, "git"))
+	k = gateKeep(plan, home, "", cargo, "", "", "", roots)
+	has(k, filepath.Join(cargo, "bin"))
+	lacks(k, filepath.Join(cargo, "registry"), filepath.Join(cargo, "git"), cargo, home)
+	// Missing: not kept.
+	os.RemoveAll(filepath.Join(cargo, "bin"))
+	lacks(gateKeep(plan, home, "", cargo, "", "", "", roots), filepath.Join(cargo, "bin"))
+
+	// A prefix that is no root and holds none: whole.
+	pg := filepath.Join(base, "pg16")
+	mk(filepath.Join(pg, "bin"))
+	has(gateKeep(plan, home, "", "", filepath.Join(pg, "bin"), "", "", roots), pg, filepath.Join(pg, "bin"))
+	// A prefix in the home (below a root): whole.
+	mk(filepath.Join(home, "pg", "bin"))
+	has(gateKeep(plan, home, "", "", filepath.Join(home, "pg", "bin"), "", "", roots), filepath.Join(home, "pg"))
+	// The prefix is a shield root (SPAWN_GATE_PG_BIN=/tmp/bin): its bin
+	// and lib that exist, never the root nor a share resolving to it.
+	mk(filepath.Join(fakeTmp, "bin"), filepath.Join(fakeTmp, "lib"))
+	link(fakeTmp, filepath.Join(fakeTmp, "share"))
+	k = gateKeep(plan, home, "", "", filepath.Join(fakeTmp, "bin"), "", "", roots)
+	has(k, filepath.Join(fakeTmp, "bin"), filepath.Join(fakeTmp, "lib"))
+	lacks(k, fakeTmp, filepath.Join(fakeTmp, "share"))
+	// The prefix holds a shield root, as given or as resolved.
+	holder := filepath.Join(base, "holder")
+	mk(filepath.Join(holder, "bin"), filepath.Join(holder, "run"))
+	k = gateKeep(plan, home, "", "", filepath.Join(holder, "bin"), "", "", append(roots, filepath.Join(holder, "run")))
+	has(k, filepath.Join(holder, "bin"))
+	lacks(k, holder)
+	// A shield root not there (yet): its prefix is still never kept whole.
+	gone := filepath.Join(base, "gone")
+	k = gateKeep(plan, home, "", "", filepath.Join(gone, "bin"), "", "", append(roots, gone))
+	lacks(k, gone)
+	alias := filepath.Join(base, "alias")
+	link(base, alias)
+	k = gateKeep(plan, home, "", "", filepath.Join(alias, "bin"), "", "", roots)
+	lacks(k, alias, base)
+	// System roots and the home's parents: never whole.
+	for _, pg := range []string{"/home/bin", "/bin", "/usr/bin", "/var/bin", "/opt/bin", filepath.Join(home, "bin")} {
+		lacks(gateKeep(plan, home, "", "", pg, "", "", roots), "/home", "/", "/usr", "/var", "/opt", home)
+	}
+	if !systemRoot("/private/var") || !systemRoot("/usr") || systemRoot("/usr/local") || systemRoot("/opt/pg16") {
+		t.Error("systemRoot")
+	}
+
+	// Review round 16 (P1-1): SPAWN_GATE_PG_BIN itself aliased to a shield
+	// root is not kept, in either form.
+	pgx := filepath.Join(base, "pgx")
+	mk(pgx)
+	link(fakeTmp, filepath.Join(pgx, "bin"))
+	k = gateKeep(plan, home, "", "", filepath.Join(pgx, "bin"), "", "", roots)
+	lacks(k, filepath.Join(pgx, "bin"), fakeTmp)
+	// A shield root not made yet under an aliased parent (/var/run ->
+	// /run, /var/run/user/<uid> absent): a prefix holding where it would
+	// be is not kept whole.
+	realRun := filepath.Join(base, "realvar", "run")
+	mk(filepath.Join(realRun, "bin"), filepath.Join(base, "var"))
+	link(realRun, filepath.Join(base, "var", "run"))
+	absent := filepath.Join(base, "var", "run", "user", "1000")
+	k = gateKeep(plan, home, "", "", filepath.Join(realRun, "bin"), "", "", append(roots, absent))
+	has(k, filepath.Join(realRun, "bin"))
+	lacks(k, realRun)
+	// Review round 16 (P1-2): PATH cannot undo the cargo restriction: a
+	// PATH entry ~/.cargo/bin aliased to the home, or naming ~/.cargo, is
+	// not kept.
+	os.RemoveAll(filepath.Join(cargo, "bin"))
+	link(home, filepath.Join(cargo, "bin"))
+	k = gateKeep(plan, home, "", cargo, "", filepath.Join(cargo, "bin")+string(os.PathListSeparator)+cargo+string(os.PathListSeparator)+pg, "", roots)
+	has(k, pg)
+	lacks(k, filepath.Join(cargo, "bin"), cargo, home)
+	// Review round 16 (P2-3): a cache on another volume (~/.cargo/registry
+	// -> elsewhere) holds neither ~/.cargo nor the home: kept.
+	cache := filepath.Join(base, "data01", "cargo-cache")
+	mk(cache)
+	os.Remove(filepath.Join(cargo, "registry"))
+	link(cache, filepath.Join(cargo, "registry"))
+	k = gateKeep(plan, home, "", cargo, "", "", "", roots)
+	has(k, filepath.Join(cargo, "registry"), cache)
+	lacks(k, cargo, home)
+	if r := resolvedOrDeepest(absent); r != filepath.Join(realRun, "user", "1000") {
+		t.Errorf("resolvedOrDeepest %s", r)
+	}
+
+	// Review round 17 (P1-1): no kept path is over or under a mandatory or
+	// sensitive mask, in any form: ~/.cargo/registry aliased to an engine
+	// home or below one, PATH inside a credential directory, RUSTUP_HOME
+	// holding an engine home, git inside a forbidden path.
+	engine := filepath.Join(base, "engines", "claude")
+	forbid := filepath.Join(base, "forbid")
+	mk(filepath.Join(engine, "sub"), filepath.Join(home, ".ssh", "bin"), forbid)
+	mplan := &sandbox.Plan{Mask: []string{forbid}, SensitiveMasks: gateSensitiveMasks(home, nil, "", []string{engine})}
+	for _, to := range []string{engine, filepath.Join(engine, "sub")} {
+		os.Remove(filepath.Join(cargo, "registry"))
+		link(to, filepath.Join(cargo, "registry"))
+		k = gateKeep(mplan, home, "", cargo, "", "", "", roots)
+		lacks(k, filepath.Join(cargo, "registry"), to)
+	}
+	k = gateKeep(mplan, home, filepath.Join(base, "engines"), "", "", filepath.Join(home, ".ssh", "bin")+":"+pg, filepath.Join(forbid, "git"), roots)
+	has(k, pg)
+	lacks(k, filepath.Join(home, ".ssh", "bin"), filepath.Join(base, "engines"), filepath.Join(forbid, "git"))
 }

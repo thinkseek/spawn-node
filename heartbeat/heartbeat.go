@@ -70,6 +70,13 @@ type Config struct {
 	// free tmpfs and in what a grant must fit, not only the declared costs
 	// of the running leases.
 	TmpfsUsed func() int64
+	// Tiers, when set, is the node's storage tiers (tiers.Tiers.Free,
+	// AR-5C §1.2): the beat's tmpfs_budget_mb.free and scratch_budget_mb
+	// come from it, already net of every lease's tmpfs_mb and scratch_mb
+	// and bounded by the ephemeral RAM budget, and a grant's tmpfs_mb or
+	// scratch_mb must fit what it says is free. L1 is advertised only when
+	// its total is above 0. It must not block.
+	Tiers func() (l0, l1 proto.FreeTotal)
 	// DrainTimeout bounds graceful epoch drain (default DefaultDrainTimeout = 5m;
 	// negative values fail closed in New).
 	DrainTimeout time.Duration
@@ -77,7 +84,13 @@ type Config struct {
 	Drain <-chan struct{}
 
 	Leases *leases.Manager
-	Runner Runner
+	// Withheld, when set, is what executors still hold for work no lease
+	// in running lists (a killed lease whose agent's exit is not yet
+	// confirmed, or one never confirmed: held until restart). Beats and
+	// the pre-claim check count it as held, so such a slot is never
+	// advertised or taken as free. Called from the loop; it must not block.
+	Withheld func(running []leases.Held) map[string]int64
+	Runner   Runner
 
 	// OnNeedSync receives a signed answer's non-empty need_sync (called
 	// from the loop; it must not block).
@@ -1115,9 +1128,27 @@ func (l *Loop) fits(cost map[string]int64) bool {
 			used[k] += v
 		}
 	}
+	for k, v := range l.withheld(running) {
+		used[k] += v
+	}
 	used["tmpfs_mb"] = max(used["tmpfs_mb"], l.tmpfsUsed())
 	pools, tmpfsTotal := l.getPools(), l.TmpfsTotalMB()
+	var l0, l1 proto.FreeTotal
+	if l.cfg.Tiers != nil {
+		l0, l1 = l.cfg.Tiers()
+	}
 	for k, v := range cost {
+		if l.cfg.Tiers != nil && (k == "tmpfs_mb" || k == "scratch_mb") {
+			// The tiers' free amounts are net of every lease already.
+			free := l1.Free
+			if k == "tmpfs_mb" {
+				free = min(l0.Free, max(tmpfsTotal-l.tmpfsUsed(), 0))
+			}
+			if v > free {
+				return false
+			}
+			continue
+		}
 		var total int64 = -1
 		if k == "tmpfs_mb" {
 			total = tmpfsTotal
@@ -1144,4 +1175,12 @@ func (l *Loop) sendSpec(ctx context.Context) outcome {
 		return outcome{kind: beatOK}
 	}
 	return l.refusal("/node/v1/spec", res.Status, ack, res.Body)
+}
+
+// withheld is Config.Withheld for running (nil without one).
+func (l *Loop) withheld(running []leases.Held) map[string]int64 {
+	if l.cfg.Withheld == nil {
+		return nil
+	}
+	return l.cfg.Withheld(running)
 }

@@ -34,3 +34,10 @@ func processStartID(pid int) (string, bool) {
 // processExited: Darwin has no cheap state probe; kill(pid, 0) and the
 // start time stand.
 func processExited(int) bool { return false }
+
+// reapJobProcesses has no process-table scan here (agent capacity runs on
+// Linux only): only spawn-hc can confirm an agent's exit.
+func reapJobProcesses(ReapQuery) (int, error) { return 0, ErrNoProcessScan }
+
+// procTicksNow has no /proc clock here: no watermark.
+func procTicksNow() uint64 { return 0 }

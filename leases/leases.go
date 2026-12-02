@@ -21,11 +21,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -111,6 +113,15 @@ type Entry struct {
 	StartedMs  int64            `json:"started_ms"`
 	FinishedMs int64            `json:"finished_ms,omitempty"`
 	ExitCode   *int             `json:"exit_code,omitempty"`
+	// JobDir is the job's own directory, where it keeps state a restart
+	// recovers from (an agent's usage acknowledgement), "" when none.
+	JobDir string `json:"job_dir,omitempty"`
+}
+
+// JobDirOwner is a Job with a directory of its own (JobDir, "" when
+// none): Add records it with the lease.
+type JobDirOwner interface {
+	JobDir() string
 }
 
 type file struct {
@@ -142,6 +153,12 @@ type Options struct {
 	Edge func(edge string)
 	// Logf logs (default: nothing).
 	Logf func(format string, a ...any)
+	// Recover, when set, is offered each entry a previous process left
+	// running, before it is dropped: a job whose work completed before the
+	// crash (an agent's hand-back) can rebuild its result in resultDir and
+	// report its exit code; the entry is then kept as finished (and
+	// advertised in lease_results_pending) instead of dropped.
+	Recover func(e Entry, resultDir string) (exitCode int, ok bool)
 }
 
 // Manager is the lease table.
@@ -162,7 +179,8 @@ type Manager struct {
 
 // Open loads stateDir/leases.json. Entries a previous process left running
 // are dropped with their work (that process is gone, and this boot's first
-// beat fences them in the ledger); finished ones are kept and advertised in
+// beat fences them in the ledger), unless Options.Recover rebuilds their
+// result first; finished ones are kept and advertised in
 // lease_results_pending until acknowledged or fenced.
 func Open(stateDir, resultsDir string, opt Options) (*Manager, error) {
 	if opt.Grace == 0 {
@@ -199,8 +217,17 @@ func Open(stateDir, resultsDir string, opt Options) (*Manager, error) {
 			case Finished:
 				m.leases[key{e.JobID, e.LeaseEpoch}] = &lease{Entry: e}
 			default:
+				dir := m.ResultDir(e.JobID, e.LeaseEpoch)
+				if opt.Recover != nil {
+					if code, ok := opt.Recover(e, dir); ok {
+						opt.Logf("leases: %s@%d was running in boot %s; its result was recovered", e.JobID, e.LeaseEpoch, e.BootID)
+						e.State, e.ExitCode, e.FinishedMs = Finished, &code, time.Now().UnixMilli()
+						m.leases[key{e.JobID, e.LeaseEpoch}] = &lease{Entry: e}
+						continue
+					}
+				}
 				opt.Logf("leases: %s@%d was running in boot %s; dropped", e.JobID, e.LeaseEpoch, e.BootID)
-				_ = os.RemoveAll(m.ResultDir(e.JobID, e.LeaseEpoch))
+				_ = safedir.RemovePath(dir, nil)
 			}
 		}
 		m.gc = f.GC
@@ -369,6 +396,9 @@ func (m *Manager) Add(g *proto.Grant, signed proto.SignedGrant, bootID string, j
 			BootID: bootID, Grant: signed.Grant, GrantSig: signed.Sig, StartedMs: time.Now().UnixMilli()},
 		job: job, ttl: ttl, deadline: beatSent.Add(ttl - EffectiveSelfFenceMargin(ttl)), started: time.Now(),
 	}
+	if o, ok := job.(JobDirOwner); ok {
+		l.JobDir = o.JobDir()
+	}
 	m.leases[k] = l
 	m.save()
 	m.poke()
@@ -376,6 +406,17 @@ func (m *Manager) Add(g *proto.Grant, signed proto.SignedGrant, bootID string, j
 		go m.watch(k, l, job)
 	}
 	return nil
+}
+
+// SetJobDir records dir as the job directory of the lease (jobID, epoch),
+// persisted at once; no-op for a lease not held.
+func (m *Manager) SetJobDir(jobID string, epoch uint64, dir string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.leases[key{jobID, epoch}]; ok && l.JobDir != dir {
+		l.JobDir = dir
+		m.save()
+	}
 }
 
 // MarkFinished records a job that ended without a process (for example a
@@ -523,7 +564,7 @@ func (m *Manager) killLocked(l *lease, deleteWork bool, reason string) {
 			KillGroup(job, KillGraceForTTL(reason, m.opt.Grace, leaseTTL))
 		}
 		if deleteWork {
-			_ = os.RemoveAll(dir)
+			_ = safedir.RemovePath(dir, nil)
 		}
 		m.opt.Edge(proto.EdgeSlotFree)
 	}()
@@ -658,6 +699,23 @@ func (m *Manager) Snapshot() (running []Held, pending []proto.JobEpoch) {
 	sort.Slice(running, func(i, j int) bool { return less(running[i].JobEpoch, running[j].JobEpoch) })
 	sort.Slice(pending, func(i, j int) bool { return less(pending[i], pending[j]) })
 	return running, pending
+}
+
+// JobDirs is the job directory of every lease held, running or finished
+// and not yet acknowledged (non-empty ones), sorted, once each: a job's
+// directory (its out/, for a result recovered after a restart) stays
+// until its lease is acknowledged.
+func (m *Manager) JobDirs() []string {
+	m.mu.Lock()
+	var out []string
+	for _, l := range m.leases {
+		if l.JobDir != "" {
+			out = append(out, l.JobDir)
+		}
+	}
+	m.mu.Unlock()
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // GCList is the result directories waiting for GC.

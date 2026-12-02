@@ -89,6 +89,7 @@ func newBlindRigStrikes(t *testing.T, window, poll time.Duration, maxErrors int)
 				return agentobs.HerdrTerminalInfo{}, fmt.Errorf("%w: read: i/o timeout", agentexec.ErrHerdrUnavailable)
 			case "exit":
 				z := 0
+				r.alive.Store(false) // the agent exited: its pid is gone too
 				return agentobs.HerdrTerminalInfo{Address: addr, Exit: &z, PID: blindPID}, nil
 			}
 			return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: blindPID}, nil
@@ -101,9 +102,11 @@ func newBlindRigStrikes(t *testing.T, window, poll time.Duration, maxErrors int)
 		Engines:        map[string]string{"claude": "claude"},
 		Herdr:          r.api,
 		MaxHerdrErrors: maxErrors,
-		PollInterval:   poll,
-		BlindWindow:    window,
-		ProcessAlive:   func(pid int) bool { return pid == blindPID && r.alive.Load() },
+		// Linux's process table, scanned: nothing of the launch runs.
+		ReapJobProcesses: func(agentexec.ReapQuery) (int, error) { return 0, nil },
+		PollInterval:     poll,
+		BlindWindow:      window,
+		ProcessAlive:     func(pid int) bool { return pid == blindPID && r.alive.Load() },
 		ProcessStartID: func(pid int) (string, bool) {
 			r.probes.Add(1)
 			if pid != blindPID || !r.alive.Load() {
@@ -111,7 +114,13 @@ func newBlindRigStrikes(t *testing.T, window, poll time.Duration, maxErrors int)
 			}
 			return r.startID.Load().(string), true
 		},
-		KillProcessGroup: func(int, string, syscall.Signal) error { r.sigCalls.Add(1); return nil },
+		KillProcessGroup: func(_ int, _ string, sig syscall.Signal) error {
+			r.sigCalls.Add(1)
+			if sig == syscall.SIGKILL {
+				r.alive.Store(false) // the agent dies: its exit is confirmed
+			}
+			return nil
+		},
 		Logf: func(f string, a ...any) {
 			r.logMu.Lock()
 			fmt.Fprintf(&r.logs, f+"\n", a...)
