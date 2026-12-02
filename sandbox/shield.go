@@ -103,7 +103,7 @@ func planShields(roots, keep []string) (shieldSet, error) {
 		return set, nil
 	}
 	seenL := map[string]bool{}
-	raw := map[string]string{} // each link's target as read
+	raw := map[string]string{} // each link on a kept chain: its target as read
 	for _, k := range keep {
 		links, real, err := walkChain(k)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -113,9 +113,9 @@ func planShields(roots, keep []string) (shieldSet, error) {
 			return shieldSet{}, fmt.Errorf("keep %s: %w", k, err)
 		}
 		for _, l := range links {
+			raw[l.Path] = l.Target
 			if inRoots(roots, l.Path) && !seenL[l.Path] {
 				seenL[l.Path] = true
-				raw[l.Path] = l.Target
 				// The kept path resolved through it: so does it.
 				r, err := filepath.EvalSymlinks(l.Path)
 				if err != nil {
@@ -139,19 +139,22 @@ func planShields(roots, keep []string) (shieldSet, error) {
 	inTarget := func(p string) bool {
 		return slices.ContainsFunc(targets, func(t string) bool { return WithinDir(t, p) })
 	}
-	set.Links = slices.DeleteFunc(set.Links, func(l shieldLink) bool {
-		if !inTarget(l.Path) {
-			return false
+	// A link inside a target (carried by the bind) or outside every
+	// shield (the host's) is read in the sandbox as it is on the host,
+	// raw: the directories inside a shield its target passes through
+	// (after a hop, before a "..") must be there. A link recreated in a
+	// shield points at its resolved target, and needs none.
+	for p, t := range raw {
+		if inRoots(roots, p) && !inTarget(p) {
+			continue
 		}
-		// Carried by the bind as read: the directories its target
-		// passes through must be there.
-		for _, d := range traversed(l.Path, raw[l.Path]) {
+		for _, d := range traversed(p, t) {
 			if inRoots(roots, d) && !inTarget(d) && !slices.Contains(set.Dirs, d) {
 				set.Dirs = append(set.Dirs, d)
 			}
 		}
-		return true
-	})
+	}
+	set.Links = slices.DeleteFunc(set.Links, func(l shieldLink) bool { return inTarget(l.Path) })
 	sort.Slice(set.Links, func(a, b int) bool { return set.Links[a].Path < set.Links[b].Path })
 	sort.Strings(set.Dirs)
 	return set, nil

@@ -116,11 +116,30 @@ func ParseWrapArgs(args []string) (WrapOptions, error) {
 func (o WrapOptions) Workspace() string { return filepath.Join(o.Dir, "ws") }
 
 func (o WrapOptions) git(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return o.runGit(ctx, dir, nil, args)
+}
+
+// gitIn runs git in the held directory ws (gitDirArg), never by its path.
+func (o WrapOptions) gitIn(ctx context.Context, ws *os.File, args ...string) ([]byte, error) {
+	return o.runGit(ctx, "", ws, args)
+}
+
+// runGit runs git with args in dir, or in the held directory ws when
+// given.
+func (o WrapOptions) runGit(ctx context.Context, dir string, ws *os.File, args []string) ([]byte, error) {
 	bin := o.Git
 	if bin == "" {
 		bin = "git"
 	}
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd := exec.CommandContext(ctx, bin)
+	if ws != nil {
+		c, err := gitDirArg(cmd, ws)
+		if err != nil {
+			return nil, err
+		}
+		cmd.Args = append(cmd.Args, "-C", c)
+	}
+	cmd.Args = append(cmd.Args, args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	var stderr bytes.Buffer
@@ -232,23 +251,24 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int, err error) {
 
 // handBack commits the engine's work, bundles base..HEAD, copies the
 // report and writes handoff.json (last: its presence means the rest is
-// complete).
-func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, wsDir *os.File) error {
-	ws := o.Workspace()
-	if _, err := o.git(ctx, ws, "add", "-A", "--", ".", ":(exclude).spawn"); err != nil {
+// complete). Every step is in the workspace as checked out (ws, held):
+// one the engine renamed, or replaced by another at its path, is still
+// the one handed back, its commits with its report.
+func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *os.File) error {
+	if _, err := o.gitIn(ctx, ws, "add", "-A", "--", ".", ":(exclude).spawn"); err != nil {
 		return err
 	}
 	// What the engine itself staged under .spawn goes back to HEAD's
 	// state: .spawn is the agent's hand-back channel, never work.
-	if _, err := o.git(ctx, ws, "reset", "-q", "HEAD", "--", ".spawn"); err != nil {
+	if _, err := o.gitIn(ctx, ws, "reset", "-q", "HEAD", "--", ".spawn"); err != nil {
 		return err
 	}
-	if _, err := o.git(ctx, ws, "diff", "--cached", "--quiet"); err != nil {
-		if _, err := o.git(ctx, ws, "commit", "--quiet", "--no-verify", "-m", "spawn agent: uncommitted work at exit"); err != nil {
+	if _, err := o.gitIn(ctx, ws, "diff", "--cached", "--quiet"); err != nil {
+		if _, err := o.gitIn(ctx, ws, "commit", "--quiet", "--no-verify", "-m", "spawn agent: uncommitted work at exit"); err != nil {
 			return err
 		}
 	}
-	headOut, err := o.git(ctx, ws, "rev-parse", "HEAD")
+	headOut, err := o.gitIn(ctx, ws, "rev-parse", "HEAD")
 	if err != nil {
 		return err
 	}
@@ -257,10 +277,13 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, wsDir *os.Fil
 		return fmt.Errorf("HEAD %q", head)
 	}
 	h := Handoff{Base: o.Base, Head: head, BundleSHA256: hex.EncodeToString(sha256.New().Sum(nil)), EngineExit: exit, EngineSignal: sig}
-	bundle := filepath.Join(o.Out, BundleFile)
+	bundle, err := filepath.Abs(filepath.Join(o.Out, BundleFile)) // git runs elsewhere
+	if err != nil {
+		return err
+	}
 	_ = os.Remove(bundle)
 	if head != o.Base {
-		if _, err := o.git(ctx, ws, "bundle", "create", "--quiet", bundle, o.Base+".."+"HEAD"); err != nil {
+		if _, err := o.gitIn(ctx, ws, "bundle", "create", "--quiet", bundle, o.Base+".."+"HEAD"); err != nil {
 			return err
 		}
 		f, err := os.Open(bundle)
@@ -278,7 +301,7 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, wsDir *os.Fil
 		}
 		h.BundleBytes, h.BundleSHA256 = n, hex.EncodeToString(sum.Sum(nil))
 	}
-	if err := writeReportFromDir(wsDir, filepath.Join(o.Out, ReportFile)); err != nil {
+	if err := writeReportFromDir(ws, filepath.Join(o.Out, ReportFile)); err != nil {
 		return err
 	}
 	b, err := json.Marshal(h)
