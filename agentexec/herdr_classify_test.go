@@ -68,8 +68,10 @@ func (h *modeHerdr) serve(c net.Conn) {
 		}
 		var res any = map[string]any{"ok": true}
 		switch req.Method {
+		case "hello":
+			res = map[string]any{"generation": 1, "version": "0.1.22", "core": map[string]any{"id": "herdr-core", "name": "herdr-core"}}
 		case "server.status":
-			res = map[string]any{"generation": 1, "session": "spawn", "version": "herdr-0.9.0"}
+			res = map[string]any{"session": "spawn", "version": "herdr-0.9.0"}
 		case "terminal.run":
 			res = map[string]any{"address": "a-agent01"}
 		case "terminal.read":
@@ -114,20 +116,28 @@ func TestDefiniteHerdrFailuresStrikeEndToEnd(t *testing.T) {
 			}
 			h := startModeHerdr(t)
 			var (
-				logMu sync.Mutex
-				logs  strings.Builder
+				killed atomic.Bool
+				logMu  sync.Mutex
+				logs   strings.Builder
 			)
 			logged := func(sub string) bool { logMu.Lock(); defer logMu.Unlock(); return strings.Contains(logs.String(), sub) }
 			exec, err := agentexec.New(agentexec.Config{
-				WorkRoot:         t.TempDir(),
-				Capacities:       map[string]int64{"agent_claude": 1},
-				Engines:          map[string]string{"claude": "claude"},
-				Herdr:            agentexec.NewHerdrClient(h.sock),
-				MaxHerdrErrors:   3,
-				PollInterval:     10 * time.Millisecond,
-				ProcessAlive:     func(pid int) bool { return pid == 4242 },
+				WorkRoot:       t.TempDir(),
+				Capacities:     map[string]int64{"agent_claude": 1},
+				Engines:        map[string]string{"claude": "claude"},
+				Herdr:          agentexec.NewHerdrClient(h.sock),
+				MaxHerdrErrors: 3,
+				PollInterval:   10 * time.Millisecond,
+				// Linux's process table, scanned: nothing of the launch runs.
+				ReapJobProcesses: func(agentexec.ReapQuery) (int, error) { return 0, nil },
+				ProcessAlive:     func(pid int) bool { return pid == 4242 && !killed.Load() },
 				ProcessStartID:   func(pid int) (string, bool) { return "linux:4242", pid == 4242 },
-				KillProcessGroup: func(int, string, syscall.Signal) error { return nil },
+				KillProcessGroup: func(_ int, _ string, sig syscall.Signal) error {
+					if sig == syscall.SIGKILL {
+						killed.Store(true)
+					}
+					return nil
+				},
 				Logf: func(f string, a ...any) {
 					logMu.Lock()
 					fmt.Fprintf(&logs, f+"\n", a...)

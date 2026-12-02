@@ -156,6 +156,12 @@ func TestVerdictString(t *testing.T) {
 	if s := VerdictString([]byte("{}\n"), true); s == nil || *s != "{}\n" {
 		t.Fatal("verdict lost")
 	}
+	// A NUL is valid UTF-8 but the server's text column refuses it.
+	for _, b := range [][]byte{{0}, []byte("{\"a\":1}\x00"), []byte("\x00{}")} {
+		if VerdictString(b, true) != nil {
+			t.Fatalf("verdict with NUL carried: %q", b)
+		}
+	}
 }
 
 func TestSubmitterFencedEmitsSlotFreeEdge(t *testing.T) {

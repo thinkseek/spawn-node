@@ -176,9 +176,10 @@ func containsAny(b []byte, keys []string) bool {
 	return false
 }
 
-// A beat near 4 KiB drops the disk telemetry (disks and root_disk_misuse)
-// before phase and elapsed_s; memory and unready_reasons stay.
-func TestOversizeBeatDropsDisksBeforePhase(t *testing.T) {
+// A beat near 4 KiB drops the leases' phase and elapsed_s before the disk
+// telemetry (disks and root_disk_misuse, M5); memory and unready_reasons
+// stay.
+func TestOversizeBeatDropsPhaseBeforeDisks(t *testing.T) {
 	st := n252Storage()
 	for i := len(st.Disks); i < proto.MaxBeatDisks; i++ {
 		st.Disks = append(st.Disks, proto.Disk{MountPoint: fmt.Sprintf("/data%02d/%0240d", i, i), FSType: "xfs", Role: proto.DiskData, TotalBytes: 1 << 40})
@@ -187,10 +188,10 @@ func TestOversizeBeatDropsDisksBeforePhase(t *testing.T) {
 		c.Storage = func() Storage { return st }
 		c.Readiness = func() []proto.UnreadyReason { return []proto.UnreadyReason{proto.UnreadyMemLow} }
 	}})
-	var sawDisksOnly bool
+	var sawPhaseOnly bool
 	for i := 0; ; i++ {
 		if i == 100 {
-			t.Fatal("phase never dropped")
+			t.Fatal("the disks never dropped")
 		}
 		g := &proto.Grant{JobID: fmt.Sprintf("gate-%059d", i), LeaseEpoch: 1, Kind: "gate"}
 		if err := h.mgr.Add(g, proto.SignedGrant{}, h.loop.cfg.BootID, nil, time.Now(), time.Hour); err != nil {
@@ -198,23 +199,26 @@ func TestOversizeBeatDropsDisksBeforePhase(t *testing.T) {
 		}
 		hb, body := beatOf(t, h)
 		disks, phase := hb.Disks != nil, bytes.Contains(body, []byte(`"phase"`))
+		if phase != bytes.Contains(body, []byte(`"elapsed_s"`)) {
+			t.Fatalf("phase and elapsed_s not dropped together:\n%s", body)
+		}
 		if hb.Memory == nil || len(hb.UnreadyReasons) != 1 || hb.State != "draining" {
 			t.Fatalf("memory or unready_reasons trimmed:\n%s", body)
 		}
 		if disks != (hb.RootDiskMisuse != nil) {
 			t.Fatalf("disks and root_disk_misuse not dropped together:\n%s", body)
 		}
-		if disks && !phase {
-			t.Fatalf("phase dropped before the disks:\n%s", body)
+		if phase && !disks {
+			t.Fatalf("the disks dropped before phase:\n%s", body)
 		}
-		if !disks && phase {
-			sawDisksOnly = true
+		if !phase && disks {
+			sawPhaseOnly = true
 		}
-		if !phase {
+		if !disks {
 			break
 		}
 	}
-	if !sawDisksOnly {
-		t.Fatal("no beat dropped the disks alone")
+	if !sawPhaseOnly {
+		t.Fatal("no beat dropped phase and elapsed_s alone")
 	}
 }

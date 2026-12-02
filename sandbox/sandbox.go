@@ -42,6 +42,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -96,10 +97,36 @@ type Bind struct {
 
 // Plan is everything the helper does, decided by the daemon.
 type Plan struct {
-	Slot        string        `json:"slot"`     // absolute mount point
-	TmpfsMB     int64         `json:"tmpfs_mb"` // the outer tmpfs cap
-	Mask        []string      `json:"mask"`     // ro000 + assertion
-	Mkdirs      []string      `json:"mkdirs"`   // relative to the slot
+	Slot    string   `json:"slot"`     // absolute mount point
+	TmpfsMB int64    `json:"tmpfs_mb"` // the outer tmpfs cap; 0: the slot is an L1 directory, no tmpfs
+	Mask    []string `json:"mask"`     // directories: ro000 + assertion
+	// OptionalMasks are paths hidden if they exist when the sandbox is
+	// made: each resolved then (a symlink's target as of that moment), a
+	// directory behind an empty ro000 tmpfs, anything else (a file, a
+	// socket) behind an empty read-only file. One that holds the slot or a
+	// Keep path is not masked whole (a gate needs what is below it).
+	OptionalMasks []string `json:"optional_masks,omitempty"`
+	// SensitiveMasks are paths hidden as optional masks are, but without
+	// exception (credentials, spawn-hc's sockets, engine homes): each is
+	// resolved before any shield is mounted, masked and asserted however
+	// it lies, and a slot or Keep path over or under one fails the
+	// sandbox closed.
+	SensitiveMasks []string `json:"sensitive_masks,omitempty"`
+	// Guarded are paths no Keep path may be or hold (the node's home,
+	// CARGO_HOME in it, the shield roots): checked again by the sandbox,
+	// by path and by identity, when it starts.
+	Guarded []string `json:"guarded,omitempty"`
+	// Shields are directories (the node's home, the temporary and runtime
+	// directories) each hidden whole behind an empty read-only tmpfs: of
+	// it only the way to the slot and the Keep paths is put back, each
+	// symlink met in it made again as it is and each one's real directory
+	// or file bound back at its real path. Anything made in it later stays
+	// hidden.
+	Shields []string `json:"shields,omitempty"`
+	// Keep are the paths the gate reads (its mirror, CAS root, toolchain,
+	// PATH): never hidden by Shield or an optional mask.
+	Keep        []string      `json:"keep,omitempty"`
+	Mkdirs      []string      `json:"mkdirs"` // relative to the slot
 	Untar       []Untar       `json:"untar"`
 	Materialize []Materialize `json:"materialize,omitempty"`
 	Clone       *Clone        `json:"clone,omitempty"`
@@ -114,6 +141,9 @@ type Plan struct {
 func (p *Plan) Validate() error {
 	if !filepath.IsAbs(p.Slot) || filepath.Clean(p.Slot) != p.Slot {
 		return fmt.Errorf("plan: slot %q", p.Slot)
+	}
+	if p.TmpfsMB < 0 {
+		return fmt.Errorf("plan: tmpfs_mb %d", p.TmpfsMB)
 	}
 	if err := CheckZeroDatabaseEnv(p.Env); err != nil {
 		return err
@@ -149,6 +179,31 @@ func (p *Plan) Validate() error {
 	for _, m := range p.Mask {
 		if !filepath.IsAbs(m) || filepath.Clean(m) != m || m == "/" {
 			return fmt.Errorf("plan: mask %q", m)
+		}
+	}
+	for _, m := range append(slices.Clone(p.OptionalMasks), p.SensitiveMasks...) {
+		if !filepath.IsAbs(m) || filepath.Clean(m) != m || m == "/" {
+			return fmt.Errorf("plan: optional mask %q", m)
+		}
+	}
+	for _, g := range p.Guarded {
+		if !filepath.IsAbs(g) || filepath.Clean(g) != g {
+			return fmt.Errorf("plan: guarded %q", g)
+		}
+	}
+	for _, k := range p.Keep {
+		if !filepath.IsAbs(k) || filepath.Clean(k) != k {
+			return fmt.Errorf("plan: keep %q", k)
+		}
+	}
+	for _, sh := range p.Shields {
+		if !filepath.IsAbs(sh) || filepath.Clean(sh) != sh || sh == "/" {
+			return fmt.Errorf("plan: shield %q", sh)
+		}
+		for _, k := range append([]string{p.Slot}, p.Keep...) {
+			if WithinDir(k, sh) {
+				return fmt.Errorf("plan: shield %q is %q or below it", sh, k)
+			}
 		}
 	}
 	if len(p.Argv) == 0 {
@@ -414,4 +469,9 @@ func parseStatus(b []byte) (Outcome, bool) {
 		}
 	}
 	return last, ok
+}
+
+// WithinDir reports p is dir or below it (both clean and absolute).
+func WithinDir(dir, p string) bool {
+	return p == dir || dir == "/" || strings.HasPrefix(p, dir+"/")
 }

@@ -103,6 +103,9 @@ type Result struct {
 	Env  proto.Envelope
 	Meta []byte
 	Log  []byte
+	// Bundle is an agent result's bundle (agent_return.bundle_bytes of
+	// the body after the log; nil when none).
+	Bundle []byte
 }
 
 // PutArtifact serves data under digest.
@@ -203,7 +206,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	limit := int64(proto.MaxEnrollBody + 1)
 	if strings.HasSuffix(r.URL.Path, "/result") {
-		limit = proto.MaxResultMeta + 1 + proto.MaxResultLog + 1
+		limit = proto.MaxResultMeta + 1 + proto.MaxResultLog + proto.MaxResultBundle + 1
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, limit))
 	if err != nil {
@@ -307,13 +310,27 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b, _ := json.Marshal(m)
 		reply = Reply{Status: 200, Body: b}
 	case strings.HasPrefix(env.Path, "/node/v1/jobs/") && strings.HasSuffix(env.Path, "/result"):
-		meta, log, _ := bytes.Cut(body, []byte("\n"))
+		meta, rest, _ := bytes.Cut(body, []byte("\n"))
 		var mm struct {
 			JobID     string `json:"job_id"`
 			LogBytes  int    `json:"log_bytes"`
 			LogSHA256 string `json:"log_sha256"`
+			Return    *struct {
+				BundleBytes  int    `json:"bundle_bytes"`
+				BundleSHA256 string `json:"bundle_sha256"`
+			} `json:"agent_return"`
 		}
 		_ = json.Unmarshal(meta, &mm)
+		// The body is the meta line, the log, then an agent's bundle.
+		log, bundle := rest, []byte(nil)
+		if mm.Return != nil && mm.Return.BundleBytes > 0 && mm.LogBytes >= 0 && mm.LogBytes <= len(rest) {
+			log, bundle = rest[:mm.LogBytes], rest[mm.LogBytes:]
+			if len(bundle) != mm.Return.BundleBytes || proto.SHA256Hex(bundle) != mm.Return.BundleSHA256 {
+				g.violate("result: the bundle disagrees with agent_return")
+				reply = g.Refusal(400, "bad_request")
+				break
+			}
+		}
 		if "/node/v1/jobs/"+mm.JobID+"/result" != env.Path || mm.LogBytes != len(log) || mm.LogSHA256 != proto.SHA256Hex(log) {
 			g.violate("result: job_id, log_bytes or log_sha256 disagree with the body")
 			reply = g.Refusal(400, "bad_request")
@@ -321,7 +338,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if !g.DiscardResults {
 			g.mu.Lock()
-			g.results = append(g.results, Result{env, append([]byte(nil), meta...), append([]byte(nil), log...)})
+			g.results = append(g.results, Result{env, append([]byte(nil), meta...), append([]byte(nil), log...), bundle})
 			g.mu.Unlock()
 		}
 		if g.OnResult != nil {

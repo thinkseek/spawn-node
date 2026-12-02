@@ -12,7 +12,7 @@ func TestHeartbeatTelemetryFieldsRoundTripAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{`"load1_milli"`, `"mem_available_mb"`} {
+	for _, key := range []string{`"load1_milli"`, `"scratch_budget_mb"`, `"mem_available_mb"`} {
 		if bytes.Contains(plainRaw, []byte(key)) {
 			t.Fatalf("beat with nil telemetry fields unexpectedly contains %s: %s", key, plainRaw)
 		}
@@ -25,13 +25,13 @@ func TestHeartbeatTelemetryFieldsRoundTripAndValidation(t *testing.T) {
 	}{
 		{"zero values", 0, 0},
 		{"typical node values", 1850, 32768},
-		{"max wire size", proto.MaxWireSize, proto.MaxWireSize},
+		{"max wire size", proto.MaxWireSize, proto.MaxTmpfsBudgetMB},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hb := buildBeat(t)
 			l, m := tc.load1, tc.memMB
 			hb.Load1Milli = &l
-			hb.MemAvailableMB = &m
+			hb.ScratchBudgetMB = &proto.FreeTotal{Free: m, Total: m}
 			raw, err := hb.Marshal()
 			if err != nil {
 				t.Fatal(err)
@@ -43,8 +43,8 @@ func TestHeartbeatTelemetryFieldsRoundTripAndValidation(t *testing.T) {
 			if got.Load1Milli == nil || *got.Load1Milli != tc.load1 {
 				t.Fatalf("Load1Milli = %v, want %d", got.Load1Milli, tc.load1)
 			}
-			if got.MemAvailableMB == nil || *got.MemAvailableMB != tc.memMB {
-				t.Fatalf("MemAvailableMB = %v, want %d", got.MemAvailableMB, tc.memMB)
+			if got.ScratchBudgetMB == nil || got.ScratchBudgetMB.Free != tc.memMB || got.ScratchBudgetMB.Total != tc.memMB {
+				t.Fatalf("ScratchBudgetMB = %v, want %d", got.ScratchBudgetMB, tc.memMB)
 			}
 		})
 	}
@@ -55,8 +55,11 @@ func TestHeartbeatTelemetryFieldsRoundTripAndValidation(t *testing.T) {
 	}{
 		{"negative load1_milli", func(h *proto.Heartbeat) { v := int64(-1); h.Load1Milli = &v }},
 		{"load1_milli over MaxWireSize", func(h *proto.Heartbeat) { v := int64(proto.MaxWireSize) + 1; h.Load1Milli = &v }},
-		{"negative mem_available_mb", func(h *proto.Heartbeat) { v := int64(-1); h.MemAvailableMB = &v }},
-		{"mem_available_mb over MaxWireSize", func(h *proto.Heartbeat) { v := int64(proto.MaxWireSize) + 1; h.MemAvailableMB = &v }},
+		{"negative scratch_budget_mb free", func(h *proto.Heartbeat) { h.ScratchBudgetMB = &proto.FreeTotal{Free: -1, Total: 1} }},
+		{"scratch_budget_mb free over total", func(h *proto.Heartbeat) { h.ScratchBudgetMB = &proto.FreeTotal{Free: 2, Total: 1} }},
+		{"scratch_budget_mb total over its bound", func(h *proto.Heartbeat) {
+			h.ScratchBudgetMB = &proto.FreeTotal{Total: proto.MaxTmpfsBudgetMB + 1}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hb := buildBeat(t)

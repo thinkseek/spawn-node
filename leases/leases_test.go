@@ -244,3 +244,103 @@ func TestAdaptiveSelfFenceMarginAndLongTurnRenewal(t *testing.T) {
 		t.Fatalf("self-fence under %v TTL finished after primary expiry", shortTTL)
 	}
 }
+
+// H5 (round 3): Open offers each entry left running to Recover before
+// dropping it; one it recovers is kept finished with its exit code (its
+// result directory kept), the others are dropped with theirs.
+func TestOpenRecoversRunningEntries(t *testing.T) {
+	state := t.TempDir()
+	results := filepath.Join(state, "results")
+	m, err := leases.Open(state, results, leases.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, job := range []string{"agent-0000000001", "agent-0000000002"} {
+		if err := m.Add(&proto.Grant{JobID: job, LeaseEpoch: 1, Kind: "agent"}, proto.SignedGrant{}, "b1", nil, time.Now(), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(m.ResultDir(job, 1), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.Close()
+	var offered []string
+	dirs := map[string]string{}
+	m, err = leases.Open(state, results, leases.Options{Recover: func(e leases.Entry, dir string) (int, bool) {
+		offered = append(offered, e.JobID)
+		dirs[e.JobID] = dir
+		return 7, e.JobID == "agent-0000000001"
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if len(offered) != 2 {
+		t.Fatalf("offered %v", offered)
+	}
+	running, pending := m.Snapshot()
+	if len(running) != 0 || len(pending) != 1 || pending[0].JobID != "agent-0000000001" {
+		t.Fatalf("running %v pending %v", running, pending)
+	}
+	if dirs["agent-0000000001"] != m.ResultDir("agent-0000000001", 1) {
+		t.Fatalf("Recover got %v", dirs)
+	}
+	if _, err := os.Stat(m.ResultDir("agent-0000000001", 1)); err != nil {
+		t.Fatal("the recovered result directory was removed")
+	}
+	if _, err := os.Stat(m.ResultDir("agent-0000000002", 1)); !os.IsNotExist(err) {
+		t.Fatal("an unrecovered entry's work was kept")
+	}
+}
+
+// dirJob is a Job with a directory of its own, never finishing.
+type dirJob struct {
+	dir  string
+	done chan struct{}
+}
+
+func (d dirJob) Pgid() int             { return 0 }
+func (d dirJob) Done() <-chan struct{} { return d.done }
+func (d dirJob) ExitCode() int         { return 0 }
+func (d dirJob) JobDir() string        { return d.dir }
+
+// Round 10 (P2-4): a lease records its job's own directory (Add, from a
+// JobDirOwner; SetJobDir), persisted with the table, so a restart finds it
+// on a root since removed from the configuration.
+func TestLeaseRecordsJobDir(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	_ = os.MkdirAll(state, 0o700)
+	m, err := leases.Open(state, filepath.Join(dir, "results"), leases.Options{Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := dirJob{dir: "/removed/spawn-node/agent/agent-a.1", done: make(chan struct{})}
+	if err := m.Add(grant("agent-a", 1), proto.SignedGrant{}, "b", job, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Add(grant("agent-b", 1), proto.SignedGrant{}, "b", nil, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	m.SetJobDir("agent-b", 1, "/old/spawn-node/agent/agent-b.1")
+	m.SetJobDir("agent-none", 9, "/x") // not held: nothing
+	b, err := os.ReadFile(filepath.Join(state, leases.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		Leases []leases.Entry `json:"leases"`
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range f.Leases {
+		got[e.JobID] = e.JobDir
+	}
+	if len(got) != 2 || got["agent-a"] != job.dir || got["agent-b"] != "/old/spawn-node/agent/agent-b.1" {
+		t.Fatalf("persisted job dirs %v", got)
+	}
+	close(job.done)
+	m.Close()
+}

@@ -76,6 +76,17 @@ func (b *Budget) Reserve(id string, mb int64) error {
 	return nil
 }
 
+// Hold charges mb to id unconditionally (clamped to [0, MaxTmpfsBudgetMB]),
+// whatever the total: a reservation a previous run of the node made and
+// may still be in use, restored at startup. Used may then exceed Total
+// (Free is 0). A charge id already holds is raised to mb, never lowered.
+func (b *Budget) Hold(id string, mb int64) {
+	mb = min(max(mb, 0), proto.MaxTmpfsBudgetMB)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.used[id] = max(b.used[id], mb)
+}
+
 // Release refunds id's reservation.
 func (b *Budget) Release(id string) {
 	b.mu.Lock()
@@ -160,6 +171,7 @@ type entry struct {
 	seq    uint64
 	killed bool
 	full   bool
+	fill   int // the most of its slot seen used, in percent
 }
 
 type exited struct {
@@ -176,7 +188,14 @@ type Watchdog struct {
 	Now      func() time.Time
 	Logf     func(format string, a ...any)
 
+	// Tiers, when set, adds the storage-tier rules (AR-5C §1.3): W3
+	// pre-OOM kills the newest L0 job (Reason), D2 kills the newest L1 job
+	// (ReasonScratch). Set it before Run.
+	Tiers Tiers
+
 	mu       sync.Mutex
+	killers  map[string]watched // jobs watched for the tier rules only (agents)
+	victims  map[string]bool    // tier victims not yet gone
 	jobs     map[string]*entry
 	exits    []exited
 	baseline int64
@@ -212,7 +231,9 @@ func (w *Watchdog) Baseline() error {
 	return nil
 }
 
-// Add starts watching j.
+// Add starts watching j. A watch of j from before it launched (Watch with
+// no charge: a gate preparing its inputs) is taken over: its charge is
+// counted once, from here, and a tier kill already sent marks it killed.
 func (w *Watchdog) Add(j Job) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -220,7 +241,23 @@ func (w *Watchdog) Add(j Job) {
 	// A charge is at most MaxTmpfsBudgetMB << 20 bytes; held within that
 	// range so the sums below cannot wrap.
 	j.ChargeBytes = min(max(j.ChargeBytes, 0), int64(proto.MaxTmpfsBudgetMB)<<20)
-	w.jobs[j.ID] = &entry{Job: j, added: w.Now(), seq: w.seq}
+	e := &entry{Job: j, added: w.Now(), seq: w.seq}
+	if k, ok := w.killers[j.ID]; ok && k.charge == 0 {
+		delete(w.killers, j.ID)
+		e.killed = w.victims[j.ID]
+	}
+	w.jobs[j.ID] = e
+}
+
+// Fill is the most of id's slot seen used, in percent (0: never
+// measured): a gate that fails at OverflowPct or more ran out of L0.
+func (w *Watchdog) Fill(id string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if e, ok := w.jobs[id]; ok {
+		return e.fill
+	}
+	return 0
 }
 
 // Remove stops watching a job whose namespace is gone; its charge still
@@ -228,6 +265,7 @@ func (w *Watchdog) Add(j Job) {
 func (w *Watchdog) Remove(id string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	delete(w.victims, id)
 	if e, ok := w.jobs[id]; ok {
 		delete(w.jobs, id)
 		w.exits = append(w.exits, exited{e.ChargeBytes, w.Now(), e.killed})
@@ -236,6 +274,13 @@ func (w *Watchdog) Remove(id string) {
 
 // Tick is one check; it returns the id of a job it killed, if any.
 func (w *Watchdog) Tick() string {
+	if id := w.tierTick(); id != "" {
+		return id
+	}
+	return w.shmemTick()
+}
+
+func (w *Watchdog) shmemTick() string {
 	shmem, err := w.Probe.Shmem()
 	w.mu.Lock()
 	now := w.Now()
@@ -250,7 +295,7 @@ func (w *Watchdog) Tick() string {
 		w.mu.Unlock()
 		return ""
 	}
-	if len(w.jobs) == 0 && len(w.exits) == 0 || !w.haveBase {
+	if len(w.jobs) == 0 && len(w.exits) == 0 && len(w.killers) == 0 || !w.haveBase {
 		// Idle (and past every grace): the host's own Shmem, whatever it
 		// is now, is the baseline.
 		w.baseline, w.haveBase = shmem, true
@@ -271,6 +316,9 @@ func (w *Watchdog) Tick() string {
 		allowed = addBytes(allowed, x.charge)
 		dying = dying || x.killed
 	}
+	for _, k := range w.killers {
+		allowed = addBytes(allowed, k.charge) // an agent's own tmpfs
+	}
 	growth := shmem - w.baseline
 	jobs := make([]*entry, 0, len(w.jobs))
 	for _, e := range w.jobs {
@@ -285,6 +333,10 @@ func (w *Watchdog) Tick() string {
 
 	for _, e := range jobs {
 		if used, size, err := w.Probe.Slot(e.Pid, e.Slot); err == nil && size > 0 {
+			pct := int(min(used*100/size, 100))
+			w.mu.Lock()
+			e.fill = max(e.fill, pct)
+			w.mu.Unlock()
 			full := used*100 > size*95
 			if full && !e.full {
 				w.Logf("watchdog: %s: slot %d%% full; left alone (the gate sees ENOSPC)", e.ID, used*100/size)
