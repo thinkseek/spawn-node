@@ -382,7 +382,7 @@ func (n *Node) jailMaskSet(base agentexec.MaskSet, c *Config) (agentexec.MaskSet
 	// Made for the configured roots only; another (held or retained, its
 	// disk perhaps not mounted) is masked by path, never made: the jail
 	// skips a mask not there and resolves it again at every launch.
-	gate, agent, err := tiers.JobDirs(c.L1Roots)
+	gate, agent, err := n.ensureConfiguredJobDirs(c.L1Roots)
 	if err != nil {
 		return agentexec.MaskSet{}, fmt.Errorf("L1 job directories: %w", err)
 	}
@@ -445,11 +445,13 @@ func (n *Node) rejailAfterReconcile(ctx context.Context, c *Config, homes map[st
 // rejailAfterRelease rebuilds the agent jail after a sweep released a
 // former L1 root (the roots it masks changed: one whose missing mount
 // point failed the jail may be gone now), probes the spec again from the
-// configured one for the new jail's version, and puts both in force
-// between two beats: jail, engines and agent capacities in the agent
-// executor, the spec published. Serialized with reloads (reloadMu); a
-// node without a jail builder, an agent executor or engine homes has
-// none to rebuild.
+// configured one for the new jail's version, and commits both as one
+// between two beats (Loop.Between, baseMu: the lock order of a reload's
+// commit): the spec encoded first, then the jail, engines and agent
+// capacities in the agent executor, the base and the spec published. A
+// spec that does not encode changes nothing. Serialized with reloads
+// (reloadMu); a node without a jail builder, an agent executor or engine
+// homes has none to rebuild.
 func (n *Node) rejailAfterRelease(ctx context.Context) {
 	if n.buildJail == nil || n.reprobe == nil || n.AgentExecutor == nil {
 		return
@@ -475,21 +477,34 @@ func (n *Node) rejailAfterRelease(ctx context.Context) {
 	n.homesMu.Lock()
 	pins := n.homePins
 	n.homesMu.Unlock()
-	apply := func() {
+	commit := func() error {
+		n.baseMu.Lock()
+		defer n.baseMu.Unlock()
+		var holds map[string]string
+		if n.Syncer != nil {
+			holds = n.Syncer.Holds()
+		}
+		sp := eff.WithHolds(holds)
+		body, err := sp.Marshal()
+		if err != nil {
+			return err // nothing changed
+		}
 		n.jailVersion = version
 		n.AgentExecutor.UpdateRuntime(homes, pins, jail)
-		n.baseMu.Lock()
 		n.base = eff
-		n.baseMu.Unlock()
 		n.AgentExecutor.UpdateEngines(engines)
 		n.AgentExecutor.UpdateCapacities(agentCapacitiesFromSpec(eff))
+		if n.Loop != nil {
+			n.Loop.SetSpecPools(body, sp.Pools())
+		}
+		return nil
 	}
-	if n.Loop == nil {
-		apply()
-		return
+	if n.Loop != nil {
+		n.Loop.Between(func() { err = commit() })
+	} else {
+		err = commit()
 	}
-	n.Loop.Between(apply)
-	if err := n.refreshSpec(); err != nil {
-		n.logf("agent jail: after a released L1 root: publish the spec: %v", err)
+	if err != nil {
+		n.logf("agent jail: after a released L1 root: the spec does not encode, nothing changed: %v", err)
 	}
 }

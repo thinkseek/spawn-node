@@ -20,6 +20,7 @@ import (
 
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/heartbeat"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
@@ -136,6 +137,9 @@ type Config struct {
 	// job's usage (0: DefaultUsageAckTimeout): a usage endpoint that keeps
 	// failing never holds the slot; the usage is then not delivered.
 	UsageAckTimeout time.Duration
+	// fsOf replaces the filesystem and mount read of directories the
+	// executor removes (safedir; tests).
+	fsOf safedir.FSIDFunc
 
 	finalizeHook func(j *Job, committed bool) // tests: around the completion commit point
 	// LaunchesPath, when set, is where the executor records the launches
@@ -496,6 +500,7 @@ type Job struct {
 	runErr       error
 	minStartTick uint64 // /proc ticks just before terminal.run, less slack (0: none)
 	usageLost0   uint64 // Pusher.UsageLost of the terminal at start
+	handoffID    uint64 // the pusher's id of the drain_handoff queued (0: none)
 	usageFailed  bool   // usage evicted, refused or unacknowledged: no completed result
 	// agentReturnReady: the exit confirmed, the usage drained,
 	// acknowledged and usage.acked written. Only then may the result
@@ -727,6 +732,25 @@ func (j *Job) emitObservation(fidelity, eventKind, summary string, origins []str
 	if j.e.cfg.Pusher == nil {
 		return
 	}
+	ev, ok := j.observation(fidelity, eventKind, summary, origins, meta)
+	if !ok {
+		return
+	}
+	kept, err := j.e.cfg.Pusher.EnqueueKept(j.localTerm, fidelity, ev.SourceEventID, ev)
+	if err != nil {
+		j.logf("enqueue event: %v", err)
+		return
+	}
+	if !kept {
+		return // evicted at once (a queue full of protected events): never the job's latest
+	}
+	j.mu.Lock()
+	j.latestKey = ev.SourceEventID
+	j.mu.Unlock()
+}
+
+// observation builds the job's next observed event.
+func (j *Job) observation(fidelity, eventKind, summary string, origins []string, meta map[string]any) (proto.AgentEventEntry, bool) {
 	j.mu.Lock()
 	j.seq++
 	seq := j.seq
@@ -754,16 +778,47 @@ func (j *Job) emitObservation(fidelity, eventKind, summary string, origins []str
 	})
 	if err != nil {
 		j.logf("build event: %v", err)
-		return
+		return proto.AgentEventEntry{}, false
 	}
-	if err := j.e.cfg.Pusher.Enqueue(j.localTerm, fidelity, ev.SourceEventID, ev); err != nil {
-		j.logf("enqueue event: %v", err)
-		return
-	}
-	j.mu.Lock()
-	j.latestKey = ev.SourceEventID
-	j.mu.Unlock()
+	return ev, true
 }
+
+// emitDrainHandoff queues the drain_handoff event as a tracked, protected
+// one (never evicted; a queue full of protected events is flushed for a
+// slot first, within handoffRoomWait and j.ctx). It returns the event's
+// key, id and ack ("": not queued).
+func (j *Job) emitDrainHandoff() (key string, id uint64, ack <-chan bool) {
+	p := j.e.cfg.Pusher
+	ev, ok := j.observation("control_only", "drain_handoff", "graceful epoch drain handoff", []string{"spawn_control"},
+		map[string]any{"handoff_reason": "drain"})
+	if !ok {
+		return "", 0, nil
+	}
+	for attempt := 0; ; attempt++ {
+		id, ack, ok, err := p.TryEnqueueProtected(j.localTerm, "control_only", ev.SourceEventID, ev)
+		if err != nil {
+			j.logf("enqueue drain_handoff: %v", err)
+			return "", 0, nil
+		}
+		if ok {
+			return ev.SourceEventID, id, ack
+		}
+		if attempt > 0 {
+			j.logf("drain_handoff: no room on the terminal's queue")
+			return "", 0, nil
+		}
+		ctx, cancel := context.WithTimeout(j.ctx, min(j.e.cfg.UsageAckTimeout, handoffRoomWait))
+		err = p.FlushForProtectedRoom(ctx, j.localTerm, p.QueueCap())
+		cancel()
+		if err != nil {
+			j.logf("drain_handoff: no room on the terminal's queue: %v", err)
+			return "", 0, nil
+		}
+	}
+}
+
+// handoffRoomWait bounds the wait for a slot for drain_handoff.
+const handoffRoomWait = 3 * time.Second
 
 func (j *Job) run() {
 	defer func() {
@@ -1181,10 +1236,13 @@ loop:
 		j.appendLog("the pane ended without an exit code or a signal: no outcome")
 		wrapErr, handoff = result.WrapSandboxFailed, nil
 	}
-	if handoff != nil && handoff.HandoffReason == "drain" {
-		j.emitObservation("control_only", "drain_handoff", "graceful epoch drain handoff", []string{"spawn_control"}, map[string]any{
-			"handoff_reason": "drain",
-		})
+	// drain_handoff is the handoff's latest key only once the gateway
+	// acknowledged it (its ack true): never one evicted, refused or not
+	// delivered in time.
+	var handoffKey string
+	var handoffAck <-chan bool
+	if handoff != nil && handoff.HandoffReason == "drain" && j.e.cfg.Pusher != nil {
+		handoffKey, j.handoffID, handoffAck = j.emitDrainHandoff()
 	}
 	if j.e.cfg.Pusher != nil {
 		if j.r2 != nil && j.r2.usageSent && !j.usageFailed {
@@ -1205,6 +1263,20 @@ loop:
 				j.logf("flush events on finish: %v", err)
 			}
 			flushCancel()
+		}
+		if handoffAck != nil {
+			select {
+			case ok := <-handoffAck:
+				if ok {
+					j.mu.Lock()
+					j.latestKey = handoffKey
+					j.mu.Unlock()
+				} else {
+					j.logf("drain_handoff not delivered: the handoff names the job's last event before it")
+				}
+			default:
+				j.logf("drain_handoff not acknowledged in time: the handoff names the job's last event before it")
+			}
 		}
 		if handoff != nil {
 			j.mu.Lock()
@@ -1271,7 +1343,7 @@ var errUsageUnacked = errors.New("usage never acknowledged before the lease ende
 // or refused since the job started: delivered, or an error.
 func (j *Job) awaitUsageAck() error {
 	p := j.e.cfg.Pusher
-	last := p.LastQueuedID(j.localTerm)
+	last := max(p.LastQueuedID(j.localTerm), j.handoffID)
 	if j.r2 != nil {
 		last = max(last, j.r2.lastUsageID)
 	}

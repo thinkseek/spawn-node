@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/sandbox"
 	"github.com/thinkseek/spawn-node/tiers"
 	"github.com/thinkseek/spawn-node/watchdog"
@@ -244,5 +246,97 @@ func TestGateShieldsKeepAbsentRoot(t *testing.T) {
 	want := []string{absent, filepath.Join(base, "real", "data08", "spawn-node", "gate")}
 	if !slices.Equal(got, want) {
 		t.Fatalf("gateShields = %v, want %v", got, want)
+	}
+}
+
+// Review round 33 (P1-1): a gate's L1 job directories are made through
+// EnsureL1JobDirs (the daemon's: only on each root's own disk); when it
+// fails (a root off its disk), the gate never launches: nothing planned.
+func TestPrepareFailsClosedWhenJobDirsRefused(t *testing.T) {
+	h := newHarness(t)
+	l1, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	statfs := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 40, AvailBytes: 1 << 40}, nil
+	}
+	h.exec.cfg.Tiers = tiers.New(tiers.Config{L0: watchdog.NewBudget(65536), NoRAMBound: true, L1CapMB: 1 << 20, L1Roots: []string{l1}, Statfs: statfs})
+	var asked []string
+	h.exec.cfg.EnsureL1JobDirs = func(roots []string) ([]string, []string, error) {
+		asked = roots
+		return nil, nil, errors.New("not its disk")
+	}
+	lc := &planCapture{}
+	h.exec.cfg.Launcher = lc
+	g := h.grant(1, h.controller(fakeGate{}, nil), 60, nil)
+	g.Cost = map[string]int64{"gate_sandbox": 1, tiers.KeyL1: 2048}
+	jj, err := h.exec.Start(g, h.dir(g))
+	if err == nil {
+		h.wait(jj.(*Job))
+	}
+	lc.mu.Lock()
+	defer lc.mu.Unlock()
+	if len(lc.plans) != 0 || !slices.Equal(asked, []string{l1}) {
+		t.Fatalf("launched %d plans; asked %v", len(lc.plans), asked)
+	}
+	if _, err := os.Lstat(filepath.Join(l1, "spawn-node")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("made on the root: %v", err)
+	}
+}
+
+// R33: a stale L1 gate slot (left by a crash) holding a mount below (a
+// separate disk, a bind mount) fails the gate before anything launches;
+// nothing in the mount is touched (its mode, its contents).
+func TestPrepareFailsClosedOnStaleL1SlotWithMount(t *testing.T) {
+	h := newHarness(t)
+	l1, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	statfs := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 40, AvailBytes: 1 << 40}, nil
+	}
+	h.exec.cfg.Tiers = tiers.New(tiers.Config{L0: watchdog.NewBudget(65536), NoRAMBound: true, L1CapMB: 1 << 20, L1Roots: []string{l1}, Statfs: statfs})
+	g := h.grant(1, h.controller(fakeGate{}, nil), 60, nil)
+	g.Cost = map[string]int64{"gate_sandbox": 1, tiers.KeyL1: 2048}
+	slot := filepath.Join(l1, "spawn-node", "gate", g.JobID+".1")
+	mnt := filepath.Join(slot, "c", "mnt")
+	if err := os.MkdirAll(mnt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mnt, "data"), []byte("the mount's"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(mnt, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(mnt, 0o700) })
+	h.exec.cfg.fsOf = func(p string, _ *os.Root) (safedir.FSID, error) {
+		if p == mnt || strings.HasPrefix(p, mnt+"/") {
+			return safedir.FSID{Dev: 1, Mnt: 2}, nil
+		}
+		return safedir.FSID{Dev: 1, Mnt: 1}, nil
+	}
+	lc := &planCapture{}
+	h.exec.cfg.Launcher = lc
+	jj, err := h.exec.Start(g, h.dir(g))
+	if err == nil {
+		h.wait(jj.(*Job))
+	}
+	lc.mu.Lock()
+	n := len(lc.plans)
+	lc.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("launched %d plans over a stale slot holding a mount", n)
+	}
+	if !strings.Contains(h.logs.String(), "another filesystem or mount") && (err == nil || !strings.Contains(err.Error(), "another filesystem or mount")) {
+		t.Fatalf("not refused for the mount: %v\n%s", err, h.logs.String())
+	}
+	if fi, err := os.Lstat(mnt); err != nil || fi.Mode().Perm() != 0o555 {
+		t.Fatalf("mount changed: %v %v", fi, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(mnt, "data")); err != nil || string(b) != "the mount's" {
+		t.Fatalf("crossed into the mount: %q %v", b, err)
 	}
 }

@@ -1,4 +1,4 @@
-package daemon
+package safedir
 
 import (
 	"os"
@@ -6,19 +6,19 @@ import (
 	"testing"
 )
 
-// Review round 32 (P1-2): on Linux the mount of an opened directory is
+// Review rounds 32 (P1-2) and 33 (P1): on Linux the mount of an opened directory is
 // read through its descriptor (/proc/self/fdinfo mnt_id): two
 // directories of one filesystem share it, /proc (another mount) has its
 // own.
 func TestOpenedFSReadsMountID(t *testing.T) {
-	open := func(p string) fsID {
+	open := func(p string) FSID {
 		t.Helper()
 		r, err := os.OpenRoot(p)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer r.Close()
-		id, err := openedFS(p, r)
+		id, err := OpenedFS(p, r)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -30,10 +30,10 @@ func TestOpenedFSReadsMountID(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, b := open(dir), open(sub)
-	if a.mnt == 0 || a != b {
+	if a.Mnt == 0 || a != b {
 		t.Fatalf("one filesystem: %+v %+v", a, b)
 	}
-	if p := open("/proc"); p.mnt == a.mnt {
+	if p := open("/proc"); p.Mnt == a.Mnt {
 		t.Fatalf("/proc shares the mount of %s: %+v", dir, p)
 	}
 }

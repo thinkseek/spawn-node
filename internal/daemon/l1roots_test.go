@@ -8,12 +8,16 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentexec"
+	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/spec"
@@ -24,7 +28,7 @@ import (
 // former L1 roots retained as startup does (persisted, the leases' and
 // launches' job directories), L1RootsFile saved as the boot saves it;
 // fsOf, when set, reads filesystems and mounts (n.fsOf).
-func l1Node(t *testing.T, state, kept string, m *leases.Manager, fsOf fsIDFunc) *Node {
+func l1Node(t *testing.T, state, kept string, m *leases.Manager, fsOf safedir.FSIDFunc) *Node {
 	t.Helper()
 	statfs := func(string) (hostdisk.Usage, error) {
 		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
@@ -222,6 +226,7 @@ func TestPersistedFormerRootMaskedUntilSwept(t *testing.T) {
 	if err := saveL1Roots(state, []persistedL1Root{{Path: former, ID: fid}, {Path: gone, ID: gid}, {Path: kept}}); err != nil {
 		t.Fatal(err)
 	}
+	mkdirs(t, filepath.Join(kept, "spawn-node")) // persisted without an id: its spawn-node must be there (round 33)
 	m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -361,8 +366,8 @@ func TestRootIDSurvivesDeviceRenumbering(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	boot := func(dev uint64) fsIDFunc {
-		return func(string, *os.Root) (fsID, error) { return fsID{dev: dev, mnt: 1}, nil }
+	boot := func(dev uint64) safedir.FSIDFunc {
+		return func(string, *os.Root) (safedir.FSID, error) { return safedir.FSID{Dev: dev, Mnt: 1}, nil }
 	}
 	je := addFinished(t, m, "agent-0123456789", 3, left)
 	l1Node(t, state, kept, m, boot(64769))
@@ -415,15 +420,15 @@ func TestSweepRefusesSeparateMountAtJobKind(t *testing.T) {
 				}
 				defer m.Close()
 				mount := filepath.Join(former, "spawn-node", kind)
-				other := fsID{dev: 2, mnt: 1}
+				other := safedir.FSID{Dev: 2, Mnt: 1}
 				if how == "bind mount" {
-					other = fsID{dev: 1, mnt: 2}
+					other = safedir.FSID{Dev: 1, Mnt: 2}
 				}
-				fsOf := func(p string, _ *os.Root) (fsID, error) {
+				fsOf := func(p string, _ *os.Root) (safedir.FSID, error) {
 					if p == mount || strings.HasPrefix(p, mount+"/") {
 						return other, nil
 					}
-					return fsID{dev: 1, mnt: 1}, nil
+					return safedir.FSID{Dev: 1, Mnt: 1}, nil
 				}
 				n := l1Node(t, state, kept, m, fsOf)
 				if rm := n.sweepJobDirs(); len(rm) != 0 {
@@ -518,11 +523,11 @@ func TestSweepWorksThroughHeldDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	fsOf := func(p string, _ *os.Root) (fsID, error) {
+	fsOf := func(p string, _ *os.Root) (safedir.FSID, error) {
 		if strings.HasSuffix(filepath.Dir(p), sweepPrefix+name) && filepath.Base(p) == "mnt" || strings.Contains(p, "/mnt/") {
-			return fsID{dev: 1, mnt: 2}, nil // a bind mount: the same device
+			return safedir.FSID{Dev: 1, Mnt: 2}, nil // a bind mount: the same device
 		}
-		return fsID{dev: 1, mnt: 1}, nil
+		return safedir.FSID{Dev: 1, Mnt: 1}, nil
 	}
 	n := l1Node(t, state, kept, m, fsOf)
 	moved := filepath.Join(root, "moved")
@@ -797,5 +802,231 @@ func TestReleasedRootRebuildsJail(t *testing.T) {
 	}
 	if got := agentCapacitiesFromSpec(n.base)["agent_claude"]; got != 2 {
 		t.Fatalf("agent capacity %d", got)
+	}
+}
+
+// Review round 33 (P1-1): after startup, the job directories of a
+// configured root are made only on its own disk, through its spawn-node
+// directory opened and its id checked: its disk gone, swapped for an
+// empty mount point or for another disk, the agent jail's mask set and a
+// gate's job directories (EnsureL1JobDirs) fail closed, nothing made.
+func TestConfiguredJobDirsOnlyOnItsDisk(t *testing.T) {
+	for _, how := range []string{"gone", "empty mount point", "another disk"} {
+		t.Run(how, func(t *testing.T) {
+			root := t.TempDir()
+			state := filepath.Join(root, "state")
+			kept := filepath.Join(root, "l1-now")
+			_ = os.MkdirAll(state, 0o700)
+			m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			n := l1Node(t, state, kept, m, nil)
+			if gate, _, err := n.ensureConfiguredJobDirs([]string{kept}); err != nil || len(gate) != 1 {
+				t.Fatalf("on its disk: %v %v", gate, err)
+			}
+			if err := os.Rename(kept, filepath.Join(root, "unmounted")); err != nil {
+				t.Fatal(err)
+			}
+			switch how {
+			case "empty mount point":
+				mkdirs(t, kept)
+			case "another disk":
+				writeID(t, kept, strings.Repeat("e", 32))
+			}
+			if _, err := n.jailMasks(&Config{L1Roots: []string{kept}}); err == nil {
+				t.Fatal("jail masks built off its disk")
+			}
+			if _, _, err := n.ensureConfiguredJobDirs([]string{kept}); err == nil {
+				t.Fatal("gate job directories made off its disk")
+			}
+			for _, kind := range jobKinds {
+				if _, err := os.Lstat(filepath.Join(kept, "spawn-node", kind)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("%s made off its disk: %v", kind, err)
+				}
+			}
+			if how == "empty mount point" {
+				if ents, _ := os.ReadDir(kept); len(ents) != 0 {
+					t.Fatalf("made on the mount point: %v", ents)
+				}
+			}
+		})
+	}
+}
+
+// Review round 33 (P1-2): a drained former root is released (unmasked by
+// path) only if its path still opens to the very spawn-node directory the
+// sweep held, on the same mount, and drained: replaced during the sweep
+// (another directory with the same id, with or without unswept job
+// directories; the same directory mounted elsewhere) it stays retained
+// and masked. Unchanged and empty, it is released.
+func TestReleaseRechecksPathBeforeUnmask(t *testing.T) {
+	for _, how := range []string{"unchanged", "replaced, same id, unswept job", "replaced, same id, empty", "another mount"} {
+		t.Run(how, func(t *testing.T) {
+			root := t.TempDir()
+			state := filepath.Join(root, "state")
+			kept, former := filepath.Join(root, "l1-now"), filepath.Join(root, "data01")
+			_ = os.MkdirAll(state, 0o700)
+			// A job directory no lease holds: retained at boot, removed by
+			// the sweep, which then finds the root drained.
+			mkdirs(t, filepath.Join(former, "spawn-node", "agent", "agent-0123456789.5"))
+			id := stampID(t, former)
+			if err := saveL1Roots(state, []persistedL1Root{{Path: former, ID: id}}); err != nil {
+				t.Fatal(err)
+			}
+			m, err := leases.Open(state, filepath.Join(state, "results"), leases.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			var moved atomic.Bool
+			fsOf := func(p string, r *os.Root) (safedir.FSID, error) {
+				if moved.Load() && strings.HasPrefix(p, former+"/") {
+					return safedir.FSID{Dev: 1, Mnt: 9}, nil
+				}
+				return safedir.FSID{Dev: 1, Mnt: 1}, nil
+			}
+			n := l1Node(t, state, kept, m, fsOf)
+			if !slices.Contains(n.Tiers.L1Roots(), former) {
+				t.Fatal("not retained at boot")
+			}
+			n.beforeRelease = func() {
+				switch how {
+				case "unchanged":
+				case "another mount":
+					moved.Store(true)
+				default:
+					if err := os.Rename(filepath.Join(former, "spawn-node"), filepath.Join(root, "old")); err != nil {
+						t.Fatal(err)
+					}
+					writeID(t, former, id)
+					mkdirs(t, filepath.Join(former, "spawn-node", "agent"))
+					if how == "replaced, same id, unswept job" {
+						mkdirs(t, filepath.Join(former, "spawn-node", "agent", "agent-0123456789.7"))
+					}
+				}
+			}
+			n.sweepJobDirs()
+			want := how != "unchanged"
+			masked(t, n, kept, former, want)
+			if slices.Contains(persistedPaths(t, state), former) != want {
+				t.Fatalf("persisted %v", persistedPaths(t, state))
+			}
+		})
+	}
+}
+
+// rejailNode is a node whose jail rebuilds succeed, alternating versions
+// "v1"/"v2", the spec probed for a version giving agent_claude 1 or 2;
+// labels, when set, go in every probed spec.
+func rejailNode(t *testing.T, labels []string) *Node {
+	t.Helper()
+	n := &Node{logf: t.Logf, Loop: &heartbeat.Loop{}}
+	n.cfg = &Config{AgentEngineHomes: map[string]string{"claude": "/homes/claude"}}
+	var err error
+	n.AgentExecutor, err = agentexec.New(agentexec.Config{WorkRoot: t.TempDir(), Capacities: map[string]int64{"agent_claude": 0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var builds atomic.Int64
+	n.buildJail = func(context.Context, *Config) (*agentexec.Jail, string) {
+		v := "v" + strconv.FormatInt(builds.Add(1)%2+1, 10)
+		return &agentexec.Jail{Bwrap: "/usr/bin/bwrap"}, v
+	}
+	n.specBase = func(*Config) (*spec.Spec, error) { return &spec.Spec{Name: "n"}, nil }
+	n.reprobe = func(_ context.Context, base *spec.Spec, _ *Config, version string) (*spec.Spec, map[string]string) {
+		eff := base.Clone()
+		cap := int64(1)
+		if version == "v2" {
+			cap = 2
+		}
+		eff.CapacitiesTotal = spec.Ordered[int64]{{K: "agent_claude", V: cap}}
+		eff.Labels = labels
+		return eff, map[string]string{"claude": "/bin/claude"}
+	}
+	n.base = &spec.Spec{Name: "n"}
+	b, err := n.base.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Loop.SetSpecPools(b, nil)
+	return n
+}
+
+// publishedCap is agent_claude in the spec the loop publishes.
+func publishedCap(t *testing.T, n *Node) int64 {
+	t.Helper()
+	b, _ := n.Loop.SpecPools()
+	var sp spec.Spec
+	if err := json.Unmarshal(b, &sp); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := sp.CapacitiesTotal.Get("agent_claude")
+	return v
+}
+
+// Review round 33 (P2-4 of R31): the jail a release rebuilds and the spec
+// probed for it are committed as one between two beats: no commit while
+// a beat holds Loop.Between; and seen from between beats, the jail's
+// version and the spec published always agree (never the new runtime
+// with the old spec).
+func TestRejailAfterReleaseCommitsAtomically(t *testing.T) {
+	n := rejailNode(t, nil)
+	done := make(chan struct{})
+	n.Loop.Between(func() {
+		go func() { n.rejailAfterRelease(context.Background()); close(done) }()
+		time.Sleep(50 * time.Millisecond)
+		if n.AgentExecutor.Jail() != nil || n.jailVersion != "" || publishedCap(t, n) != 0 {
+			t.Error("committed while a beat held the loop")
+		}
+	})
+	<-done
+	if n.AgentExecutor.Jail() == nil || publishedCap(t, n) != 2 || n.jailVersion != "v2" {
+		t.Fatalf("jail %v, version %q, published %d", n.AgentExecutor.Jail(), n.jailVersion, publishedCap(t, n))
+	}
+	stop := make(chan struct{})
+	var bad atomic.Int64
+	observed := make(chan struct{})
+	go func() {
+		defer close(observed)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			n.Loop.Between(func() {
+				want := int64(1)
+				if n.jailVersion == "v2" {
+					want = 2
+				}
+				if publishedCap(t, n) != want {
+					bad.Add(1)
+				}
+			})
+		}
+	}()
+	for range 40 {
+		n.rejailAfterRelease(context.Background())
+	}
+	close(stop)
+	<-observed
+	if bad.Load() != 0 {
+		t.Fatalf("%d beats saw the jail's version and the spec apart", bad.Load())
+	}
+}
+
+// Review round 33 (P2-4 of R31): a probed spec that does not encode (over
+// 64 KiB) changes nothing: jail, version, base, capacities and the spec
+// published all as they were.
+func TestRejailAfterReleaseSpecFailureChangesNothing(t *testing.T) {
+	n := rejailNode(t, []string{strings.Repeat("x", 70_000)})
+	base := n.base
+	before, _ := n.Loop.SpecPools()
+	n.rejailAfterRelease(context.Background())
+	after, _ := n.Loop.SpecPools()
+	if n.AgentExecutor.Jail() != nil || n.jailVersion != "" || n.base != base || string(after) != string(before) {
+		t.Fatalf("jail %v, version %q, base changed %v, spec changed %v", n.AgentExecutor.Jail(), n.jailVersion, n.base != base, string(after) != string(before))
 	}
 }

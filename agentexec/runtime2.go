@@ -19,6 +19,7 @@ import (
 
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/heartbeat"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/tiers"
@@ -271,7 +272,13 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		undo()
 		return nil, refuse("%v", err)
 	}
-	_ = os.RemoveAll(st.dir) // a stale directory of this very lease
+	// A stale directory of this very lease, removed through handles
+	// pinned to its filesystem: one holding a mount (another disk, a bind
+	// mount) is refused whole, never emptied, and so is the admission.
+	if err := safedir.RemovePath(st.dir, e.cfg.fsOf); err != nil {
+		undo()
+		return nil, err
+	}
 	mk := []string{ScratchDir(st.dir, ask.Tier), OutDir(st.dir)}
 	if ask.Tier == tiers.L1 {
 		mk = append(mk, filepath.Join(ScratchDir(st.dir, ask.Tier), "tmp"))
@@ -292,14 +299,14 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		if st.session == "" {
 			if st.session, err = newSessionID(); err != nil {
 				undo()
-				_ = os.RemoveAll(st.dir)
+				_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
 				return nil, err
 			}
 		}
 	}
 	if err := os.MkdirAll(resultDir, 0o700); err != nil {
 		undo()
-		_ = os.RemoveAll(st.dir)
+		_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
 		return nil, err
 	}
 	j := e.newJob(g, in, resultDir, ScratchDir(st.dir, ask.Tier), charges, bin)
@@ -620,7 +627,7 @@ func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (
 	if !usageAcked(jobDir) {
 		return 0, errors.New("the job's usage was never acknowledged")
 	}
-	if err := os.RemoveAll(resultDir); err != nil {
+	if err := safedir.RemovePath(resultDir, nil); err != nil {
 		return 0, err
 	}
 	if err := os.MkdirAll(resultDir, 0o700); err != nil {
@@ -628,7 +635,7 @@ func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (
 	}
 	ret, exit, sig, err := handBack(jobDir, resultDir, in.Workspace.Base)
 	if err != nil {
-		_ = os.RemoveAll(resultDir)
+		_ = safedir.RemovePath(resultDir, nil)
 		return 0, err
 	}
 	logText := []byte(RecoveredLog)
@@ -645,7 +652,7 @@ func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (
 		err = result.WriteMeta(resultDir, line)
 	}
 	if err != nil {
-		_ = os.RemoveAll(resultDir)
+		_ = safedir.RemovePath(resultDir, nil)
 		return 0, err
 	}
 	if exit == nil {
@@ -707,7 +714,7 @@ func (j *Job) r2Done() {
 	if st.release != nil {
 		st.release()
 	}
-	if err := os.RemoveAll(ScratchDir(st.dir, st.ask.Tier)); err != nil {
+	if err := safedir.RemovePath(ScratchDir(st.dir, st.ask.Tier), j.e.cfg.fsOf); err != nil {
 		j.logf("remove scratch: %v", err)
 	}
 	if st.reserved {

@@ -98,7 +98,7 @@ func TestPusherInFlightEvictedUsage(t *testing.T) {
 				// request, with the queue unlocked.
 				signer.onSign = func() { signer.onSign = nil; evict() }
 			}
-			go func() { _, err := p.flushOneTerminal(ctx, "t1", true); done <- err }()
+			go func() { _, err := p.flushOneTerminal(ctx, "t1", true, nil); done <- err }()
 			<-arrived
 			if tc.when == "out" {
 				evict()

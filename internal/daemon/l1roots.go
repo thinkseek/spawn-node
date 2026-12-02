@@ -200,18 +200,18 @@ func drainedHeld(h *l1Handle) bool {
 }
 
 // checkConfiguredRoots, at startup before anything touches an L1 root,
-// checks each configured root is its own disk (configuredRootID: its
-// persisted id there, else an error that stops startup), makes its job
-// directories (and an id for one never persisted with one) and learns
+// checks each configured root is its own disk (configuredRootID; an
+// error stops startup), makes its job directories through it and learns
 // its id.
 func (n *Node) checkConfiguredRoots(configured []string, persisted []persistedL1Root) error {
-	ids := map[string]string{}
+	known := map[string]persistedL1Root{}
 	for _, p := range persisted {
-		ids[p.Path] = p.ID
+		known[p.Path] = p
 	}
 	for _, r := range configured {
 		r = filepath.Clean(r)
-		id, err := n.configuredRootID(r, ids[r])
+		p, ok := known[r]
+		id, err := n.configuredRootID(r, p.ID, ok)
 		if err != nil {
 			return fmt.Errorf("l1_roots: %w", err)
 		}
@@ -269,55 +269,97 @@ func (n *Node) forgetRoot(root string) {
 	}
 }
 
-// configuredRootID is configured root r's id at startup. One persisted
-// (want) is checked first, nothing made: r's spawn-node directory there
-// holding that id, else startup stops (its disk not mounted, an empty
-// mount point, another disk: never stamped, never swept, L1RootsFile
-// left as it is); only then are its job directories made. A root never
-// persisted with an id gets its job directories and an id made now.
-func (n *Node) configuredRootID(r, want string) (string, error) {
-	if want != "" {
-		h, err := openL1(r, n.fsOf)
-		if err != nil {
-			return "", fmt.Errorf("%s: expected disk id %s: %w", r, want, err)
+// configuredRootID is configured root r's id at startup, its job
+// directories made through its spawn-node directory held open
+// (ensureJobDirs: never a path resolved again after the check):
+//   - persisted with an id (want): r's spawn-node directory there holding
+//     that id, else startup stops (its disk not mounted, an empty mount
+//     point, another disk): nothing made, nothing stamped, L1RootsFile
+//     left as it is;
+//   - persisted without one (a former root seen only unmounted): its
+//     spawn-node directory must be there already (never made on what may
+//     be a fallback filesystem), else startup stops; its id there is
+//     taken, or made;
+//   - never persisted (a new root): its spawn-node directory and id are
+//     made now.
+func (n *Node) configuredRootID(r, want string, persisted bool) (string, error) {
+	if !persisted {
+		if err := os.MkdirAll(filepath.Join(r, "spawn-node"), 0o700); err != nil {
+			return "", err
 		}
-		id, err := h.readID()
-		h.close()
-		if err != nil || id != want {
-			return "", fmt.Errorf("%s: expected disk id %s, found %q (%v): not its disk", r, want, id, err)
-		}
-	}
-	if _, _, err := tiers.JobDirs([]string{r}); err != nil {
-		return "", err
-	}
-	if want != "" {
-		return want, nil
 	}
 	h, err := openL1(r, n.fsOf)
 	if err != nil {
-		return "", err
+		if want != "" {
+			return "", fmt.Errorf("%s: expected disk id %s: %w", r, want, err)
+		}
+		return "", fmt.Errorf("%s: known before, its spawn-node directory not there: %w", r, err)
 	}
 	defer h.close()
-	id, err := h.ensureID()
-	if err != nil {
+	var id string
+	if want != "" {
+		id, err = h.readID()
+		if err != nil || id != want {
+			return "", fmt.Errorf("%s: expected disk id %s, found %q (%v): not its disk", r, want, id, err)
+		}
+	} else if id, err = h.ensureID(); err != nil {
+		return "", fmt.Errorf("%s: %w", r, err)
+	}
+	if err := h.ensureJobDirs(); err != nil {
 		return "", fmt.Errorf("%s: %w", r, err)
 	}
 	return id, nil
 }
 
+// ensureConfiguredJobDirs is tiers.JobDirs for the node's L1 roots: a
+// root with a known id has its job directories made through its
+// spawn-node directory opened as its own disk (openRoot, ensureJobDirs),
+// else an error (nothing made on a disk swapped or gone since); one with
+// none known (no startup check ran: tests, a root just added by a
+// reload) as tiers.JobDirs makes them.
+func (n *Node) ensureConfiguredJobDirs(roots []string) (gate, agent []string, err error) {
+	for _, r := range roots {
+		r = filepath.Clean(r)
+		if n.rootID(r) == "" {
+			g, a, err := tiers.JobDirs([]string{r})
+			if err != nil {
+				return nil, nil, err
+			}
+			gate, agent = append(gate, g...), append(agent, a...)
+			continue
+		}
+		h, err := n.openRoot(r)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", r, err)
+		}
+		err = h.ensureJobDirs()
+		h.close()
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", r, err)
+		}
+		gate = append(gate, filepath.Join(r, "spawn-node", "gate"))
+		agent = append(agent, filepath.Join(r, "spawn-node", "agent"))
+	}
+	return gate, agent, nil
+}
+
 // releaseDrainedRoots drops every retained former L1 root no lease's job
 // directory is on and that is drained as held (drainedHeld on its handle
 // in handles: its own disk, opened once by this sweep; one with no handle
-// stays retained); it reports whether it dropped one.
+// stays retained) and still is at its path now (stillDrained: what an
+// unmask covers is the path); it reports whether it dropped one.
 func (n *Node) releaseDrainedRoots(handles map[string]*l1Handle) bool {
 	inForce := n.Tiers.Roots()
 	used := map[string]bool{}
 	for _, d := range n.Leases.JobDirs() {
 		used[filepath.Clean(n.Tiers.RootForPath(d))] = true
 	}
+	if n.beforeRelease != nil {
+		n.beforeRelease()
+	}
 	changed := false
 	for _, r := range n.Tiers.L1Roots() {
-		if slices.Contains(inForce, r) || used[r] || !drainedHeld(handles[r]) {
+		if slices.Contains(inForce, r) || used[r] || !drainedHeld(handles[r]) || !n.stillDrained(r, handles[r]) {
 			continue
 		}
 		if n.Tiers.ReleaseRetainedRoot(r) {
@@ -326,6 +368,30 @@ func (n *Node) releaseDrainedRoots(handles map[string]*l1Handle) bool {
 		}
 	}
 	return changed
+}
+
+// stillDrained reports root, opened again by path now (openRoot: its id,
+// its gate and agent directories on its filesystem and mount), the very
+// spawn-node directory held (same directory, same filesystem and mount)
+// and drained: one swapped meanwhile (another directory, another mount,
+// even one with the same id), or no longer empty, keeps the root masked.
+func (n *Node) stillDrained(root string, held *l1Handle) bool {
+	h, err := n.openRoot(root)
+	if err != nil {
+		return false
+	}
+	defer h.close()
+	return h.fs == held.fs && sameHeldDir(h.spawn, held.spawn) && drainedHeld(h)
+}
+
+// sameHeldDir reports a and b holding the same directory.
+func sameHeldDir(a, b *os.Root) bool {
+	fa, err := a.Stat(".")
+	if err != nil {
+		return false
+	}
+	fb, err := b.Stat(".")
+	return err == nil && os.SameFile(fa, fb)
 }
 
 // persistL1Roots saves the tiers' L1 roots with their ids (L1RootsFile);
