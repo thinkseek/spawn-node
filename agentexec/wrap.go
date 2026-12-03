@@ -23,13 +23,19 @@ import (
 
 // The in-jail wrapper, `spawn-node agent-wrap` (AR-5C §4.2):
 //
-//  1. git clone --shared --no-checkout <mirror> D/ws; checkout --detach <base>
+//  1. git clone --shared --no-checkout <mirror> D/ws; checkout --detach <base>;
+//     with --context, the context pack verified and unpacked under
+//     D/ws/.spawn/context, .spawn/context/ kept in .git/info/exclude
+//     (unpackContext);
 //  2. run the engine in the same process group (no setsid, no setpgid: the
 //     pane's foreground group is where herdr finds the engine), its
 //     standard streams on the PTY, HUP/INT/TERM forwarded to it;
-//  3. when it exits: stage everything but .spawn and commit --no-verify
-//     when anything is staged; bundle <base>..HEAD into O/bundle when HEAD
-//     moved; copy .spawn/report.md (at most 64 KiB) to O/report; write
+//  3. when it exits: stage everything but .spawn (with --context and an
+//     exit status of 0, .spawn/handoff.json too, alone of .spawn:
+//     stageHandoff) and commit --no-verify when anything is staged; with
+//     --context, refuse a history of which any commit has .spawn/context
+//     (checkNoContext); bundle <base>..HEAD into O/bundle when HEAD moved;
+//     copy .spawn/report.md (at most 64 KiB) to O/report; write
 //     O/handoff.json {base, head, bundle_bytes, bundle_sha256};
 //  4. exit with the engine's status.
 //
@@ -71,14 +77,19 @@ type WrapOptions struct {
 	// checked (CheckHome) before the workspace is touched ("": none).
 	Home             string
 	HomeDev, HomeIno uint64
-	Engine           []string // the engine's argv
-	Stdin            io.Reader
-	Stdout           io.Writer
-	Stderr           io.Writer
+	// Context and ContextDigest: the context pack the node staged (a
+	// plain tar, read-only) and its digest ("sha256:<hex>"); both or
+	// neither.
+	Context, ContextDigest string
+	Engine                 []string // the engine's argv
+	Stdin                  io.Reader
+	Stdout                 io.Writer
+	Stderr                 io.Writer
 }
 
 // ParseWrapArgs reads `agent-wrap --dir D --out O --mirror M --base B
-// [--git G] [--home H --home-dev N --home-ino N] -- <engine argv>`.
+// [--git G] [--home H --home-dev N --home-ino N] [--context P
+// --context-digest sha256:<hex>] -- <engine argv>`.
 func ParseWrapArgs(args []string) (WrapOptions, error) {
 	fs := flag.NewFlagSet("agent-wrap", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -91,11 +102,16 @@ func ParseWrapArgs(args []string) (WrapOptions, error) {
 	fs.StringVar(&o.Home, "home", "", "")
 	fs.Uint64Var(&o.HomeDev, "home-dev", 0, "")
 	fs.Uint64Var(&o.HomeIno, "home-ino", 0, "")
+	fs.StringVar(&o.Context, "context", "", "")
+	fs.StringVar(&o.ContextDigest, "context-digest", "", "")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
 	if (o.Home != "") != (o.HomeDev != 0 || o.HomeIno != 0) || o.Home != "" && !filepath.IsAbs(o.Home) {
 		return o, errors.New("agent-wrap: --home (absolute) goes with --home-dev and --home-ino")
+	}
+	if (o.Context != "") != (o.ContextDigest != "") || o.Context != "" && (!filepath.IsAbs(o.Context) || !proto.ValidContextDigest(o.ContextDigest)) {
+		return o, errors.New("agent-wrap: --context (absolute) goes with --context-digest sha256:<64 hex>")
 	}
 	o.Engine = fs.Args()
 	for _, p := range []string{o.Dir, o.Out, o.Mirror} {
@@ -183,6 +199,11 @@ func Wrap(o WrapOptions) int {
 	}
 	if _, err := o.git(ctx, ws, "checkout", "--quiet", "--detach", o.Base); err != nil {
 		return fail("%v", err)
+	}
+	if o.Context != "" {
+		if err := unpackContext(ws, o.Context, o.ContextDigest); err != nil {
+			return fail("context pack: %v", err)
+		}
 	}
 	// The workspace as checked out, held: the report is read from this
 	// very directory, whatever takes its name while the engine runs.
@@ -277,6 +298,14 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 	if _, err := o.gitIn(ctx, ws, "reset", "-q", "HEAD", "--", ":(top).spawn"); err != nil {
 		return err
 	}
+	// A context job that ended cleanly hands its next handoff back in its
+	// commit (the control plane seals it from there): that one file of
+	// .spawn, nothing else.
+	if o.Context != "" && exit != nil && *exit == 0 {
+		if err := o.stageHandoff(ctx, ws); err != nil {
+			return fmt.Errorf("%s: %w", SpawnHandoffPath, err)
+		}
+	}
 	if _, err := o.gitIn(ctx, ws, "diff", "--cached", "--quiet"); err != nil {
 		// No global configuration: an identity of its own (the
 		// environment's GIT_AUTHOR_* and GIT_COMMITTER_* still win).
@@ -293,6 +322,11 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 	if !proto.IsLowerHex(head, 40) {
 		return fmt.Errorf("HEAD %q", head)
 	}
+	if o.Context != "" {
+		if err := o.checkNoContext(ctx, ws); err != nil {
+			return err
+		}
+	}
 	h := Handoff{Base: o.Base, Head: head, BundleSHA256: hex.EncodeToString(sha256.New().Sum(nil)), EngineExit: exit, EngineSignal: sig}
 	bundle, err := filepath.Abs(filepath.Join(o.Out, BundleFile)) // git runs elsewhere
 	if err != nil {
@@ -300,7 +334,9 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 	}
 	_ = os.Remove(bundle)
 	if head != o.Base {
-		if _, err := o.gitIn(ctx, ws, "bundle", "create", "--quiet", bundle, o.Base+".."+"HEAD"); err != nil {
+		// The objects as they are, never a replacement the engine made
+		// (what checkNoContext read).
+		if _, err := o.gitIn(ctx, ws, "--no-replace-objects", "bundle", "create", "--quiet", bundle, o.Base+".."+"HEAD"); err != nil {
 			return err
 		}
 		f, err := os.Open(bundle)
@@ -337,6 +373,87 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(o.Out, HandoffFile))
+}
+
+// SpawnHandoffPath is the engine's handoff in the workspace, the one file
+// of .spawn a context job's commit carries (stageHandoff); at most
+// MaxSpawnHandoffBytes.
+const (
+	SpawnHandoffPath     = ".spawn/handoff.json"
+	MaxSpawnHandoffBytes = 1 << 20
+)
+
+// stageHandoff stages .spawn/handoff.json of the held workspace, when
+// there is one: .spawn a directory and handoff.json a regular file of at
+// most MaxSpawnHandoffBytes, neither a symlink (spawnFile), staged as a
+// regular file (checked in the index after). None is nothing to do.
+// Nothing runs in the workspace any more (quiesceChildren).
+func (o WrapOptions) stageHandoff(ctx context.Context, ws *workspace) error {
+	f, err := ws.spawnFile("handoff.json")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	fi, err := f.Stat()
+	f.Close()
+	switch {
+	case err != nil:
+		return err
+	case !fi.Mode().IsRegular():
+		return fmt.Errorf("not a regular file (%v)", fi.Mode().Type())
+	case fi.Size() > MaxSpawnHandoffBytes:
+		return fmt.Errorf("%d bytes over %d", fi.Size(), MaxSpawnHandoffBytes)
+	}
+	path := ":(top,literal)" + SpawnHandoffPath
+	if _, err := o.gitIn(ctx, ws, "add", "-f", "--", path); err != nil {
+		return err
+	}
+	out, err := o.gitIn(ctx, ws, "ls-files", "-s", "-z", "--", path)
+	if err != nil {
+		return err
+	}
+	if mode, _, _ := strings.Cut(string(out), " "); mode != "100644" && mode != "100755" {
+		return fmt.Errorf("staged as mode %q, not a regular file", mode)
+	}
+	return nil
+}
+
+// checkNoContext fails unless no commit of base..HEAD has or touches
+// .spawn/context: an engine's own commits (a .gitignore that re-includes
+// it, a commit that adds it and a later one that removes it) never hand
+// the context pack back. The history is read as it is: no replace object,
+// and no graft or shallow boundary (either could hide a commit) of the
+// engine's making. Every commit's change is listed, a merge's against
+// each parent, a root's whole, so a commit whose tree holds .spawn/context
+// is caught where it first appears (the base never has it: unpackContext).
+func (o WrapOptions) checkNoContext(ctx context.Context, ws *workspace) error {
+	r, err := ws.gitRoot()
+	if err != nil {
+		return fmt.Errorf("workspace .git: %w", err)
+	}
+	for _, name := range []string{"info/grafts", "shallow"} {
+		if _, err := r.Lstat(name); err == nil {
+			r.Close()
+			return fmt.Errorf("workspace .git/%s: history rewritten", name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			r.Close()
+			return err
+		}
+	}
+	r.Close()
+	out, err := o.gitIn(ctx, ws, "--no-replace-objects", "log", "-m", "--root", "--no-renames",
+		"--format=", "--name-only", "-z", o.Base+"..HEAD")
+	if err != nil {
+		return err
+	}
+	for _, p := range strings.FieldsFunc(string(out), func(c rune) bool { return c == 0 || c == '\n' }) {
+		if p == ".spawn/context" || strings.HasPrefix(p, ".spawn/context/") {
+			return fmt.Errorf("a commit of %s..HEAD has %s: the context pack is never handed back", o.Base, p)
+		}
+	}
+	return nil
 }
 
 // pinLast opens the directory p: its parent as given (the node's own),

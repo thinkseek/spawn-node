@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/artifacts"
 	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/leases"
@@ -100,6 +101,9 @@ type Config struct {
 	Tiers *tiers.Tiers
 	// Mirrors holds a workspace's base in the node's mirror.
 	Mirrors Mirrors
+	// Artifacts fetches a grant's context pack (nil: a grant with one
+	// fails inputs_missing).
+	Artifacts Artifacts
 	// Watchdog kills a tier's newest job under W3 or D2.
 	Watchdog TierWatchdog
 
@@ -855,8 +859,14 @@ func (j *Job) run() {
 		if argv, err = j.r2Argv(envMap); err != nil {
 			j.appendLog("workspace: " + err.Error())
 			wrap := result.WrapInputsMissing
-			if errors.Is(err, ErrMaskHides) {
+			var ae *artifacts.Error
+			switch {
+			case errors.Is(err, ErrMaskHides):
 				wrap = result.WrapSandboxFailed
+			case errors.As(err, &ae) && ae.Code == artifacts.CodeDigestMismatch:
+				wrap = result.WrapDigestMismatch
+			case errors.As(err, &ae):
+				wrap = result.WrapFetchFailed
 			}
 			j.finishResult(nil, wrap, nil)
 			return

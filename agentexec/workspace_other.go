@@ -240,6 +240,17 @@ func sameEntry(r *os.Root, name string, fi os.FileInfo) error {
 	return nil
 }
 
+// spawnFile opens .spawn/<name> below the Root, neither step a symlink
+// (openRootNoFollow, openFileNoFollow), never blocking.
+func (w *workspace) spawnFile(name string) (*os.File, error) {
+	spawn, err := openRootNoFollow(w.root, ".spawn")
+	if err != nil {
+		return nil, err
+	}
+	defer spawn.Close()
+	return openFileNoFollow(spawn, name)
+}
+
 // report is the report's first MaxAgentReport bytes, read below the Root:
 // .spawn a directory and report.md a regular file, neither a symlink
 // (openRootNoFollow, openFileNoFollow), never blocking (nil when there is
