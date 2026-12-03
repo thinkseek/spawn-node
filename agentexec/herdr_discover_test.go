@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -217,7 +219,7 @@ func startFakeBridgeHerdr(t *testing.T, sockPath string, framedSupported bool) (
 				case "terminal.interrupt":
 					writeJSON(map[string]any{"outcome": "stopped", "key": "ctrl+c"})
 				case "terminal.wait":
-					writeJSON(map[string]any{"terminal": "t1", "ended": false, "reason": "output", "status": "idle", "turn": 5})
+					writeJSON(map[string]any{"terminal": "t1", "ended": true, "reason": "output", "status": "idle", "turn": 5})
 				}
 			}(c)
 		}
@@ -265,22 +267,33 @@ func TestHerdrDiscoveryListSnapshotRPCAndObserveStream(t *testing.T) {
 	if list[0].Origin.Kind != "spawn_managed" || list[1].Origin.Kind != "external" {
 		t.Fatalf("unexpected origins: %+v", list)
 	}
+	var t1Local, extLocal string
+	for _, item := range list {
+		if strings.HasSuffix(item.Local, "--t1") {
+			t1Local = item.Local
+		} else if strings.HasSuffix(item.Local, "--ext1") {
+			extLocal = item.Local
+		}
+	}
+	if !strings.HasPrefix(t1Local, "s") || !strings.HasPrefix(extLocal, "s") {
+		t.Fatalf("expected socket-qualified locals, got %+v", list)
+	}
 
 	// External terminal refused under SpawnManagedOnly.
-	if _, rpcErr := disc.Snapshot(ctx, "ext1", proto.BridgeScopeSpawnManagedOnly); rpcErr == nil || rpcErr.Status != 403 {
+	if _, rpcErr := disc.Snapshot(ctx, extLocal, proto.BridgeScopeSpawnManagedOnly); rpcErr == nil || rpcErr.Status != 403 {
 		t.Fatalf("expected 403 for external snapshot, got %+v", rpcErr)
 	}
 
 	// Live styled snapshot over framed observe=true.
-	snap, rpcErr := disc.Snapshot(ctx, "t1", proto.BridgeScopeSpawnManagedOnly)
-	if rpcErr != nil || snap.RawVT == nil || !strings.Contains(*snap.RawVT, "styled") {
+	snap, rpcErr := disc.Snapshot(ctx, t1Local, proto.BridgeScopeSpawnManagedOnly)
+	if rpcErr != nil || snap.Local != t1Local || snap.RawVT == nil || !strings.Contains(*snap.RawVT, "styled") {
 		t.Fatalf("Snapshot failed: snap=%+v rpcErr=%+v", snap, rpcErr)
 	}
 
 	// All 4 RPC commands translate ms -> float64(s) locally over UDS.
 	wt := uint64(1500)
 	onlyIf := "idle"
-	sendRes, rpcErr := disc.ExecuteRPC(ctx, "t1", proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
+	sendRes, rpcErr := disc.ExecuteRPC(ctx, t1Local, proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
 		Method:        "terminal.send",
 		Text:          "hi",
 		Force:         false,
@@ -290,7 +303,7 @@ func TestHerdrDiscoveryListSnapshotRPCAndObserveStream(t *testing.T) {
 	if rpcErr != nil || sendRes.Turn != 3 || sendRes.Started == nil || !*sendRes.Started {
 		t.Fatalf("terminal.send failed: %+v err=%+v", sendRes, rpcErr)
 	}
-	keysRes, rpcErr := disc.ExecuteRPC(ctx, "t1", proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
+	keysRes, rpcErr := disc.ExecuteRPC(ctx, t1Local, proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
 		Method: "terminal.keys",
 		Keys:   []string{"Enter"},
 	})
@@ -298,7 +311,7 @@ func TestHerdrDiscoveryListSnapshotRPCAndObserveStream(t *testing.T) {
 		t.Fatalf("terminal.keys failed: %+v err=%+v", keysRes, rpcErr)
 	}
 	intMs := uint64(500)
-	intRes, rpcErr := disc.ExecuteRPC(ctx, "t1", proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
+	intRes, rpcErr := disc.ExecuteRPC(ctx, t1Local, proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
 		Method:             "terminal.interrupt",
 		InterruptTimeoutMs: &intMs,
 	})
@@ -306,17 +319,17 @@ func TestHerdrDiscoveryListSnapshotRPCAndObserveStream(t *testing.T) {
 		t.Fatalf("terminal.interrupt failed: %+v err=%+v", intRes, rpcErr)
 	}
 	needle := "READY"
-	waitRes, rpcErr := disc.ExecuteRPC(ctx, "t1", proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
+	waitRes, rpcErr := disc.ExecuteRPC(ctx, t1Local, proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
 		Method:         "terminal.wait",
 		OutputContains: &needle,
 		WaitMs:         2500,
 	})
-	if rpcErr != nil || waitRes.Reason != "output" || waitRes.Turn != 5 {
+	if rpcErr != nil || waitRes.Reason != "output" || !waitRes.Ended || waitRes.Terminal != t1Local || waitRes.Turn != 5 {
 		t.Fatalf("terminal.wait failed: %+v err=%+v", waitRes, rpcErr)
 	}
 
 	// Open live observe stream -> expect RESIZE + DATA + CREDIT -> CLOSE.
-	obs, resizeNotify, rpcErr := disc.OpenObserveAttach(ctx, "t1", proto.BridgeScopeAll, 80, 24)
+	obs, resizeNotify, rpcErr := disc.OpenObserveAttach(ctx, t1Local, proto.BridgeScopeAll, 80, 24)
 	if rpcErr != nil || !resizeNotify {
 		t.Fatalf("OpenObserveAttach: resize=%v rpcErr=%+v", resizeNotify, rpcErr)
 	}
@@ -344,19 +357,332 @@ func TestHerdrDiscoveryListSnapshotRPCAndObserveStream(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	sawObserveAttach := false
+	sawAllList := false
 	for _, c := range *calls {
+		if c.Method == "terminal.list" {
+			if allFlag, _ := c.Params["all"].(bool); allFlag {
+				sawAllList = true
+			}
+		}
 		if c.Method == "terminal.attach" {
 			if ob, _ := c.Params["observe"].(bool); ob {
 				sawObserveAttach = true
 			}
 		}
 		if c.Method == "terminal.wait" {
-			if c.Params["timeout"] != 2.5 || c.Params["output"] != "READY" {
+			if c.Params["timeout"] != 2.5 || c.Params["output"] != "READY" || c.Params["terminal"] != "t1" {
 				t.Fatalf("terminal.wait params mismatch: %+v", c.Params)
 			}
 		}
 	}
+	if !sawAllList {
+		t.Fatal("expected all: true in terminal.list params")
+	}
 	if !sawObserveAttach {
 		t.Fatal("expected observe: true in terminal.attach params")
+	}
+}
+
+func startCustomMockHerdr(t *testing.T, sockPath string, handler func(conn net.Conn, br *bufio.Reader)) func() {
+	t.Helper()
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen mock herdr: %v", err)
+	}
+	_ = os.Chmod(sockPath, 0o600)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(conn net.Conn) {
+				defer wg.Done()
+				defer conn.Close()
+				handler(conn, bufio.NewReader(conn))
+			}(c)
+		}
+	}()
+	return func() {
+		_ = ln.Close()
+		wg.Wait()
+	}
+}
+
+func TestHerdrDiscoveryRetainsExitedTerminalsInList(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "hret-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	_ = os.Chmod(dir, 0o700)
+
+	sock := filepath.Join(dir, "ret.sock")
+	stop := startCustomMockHerdr(t, sock, func(conn net.Conn, br *bufio.Reader) {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.Unmarshal(line, &req)
+		if req.Method != "terminal.list" {
+			return
+		}
+		allFlag, _ := req.Params["all"].(bool)
+		terms := []map[string]any{}
+		if allFlag {
+			terms = append(terms, map[string]any{
+				"address": "exited1",
+				"labels":  map[string]string{"spawn_owner": "supervisor", "spawn_terminal": "exited1"},
+				"state":   "finished",
+				"exit":    0,
+				"keep":    true,
+				"cols":    80,
+				"rows":    24,
+			})
+		}
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"terminals": terms}})
+		_, _ = conn.Write(append(b, '\n'))
+	})
+	defer stop()
+
+	disc := NewHerdrDiscoveryIsolated("", dir)
+	list, err := disc.ListTerminals(context.Background())
+	if err != nil || len(list) != 1 || list[0].State.State != "exited" || !strings.HasSuffix(list[0].Local, "--exited1") {
+		t.Fatalf("expected retained exited terminal, got %+v err=%v", list, err)
+	}
+}
+
+func TestHerdrDiscoveryMultiSocketQualifiedRoutingFailsClosed(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "hms-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	_ = os.Chmod(dir, 0o700)
+
+	sockA := filepath.Join(dir, "a.sock")
+	sockB := filepath.Join(dir, "b.sock")
+	stopA, _, _ := startFakeBridgeHerdr(t, sockA, true)
+	stopB, callsB, muB := startFakeBridgeHerdr(t, sockB, true)
+	defer stopB()
+
+	disc := NewHerdrDiscoveryIsolated("", dir)
+	ctx := context.Background()
+	list, err := disc.ListTerminals(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aT1, bT1 string
+	for _, it := range list {
+		if strings.HasSuffix(it.Local, "--t1") {
+			if strings.HasPrefix(it.Local, "s"+socketTag(sockA)+"--") {
+				aT1 = it.Local
+			} else if strings.HasPrefix(it.Local, "s"+socketTag(sockB)+"--") {
+				bT1 = it.Local
+			}
+		}
+	}
+	if aT1 == "" || bT1 == "" || aT1 == bT1 {
+		t.Fatalf("expected two distinct qualified t1 addresses, got a=%q b=%q", aT1, bT1)
+	}
+
+	// Unqualified ambiguous "t1" must fail closed with 409.
+	if _, rpcErr := disc.ExecuteRPC(ctx, "t1", proto.BridgeScopeAll, proto.BridgeRpcCommand{
+		Method: "terminal.keys",
+		Keys:   []string{"Enter"},
+	}); rpcErr == nil || rpcErr.Status != 409 {
+		t.Fatalf("expected 409 ambiguous_address for bare t1, got %+v", rpcErr)
+	}
+
+	// Remove a.sock and verify sending to aT1 fails closed without touching b.sock.
+	stopA()
+	_ = os.Remove(sockA)
+	if _, rpcErr := disc.ExecuteRPC(ctx, aT1, proto.BridgeScopeAll, proto.BridgeRpcCommand{
+		Method: "terminal.send",
+		Text:   "wrong-target",
+		Force:  true,
+	}); rpcErr == nil || (rpcErr.Status != 404 && rpcErr.Status != 503) {
+		t.Fatalf("expected 404/503 fail-closed when a.sock disappeared, got %+v", rpcErr)
+	}
+
+	muB.Lock()
+	for _, c := range *callsB {
+		if c.Method == "terminal.send" {
+			muB.Unlock()
+			t.Fatalf("stale route leaked terminal.send onto b.sock: %+v", c)
+		}
+	}
+	muB.Unlock()
+}
+
+func TestHerdrDiscoveryLongRPCHonorsDeadlineAndAfterTurnEndedTrue(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "hlrpc-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	_ = os.Chmod(dir, 0o700)
+
+	sock := filepath.Join(dir, "slow.sock")
+	stop := startCustomMockHerdr(t, sock, func(conn net.Conn, br *bufio.Reader) {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(line, &req)
+		if req.Method != "terminal.get" {
+			time.Sleep(180 * time.Millisecond)
+		}
+		var result any
+		switch req.Method {
+		case "terminal.get":
+			result = map[string]any{
+				"address": "t1",
+				"labels":  map[string]string{"spawn_owner": "supervisor", "spawn_terminal": "t1"},
+				"state":   "running",
+				"pid":     os.Getpid(),
+				"turn":    5,
+				"status":  map[string]any{"state": "idle"},
+			}
+		case "terminal.send":
+			result = map[string]any{"status": "idle", "turn": 6, "started": true}
+		case "terminal.interrupt":
+			result = map[string]any{"outcome": "stopped"}
+		case "terminal.wait":
+			result = map[string]any{"terminal": "t1", "ended": true, "reason": "status", "status": "idle", "turn": 6}
+		}
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		_, _ = conn.Write(append(b, '\n'))
+	})
+	defer stop()
+
+	disc := NewHerdrDiscoveryIsolated(sock)
+	// Shorter than server's 180ms sleep so c.call would fail if request deadline wasn't honored.
+	disc.rpcClientTimeout = 50 * time.Millisecond
+	ctx := context.Background()
+	wt := uint64(600)
+	if _, rpcErr := disc.ExecuteRPC(ctx, "t1", proto.BridgeScopeAll, proto.BridgeRpcCommand{
+		Method:        "terminal.send",
+		Text:          "hi",
+		Force:         true,
+		WaitTimeoutMs: &wt,
+	}); rpcErr != nil {
+		t.Fatalf("slow terminal.send should succeed under wait budget: %+v", rpcErr)
+	}
+	if _, rpcErr := disc.ExecuteRPC(ctx, "t1", proto.BridgeScopeAll, proto.BridgeRpcCommand{
+		Method:             "terminal.interrupt",
+		InterruptTimeoutMs: &wt,
+	}); rpcErr != nil {
+		t.Fatalf("slow terminal.interrupt should succeed under wait budget: %+v", rpcErr)
+	}
+	if _, rpcErr := disc.ExecuteRPC(ctx, "t1", proto.BridgeScopeAll, proto.BridgeRpcCommand{
+		Method: "terminal.wait",
+		WaitMs: 600,
+	}); rpcErr != nil {
+		t.Fatalf("slow terminal.wait should succeed under wait budget: %+v", rpcErr)
+	}
+
+	prevTurn := uint64(2)
+	qT1, ok := qualifyLocal(sock, "t1")
+	if !ok {
+		t.Fatal("qualifyLocal failed")
+	}
+	fastRes, rpcErr := disc.ExecuteRPC(ctx, qT1, proto.BridgeScopeAll, proto.BridgeRpcCommand{
+		Method:    "terminal.wait",
+		AfterTurn: &prevTurn,
+		WaitMs:    600,
+	})
+	if rpcErr != nil || fastRes.Reason != "status" || !fastRes.Ended || fastRes.Terminal != qT1 {
+		t.Fatalf("after_turn fast path must set Ended:true, got %+v err=%+v", fastRes, rpcErr)
+	}
+}
+
+func TestHerdrDiscoveryOversizedVTSnapshotFallsBackToBoundedPlainText(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "hovt-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	_ = os.Chmod(dir, 0o700)
+
+	sock := filepath.Join(dir, "big.sock")
+	stop := startCustomMockHerdr(t, sock, func(conn net.Conn, br *bufio.Reader) {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(line, &req)
+		if req.Method == "hello" {
+			resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"generation": 1, "framed": true}})
+			_, _ = conn.Write(append(resp, '\n'))
+			ch, wt, pl, err := readHerdrWireFrame(br)
+			if err != nil || ch != 0 || wt != proto.WireData {
+				return
+			}
+			var areq struct {
+				ID any `json:"id"`
+			}
+			_ = json.Unmarshal(pl, &areq)
+			reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": areq.ID, "result": map[string]any{"channel": 3, "resize_notifications": false}})
+			_, _ = conn.Write(proto.EncodeHerdrWireFrame(0, proto.WireData, reply))
+			// 64 KiB of ESC bytes expands to ~393 KiB JSON (\u001b), overflowing 256 KiB bridge cap.
+			escVT := strings.Repeat("\x1b", 64*1024) + "\x1b[?9001l"
+			_, _ = conn.Write(proto.EncodeHerdrWireFrame(3, proto.WireData, []byte(escVT)))
+			_, _ = conn.Write(proto.EncodeHerdrWireFrame(3, proto.WireClose, nil))
+			return
+		}
+		var result any
+		switch req.Method {
+		case "terminal.get":
+			result = map[string]any{
+				"address": "t1",
+				"labels":  map[string]string{"spawn_owner": "supervisor", "spawn_terminal": "t1"},
+				"state":   "running",
+				"pid":     os.Getpid(),
+				"cols":    80,
+				"rows":    24,
+			}
+		case "terminal.read":
+			// 70K UTF-8 "中\x1b" sequences (~280 KiB + escaping) triggers UTF-8 rune-safe truncation.
+			plain := strings.Repeat("中\x1b", 70*1024)
+			result = map[string]any{"text": plain, "how": "screen", "complete": true}
+		}
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		_, _ = conn.Write(append(b, '\n'))
+	})
+	defer stop()
+
+	disc := NewHerdrDiscoveryIsolated(sock)
+	snap, rpcErr := disc.Snapshot(context.Background(), "t1", proto.BridgeScopeAll)
+	if rpcErr != nil {
+		t.Fatalf("Snapshot failed: %+v", rpcErr)
+	}
+	if snap.RawVT != nil || snap.RawText == nil || snap.Complete || snap.Why == nil || !utf8.ValidString(*snap.RawText) {
+		t.Fatalf("expected UTF-8 bounded incomplete plain-text fallback, got rawVT=%v complete=%v why=%v", snap.RawVT != nil, snap.Complete, snap.Why)
+	}
+	raw, err := (&proto.BridgeFrame{
+		Kind:         "snapshot_resp",
+		SnapshotResp: &proto.BridgeSnapshotResponse{ID: "s_1", Snapshot: snap},
+	}).Encode()
+	if err != nil || len(raw) > proto.MaxBridgeWSPayload {
+		t.Fatalf("encoded snapshot exceeds 256 KiB: len=%d err=%v", len(raw), err)
 	}
 }

@@ -712,7 +712,7 @@ func TestObserveOnlyDaemonRunsTerminalBridge(t *testing.T) {
 	}
 	select {
 	case rawInv := <-invReceived:
-		if !strings.Contains(rawInv, `"local":"t1"`) {
+		if !strings.Contains(rawInv, "--t1\"") || !strings.Contains(rawInv, "\"name\":\"t1\"") {
 			t.Fatalf("unexpected inventory pushed from observe-only node: %s", rawInv)
 		}
 	case <-time.After(5 * time.Second):

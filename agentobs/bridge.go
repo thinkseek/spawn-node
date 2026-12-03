@@ -167,6 +167,9 @@ type bridgeConn struct {
 	conn    net.Conn
 	br      *bufio.Reader
 	writeMu sync.Mutex
+	fragOp  byte
+	fragBuf []byte
+	inFrag  bool
 }
 
 func (c *bridgeConn) writeFrame(opcode byte, payload []byte) error {
@@ -227,19 +230,25 @@ func (c *bridgeConn) writeBridgeJSON(f *proto.BridgeFrame) error {
 }
 
 func (c *bridgeConn) readMessage(staleTimeout time.Duration) (byte, []byte, error) {
-	var msgOp byte
-	var assembled []byte
 	for {
 		_ = c.conn.SetReadDeadline(time.Now().Add(staleTimeout))
 		var hdr [2]byte
 		if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 			return 0, nil, err
 		}
+		if (hdr[0] & 0x70) != 0 {
+			return 0, nil, errors.New("unsupported websocket RSV bits")
+		}
 		fin := (hdr[0] & 0x80) != 0
 		opcode := hdr[0] & 0x0F
 		masked := (hdr[1] & 0x80) != 0
 		if masked {
 			return 0, nil, errors.New("server ws frame must be unmasked")
+		}
+		switch opcode {
+		case wsOpcodeContinuation, wsOpcodeText, wsOpcodeBinary, wsOpcodeClose, wsOpcodePing, wsOpcodePong:
+		default:
+			return 0, nil, fmt.Errorf("unsupported ws opcode 0x%x", opcode)
 		}
 		if opcode >= 0x8 && (!fin || (hdr[1]&0x7F) > 125) {
 			return 0, nil, errors.New("invalid fragmented or oversized ws control frame")
@@ -258,31 +267,51 @@ func (c *bridgeConn) readMessage(staleTimeout time.Duration) (byte, []byte, erro
 				return 0, nil, err
 			}
 			length = binary.BigEndian.Uint64(ext[:])
+			if length&(1<<63) != 0 {
+				return 0, nil, errors.New("invalid websocket 64-bit payload length")
+			}
 		default:
 			length = n
 		}
-		if uint64(len(assembled))+length > proto.MaxBridgeWSPayload {
+		if opcode >= 0x8 {
+			chunk := make([]byte, int(length))
+			if _, err := io.ReadFull(c.br, chunk); err != nil {
+				return 0, nil, err
+			}
+			return opcode, chunk, nil
+		}
+		if opcode == wsOpcodeContinuation {
+			if !c.inFrag {
+				return 0, nil, errors.New("unexpected orphan ws continuation frame")
+			}
+		} else if c.inFrag {
+			return 0, nil, errors.New("unexpected non-continuation ws frame")
+		}
+		if length > proto.MaxBridgeWSPayload || length > uint64(proto.MaxBridgeWSPayload-len(c.fragBuf)) {
 			return 0, nil, errors.New("ws inbound payload exceeds 256 KiB cap")
 		}
 		chunk := make([]byte, int(length))
 		if _, err := io.ReadFull(c.br, chunk); err != nil {
 			return 0, nil, err
 		}
-		if opcode >= 0x8 {
-			return opcode, chunk, nil
-		}
-		if opcode != wsOpcodeContinuation {
-			if len(assembled) > 0 {
-				return 0, nil, errors.New("unexpected non-continuation ws frame")
+		if !fin {
+			if !c.inFrag {
+				c.fragOp = opcode
+				c.inFrag = true
 			}
-			msgOp = opcode
-		} else if len(assembled) == 0 && msgOp == 0 {
-			return 0, nil, errors.New("unexpected orphan ws continuation frame")
+			c.fragBuf = append(c.fragBuf, chunk...)
+			continue
 		}
-		assembled = append(assembled, chunk...)
-		if fin {
-			return msgOp, assembled, nil
+		if c.inFrag {
+			c.fragBuf = append(c.fragBuf, chunk...)
+			op := c.fragOp
+			msg := c.fragBuf
+			c.inFrag = false
+			c.fragOp = 0
+			c.fragBuf = nil
+			return op, msg, nil
 		}
+		return opcode, chunk, nil
 	}
 }
 
@@ -440,15 +469,24 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 	defer func() {
 		cancelSess()
 		streamsMu.Lock()
+		snapshot := make([]activeBridgeStream, 0, len(streams))
 		for _, s := range streams {
-			s.cancel()
-			_ = s.stream.Close()
+			snapshot = append(snapshot, *s)
 		}
 		streams = map[string]*activeBridgeStream{}
 		streamsMu.Unlock()
+		for _, s := range snapshot {
+			if s.cancel != nil {
+				s.cancel()
+			}
+			if s.stream != nil {
+				_ = s.stream.Close()
+			}
+		}
 		wg.Wait()
 	}()
 
+	var invTruncWarned atomic.Bool
 	sendInventory := func() error {
 		lCtx, cancel := context.WithTimeout(sessCtx, 4*time.Second)
 		items, err := b.cfg.Backend.ListTerminals(lCtx)
@@ -456,22 +494,14 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if items == nil {
-			items = []proto.NodeTerminalSummary{}
+		raw, kept, err := fitInventoryFrame(invSeq.Add(1), items)
+		if err != nil {
+			return err
 		}
-		for i := range items {
-			items[i].Normalize()
+		if kept < len(items) && !invTruncWarned.Swap(true) {
+			b.cfg.Logf("terminal bridge inventory truncated to %d/%d items to fit 256 KiB wire budget", kept, len(items))
 		}
-		if len(items) > proto.MaxTerminalsPerPush {
-			items = items[:proto.MaxTerminalsPerPush]
-		}
-		return bc.writeBridgeJSON(&proto.BridgeFrame{
-			Kind: "inventory",
-			Inventory: &proto.TerminalInventoryPush{
-				Seq:       invSeq.Add(1),
-				Terminals: items,
-			},
-		})
+		return bc.writeFrame(wsOpcodeText, raw)
 	}
 
 	if err := sendInventory(); err != nil {
@@ -535,14 +565,12 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 				rCtx, cancel := context.WithTimeout(sessCtx, 10*time.Second)
 				defer cancel()
 				snap, rpcErr := b.cfg.Backend.Snapshot(rCtx, req.Local, req.Scope)
-				if err := bc.writeBridgeJSON(&proto.BridgeFrame{
-					Kind: "snapshot_resp",
-					SnapshotResp: &proto.BridgeSnapshotResponse{
-						ID:       req.ID,
-						Snapshot: snap,
-						Error:    rpcErr,
-					},
-				}); err != nil {
+				raw, encErr := encodeSnapshotResponse(req.ID, snap, rpcErr)
+				if encErr != nil {
+					b.cfg.Logf("terminal bridge encode snapshot_resp error: %v", encErr)
+					return
+				}
+				if err := bc.writeFrame(wsOpcodeText, raw); err != nil {
 					cancelSess()
 				}
 			}()
@@ -569,14 +597,28 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 				rCtx, cancel := context.WithTimeout(sessCtx, limit)
 				defer cancel()
 				res, rpcErr := b.cfg.Backend.ExecuteRPC(rCtx, req.Local, req.Scope, req.Command)
-				if err := bc.writeBridgeJSON(&proto.BridgeFrame{
+				raw, encErr := (&proto.BridgeFrame{
 					Kind: "rpc_resp",
 					RpcResp: &proto.BridgeRpcResponse{
 						ID:     req.ID,
 						Result: res,
 						Error:  rpcErr,
 					},
-				}); err != nil {
+				}).Encode()
+				if encErr != nil {
+					raw, encErr = (&proto.BridgeFrame{
+						Kind: "rpc_resp",
+						RpcResp: &proto.BridgeRpcResponse{
+							ID:    req.ID,
+							Error: &proto.BridgeRpcError{Status: 502, Kind: "response_too_large", Message: "encoded rpc response exceeds 256 KiB bridge limit"},
+						},
+					}).Encode()
+					if encErr != nil {
+						b.cfg.Logf("terminal bridge encode rpc_resp fallback error: %v", encErr)
+						return
+					}
+				}
+				if err := bc.writeFrame(wsOpcodeText, raw); err != nil {
 					cancelSess()
 				}
 			}()
@@ -708,11 +750,21 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 			cr := frame.AttachCredit
 			streamsMu.Lock()
 			st := streams[cr.StreamID]
+			var (
+				obs       ObserveStream
+				cancelObs context.CancelFunc
+			)
+			if st != nil {
+				obs = st.stream
+				cancelObs = st.cancel
+			}
 			streamsMu.Unlock()
-			if st != nil && st.stream != nil {
-				if err := st.stream.SendCredit(cr.Bytes); err != nil {
-					st.cancel()
-					_ = st.stream.Close()
+			if obs != nil {
+				if err := obs.SendCredit(cr.Bytes); err != nil {
+					if cancelObs != nil {
+						cancelObs()
+					}
+					_ = obs.Close()
 				}
 			}
 		case "attach_close":
@@ -720,12 +772,20 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 			streamsMu.Lock()
 			st := streams[cl.StreamID]
 			delete(streams, cl.StreamID)
-			streamsMu.Unlock()
+			var (
+				obs       ObserveStream
+				cancelObs context.CancelFunc
+			)
 			if st != nil {
-				st.cancel()
-				if st.stream != nil {
-					_ = st.stream.Close()
-				}
+				obs = st.stream
+				cancelObs = st.cancel
+			}
+			streamsMu.Unlock()
+			if cancelObs != nil {
+				cancelObs()
+			}
+			if obs != nil {
+				_ = obs.Close()
 			}
 		}
 		return nil
@@ -782,4 +842,130 @@ func rpcWaitBudget(cmd proto.BridgeRpcCommand) time.Duration {
 		return time.Duration(ms)*time.Millisecond + base
 	}
 	return base
+}
+
+func fitInventoryFrame(seq uint64, items []proto.NodeTerminalSummary) ([]byte, int, error) {
+	work := make([]proto.NodeTerminalSummary, len(items))
+	copy(work, items)
+	for i := range work {
+		work[i].Normalize()
+	}
+	if len(work) > proto.MaxTerminalsPerPush {
+		work = work[:proto.MaxTerminalsPerPush]
+	}
+	encodeSlice := func(slice []proto.NodeTerminalSummary) ([]byte, error) {
+		return (&proto.BridgeFrame{
+			Kind: "inventory",
+			Inventory: &proto.TerminalInventoryPush{
+				Seq:       seq,
+				Terminals: slice,
+			},
+		}).Encode()
+	}
+	if raw, err := encodeSlice(work); err == nil {
+		return raw, len(work), nil
+	}
+	lo, hi := 0, len(work)
+	var bestRaw []byte
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if raw, err := encodeSlice(work[:mid]); err == nil {
+			lo = mid
+			bestRaw = raw
+		} else {
+			hi = mid - 1
+		}
+	}
+	if lo > 0 && bestRaw != nil {
+		return bestRaw, lo, nil
+	}
+	kept := make([]proto.NodeTerminalSummary, 0, len(work))
+	for i := range work {
+		kept = append(kept, work[i])
+		if raw, err := encodeSlice(kept); err == nil {
+			bestRaw = raw
+		} else {
+			kept = kept[:len(kept)-1]
+		}
+	}
+	if bestRaw != nil {
+		return bestRaw, len(kept), nil
+	}
+	raw, err := encodeSlice([]proto.NodeTerminalSummary{})
+	return raw, 0, err
+}
+
+func encodeSnapshotResponse(
+	reqID string,
+	snap *proto.RemoteRawSnapshot,
+	rpcErr *proto.BridgeRpcError,
+) ([]byte, error) {
+	encodeResp := func(s *proto.RemoteRawSnapshot, errVal *proto.BridgeRpcError) ([]byte, error) {
+		return (&proto.BridgeFrame{
+			Kind: "snapshot_resp",
+			SnapshotResp: &proto.BridgeSnapshotResponse{
+				ID:       reqID,
+				Snapshot: s,
+				Error:    errVal,
+			},
+		}).Encode()
+	}
+	if raw, err := encodeResp(snap, rpcErr); err == nil {
+		return raw, nil
+	}
+	if snap != nil && snap.RawText != nil {
+		if raw, ok := truncateSnapshotTextToBudget(*snap, func(cand *proto.RemoteRawSnapshot) ([]byte, error) {
+			return encodeResp(cand, nil)
+		}); ok {
+			return raw, nil
+		}
+	}
+	return encodeResp(nil, &proto.BridgeRpcError{
+		Status:  502,
+		Kind:    "snapshot_too_large",
+		Message: "encoded terminal snapshot exceeds 256 KiB bridge limit",
+	})
+}
+
+func truncateSnapshotTextToBudget(
+	base proto.RemoteRawSnapshot,
+	encode func(*proto.RemoteRawSnapshot) ([]byte, error),
+) ([]byte, bool) {
+	if base.RawText == nil {
+		return nil, false
+	}
+	full := strings.ToValidUTF8(*base.RawText, "")
+	why := "snapshot truncated to fit 256 KiB wire budget"
+	cand := base
+	cand.RawVT = nil
+	cand.Complete = false
+	cand.Why = &why
+
+	ends := utf8PrefixEnds(full)
+	lo, hi := 0, len(ends)-1
+	var best []byte
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		txt := full[:ends[mid]]
+		cand.RawText = &txt
+		if raw, err := encode(&cand); err == nil {
+			best = raw
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, best != nil
+}
+
+func utf8PrefixEnds(s string) []int {
+	ends := make([]int, 0, len(s)+1)
+	ends = append(ends, 0)
+	for i := range s {
+		if i > 0 {
+			ends = append(ends, i)
+		}
+	}
+	ends = append(ends, len(s))
+	return ends
 }

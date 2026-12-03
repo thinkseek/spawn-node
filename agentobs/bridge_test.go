@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -148,6 +149,10 @@ func serverReadMaskedWSFrame(t *testing.T, br *bufio.Reader) (byte, []byte) {
 		var ext [2]byte
 		_, _ = io.ReadFull(br, ext[:])
 		length = int(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		_, _ = io.ReadFull(br, ext[:])
+		length = int(binary.BigEndian.Uint64(ext[:]))
 	default:
 		length = n
 	}
@@ -402,4 +407,321 @@ func indexBytes(haystack, needle []byte) int {
 		}
 	}
 	return -1
+}
+
+type blockingAttachBackend struct {
+	entered chan struct{}
+	release chan struct{}
+	obs     *fakeObserveStream
+	once    sync.Once
+}
+
+func (b *blockingAttachBackend) ListTerminals(context.Context) ([]proto.NodeTerminalSummary, error) {
+	return []proto.NodeTerminalSummary{}, nil
+}
+
+func (b *blockingAttachBackend) Snapshot(context.Context, string, proto.BridgeScope) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
+	return nil, &proto.BridgeRpcError{Status: 404, Kind: "not_found", Message: "none"}
+}
+
+func (b *blockingAttachBackend) ExecuteRPC(context.Context, string, proto.BridgeScope, proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	return nil, &proto.BridgeRpcError{Status: 404, Kind: "not_found", Message: "none"}
+}
+
+func (b *blockingAttachBackend) OpenObserveAttach(context.Context, string, proto.BridgeScope, uint16, uint16) (ObserveStream, bool, *proto.BridgeRpcError) {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return b.obs, true, nil
+}
+
+func TestBridgeDisconnectDuringAttachSetupDoesNotPanic(t *testing.T) {
+	primaryPriv, primaryPub, nodePub, signer := testBridgeKeys(t)
+	obs := newFakeObserveStream()
+	backend := &blockingAttachBackend{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		obs:     obs,
+	}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawReq := &proto.RawRequest{Method: r.Method, Target: r.URL.RequestURI(), Header: r.Header}
+		env, err := proto.CheckRequest(rawReq, nodePub)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		hj := w.(http.Hijacker)
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		writeSigned101(brw, primaryPriv, env, r.Header.Get("Sec-WebSocket-Key"))
+		_, _ = serverReadMaskedWSFrame(t, brw.Reader) // initial inventory
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, []byte(`{"kind":"attach_open","stream_id":"att_race","local":"t1","scope":"all","cols":80,"rows":24}`))
+		<-backend.entered
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	gw := testGatewayForTLSServer(t, srv)
+	bridge, err := NewBridge(BridgeConfig{
+		Gateway:           gw,
+		Signer:            signer,
+		Primary:           primaryPub,
+		Backend:           backend,
+		InventoryInterval: time.Second,
+		PingInterval:      time.Second,
+		StaleTimeout:      5 * time.Second,
+		BackoffMin:        10 * time.Millisecond,
+		BackoffMax:        20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var runWG sync.WaitGroup
+	runWG.Add(1)
+	go func() {
+		defer runWG.Done()
+		bridge.Run(ctx)
+	}()
+
+	<-backend.entered
+	cancel()
+	close(backend.release)
+	runWG.Wait()
+	if !obs.closed.Load() {
+		t.Fatal("expected late ObserveStream to be closed without panic on disconnect")
+	}
+}
+
+func TestBridgeWSFragmentationAcrossPingAndInvalidLength(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	bc := &bridgeConn{conn: c1, br: bufio.NewReader(c1)}
+
+	writeRaw := func(fin bool, op byte, pl []byte) {
+		var hdr [2]byte
+		if fin {
+			hdr[0] = 0x80
+		}
+		hdr[0] |= op
+		hdr[1] = byte(len(pl))
+		_, _ = c2.Write(append(hdr[:], pl...))
+	}
+
+	go func() {
+		writeRaw(false, wsOpcodeText, []byte("hello "))
+		writeRaw(true, wsOpcodePing, []byte("p1"))
+		writeRaw(true, wsOpcodeContinuation, []byte("world"))
+
+		// Start another fragment, then send invalid MSB 64-bit length 0xFFFFFFFFFFFFFFFF.
+		writeRaw(false, wsOpcodeText, []byte("x"))
+		bad := []byte{0x80 | wsOpcodeContinuation, 127, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+		_, _ = c2.Write(bad)
+	}()
+
+	op1, p1, err := bc.readMessage(2 * time.Second)
+	if err != nil || op1 != wsOpcodePing || string(p1) != "p1" {
+		t.Fatalf("expected interleaved ping first, got op=%d pl=%q err=%v", op1, string(p1), err)
+	}
+	op2, p2, err := bc.readMessage(2 * time.Second)
+	if err != nil || op2 != wsOpcodeText || string(p2) != "hello world" {
+		t.Fatalf("expected reassembled fragmented text, got op=%d pl=%q err=%v", op2, string(p2), err)
+	}
+	if _, _, err := bc.readMessage(2 * time.Second); err == nil {
+		t.Fatal("expected error for invalid 64-bit MSB length")
+	}
+
+	// Standalone oversized non-MSB 64-bit length must fail before allocation.
+	pA, pB := net.Pipe()
+	defer pA.Close()
+	defer pB.Close()
+	bc2 := &bridgeConn{conn: pA, br: bufio.NewReader(pA)}
+	go func() {
+		bad2 := []byte{0x80 | wsOpcodeText, 127, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+		_, _ = pB.Write(bad2)
+	}()
+	if _, _, err := bc2.readMessage(2 * time.Second); err == nil {
+		t.Fatal("expected error for oversized 64-bit payload length")
+	}
+}
+
+type oversizedBackend struct {
+	mu      sync.Mutex
+	listed  []proto.NodeTerminalSummary
+	obs     *fakeObserveStream
+	rpcSeen atomic.Int32
+}
+
+func (b *oversizedBackend) ListTerminals(context.Context) ([]proto.NodeTerminalSummary, error) {
+	return b.listed, nil
+}
+
+func (b *oversizedBackend) Snapshot(context.Context, string, proto.BridgeScope) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
+	huge := strings.Repeat("Z", proto.MaxBridgeWSPayload+4096)
+	return &proto.RemoteRawSnapshot{
+		Local:       "t1",
+		Origin:      proto.BridgeTerminalOrigin{Kind: "external"},
+		State:       proto.BridgeTerminalLiveState{State: "live"},
+		Cols:        80,
+		Rows:        24,
+		RawText:     &huge,
+		Complete:    true,
+		AgentStatus: proto.AgentStatusIdle,
+		Turn:        1,
+	}, nil
+}
+
+func (b *oversizedBackend) ExecuteRPC(context.Context, string, proto.BridgeScope, proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	b.rpcSeen.Add(1)
+	st := "idle"
+	return &proto.BridgeRpcResult{Method: "terminal.keys", Status: &st, Turn: 9}, nil
+}
+
+func (b *oversizedBackend) OpenObserveAttach(context.Context, string, proto.BridgeScope, uint16, uint16) (ObserveStream, bool, *proto.BridgeRpcError) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.obs = newFakeObserveStream()
+	return b.obs, true, nil
+}
+
+func TestBridgeOversizedInventoryAndSnapshotKeepSessionAlive(t *testing.T) {
+	bulky := make([]proto.NodeTerminalSummary, 40)
+	for i := range bulky {
+		bulky[i] = proto.NodeTerminalSummary{
+			Local:       fmt.Sprintf("t%d", i),
+			Origin:      proto.BridgeTerminalOrigin{Kind: "external"},
+			State:       proto.BridgeTerminalLiveState{State: "live"},
+			Title:       strings.Repeat("A", 8*1024),
+			Argv:        []string{"bash"},
+			Labels:      map[string]string{},
+			Cols:        80,
+			Rows:        24,
+			AgentStatus: proto.AgentStatusIdle,
+		}
+	}
+	rawInv, kept, err := fitInventoryFrame(1, bulky)
+	if err != nil || len(rawInv) > proto.MaxBridgeWSPayload || kept == 0 || kept >= len(bulky) {
+		t.Fatalf("fitInventoryFrame failed: kept=%d len=%d err=%v", kept, len(rawInv), err)
+	}
+	// First item > 256 KiB outlier must be skipped while second normal item survives.
+	outlier := []proto.NodeTerminalSummary{bulky[0], bulky[1]}
+	outlier[0].Title = strings.Repeat("Q", 270*1024)
+	outlier[1].Title = "small"
+	raw2, kept2, err2 := fitInventoryFrame(2, outlier)
+	if err2 != nil || kept2 != 1 || !containsBytes(raw2, []byte(`"small"`)) {
+		t.Fatalf("expected outlier skip keeping t1: kept=%d err=%v", kept2, err2)
+	}
+
+	primaryPriv, primaryPub, nodePub, signer := testBridgeKeys(t)
+	backend := &oversizedBackend{listed: bulky}
+	var sessionOK atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawReq := &proto.RawRequest{Method: r.Method, Target: r.URL.RequestURI(), Header: r.Header}
+		env, err := proto.CheckRequest(rawReq, nodePub)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		hj := w.(http.Hijacker)
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		writeSigned101(brw, primaryPriv, env, r.Header.Get("Sec-WebSocket-Key"))
+
+		// Initial oversized inventory succeeds cleanly within 256 KiB.
+		if op, invRaw := serverReadMaskedWSFrame(t, brw.Reader); op != wsOpcodeText || len(invRaw) > proto.MaxBridgeWSPayload {
+			t.Fatalf("bad initial inventory: op=%d len=%d", op, len(invRaw))
+		}
+		// Oversized snapshot stays bounded and does NOT disconnect session.
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, []byte(`{"kind":"snapshot_req","id":"s_big","local":"t1","scope":"all"}`))
+		if _, snapRaw := serverReadMaskedWSFrame(t, brw.Reader); len(snapRaw) > proto.MaxBridgeWSPayload || !containsBytes(snapRaw, []byte(`"complete":false`)) {
+			t.Fatalf("expected bounded incomplete snapshot_resp, len=%d", len(snapRaw))
+		}
+		// Session remains healthy for subsequent RPC.
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, []byte(`{"kind":"rpc_req","id":"r_ok","local":"t1","scope":"all","command":{"method":"terminal.keys","keys":["Enter"]}}`))
+		if _, rpcRaw := serverReadMaskedWSFrame(t, brw.Reader); !containsBytes(rpcRaw, []byte(`"turn":9`)) {
+			t.Fatalf("expected turn 9 rpc_resp after oversized snapshot, got %s", rpcRaw)
+		}
+		sessionOK.Store(true)
+	}))
+	defer srv.Close()
+
+	gw := testGatewayForTLSServer(t, srv)
+	bridge, err := NewBridge(BridgeConfig{
+		Gateway:           gw,
+		Signer:            signer,
+		Primary:           primaryPub,
+		Backend:           backend,
+		InventoryInterval: time.Second,
+		PingInterval:      time.Second,
+		StaleTimeout:      5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var runWG sync.WaitGroup
+	runWG.Add(1)
+	go func() {
+		defer runWG.Done()
+		bridge.Run(ctx)
+	}()
+	deadline := time.Now().Add(4 * time.Second)
+	for !sessionOK.Load() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	runWG.Wait()
+	if !sessionOK.Load() {
+		t.Fatal("oversized inventory or snapshot dropped session")
+	}
+}
+
+func testBridgeKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PublicKey, ed25519.PublicKey, *testSigner) {
+	t.Helper()
+	primarySeed := make([]byte, 32)
+	nodeSeed := make([]byte, 32)
+	for i := range primarySeed {
+		primarySeed[i] = byte(i + 1)
+		nodeSeed[i] = byte(i + 33)
+	}
+	primaryPriv := ed25519.NewKeyFromSeed(primarySeed)
+	primaryPub := primaryPriv.Public().(ed25519.PublicKey)
+	nodePriv := ed25519.NewKeyFromSeed(nodeSeed)
+	nodePub := nodePriv.Public().(ed25519.PublicKey)
+	return primaryPriv, primaryPub, nodePub, &testSigner{
+		priv:   nodePriv,
+		nodeID: proto.SHA256Hex(nodePub),
+		bootID: "0123456789abcdef0123456789abcdef",
+	}
+}
+
+func writeSigned101(brw *bufio.ReadWriter, primaryPriv ed25519.PrivateKey, env proto.Envelope, wsKey string) {
+	sum := sha1.Sum([]byte(wsKey + wsGUID))
+	accept := base64.StdEncoding.EncodeToString(sum[:])
+	stMs := uint64(time.Now().UnixMilli())
+	sigHdrs, _ := proto.SignResponse(primaryPriv, env, 101, stMs, nil)
+	fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: %s\r\nSpawn-Primary-Key: %s\r\nSpawn-Primary-Sig: %s\r\nSpawn-Server-Time-Ms: %d\r\n\r\n",
+		accept, proto.BridgeWSSubprotocol, sigHdrs.Get(proto.HeaderPrimaryKey), sigHdrs.Get(proto.HeaderPrimarySig), stMs)
+	_ = brw.Flush()
+}
+
+func testGatewayForTLSServer(t *testing.T, srv *httptest.Server) *transport.Gateway {
+	t.Helper()
+	httpClient := srv.Client()
+	if tr, ok := httpClient.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
+		tr.TLSClientConfig = &tls.Config{RootCAs: tr.TLSClientConfig.RootCAs}
+	}
+	gw, err := transport.ParseGateway(srv.URL, httpClient)
+	if err != nil {
+		t.Fatalf("ParseGateway: %v", err)
+	}
+	return gw
 }

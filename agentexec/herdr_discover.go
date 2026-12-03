@@ -3,7 +3,9 @@ package agentexec
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
@@ -31,11 +34,12 @@ const (
 // HerdrDiscovery discovers local user-owned herdr-core UDS sockets and executes
 // scoped inventory, snapshots, guarded RPCs, and passive observe streams.
 type HerdrDiscovery struct {
-	explicitSocket string
-	scanHostDirs   bool
-	extraDirs      []string
-	mu             sync.Mutex
-	socketByLocal  map[string]string
+	explicitSocket   string
+	scanHostDirs     bool
+	extraDirs        []string
+	rpcClientTimeout time.Duration
+	mu               sync.Mutex
+	socketByTag      map[string]string
 }
 
 // NewHerdrDiscovery constructs a HerdrDiscovery rooted at explicitSocket (optional)
@@ -44,7 +48,7 @@ func NewHerdrDiscovery(explicitSocket string) *HerdrDiscovery {
 	return &HerdrDiscovery{
 		explicitSocket: strings.TrimSpace(explicitSocket),
 		scanHostDirs:   true,
-		socketByLocal:  map[string]string{},
+		socketByTag:    map[string]string{},
 	}
 }
 
@@ -55,8 +59,68 @@ func NewHerdrDiscoveryIsolated(explicitSocket string, extraDirs ...string) *Herd
 		explicitSocket: strings.TrimSpace(explicitSocket),
 		scanHostDirs:   false,
 		extraDirs:      extraDirs,
-		socketByLocal:  map[string]string{},
+		socketByTag:    map[string]string{},
 	}
+}
+
+func (d *HerdrDiscovery) newClient(sock string) *HerdrClient {
+	c := NewHerdrClient(sock)
+	if d.rpcClientTimeout > 0 {
+		c.Timeout = d.rpcClientTimeout
+	}
+	return c
+}
+
+func canonicalSocketPath(sockPath string) string {
+	clean := filepath.Clean(sockPath)
+	parent := filepath.Dir(clean)
+	if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Join(resolved, filepath.Base(clean))
+	}
+	return clean
+}
+
+func socketTag(sockPath string) string {
+	sum := sha256.Sum256([]byte(canonicalSocketPath(sockPath)))
+	return hex.EncodeToString(sum[:6])
+}
+
+func qualifyLocal(sockPath, rawAddr string) (string, bool) {
+	if !proto.IsSafeLocalTerminal(rawAddr) || strings.Contains(rawAddr, "/") {
+		return "", false
+	}
+	qualified := "s" + socketTag(sockPath) + "--" + rawAddr
+	if !proto.IsSafeLocalTerminal(qualified) {
+		return "", false
+	}
+	return qualified, true
+}
+
+func isLowerHex12(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for i := 0; i < 12; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseQualifiedLocal(local string) (tag, rawAddr string, ok bool) {
+	if len(local) <= 15 || local[0] != 's' || local[13:15] != "--" {
+		return "", "", false
+	}
+	if !isLowerHex12(local[1:13]) {
+		return "", "", false
+	}
+	raw := local[15:]
+	if !proto.IsSafeLocalTerminal(raw) || strings.Contains(raw, "/") {
+		return "", "", false
+	}
+	return local[1:13], raw, true
 }
 
 func isHolderOrTmpSocket(path string) bool {
@@ -151,15 +215,16 @@ func (d *HerdrDiscovery) ListTerminals(ctx context.Context) ([]proto.NodeTermina
 	sockets := d.DiscoverSockets()
 	var (
 		summaries []proto.NodeTerminalSummary
-		newIndex  = map[string]string{}
+		newTags   = map[string]string{}
+		seenLocal = map[string]bool{}
 	)
 	for _, sock := range sockets {
 		if ctx.Err() != nil {
 			break
 		}
-		c := NewHerdrClient(sock)
+		c := d.newClient(sock)
 		lCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		res, err := c.call(lCtx, "terminal.list", map[string]any{})
+		res, err := c.callCtx(lCtx, "terminal.list", map[string]any{"all": true}, true)
 		cancel()
 		if err != nil {
 			continue
@@ -168,28 +233,33 @@ func (d *HerdrDiscovery) ListTerminals(ctx context.Context) ([]proto.NodeTermina
 		if err != nil {
 			continue
 		}
+		tag := socketTag(sock)
+		if _, exists := newTags[tag]; !exists {
+			newTags[tag] = sock
+		}
 		for _, rawItem := range items {
-			addr := rawAddressOf(rawItem)
-			if !proto.IsSafeLocalTerminal(addr) || strings.Contains(addr, "/") {
+			rawAddr := rawAddressOf(rawItem)
+			bridgeLocal, ok := qualifyLocal(sock, rawAddr)
+			if !ok {
 				continue
 			}
 			// If terminal.list omitted labels, query terminal.get cleanly once.
 			if rawItem.Labels == nil {
 				gCtx, gCancel := context.WithTimeout(ctx, 2*time.Second)
-				full, gErr := getRawTerminalItem(gCtx, c, addr)
+				full, gErr := getRawTerminalItem(gCtx, c, rawAddr)
 				gCancel()
 				if gErr == nil {
 					rawItem = full
 				}
 			}
-			summary := normalizeTerminalSummary(addr, rawItem)
+			summary := normalizeTerminalSummary(bridgeLocal, rawAddr, rawItem)
 			if summary.Validate() != nil {
 				continue
 			}
-			if _, exists := newIndex[addr]; exists {
+			if seenLocal[bridgeLocal] {
 				continue
 			}
-			newIndex[addr] = sock
+			seenLocal[bridgeLocal] = true
 			summaries = append(summaries, summary)
 			if len(summaries) >= proto.MaxTerminalsPerPush {
 				break
@@ -201,7 +271,7 @@ func (d *HerdrDiscovery) ListTerminals(ctx context.Context) ([]proto.NodeTermina
 	}
 
 	d.mu.Lock()
-	d.socketByLocal = newIndex
+	d.socketByTag = newTags
 	d.mu.Unlock()
 	if summaries == nil {
 		summaries = []proto.NodeTerminalSummary{}
@@ -214,7 +284,7 @@ func (d *HerdrDiscovery) Snapshot(ctx context.Context, local string, scope proto
 	if !proto.IsSafeLocalTerminal(local) || !scope.Valid() {
 		return nil, &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: "invalid terminal snapshot request"}
 	}
-	sock, rawItem, rpcErr := d.resolveAndAuthorize(ctx, local, scope)
+	sock, rawAddr, rawItem, rpcErr := d.resolveAndAuthorize(ctx, local, scope)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -234,82 +304,77 @@ func (d *HerdrDiscovery) Snapshot(ctx context.Context, local string, scope proto
 		agentPtr = &agentName
 	}
 
-	var rawVT *string
-	if isLive {
-		vtCtx, vtCancel := context.WithTimeout(ctx, herdrCaptureLimit)
-		vt, _ := captureStyledVT(vtCtx, sock, local, cols, rows)
-		vtCancel()
-		rawVT = vt
-	}
-
-	var (
-		rawText  *string
-		howPtr   *string
-		complete bool
-		whyPtr   *string
-	)
-	if rawVT == nil {
-		c := NewHerdrClient(sock)
-		rCtx, rCancel := context.WithTimeout(ctx, herdrCaptureLimit)
-		res, err := c.call(rCtx, "terminal.read", map[string]any{"terminal": local, "lines": 0})
-		rCancel()
-		if err != nil {
-			return nil, mapHerdrRPCError(err)
-		}
-		var rr struct {
-			Text     string `json:"text"`
-			Output   string `json:"output"`
-			How      string `json:"how"`
-			Complete *bool  `json:"complete"`
-			Why      string `json:"why"`
-		}
-		_ = json.Unmarshal(res, &rr)
-		txt := rr.Text
-		if txt == "" {
-			txt = rr.Output
-		}
-		if len(txt) > proto.MaxSnapshotVTBytes {
-			txt = txt[:proto.MaxSnapshotVTBytes]
-		}
-		rawText = &txt
-		if rr.How != "" {
-			rawHow := rr.How
-			howPtr = &rawHow
-		}
-		if rr.Complete != nil {
-			complete = *rr.Complete
-		} else {
-			complete = true
-		}
-		if rr.Why != "" {
-			w := rr.Why
-			whyPtr = &w
-		}
-	} else {
-		complete = true
-	}
-
-	snap := &proto.RemoteRawSnapshot{
+	base := proto.RemoteRawSnapshot{
 		Local:       local,
 		Origin:      origin,
 		State:       state,
 		Cols:        cols,
 		Rows:        rows,
 		Title:       titlePtr,
-		RawVT:       rawVT,
-		RawText:     rawText,
-		How:         howPtr,
-		Complete:    complete,
-		Why:         whyPtr,
 		OscStatus:   oscStatus,
 		Agent:       agentPtr,
 		AgentStatus: agentStatusFromOsc(oscStatus),
 		Turn:        rawItem.Turn,
 	}
-	if err := snap.Validate(); err != nil {
-		return nil, &proto.BridgeRpcError{Status: 502, Kind: "internal", Message: err.Error()}
+
+	if isLive {
+		vtCtx, vtCancel := context.WithTimeout(ctx, herdrCaptureLimit)
+		rawVT, _ := captureStyledVT(vtCtx, sock, rawAddr, cols, rows)
+		vtCancel()
+		if rawVT != nil {
+			cand := base
+			cand.RawVT = rawVT
+			cand.Complete = true
+			if cand.Validate() == nil && snapshotFitsWireBudget(&cand) {
+				return &cand, nil
+			}
+		}
 	}
-	return snap, nil
+
+	c := d.newClient(sock)
+	rCtx, rCancel := context.WithTimeout(ctx, herdrCaptureLimit)
+	res, err := c.callCtx(rCtx, "terminal.read", map[string]any{"terminal": rawAddr, "lines": 0}, true)
+	rCancel()
+	if err != nil {
+		return nil, mapHerdrRPCError(err)
+	}
+	var rr struct {
+		Text     string `json:"text"`
+		Output   string `json:"output"`
+		How      string `json:"how"`
+		Complete *bool  `json:"complete"`
+		Why      string `json:"why"`
+	}
+	_ = json.Unmarshal(res, &rr)
+	txt := rr.Text
+	if txt == "" {
+		txt = rr.Output
+	}
+	txt = strings.ToValidUTF8(txt, "")
+	if rr.How != "" {
+		rawHow := rr.How
+		base.How = &rawHow
+	}
+	if rr.Complete != nil {
+		base.Complete = *rr.Complete
+	} else {
+		base.Complete = true
+	}
+	if rr.Why != "" {
+		w := rr.Why
+		base.Why = &w
+	}
+
+	cand := base
+	cand.RawText = &txt
+	if len(txt) <= proto.MaxSnapshotVTBytes && cand.Validate() == nil && snapshotFitsWireBudget(&cand) {
+		return &cand, nil
+	}
+	bounded, ok := fitPlainTextSnapshotToBudget(base, txt)
+	if !ok {
+		return nil, &proto.BridgeRpcError{Status: 502, Kind: "snapshot_too_large", Message: "encoded snapshot exceeds 256 KiB wire limit"}
+	}
+	return &bounded, nil
 }
 
 // ExecuteRPC enforces scope and translates one allowlisted float-free BridgeRpcCommand into local herdr-core UDS calls.
@@ -317,16 +382,16 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 	if !proto.IsSafeLocalTerminal(local) || !scope.Valid() || cmd.Validate() != nil {
 		return nil, &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: "invalid rpc parameters"}
 	}
-	sock, rawItem, rpcErr := d.resolveAndAuthorize(ctx, local, scope)
+	sock, rawAddr, rawItem, rpcErr := d.resolveAndAuthorize(ctx, local, scope)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	c := NewHerdrClient(sock)
+	c := d.newClient(sock)
 
 	switch cmd.Method {
 	case "terminal.send":
 		params := map[string]any{
-			"terminal": local,
+			"terminal": rawAddr,
 			"text":     cmd.Text,
 			"force":    cmd.Force,
 		}
@@ -344,7 +409,7 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 			callTimeout = time.Duration(ms)*time.Millisecond + herdrCallLimit
 		}
 		rCtx, cancel := context.WithTimeout(ctx, callTimeout)
-		res, err := c.call(rCtx, "terminal.send", params)
+		res, err := c.callCtx(rCtx, "terminal.send", params, true)
 		cancel()
 		if err != nil {
 			return nil, mapHerdrRPCError(err)
@@ -366,10 +431,10 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 
 	case "terminal.keys":
 		rCtx, cancel := context.WithTimeout(ctx, herdrCallLimit)
-		res, err := c.call(rCtx, "terminal.keys", map[string]any{
-			"terminal": local,
+		res, err := c.callCtx(rCtx, "terminal.keys", map[string]any{
+			"terminal": rawAddr,
 			"keys":     cmd.Keys,
-		})
+		}, true)
 		cancel()
 		if err != nil {
 			return nil, mapHerdrRPCError(err)
@@ -388,7 +453,7 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 		}, nil
 
 	case "terminal.interrupt":
-		params := map[string]any{"terminal": local}
+		params := map[string]any{"terminal": rawAddr}
 		callTimeout := herdrCallLimit
 		if cmd.InterruptTimeoutMs != nil {
 			ms := *cmd.InterruptTimeoutMs
@@ -399,7 +464,7 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 			callTimeout = time.Duration(ms)*time.Millisecond + herdrCallLimit
 		}
 		rCtx, cancel := context.WithTimeout(ctx, callTimeout)
-		res, err := c.call(rCtx, "terminal.interrupt", params)
+		res, err := c.callCtx(rCtx, "terminal.interrupt", params, true)
 		cancel()
 		if err != nil {
 			return nil, mapHerdrRPCError(err)
@@ -444,7 +509,7 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 				return &proto.BridgeRpcResult{
 					Method:   "terminal.wait",
 					Terminal: local,
-					Ended:    false,
+					Ended:    true,
 					Reason:   "status",
 					Status:   statusWord,
 					Turn:     rawItem.Turn,
@@ -457,14 +522,14 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 			ms = 120_000
 		}
 		params := map[string]any{
-			"terminal": local,
+			"terminal": rawAddr,
 			"timeout":  float64(ms) / 1000.0,
 		}
 		if cmd.OutputContains != nil {
 			params["output"] = *cmd.OutputContains
 		}
 		rCtx, cancel := context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond+herdrCallLimit)
-		res, err := c.call(rCtx, "terminal.wait", params)
+		res, err := c.callCtx(rCtx, "terminal.wait", params, true)
 		cancel()
 		if err != nil {
 			return nil, mapHerdrRPCError(err)
@@ -482,15 +547,12 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 		if err := json.Unmarshal(res, &out); err != nil {
 			return nil, &proto.BridgeRpcError{Status: 502, Kind: "internal", Message: "decode terminal.wait"}
 		}
-		if out.Terminal == "" {
-			out.Terminal = local
-		}
 		if out.Reason == "" {
 			out.Reason = "unknown"
 		}
 		return &proto.BridgeRpcResult{
 			Method:   "terminal.wait",
-			Terminal: out.Terminal,
+			Terminal: local,
 			Ended:    out.Ended,
 			Reason:   out.Reason,
 			ExitCode: out.ExitCode,
@@ -514,7 +576,7 @@ func (d *HerdrDiscovery) OpenObserveAttach(
 	if !proto.IsSafeLocalTerminal(local) || !scope.Valid() {
 		return nil, false, &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: "invalid attach parameters"}
 	}
-	sock, _, rpcErr := d.resolveAndAuthorize(ctx, local, scope)
+	sock, rawAddr, _, rpcErr := d.resolveAndAuthorize(ctx, local, scope)
 	if rpcErr != nil {
 		return nil, false, rpcErr
 	}
@@ -524,7 +586,7 @@ func (d *HerdrDiscovery) OpenObserveAttach(
 	if rows == 0 {
 		rows = 24
 	}
-	conn, br, ch, resizeNotify, rpcErr := openFramedAttachConn(ctx, sock, local, cols, rows, true)
+	conn, br, ch, resizeNotify, rpcErr := openFramedAttachConn(ctx, sock, rawAddr, cols, rows, true)
 	if rpcErr != nil {
 		return nil, false, rpcErr
 	}
@@ -588,52 +650,87 @@ func (s *herdrObserveStream) Close() error {
 	return err
 }
 
+func authorizeOrigin(item rawTerminalItem, scope proto.BridgeScope) *proto.BridgeRpcError {
+	origin := originFromLabels(item.Labels)
+	if scope == proto.BridgeScopeSpawnManagedOnly && origin.Kind != "spawn_managed" {
+		return &proto.BridgeRpcError{
+			Status:  403,
+			Kind:    "forbidden_external",
+			Message: "external terminal requires full owner access",
+		}
+	}
+	return nil
+}
+
 func (d *HerdrDiscovery) resolveAndAuthorize(
 	ctx context.Context,
 	local string,
 	scope proto.BridgeScope,
-) (string, rawTerminalItem, *proto.BridgeRpcError) {
-	d.mu.Lock()
-	cached := d.socketByLocal[local]
-	d.mu.Unlock()
-
-	var candidates []string
-	if cached != "" {
-		candidates = append(candidates, cached)
-	}
-	for _, s := range d.DiscoverSockets() {
-		if s != cached {
-			candidates = append(candidates, s)
+) (string, string, rawTerminalItem, *proto.BridgeRpcError) {
+	if tag, rawAddr, ok := parseQualifiedLocal(local); ok {
+		var sock string
+		for _, cand := range d.DiscoverSockets() {
+			if socketTag(cand) == tag {
+				sock = cand
+				break
+			}
 		}
+		if sock == "" {
+			d.mu.Lock()
+			cached := d.socketByTag[tag]
+			d.mu.Unlock()
+			if cached != "" && verifySocketOwnerAndMode(cached, false) == nil && socketTag(cached) == tag {
+				sock = cached
+			}
+		}
+		if sock == "" {
+			return "", "", rawTerminalItem{}, &proto.BridgeRpcError{
+				Status:  404,
+				Kind:    "not_found",
+				Message: fmt.Sprintf("terminal %q not found", local),
+			}
+		}
+		c := d.newClient(sock)
+		gCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		item, err := getRawTerminalItem(gCtx, c, rawAddr)
+		cancel()
+		if err != nil {
+			return "", "", rawTerminalItem{}, mapHerdrRPCError(err)
+		}
+		d.mu.Lock()
+		d.socketByTag[tag] = sock
+		d.mu.Unlock()
+		if rpcErr := authorizeOrigin(item, scope); rpcErr != nil {
+			return "", "", rawTerminalItem{}, rpcErr
+		}
+		return sock, rawAddr, item, nil
 	}
-	if len(candidates) == 0 {
-		return "", rawTerminalItem{}, &proto.BridgeRpcError{
+
+	sockets := d.DiscoverSockets()
+	if len(sockets) == 0 {
+		return "", "", rawTerminalItem{}, &proto.BridgeRpcError{
 			Status:  503,
 			Kind:    "unavailable",
 			Message: "no local herdr-core socket available on node",
 		}
 	}
-
-	var firstReachableErr *proto.BridgeRpcError
-	reachable := false
-	for _, sock := range candidates {
-		c := NewHerdrClient(sock)
+	type sockMatch struct {
+		sock string
+		item rawTerminalItem
+	}
+	var (
+		matches           []sockMatch
+		firstReachableErr *proto.BridgeRpcError
+		reachable         bool
+	)
+	for _, sock := range sockets {
+		c := d.newClient(sock)
 		gCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		item, err := getRawTerminalItem(gCtx, c, local)
 		cancel()
 		if err == nil {
-			d.mu.Lock()
-			d.socketByLocal[local] = sock
-			d.mu.Unlock()
-			origin := originFromLabels(item.Labels)
-			if scope == proto.BridgeScopeSpawnManagedOnly && origin.Kind != "spawn_managed" {
-				return "", rawTerminalItem{}, &proto.BridgeRpcError{
-					Status:  403,
-					Kind:    "forbidden_external",
-					Message: "external terminal requires full owner access",
-				}
-			}
-			return sock, item, nil
+			matches = append(matches, sockMatch{sock: sock, item: item})
+			continue
 		}
 		if !errors.Is(err, ErrHerdrUnavailable) {
 			reachable = true
@@ -642,17 +739,30 @@ func (d *HerdrDiscovery) resolveAndAuthorize(
 			}
 		}
 	}
+	if len(matches) > 1 {
+		return "", "", rawTerminalItem{}, &proto.BridgeRpcError{
+			Status:  409,
+			Kind:    "ambiguous_address",
+			Message: fmt.Sprintf("terminal %q exists on multiple herdr-core sockets; use socket-qualified address", local),
+		}
+	}
+	if len(matches) == 1 {
+		if rpcErr := authorizeOrigin(matches[0].item, scope); rpcErr != nil {
+			return "", "", rawTerminalItem{}, rpcErr
+		}
+		return matches[0].sock, local, matches[0].item, nil
+	}
 	if firstReachableErr != nil {
-		return "", rawTerminalItem{}, firstReachableErr
+		return "", "", rawTerminalItem{}, firstReachableErr
 	}
 	if !reachable {
-		return "", rawTerminalItem{}, &proto.BridgeRpcError{
+		return "", "", rawTerminalItem{}, &proto.BridgeRpcError{
 			Status:  503,
 			Kind:    "unavailable",
 			Message: "herdr-core unreachable on node",
 		}
 	}
-	return "", rawTerminalItem{}, &proto.BridgeRpcError{
+	return "", "", rawTerminalItem{}, &proto.BridgeRpcError{
 		Status:  404,
 		Kind:    "not_found",
 		Message: fmt.Sprintf("terminal %q not found", local),
@@ -715,7 +825,7 @@ func decodeTerminalListItems(res json.RawMessage) ([]rawTerminalItem, error) {
 }
 
 func getRawTerminalItem(ctx context.Context, c *HerdrClient, addr string) (rawTerminalItem, error) {
-	res, err := c.call(ctx, "terminal.get", map[string]any{"terminal": addr})
+	res, err := c.callCtx(ctx, "terminal.get", map[string]any{"terminal": addr}, true)
 	if err != nil {
 		return rawTerminalItem{}, err
 	}
@@ -898,7 +1008,7 @@ func matchKnownAgentArg(arg string) string {
 	return ""
 }
 
-func normalizeTerminalSummary(addr string, item rawTerminalItem) proto.NodeTerminalSummary {
+func normalizeTerminalSummary(bridgeLocal, rawAddr string, item rawTerminalItem) proto.NodeTerminalSummary {
 	origin := originFromLabels(item.Labels)
 	state, _ := liveStateFromRaw(item)
 	cols, rows := colsRowsFromRaw(item)
@@ -907,6 +1017,9 @@ func normalizeTerminalSummary(addr string, item rawTerminalItem) proto.NodeTermi
 	if item.Name != "" && !strings.ContainsRune(item.Name, 0) {
 		n := item.Name
 		namePtr = &n
+	} else if rawAddr != "" && !strings.ContainsRune(rawAddr, 0) {
+		r := rawAddr
+		namePtr = &r
 	}
 	agentName := detectAgent(item.PID, item.Argv, osc)
 	var agentPtr *string
@@ -914,7 +1027,7 @@ func normalizeTerminalSummary(addr string, item rawTerminalItem) proto.NodeTermi
 		agentPtr = &agentName
 	}
 	out := proto.NodeTerminalSummary{
-		Local:       addr,
+		Local:       bridgeLocal,
 		Name:        namePtr,
 		Origin:      origin,
 		State:       state,
@@ -931,6 +1044,63 @@ func normalizeTerminalSummary(addr string, item rawTerminalItem) proto.NodeTermi
 	}
 	out.Normalize()
 	return out
+}
+
+func snapshotFitsWireBudget(snap *proto.RemoteRawSnapshot) bool {
+	if snap == nil {
+		return false
+	}
+	_, err := (&proto.BridgeFrame{
+		Kind: "snapshot_resp",
+		SnapshotResp: &proto.BridgeSnapshotResponse{
+			ID:       strings.Repeat("x", proto.MaxStreamIDLen),
+			Snapshot: snap,
+		},
+	}).Encode()
+	return err == nil
+}
+
+func fitPlainTextSnapshotToBudget(base proto.RemoteRawSnapshot, txt string) (proto.RemoteRawSnapshot, bool) {
+	why := "snapshot truncated to fit 256 KiB wire budget"
+	cand := base
+	cand.RawVT = nil
+	cand.Complete = false
+	cand.Why = &why
+
+	ends := make([]int, 0, len(txt)+1)
+	ends = append(ends, 0)
+	for i := range txt {
+		if i > 0 {
+			ends = append(ends, i)
+		}
+	}
+	ends = append(ends, len(txt))
+	_ = utf8.RuneCountInString
+
+	lo, hi := 0, len(ends)-1
+	var best string
+	found := false
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		prefix := txt[:ends[mid]]
+		if len(prefix) > proto.MaxSnapshotVTBytes {
+			hi = mid - 1
+			continue
+		}
+		cand.RawText = &prefix
+		if cand.Validate() == nil && snapshotFitsWireBudget(&cand) {
+			best = prefix
+			found = true
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if !found {
+		return proto.RemoteRawSnapshot{}, false
+	}
+	cand.RawText = &best
+	return cand, true
 }
 
 func captureStyledVT(ctx context.Context, sock, local string, cols, rows uint16) (*string, error) {
