@@ -58,6 +58,17 @@ func (w *workspace) Close() error {
 // report is readReport on the descriptor (openat).
 func (w *workspace) report() ([]byte, error) { return readReport(w.dir) }
 
+// spawnFile opens .spawn/<name> below the held directory (openat), neither
+// step a symlink (openDirAt, openFileAt), never blocking.
+func (w *workspace) spawnFile(name string) (*os.File, error) {
+	spawn, err := openDirAt(w.dir, ".spawn")
+	if err != nil {
+		return nil, err
+	}
+	defer spawn.Close()
+	return openFileAt(spawn, name)
+}
+
 // checkGit fails unless the held directory's .git, opened again below it
 // (openDirAt: never followed), is still the .git held (checkGitDir:
 // valid).

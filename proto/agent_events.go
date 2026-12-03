@@ -221,7 +221,9 @@ func ParseAgentEventsPush(body []byte) (AgentEventsPush, error) {
 	return p, nil
 }
 
-// ParseAgentGrantInputs decodes and validates typed `Grant.Inputs` for `JobKindAgent`.
+// ParseAgentGrantInputs decodes and validates typed `Grant.Inputs` for
+// `JobKindAgent`. An unknown key is refused: a field this node does not
+// know (a context_digest to an older node) is never silently dropped.
 func ParseAgentGrantInputs(raw json.RawMessage) (AgentGrantInputs, error) {
 	var in AgentGrantInputs
 	if len(bytes.TrimSpace(raw)) == 0 {
@@ -230,8 +232,10 @@ func ParseAgentGrantInputs(raw json.RawMessage) (AgentGrantInputs, error) {
 	if err := ValidateJSON(raw); err != nil {
 		return in, fmt.Errorf("agent inputs: %w", err)
 	}
-	if err := json.Unmarshal(raw, &in); err != nil {
-		return in, fmt.Errorf("agent inputs: %w", err)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil {
+		return AgentGrantInputs{}, fmt.Errorf("agent inputs: %w", err)
 	}
 	if !ValidEngine(in.Engine) {
 		return AgentGrantInputs{}, fmt.Errorf("agent inputs: invalid engine %q", in.Engine)

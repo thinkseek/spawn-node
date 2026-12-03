@@ -74,8 +74,14 @@ func (e *Executor) HoldBase(ctx context.Context, holder, repo, base string, urls
 
 // FetchArtifact makes a present and digest-verified in the store (an
 // agent job's context pack), pinned for holder until release, and returns
-// its path (agentexec.Artifacts). A failed fetch is an *artifacts.Error.
+// its path (agentexec.Artifacts). Its declared size must be
+// 1..proto.MaxContextPackBytes: the download reads no byte past it. A
+// failed fetch is an *artifacts.Error.
 func (e *Executor) FetchArtifact(ctx context.Context, holder string, a proto.ArtifactURL) (string, func(), error) {
+	if a.Size <= 0 || a.Size > proto.MaxContextPackBytes {
+		return "", nil, &artifacts.Error{Code: artifacts.CodeFetchFailed, Digest: a.Digest,
+			Err: fmt.Errorf("declared size %d, want 1..%d", a.Size, proto.MaxContextPackBytes)}
+	}
 	d, err := cas.ParseDigest(a.Digest)
 	if err != nil {
 		return "", nil, &artifacts.Error{Code: artifacts.CodeFetchFailed, Digest: a.Digest, Err: err}

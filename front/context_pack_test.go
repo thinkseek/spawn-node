@@ -50,6 +50,7 @@ func TestBuildCanonicalGrantContextPack(t *testing.T) {
 		"missing":   ledger("agent", d),
 		"orphan":    ledger("agent", "", [2]string{proto.ArtifactRoleContextPack, d}),
 		"duplicate": ledger("agent", d, [2]string{proto.ArtifactRoleContextPack, d}, [2]string{proto.ArtifactRoleContextPack, d}),
+		"no size":   json.RawMessage(strings.Replace(string(ledger("agent", d, [2]string{proto.ArtifactRoleContextPack, d})), `"size":10`, `"size":0`, 1)),
 	} {
 		if _, err := buildCanonicalGrant(raw, nodeID, nowMs+30000); err == nil {
 			t.Errorf("%s: built", name)

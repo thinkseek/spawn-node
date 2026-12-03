@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/artifacts"
@@ -46,5 +47,43 @@ func TestFetchArtifactContextPack(t *testing.T) {
 	}
 	if slices.Contains(h.exec.cfg.Store.PinNames(PinOwnerLease), holder) || h.exec.cfg.Store.Has(cas.MustDigest(bad)) {
 		t.Fatal("a mismatched pack stayed pinned or stored")
+	}
+}
+
+// CR R1 P1-4: a context pack is fetched only with a declared size of
+// 1..proto.MaxContextPackBytes, and the download stops one byte past it:
+// a body longer than declared is refused, nothing stored, no partial file
+// left, nothing pinned.
+func TestFetchArtifactBounded(t *testing.T) {
+	h := newHarness(t)
+	const holder = "agent-0123456789.1.context"
+	big := []byte(strings.Repeat("context ", 4096))
+	a := h.publish(proto.ArtifactRoleContextPack, big)
+	gets := h.gw.ArtifactGets(a.Digest)
+	for _, size := range []int64{0, -1, proto.MaxContextPackBytes + 1} {
+		u := a
+		u.Size = size
+		_, _, err := h.exec.FetchArtifact(context.Background(), holder, u)
+		var ae *artifacts.Error
+		if !errors.As(err, &ae) || ae.Code != artifacts.CodeFetchFailed {
+			t.Errorf("size %d: %v", size, err)
+		}
+	}
+	if h.gw.ArtifactGets(a.Digest) != gets {
+		t.Fatal("an undeclared or oversized pack was requested")
+	}
+	short := a
+	short.Size = 16 // the body is longer than the grant says
+	_, _, err := h.exec.FetchArtifact(context.Background(), holder, short)
+	var ae *artifacts.Error
+	if !errors.As(err, &ae) || ae.Code != artifacts.CodeFetchFailed {
+		t.Fatalf("oversized body: %v", err)
+	}
+	d := cas.MustDigest(a.Digest)
+	if h.exec.cfg.Store.Has(d) || slices.Contains(h.exec.cfg.Store.PinNames(PinOwnerLease), holder) {
+		t.Fatal("an oversized body was stored or stayed pinned")
+	}
+	if fi, err := os.Stat(h.exec.cfg.Store.PartialPath(d)); err == nil && fi.Size() > short.Size {
+		t.Fatalf("partial file of %d bytes left past the declared %d", fi.Size(), short.Size)
 	}
 }
