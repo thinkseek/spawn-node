@@ -152,4 +152,43 @@ func TestAgentGrantContextPack(t *testing.T) {
 	if _, err := proto.ParseAgentGrantInputs(noWorkspace); err == nil {
 		t.Error("a context_digest without a workspace accepted")
 	}
+
+	// CR R1 P1-4: the pack's declared size is 1..MaxContextPackBytes (it
+	// bounds the download).
+	sized := func(size int64) proto.ArtifactURL {
+		u := url(proto.ArtifactRoleContextPack, d)
+		u.Size = size
+		return u
+	}
+	for _, size := range []int64{0, -1, proto.MaxContextPackBytes + 1, 1 << 62} {
+		if _, err := verify(grant(proto.JobKindAgent, inputs(d), sized(size))); err == nil {
+			t.Errorf("context_pack of size %d accepted", size)
+		}
+	}
+	for _, size := range []int64{1, proto.MaxContextPackBytes} {
+		if _, err := verify(grant(proto.JobKindAgent, inputs(d), sized(size))); err != nil {
+			t.Errorf("context_pack of size %d: %v", size, err)
+		}
+	}
+}
+
+// CR R1 P1-1: agent inputs refuse an unknown key (top level or in the
+// workspace): a field a node does not know, a context_digest to an older
+// one, is never silently dropped.
+func TestAgentGrantInputsUnknownField(t *testing.T) {
+	const base = "5f0c2a9b7e1d3c4a6b8d0e2f4a6c8e0b1d3f5a7c"
+	for _, bad := range []string{
+		`{"engine":"claude","context":"x"}`,
+		`{"engine":"claude","workspace":{"repo":"spawn","base":"` + base + `","branch":"main"}}`,
+		`{"engine":"claude","Context_Digest_X":1}`,
+	} {
+		if _, err := proto.ParseAgentGrantInputs(json.RawMessage(bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+	full := `{"engine":"claude","terminal":"t1","workspace":{"repo":"spawn","base":"` + base + `"},"prompt_mode":"oneshot",` +
+		`"initial_prompt":"p","model":"m","turn_timeout_s":60,"herdr_session":"h","context_digest":"sha256:` + strings.Repeat("ab", 32) + `"}`
+	if _, err := proto.ParseAgentGrantInputs(json.RawMessage(full)); err != nil {
+		t.Fatalf("every known field: %v", err)
+	}
 }

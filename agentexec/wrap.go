@@ -30,9 +30,12 @@ import (
 //  2. run the engine in the same process group (no setsid, no setpgid: the
 //     pane's foreground group is where herdr finds the engine), its
 //     standard streams on the PTY, HUP/INT/TERM forwarded to it;
-//  3. when it exits: stage everything but .spawn and commit --no-verify
-//     when anything is staged; bundle <base>..HEAD into O/bundle when HEAD
-//     moved; copy .spawn/report.md (at most 64 KiB) to O/report; write
+//  3. when it exits: stage everything but .spawn (with --context and an
+//     exit status of 0, .spawn/handoff.json too, alone of .spawn:
+//     stageHandoff) and commit --no-verify when anything is staged; with
+//     --context, refuse a history of which any commit has .spawn/context
+//     (checkNoContext); bundle <base>..HEAD into O/bundle when HEAD moved;
+//     copy .spawn/report.md (at most 64 KiB) to O/report; write
 //     O/handoff.json {base, head, bundle_bytes, bundle_sha256};
 //  4. exit with the engine's status.
 //
@@ -295,6 +298,14 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 	if _, err := o.gitIn(ctx, ws, "reset", "-q", "HEAD", "--", ":(top).spawn"); err != nil {
 		return err
 	}
+	// A context job that ended cleanly hands its next handoff back in its
+	// commit (the control plane seals it from there): that one file of
+	// .spawn, nothing else.
+	if o.Context != "" && exit != nil && *exit == 0 {
+		if err := o.stageHandoff(ctx, ws); err != nil {
+			return fmt.Errorf("%s: %w", SpawnHandoffPath, err)
+		}
+	}
 	if _, err := o.gitIn(ctx, ws, "diff", "--cached", "--quiet"); err != nil {
 		// No global configuration: an identity of its own (the
 		// environment's GIT_AUTHOR_* and GIT_COMMITTER_* still win).
@@ -311,6 +322,11 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 	if !proto.IsLowerHex(head, 40) {
 		return fmt.Errorf("HEAD %q", head)
 	}
+	if o.Context != "" {
+		if err := o.checkNoContext(ctx, ws); err != nil {
+			return err
+		}
+	}
 	h := Handoff{Base: o.Base, Head: head, BundleSHA256: hex.EncodeToString(sha256.New().Sum(nil)), EngineExit: exit, EngineSignal: sig}
 	bundle, err := filepath.Abs(filepath.Join(o.Out, BundleFile)) // git runs elsewhere
 	if err != nil {
@@ -318,7 +334,9 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 	}
 	_ = os.Remove(bundle)
 	if head != o.Base {
-		if _, err := o.gitIn(ctx, ws, "bundle", "create", "--quiet", bundle, o.Base+".."+"HEAD"); err != nil {
+		// The objects as they are, never a replacement the engine made
+		// (what checkNoContext read).
+		if _, err := o.gitIn(ctx, ws, "--no-replace-objects", "bundle", "create", "--quiet", bundle, o.Base+".."+"HEAD"); err != nil {
 			return err
 		}
 		f, err := os.Open(bundle)
@@ -355,6 +373,87 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(o.Out, HandoffFile))
+}
+
+// SpawnHandoffPath is the engine's handoff in the workspace, the one file
+// of .spawn a context job's commit carries (stageHandoff); at most
+// MaxSpawnHandoffBytes.
+const (
+	SpawnHandoffPath     = ".spawn/handoff.json"
+	MaxSpawnHandoffBytes = 1 << 20
+)
+
+// stageHandoff stages .spawn/handoff.json of the held workspace, when
+// there is one: .spawn a directory and handoff.json a regular file of at
+// most MaxSpawnHandoffBytes, neither a symlink (spawnFile), staged as a
+// regular file (checked in the index after). None is nothing to do.
+// Nothing runs in the workspace any more (quiesceChildren).
+func (o WrapOptions) stageHandoff(ctx context.Context, ws *workspace) error {
+	f, err := ws.spawnFile("handoff.json")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	fi, err := f.Stat()
+	f.Close()
+	switch {
+	case err != nil:
+		return err
+	case !fi.Mode().IsRegular():
+		return fmt.Errorf("not a regular file (%v)", fi.Mode().Type())
+	case fi.Size() > MaxSpawnHandoffBytes:
+		return fmt.Errorf("%d bytes over %d", fi.Size(), MaxSpawnHandoffBytes)
+	}
+	path := ":(top,literal)" + SpawnHandoffPath
+	if _, err := o.gitIn(ctx, ws, "add", "-f", "--", path); err != nil {
+		return err
+	}
+	out, err := o.gitIn(ctx, ws, "ls-files", "-s", "-z", "--", path)
+	if err != nil {
+		return err
+	}
+	if mode, _, _ := strings.Cut(string(out), " "); mode != "100644" && mode != "100755" {
+		return fmt.Errorf("staged as mode %q, not a regular file", mode)
+	}
+	return nil
+}
+
+// checkNoContext fails unless no commit of base..HEAD has or touches
+// .spawn/context: an engine's own commits (a .gitignore that re-includes
+// it, a commit that adds it and a later one that removes it) never hand
+// the context pack back. The history is read as it is: no replace object,
+// and no graft or shallow boundary (either could hide a commit) of the
+// engine's making. Every commit's change is listed, a merge's against
+// each parent, a root's whole, so a commit whose tree holds .spawn/context
+// is caught where it first appears (the base never has it: unpackContext).
+func (o WrapOptions) checkNoContext(ctx context.Context, ws *workspace) error {
+	r, err := ws.gitRoot()
+	if err != nil {
+		return fmt.Errorf("workspace .git: %w", err)
+	}
+	for _, name := range []string{"info/grafts", "shallow"} {
+		if _, err := r.Lstat(name); err == nil {
+			r.Close()
+			return fmt.Errorf("workspace .git/%s: history rewritten", name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			r.Close()
+			return err
+		}
+	}
+	r.Close()
+	out, err := o.gitIn(ctx, ws, "--no-replace-objects", "log", "-m", "--root", "--no-renames",
+		"--format=", "--name-only", "-z", o.Base+"..HEAD")
+	if err != nil {
+		return err
+	}
+	for _, p := range strings.FieldsFunc(string(out), func(c rune) bool { return c == 0 || c == '\n' }) {
+		if p == ".spawn/context" || strings.HasPrefix(p, ".spawn/context/") {
+			return fmt.Errorf("a commit of %s..HEAD has %s: the context pack is never handed back", o.Base, p)
+		}
+	}
+	return nil
 }
 
 // pinLast opens the directory p: its parent as given (the node's own),

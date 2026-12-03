@@ -263,6 +263,10 @@ type ArtifactURL struct {
 // by its inputs' context_digest (Grant.ContextPack).
 const ArtifactRoleContextPack = "context_pack"
 
+// MaxContextPackBytes bounds a context pack: its declared size, so its
+// download, and its unpacked files (a plain tar).
+const MaxContextPackBytes = 64 << 20
+
 // Grant is a lease the primary signed (section 3.1).
 type Grant struct {
 	V            int               `json:"v"`
@@ -283,8 +287,9 @@ type Grant struct {
 // ContextPack checks the grant's context pack against contextDigest (its
 // agent inputs' context_digest, "" for none) and returns it. An agent
 // grant with a context_digest names exactly one ArtifactRoleContextPack
-// artifact, of that digest; any other grant names none. ok is false when
-// the grant has no context pack.
+// artifact, of that digest and of a declared size in 1..MaxContextPackBytes
+// (which bounds its download); any other grant names none. ok is false
+// when the grant has no context pack.
 func (g *Grant) ContextPack(contextDigest string) (a ArtifactURL, ok bool, err error) {
 	n := 0
 	for _, u := range g.ArtifactURLs {
@@ -303,6 +308,8 @@ func (g *Grant) ContextPack(contextDigest string) (a ArtifactURL, ok bool, err e
 		return ArtifactURL{}, false, fmt.Errorf("grant: inputs.context_digest %s without a %s", contextDigest, ArtifactRoleContextPack)
 	case n == 1 && a.Digest != contextDigest:
 		return ArtifactURL{}, false, fmt.Errorf("grant: %s %s differs from inputs.context_digest %s", ArtifactRoleContextPack, a.Digest, contextDigest)
+	case n == 1 && (a.Size <= 0 || a.Size > MaxContextPackBytes):
+		return ArtifactURL{}, false, fmt.Errorf("grant: %s size %d, want 1..%d", ArtifactRoleContextPack, a.Size, MaxContextPackBytes)
 	}
 	return a, n == 1, nil
 }

@@ -33,6 +33,11 @@ import (
 //     workspace's .git/info/exclude, so the engine's own `git add -A`
 //     never commits the context back. Any failure fails the launch before
 //     the engine runs.
+//
+// On the way back agent-wrap refuses a history of which any commit has
+// .spawn/context (checkNoContext: an exclude is advice, a .gitignore can
+// undo it) and, after a clean exit, commits .spawn/handoff.json, alone of
+// .spawn (stageHandoff).
 
 // Artifacts fetches a grant's content-addressed inputs: the gate
 // executor's fetcher and CAS store (executor.Executor.FetchArtifact).
@@ -43,12 +48,9 @@ type Artifacts interface {
 	FetchArtifact(ctx context.Context, holder string, a proto.ArtifactURL) (path string, release func(), err error)
 }
 
-// Context pack bounds: the pack itself (a plain tar, so its files' bytes
-// too) and its entries.
-const (
-	MaxContextPackBytes = 64 << 20
-	MaxContextFiles     = 10_000
-)
+// MaxContextFiles bounds a context pack's entries (proto.MaxContextPackBytes
+// its bytes, so its files' bytes too: a plain tar).
+const MaxContextFiles = 10_000
 
 // ContextExclude is the line agent-wrap keeps in the workspace's
 // .git/info/exclude: .spawn/context below the work tree's top, nothing
@@ -72,9 +74,6 @@ func (j *Job) stageContext() (string, error) {
 	}
 	if j.e.cfg.Artifacts == nil {
 		return "", errors.New("context pack: no artifact store on this node")
-	}
-	if a.Size > MaxContextPackBytes {
-		return "", fmt.Errorf("context pack: %d bytes over %d", a.Size, MaxContextPackBytes)
 	}
 	holder := "agent-" + j.g.JobID + "." + strconv.FormatUint(j.g.LeaseEpoch, 10) + ".context"
 	src, release, err := j.e.cfg.Artifacts.FetchArtifact(j.ctx, holder, a)
@@ -135,15 +134,15 @@ func openRegular(p string) (*os.File, error) {
 }
 
 // hashPack copies r to w and returns its digest ("sha256:<hex>"); a pack
-// over MaxContextPackBytes is refused.
+// over proto.MaxContextPackBytes is refused.
 func hashPack(r io.Reader, w io.Writer) (string, error) {
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(w, h), io.LimitReader(r, MaxContextPackBytes+1))
+	n, err := io.Copy(io.MultiWriter(w, h), io.LimitReader(r, proto.MaxContextPackBytes+1))
 	if err != nil {
 		return "", err
 	}
-	if n > MaxContextPackBytes {
-		return "", fmt.Errorf("over %d bytes", MaxContextPackBytes)
+	if n > proto.MaxContextPackBytes {
+		return "", fmt.Errorf("over %d bytes", proto.MaxContextPackBytes)
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -183,7 +182,7 @@ func unpackContext(ws, pack, digest string) error {
 	// Nothing else runs in the workspace yet: the directories just
 	// checked and made stay what they are while the pack is unpacked.
 	if err := untar.Extract(f, filepath.Join(ws, ".spawn", "context"),
-		untar.Options{MaxBytes: MaxContextPackBytes, MaxFiles: MaxContextFiles, NoSymlinks: true}); err != nil {
+		untar.Options{MaxBytes: proto.MaxContextPackBytes, MaxFiles: MaxContextFiles, NoSymlinks: true}); err != nil {
 		return err
 	}
 	return excludeContext(r)

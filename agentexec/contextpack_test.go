@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -406,9 +409,11 @@ func (f fixedArtifacts) FetchArtifact(_ context.Context, holder string, a proto.
 }
 
 // runR2Context runs an attended runtime-2 job whose grant names a context
-// pack of digest d, its store answering with art, and returns the result
-// meta, the spawn-hc request, the job directory and the result directory.
-func runR2Context(t *testing.T, art Artifacts, d string) (result.Meta, *procHerdr, string, string) {
+// pack of digest d and size, its store answering with art, and returns the
+// result meta, the spawn-hc request, the job directory and the result
+// directory. The grant goes the wire's way: JSON, signed, VerifyGrant
+// (ParseAgentGrantInputs, Grant.ContextPack), then Start (stageContext).
+func runR2Context(t *testing.T, art Artifacts, d string, size int64) (result.Meta, *procHerdr, string, string) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("no git")
@@ -431,11 +436,7 @@ func runR2Context(t *testing.T, art Artifacts, d string) (result.Meta, *procHerd
 	if err != nil {
 		t.Fatal(err)
 	}
-	inputs, _ := json.Marshal(proto.AgentGrantInputs{Engine: "claude", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: base},
-		PromptMode: "interactive", ContextDigest: d})
-	g := &proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, Kind: proto.JobKindAgent,
-		Cost: map[string]int64{"agent_claude": 1}, Inputs: inputs,
-		ArtifactURLs: []proto.ArtifactURL{{Role: proto.ArtifactRoleContextPack, Digest: d, Size: 1, URL: "/node/v1/artifacts/" + d}}}
+	g := signedContextGrant(t, base, d, size)
 	resDir := filepath.Join(root, "results", "agent-0123456789.2")
 	job, err := e.Start(g, resDir)
 	if err != nil {
@@ -464,7 +465,7 @@ func runR2Context(t *testing.T, art Artifacts, d string) (result.Meta, *procHerd
 func TestRuntime2ContextPack(t *testing.T) {
 	pack, d := goodContext(t)
 	var released atomic.Int32
-	meta, h, jobDir, resDir := runR2Context(t, fixedArtifacts{path: writePack(t, pack), released: &released}, d)
+	meta, h, jobDir, resDir := runR2Context(t, fixedArtifacts{path: writePack(t, pack), released: &released}, d, int64(len(pack)))
 	argv := strings.Join(h.req.Argv, " ")
 	if !strings.Contains(argv, " --context "+ContextPackFile(jobDir)+" --context-digest "+d+" -- ") {
 		t.Fatalf("argv: %s", argv)
@@ -488,6 +489,30 @@ func TestRuntime2ContextPack(t *testing.T) {
 	if _, err := os.Lstat(ContextDir(jobDir)); !os.IsNotExist(err) {
 		t.Fatalf("staged context left: %v", err)
 	}
+}
+
+// signedContextGrant is an attended workspace grant with a context pack,
+// as the node takes it off the wire: its JSON signed by a primary and
+// opened with VerifyGrant.
+func signedContextGrant(t *testing.T, base, d string, size int64) *proto.Grant {
+	t.Helper()
+	primPub, primPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const node = "node-ctx"
+	now := uint64(time.Now().UnixMilli())
+	raw := []byte(`{"v":1,"job_id":"agent-0123456789","lease_epoch":2,"node_id":"` + node + `","kind":"agent",` +
+		`"expires_ms":` + strconv.FormatUint(now+600_000, 10) + `,"attempt":1,"cost":{"agent_claude":1},"timeout_s":600,` +
+		`"inputs":{"engine":"claude","workspace":{"repo":"spawn","base":"` + base + `"},"prompt_mode":"interactive","context_digest":"` + d + `"},` +
+		`"env":{},"requires":{},"artifact_urls":[{"role":"context_pack","digest":"` + d + `","size":` + strconv.FormatInt(size, 10) +
+		`,"url":"/node/v1/artifacts/` + d + `"}]}`)
+	sg := proto.SignedGrant{Grant: proto.B64U(raw), Sig: proto.B64U(ed25519.Sign(primPriv, proto.GrantSigningInput(raw)))}
+	g, _, err := proto.VerifyGrant(primPub, sg, node, now)
+	if err != nil {
+		t.Fatalf("VerifyGrant: %v\n%s", err, raw)
+	}
+	return g
 }
 
 // fixedMirrorDir is the --mirror agent-wrap ran with.
@@ -515,7 +540,7 @@ func TestRuntime2ContextPackFailsClosed(t *testing.T) {
 		"fetch failed":   {fixedArtifacts{err: &artifacts.Error{Code: artifacts.CodeFetchFailed, Digest: d, Err: errors.New("503")}}, result.WrapFetchFailed},
 		"copy mismatch":  {fixedArtifacts{path: writePack(t, append(bytes.Clone(pack), 0)), released: new(atomic.Int32)}, result.WrapDigestMismatch},
 	} {
-		meta, h, jobDir, _ := runR2Context(t, c.art, d)
+		meta, h, jobDir, _ := runR2Context(t, c.art, d, int64(len(pack)))
 		if meta.WrapperError != c.want || meta.AgentReturn != nil || meta.ExitCode != nil {
 			t.Errorf("%s: meta %+v", name, meta)
 		}
@@ -527,7 +552,7 @@ func TestRuntime2ContextPackFailsClosed(t *testing.T) {
 		}
 	}
 	// A node with no artifact store refuses the pack (inputs_missing).
-	meta, _, _, _ := runR2Context(t, nil, d)
+	meta, _, _, _ := runR2Context(t, nil, d, int64(len(pack)))
 	if meta.WrapperError != result.WrapInputsMissing {
 		t.Fatalf("no store: %+v", meta)
 	}
@@ -597,5 +622,119 @@ func TestJailContextBind(t *testing.T) {
 	}
 	if !strings.Contains(s, " --base "+l.Base+" --context "+ContextPackFile(dir)+" --context-digest "+d+" -- claude") {
 		t.Fatalf("agent-wrap: %s", s)
+	}
+}
+
+// wrapContext runs agent-wrap with the good context pack around the shell
+// script, and returns its status, the out directory, the workspace and
+// stderr.
+func wrapContext(t *testing.T, script string) (int, string, string, string) {
+	t.Helper()
+	mirror, base := wrapMirror(t)
+	t.Setenv("GIT_AUTHOR_NAME", "a")
+	t.Setenv("GIT_AUTHOR_EMAIL", "a@a")
+	t.Setenv("GIT_COMMITTER_NAME", "a")
+	t.Setenv("GIT_COMMITTER_EMAIL", "a@a")
+	pack, d := goodContext(t)
+	dir, out := t.TempDir(), t.TempDir()
+	var stderr bytes.Buffer
+	code := Wrap(WrapOptions{Dir: dir, Out: out, Mirror: mirror, Base: base, Context: writePack(t, pack), ContextDigest: d,
+		Engine: []string{"/bin/sh", "-c", script}, Stdin: strings.NewReader(""), Stdout: &bytes.Buffer{}, Stderr: &stderr})
+	return code, out, filepath.Join(dir, "ws"), stderr.String()
+}
+
+// handedBack is the head handoff.json names and its committed tree.
+func handedBack(t *testing.T, out, ws string) (string, string) {
+	t.Helper()
+	hb, err := os.ReadFile(filepath.Join(out, HandoffFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h Handoff
+	if err := json.Unmarshal(hb, &h); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := exec.Command("git", "-C", ws, "ls-tree", "-r", "--name-only", h.Head).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h.Head, string(tree)
+}
+
+// CR R1 P1-2: no commit of the hand-back may carry the context pack, even
+// one the engine made itself and undid later, or one a .gitignore let in;
+// a history the engine rewrote (a graft) is refused too. The wrapper then
+// hands nothing back.
+func TestWrapRefusesContextInHistory(t *testing.T) {
+	for name, script := range map[string]string{
+		"gitignore re-include": `set -e
+printf '!.spawn/context/\n!.spawn/context/**\n' > .gitignore
+git add -A && git commit -qm "re-included"`,
+		"added then removed": `set -e
+git add -f .spawn/context && git commit -qm leak
+git rm -rq --cached .spawn/context && git commit -qm unleak`,
+		"merged in": `set -e
+b=$(git rev-parse HEAD)
+git checkout -q -b side && git add -f .spawn/context && git commit -qm side
+git checkout -q --detach "$b" && printf x > x.txt && git add x.txt && git commit -qm main
+git merge -q --no-edit -s ours side`,
+		"graft": `set -e
+printf w > w.txt && git add w.txt && git commit -qm w
+git rev-parse HEAD > .git/info/grafts`,
+	} {
+		code, out, _, stderr := wrapContext(t, script)
+		if code != WrapFailedExit {
+			t.Errorf("%s: code %d %s", name, code, stderr)
+		}
+		if _, err := os.Stat(filepath.Join(out, HandoffFile)); !os.IsNotExist(err) {
+			t.Errorf("%s: handed back (%v) %s", name, err, stderr)
+		}
+		if _, err := os.Stat(filepath.Join(out, BundleFile)); !os.IsNotExist(err) {
+			t.Errorf("%s: a bundle was made (%v)", name, err)
+		}
+	}
+}
+
+// CR R1 P1-3: a context job that exits 0 without committing hands its
+// .spawn/handoff.json back in the wrapper's commit, alone of .spawn (no
+// report, no context); a failed exit does not; a symlinked or oversized
+// handoff.json fails the hand-back.
+func TestWrapCommitsHandoffOnCleanExit(t *testing.T) {
+	write := `printf work > work.txt && printf '{"next":"x"}' > .spawn/handoff.json && printf R > .spawn/report.md`
+	code, out, ws, stderr := wrapContext(t, write)
+	if code != 0 {
+		t.Fatalf("code %d %s", code, stderr)
+	}
+	head, tree := handedBack(t, out, ws)
+	if !strings.Contains(tree, "work.txt") || !strings.Contains(tree, SpawnHandoffPath) ||
+		strings.Contains(tree, ".spawn/report.md") || strings.Contains(tree, ".spawn/context") {
+		t.Fatalf("tree %q", tree)
+	}
+	if b, _ := exec.Command("git", "-C", ws, "show", head+":"+SpawnHandoffPath).Output(); string(b) != `{"next":"x"}` {
+		t.Fatalf("handoff.json %q", b)
+	}
+	if r, _ := os.ReadFile(filepath.Join(out, ReportFile)); string(r) != "R" {
+		t.Fatalf("report %q", r)
+	}
+
+	code, out, ws, stderr = wrapContext(t, write+"; exit 3")
+	if code != 3 {
+		t.Fatalf("exit 3: code %d %s", code, stderr)
+	}
+	if _, tree := handedBack(t, out, ws); strings.Contains(tree, ".spawn") || !strings.Contains(tree, "work.txt") {
+		t.Fatalf("exit 3: tree %q", tree)
+	}
+
+	for name, script := range map[string]string{
+		"symlink":  `printf secret > secret.txt && ln -s ../secret.txt .spawn/handoff.json`,
+		"oversize": `head -c 1048577 /dev/zero > .spawn/handoff.json`,
+	} {
+		code, out, _, stderr := wrapContext(t, script)
+		if code != WrapFailedExit || !strings.Contains(stderr, SpawnHandoffPath) {
+			t.Errorf("%s: code %d %s", name, code, stderr)
+		}
+		if _, err := os.Stat(filepath.Join(out, HandoffFile)); !os.IsNotExist(err) {
+			t.Errorf("%s: handed back", name)
+		}
 	}
 }
