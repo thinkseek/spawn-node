@@ -383,7 +383,8 @@ func (j *Job) r2EngineArgv() []string {
 	return a
 }
 
-// r2Argv holds the base in the mirror and returns what spawn-hc starts:
+// r2Argv holds the base in the mirror, stages the context pack when the
+// grant has one (stageContext), and returns what spawn-hc starts:
 // agent-wrap around the engine, inside the jail where the node has one.
 func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 	st, in := j.r2, j.in
@@ -403,6 +404,10 @@ func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 		return nil, err
 	}
 	st.release = release
+	contextDigest, err := j.stageContext()
+	if err != nil {
+		return nil, err
+	}
 	self := j.e.cfg.Self
 	if self == "" {
 		if self, err = os.Executable(); err != nil {
@@ -410,7 +415,7 @@ func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 		}
 	}
 	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, HomeDev: st.pin.Dev, HomeIno: st.pin.Ino, Self: self, Mirror: mirror,
-		Base: in.Workspace.Base, Engine: j.r2EngineArgv(), Env: env}
+		Base: in.Workspace.Base, Engine: j.r2EngineArgv(), Env: env, ContextDigest: contextDigest}
 	if st.jail == nil {
 		return WrapArgv(l), nil
 	}
@@ -697,11 +702,12 @@ func copyChecked(jobDir, name, dst string, size int64, sum string) error {
 }
 
 // r2Done releases what a runtime-2 job held and removes its scratch (the
-// workspace). The job directory itself, with out/ (the original handoff,
-// report and bundle), stays until no lease holds the job any more: the
-// daemon's GC removes it once the gateway acknowledged the result
-// (daemon.SweepJobDirs), so a crash before the result is durably published
-// or acknowledged never loses the agent's work.
+// workspace) and its staged context pack. The job directory itself, with
+// out/ (the original handoff, report and bundle), stays until no lease
+// holds the job any more: the daemon's GC removes it once the gateway
+// acknowledged the result (daemon.SweepJobDirs), so a crash before the
+// result is durably published or acknowledged never loses the agent's
+// work.
 func (j *Job) r2Done() {
 	st := j.r2
 	if st == nil {
@@ -716,6 +722,9 @@ func (j *Job) r2Done() {
 	}
 	if err := safedir.RemovePath(ScratchDir(st.dir, st.ask.Tier), j.e.cfg.fsOf); err != nil {
 		j.logf("remove scratch: %v", err)
+	}
+	if err := safedir.RemovePath(ContextDir(st.dir), j.e.cfg.fsOf); err != nil {
+		j.logf("remove context pack: %v", err)
 	}
 	if st.reserved {
 		j.e.cfg.Tiers.Release(id)

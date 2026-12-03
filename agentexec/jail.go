@@ -46,7 +46,8 @@ import (
 //   - Writable paths come last, each at its own path, so a bind below a
 //     masked directory re-exposes exactly this job's paths: the job's L0
 //     tmpfs (--size) or its L1 directory, its out directory, its engine
-//     home.
+//     home; then, read-only, its context directory (a context pack the
+//     node staged: Launch.ContextDigest).
 
 // Jail starts engines inside bwrap.
 type Jail struct {
@@ -86,6 +87,10 @@ type Launch struct {
 	Extra            []string // paths bound read-write besides (absolute)
 	Visible          []string // paths the launch needs to read: refused if a mask hides one
 	Masks            []string // masks of this launch besides the jail's (the spawn-hc socket directory)
+	// ContextDigest is the digest of the context pack staged at
+	// ContextPackFile(Dir) ("": none): ContextDir is bound read-only and
+	// agent-wrap unpacks the pack into the workspace.
+	ContextDigest string
 	// Env is the whole environment inside the jail: bwrap clears what it
 	// inherited (spawn-hc's own environment) and sets these, sorted;
 	// TMPDIR is always the scratch's.
@@ -111,6 +116,9 @@ func WrapArgv(l Launch) []string {
 	}
 	if l.Git != "" {
 		a = append(a, "--git", l.Git)
+	}
+	if l.ContextDigest != "" {
+		a = append(a, "--context", ContextPackFile(l.Dir), "--context-digest", l.ContextDigest)
 	}
 	return append(append(a, "--"), l.Engine...)
 }
@@ -245,12 +253,21 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	if l.Ask.Tier == tiers.L1 {
 		binds = append(binds, "/tmp")
 	}
+	// Read-only binds of the job's own (node-written, never jail-writable).
+	var roBinds []string
+	if l.ContextDigest != "" {
+		ctx := ContextDir(l.Dir)
+		if fi, err := os.Lstat(ctx); err != nil || !fi.IsDir() {
+			return nil, fmt.Errorf("agent jail: context directory %s is not a directory", ctx)
+		}
+		roBinds = append(roBinds, ctx)
+	}
 	// A masked directory with nothing mounted below it is the empty
 	// directory, read-only. One with mounts below (a nested mask, the
 	// job's own paths) is a tiny tmpfs in which bwrap makes their mount
 	// points, remounted read-only before any binds bind: either way
 	// no mask holds a binds byte.
-	targets := slices.Clone(binds)
+	targets := append(slices.Clone(binds), roBinds...)
 	for _, m := range masks {
 		targets = append(targets, m.path)
 	}
@@ -267,7 +284,7 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 			a = append(a, "--ro-bind", j.EmptyDir, m.path)
 		}
 	}
-	for _, w := range binds {
+	for _, w := range append(slices.Clone(binds), roBinds...) {
 		if underAny(shells, w) {
 			a = append(a, "--dir", w) // its mount point, before the shell is read-only
 		}
@@ -283,6 +300,9 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	a = append(a, "--bind", out, out, "--bind", l.Home, l.Home)
 	for _, p := range l.Extra {
 		a = append(a, "--bind", p, p)
+	}
+	for _, p := range roBinds {
+		a = append(a, "--ro-bind", p, p)
 	}
 	a = append(a, "--clearenv")
 	for _, k := range slices.Sorted(maps.Keys(l.Env)) {

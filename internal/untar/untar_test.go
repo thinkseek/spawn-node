@@ -73,3 +73,20 @@ func TestExtractRefuses(t *testing.T) {
 		t.Error("over the size cap: accepted")
 	}
 }
+
+// NoSymlinks refuses a symbolic link even inside the root; regular files
+// and directories still extract.
+func TestExtractNoSymlinks(t *testing.T) {
+	es := []entry{{name: "d/", typ: tar.TypeDir}, {name: "d/x", typ: tar.TypeReg, body: "x"}}
+	if err := Extract(pack(t, es), t.TempDir(), Options{NoSymlinks: true}); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	err := Extract(pack(t, append(es, entry{name: "l", typ: tar.TypeSymlink, link: "d/x"})), dst, Options{NoSymlinks: true})
+	if err == nil {
+		t.Fatal("an inside link accepted with NoSymlinks")
+	}
+	if _, err := os.Lstat(filepath.Join(dst, "l")); !os.IsNotExist(err) {
+		t.Fatalf("the refused link was made: %v", err)
+	}
+}

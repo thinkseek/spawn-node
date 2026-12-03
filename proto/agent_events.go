@@ -79,6 +79,11 @@ type AgentGrantInputs struct {
 	Model                 string          `json:"model,omitempty"`
 	TurnTimeoutS          int64           `json:"turn_timeout_s,omitempty"`
 	HerdrSession          string          `json:"herdr_session,omitempty"`
+	// ContextDigest names the grant's context pack ("sha256:<64 hex>"):
+	// the one ArtifactRoleContextPack artifact, of this digest, that the
+	// node unpacks under the workspace's .spawn/context before the engine
+	// starts (Grant.ContextPack). Empty: no context pack.
+	ContextDigest string `json:"context_digest,omitempty"`
 }
 
 // AgentWorkspace is a runtime-2 agent's workspace: a repository the node
@@ -91,7 +96,12 @@ type AgentWorkspace struct {
 var (
 	workspaceRepoRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	commitRE        = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	contextDigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 )
+
+// ValidContextDigest reports whether d is a context pack digest:
+// "sha256:" and 64 lowercase hex digits, nothing else.
+func ValidContextDigest(d string) bool { return contextDigestRE.MatchString(d) }
 
 // Validate checks a workspace: a plain repository name and a 40-hex base.
 func (w AgentWorkspace) Validate() error {
@@ -243,6 +253,14 @@ func ParseAgentGrantInputs(raw json.RawMessage) (AgentGrantInputs, error) {
 		}
 		if in.WorkingDir != "" {
 			return AgentGrantInputs{}, errors.New("agent inputs: workspace and working_dir are exclusive")
+		}
+	}
+	if in.ContextDigest != "" {
+		if !ValidContextDigest(in.ContextDigest) {
+			return AgentGrantInputs{}, fmt.Errorf("agent inputs: context_digest %q is not sha256:<64 lowercase hex>", in.ContextDigest)
+		}
+		if in.Workspace == nil {
+			return AgentGrantInputs{}, errors.New("agent inputs: context_digest needs a workspace")
 		}
 	}
 	return in, nil
