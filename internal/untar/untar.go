@@ -1,7 +1,7 @@
 // Package untar extracts the deterministic ustar packs the primary makes
-// (controller packs, registry packs) without trusting their paths: no
-// absolute name, no ".." segment, no link that leaves the root, no device
-// or FIFO, and a cap on the total size.
+// (controller packs, registry packs, context packs) without trusting
+// their paths: no absolute name, no ".." segment, no link that leaves the
+// root, no device, FIFO or sparse file, and a cap on the total size.
 package untar
 
 import (
@@ -19,6 +19,9 @@ import (
 type Options struct {
 	MaxBytes int64 // total regular-file bytes (0: 4 GiB)
 	MaxFiles int   // entries (0: 1 000 000)
+	// NoSymlinks refuses every symbolic link, even one inside the root
+	// (hard links, devices and FIFOs are always refused).
+	NoSymlinks bool
 }
 
 // Extract writes the tar stream r under dst, which must exist and be empty
@@ -48,6 +51,9 @@ func Extract(r io.Reader, dst string, opt Options) error {
 		if err != nil {
 			return err
 		}
+		if err := checkNotSparse(h); err != nil {
+			return err
+		}
 		if name == "" {
 			continue // "./"
 		}
@@ -61,7 +67,8 @@ func Extract(r io.Reader, dst string, opt Options) error {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
-			if h.Size < 0 || total+h.Size > opt.MaxBytes {
+			// Compared before adding: total+h.Size may overflow.
+			if h.Size < 0 || h.Size > opt.MaxBytes-total {
 				return errors.New("untar: over the size cap")
 			}
 			total += h.Size
@@ -82,6 +89,9 @@ func Extract(r io.Reader, dst string, opt Options) error {
 				return errors.Join(werr, cerr)
 			}
 		case tar.TypeSymlink:
+			if opt.NoSymlinks {
+				return fmt.Errorf("untar: %s: symbolic link refused", h.Name)
+			}
 			if path.IsAbs(h.Linkname) {
 				return fmt.Errorf("untar: %s: absolute link target", h.Name)
 			}
@@ -100,6 +110,21 @@ func Extract(r io.Reader, dst string, opt Options) error {
 			return fmt.Errorf("untar: %s: entry type %q refused", h.Name, h.Typeflag)
 		}
 	}
+}
+
+// checkNotSparse refuses a sparse file: an old GNU one, or one PAX
+// records describe (GNU.sparse.*): its logical size is not the bytes it
+// carries, and the packs are plain.
+func checkNotSparse(h *tar.Header) error {
+	if h.Typeflag == tar.TypeGNUSparse {
+		return fmt.Errorf("untar: %s: sparse file refused", h.Name)
+	}
+	for k := range h.PAXRecords {
+		if strings.HasPrefix(k, "GNU.sparse.") {
+			return fmt.Errorf("untar: %s: sparse file refused (PAX %s)", h.Name, k)
+		}
+	}
+	return nil
 }
 
 // cleanName refuses absolute names and any ".." segment.
