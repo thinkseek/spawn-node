@@ -19,6 +19,9 @@ import (
 type Options struct {
 	MaxBytes int64 // total regular-file bytes (0: 4 GiB)
 	MaxFiles int   // entries (0: 1 000 000)
+	// NoSymlinks refuses every symbolic link, even one inside the root
+	// (hard links, devices and FIFOs are always refused).
+	NoSymlinks bool
 }
 
 // Extract writes the tar stream r under dst, which must exist and be empty
@@ -82,6 +85,9 @@ func Extract(r io.Reader, dst string, opt Options) error {
 				return errors.Join(werr, cerr)
 			}
 		case tar.TypeSymlink:
+			if opt.NoSymlinks {
+				return fmt.Errorf("untar: %s: symbolic link refused", h.Name)
+			}
 			if path.IsAbs(h.Linkname) {
 				return fmt.Errorf("untar: %s: absolute link target", h.Name)
 			}

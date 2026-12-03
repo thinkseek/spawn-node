@@ -258,6 +258,11 @@ type ArtifactURL struct {
 	URL    string `json:"url"`
 }
 
+// ArtifactRoleContextPack is the role of an agent grant's context pack: a
+// plain tar the node unpacks under the workspace's .spawn/context, named
+// by its inputs' context_digest (Grant.ContextPack).
+const ArtifactRoleContextPack = "context_pack"
+
 // Grant is a lease the primary signed (section 3.1).
 type Grant struct {
 	V            int               `json:"v"`
@@ -273,6 +278,33 @@ type Grant struct {
 	Env          map[string]string `json:"env"`
 	Requires     map[string]string `json:"requires"`
 	ArtifactURLs []ArtifactURL     `json:"artifact_urls"`
+}
+
+// ContextPack checks the grant's context pack against contextDigest (its
+// agent inputs' context_digest, "" for none) and returns it. An agent
+// grant with a context_digest names exactly one ArtifactRoleContextPack
+// artifact, of that digest; any other grant names none. ok is false when
+// the grant has no context pack.
+func (g *Grant) ContextPack(contextDigest string) (a ArtifactURL, ok bool, err error) {
+	n := 0
+	for _, u := range g.ArtifactURLs {
+		if u.Role == ArtifactRoleContextPack {
+			a, n = u, n+1
+		}
+	}
+	switch {
+	case n > 1:
+		return ArtifactURL{}, false, fmt.Errorf("grant: %d %s artifacts, want at most one", n, ArtifactRoleContextPack)
+	case n == 1 && g.Kind != JobKindAgent:
+		return ArtifactURL{}, false, fmt.Errorf("grant: a %s grant names a %s", g.Kind, ArtifactRoleContextPack)
+	case n == 1 && contextDigest == "":
+		return ArtifactURL{}, false, fmt.Errorf("grant: a %s without inputs.context_digest", ArtifactRoleContextPack)
+	case n == 0 && contextDigest != "":
+		return ArtifactURL{}, false, fmt.Errorf("grant: inputs.context_digest %s without a %s", contextDigest, ArtifactRoleContextPack)
+	case n == 1 && a.Digest != contextDigest:
+		return ArtifactURL{}, false, fmt.Errorf("grant: %s %s differs from inputs.context_digest %s", ArtifactRoleContextPack, a.Digest, contextDigest)
+	}
+	return a, n == 1, nil
 }
 
 // ForbiddenGrantEnv are GATE_ENV variables the node sets itself; a grant
@@ -379,10 +411,14 @@ func VerifyGrant(primary ed25519.PublicKey, sg SignedGrant, nodeID string, nowMs
 	if err := CheckGrantEnvForKind(g.Kind, g.Env); err != nil {
 		return nil, nil, err
 	}
+	var in AgentGrantInputs // zero: not an agent grant, or one without inputs
 	if g.Kind == JobKindAgent && len(bytes.TrimSpace(g.Inputs)) > 0 && string(bytes.TrimSpace(g.Inputs)) != "null" {
-		if _, err := ParseAgentGrantInputs(g.Inputs); err != nil {
+		if in, err = ParseAgentGrantInputs(g.Inputs); err != nil {
 			return nil, nil, fmt.Errorf("grant: %w", err)
 		}
+	}
+	if _, _, err := g.ContextPack(in.ContextDigest); err != nil {
+		return nil, nil, err
 	}
 	return &g, raw, nil
 }

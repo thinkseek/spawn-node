@@ -776,6 +776,7 @@ func Run(ctx context.Context, o Options) error {
 		HomePins:       bootPins,
 		Tiers:          n.Tiers,
 		Mirrors:        n.Executor,
+		Artifacts:      n.Executor,
 		Watchdog:       n.Watchdog,
 		Logf:           logf,
 		OnFault:        n.MarkTelemetryDirty,

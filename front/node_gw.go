@@ -1431,10 +1431,13 @@ func buildCanonicalGrant(raw json.RawMessage, nodeID string, expiresMs uint64) (
 	if err := proto.CheckGrantEnvForKind(kind, specParsed.Env); err != nil {
 		return nil, err
 	}
+	var agentIn proto.AgentGrantInputs // zero: not an agent grant, or one without inputs
 	if kind == proto.JobKindAgent && len(bytes.TrimSpace(specParsed.Inputs)) > 0 && string(bytes.TrimSpace(specParsed.Inputs)) != "null" {
-		if _, err := proto.ParseAgentGrantInputs(specParsed.Inputs); err != nil {
+		in, err := proto.ParseAgentGrantInputs(specParsed.Inputs)
+		if err != nil {
 			return nil, fmt.Errorf("grant %s: %w", lg.JobID, err)
 		}
+		agentIn = in
 	}
 	var artURLs []artURL
 	if len(specParsed.ArtifactURLs) > 0 {
@@ -1444,6 +1447,10 @@ func buildCanonicalGrant(raw json.RawMessage, nodeID string, expiresMs uint64) (
 			}
 			artURLs = append(artURLs, u)
 		}
+	}
+	// Never sign a grant the node refuses (proto.Grant.ContextPack).
+	if _, _, err := (&proto.Grant{Kind: kind, ArtifactURLs: artURLs}).ContextPack(agentIn.ContextDigest); err != nil {
+		return nil, fmt.Errorf("grant %s: %w", lg.JobID, err)
 	}
 	for _, u := range artURLs {
 		if _, ok := ParseArtifactDigest(u.Digest); !ok {

@@ -23,7 +23,10 @@ import (
 
 // The in-jail wrapper, `spawn-node agent-wrap` (AR-5C §4.2):
 //
-//  1. git clone --shared --no-checkout <mirror> D/ws; checkout --detach <base>
+//  1. git clone --shared --no-checkout <mirror> D/ws; checkout --detach <base>;
+//     with --context, the context pack verified and unpacked under
+//     D/ws/.spawn/context, .spawn/context/ kept in .git/info/exclude
+//     (unpackContext);
 //  2. run the engine in the same process group (no setsid, no setpgid: the
 //     pane's foreground group is where herdr finds the engine), its
 //     standard streams on the PTY, HUP/INT/TERM forwarded to it;
@@ -71,14 +74,19 @@ type WrapOptions struct {
 	// checked (CheckHome) before the workspace is touched ("": none).
 	Home             string
 	HomeDev, HomeIno uint64
-	Engine           []string // the engine's argv
-	Stdin            io.Reader
-	Stdout           io.Writer
-	Stderr           io.Writer
+	// Context and ContextDigest: the context pack the node staged (a
+	// plain tar, read-only) and its digest ("sha256:<hex>"); both or
+	// neither.
+	Context, ContextDigest string
+	Engine                 []string // the engine's argv
+	Stdin                  io.Reader
+	Stdout                 io.Writer
+	Stderr                 io.Writer
 }
 
 // ParseWrapArgs reads `agent-wrap --dir D --out O --mirror M --base B
-// [--git G] [--home H --home-dev N --home-ino N] -- <engine argv>`.
+// [--git G] [--home H --home-dev N --home-ino N] [--context P
+// --context-digest sha256:<hex>] -- <engine argv>`.
 func ParseWrapArgs(args []string) (WrapOptions, error) {
 	fs := flag.NewFlagSet("agent-wrap", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -91,11 +99,16 @@ func ParseWrapArgs(args []string) (WrapOptions, error) {
 	fs.StringVar(&o.Home, "home", "", "")
 	fs.Uint64Var(&o.HomeDev, "home-dev", 0, "")
 	fs.Uint64Var(&o.HomeIno, "home-ino", 0, "")
+	fs.StringVar(&o.Context, "context", "", "")
+	fs.StringVar(&o.ContextDigest, "context-digest", "", "")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
 	if (o.Home != "") != (o.HomeDev != 0 || o.HomeIno != 0) || o.Home != "" && !filepath.IsAbs(o.Home) {
 		return o, errors.New("agent-wrap: --home (absolute) goes with --home-dev and --home-ino")
+	}
+	if (o.Context != "") != (o.ContextDigest != "") || o.Context != "" && (!filepath.IsAbs(o.Context) || !proto.ValidContextDigest(o.ContextDigest)) {
+		return o, errors.New("agent-wrap: --context (absolute) goes with --context-digest sha256:<64 hex>")
 	}
 	o.Engine = fs.Args()
 	for _, p := range []string{o.Dir, o.Out, o.Mirror} {
@@ -183,6 +196,11 @@ func Wrap(o WrapOptions) int {
 	}
 	if _, err := o.git(ctx, ws, "checkout", "--quiet", "--detach", o.Base); err != nil {
 		return fail("%v", err)
+	}
+	if o.Context != "" {
+		if err := unpackContext(ws, o.Context, o.ContextDigest); err != nil {
+			return fail("context pack: %v", err)
+		}
 	}
 	// The workspace as checked out, held: the report is read from this
 	// very directory, whatever takes its name while the engine runs.

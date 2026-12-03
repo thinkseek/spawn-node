@@ -241,7 +241,8 @@ func TestRuntime2AttendedEndToEnd(t *testing.T) {
 	}
 	argv := strings.Join(h.req.Argv, " ")
 	if !strings.Contains(argv, self+" agent-wrap --dir ") || !strings.Contains(argv, " -- "+engine+" --setting-sources user --session-id ") ||
-		!strings.HasSuffix(argv, "--model model_api/seed") || slices.Contains(h.req.Argv, "-p") {
+		!strings.HasSuffix(argv, "--model model_api/seed") || slices.Contains(h.req.Argv, "-p") ||
+		slices.Contains(h.req.Argv, "--context") { // no context_digest: no context pack
 		t.Fatalf("argv: %s", argv)
 	}
 	if h.req.Env["CLAUDE_CONFIG_DIR"] != home || h.req.Env["HOME"] != home || h.req.Env["GIT_CONFIG_NOSYSTEM"] != "1" ||
