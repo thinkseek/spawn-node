@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,13 +37,15 @@ const (
 
 	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-	defaultInventoryInterval = 8 * time.Second
-	defaultPingInterval      = 25 * time.Second
-	defaultStaleTimeout      = 65 * time.Second
-	defaultHandshakeTimeout  = 10 * time.Second
-	defaultWriteTimeout      = 10 * time.Second
-	maxConcurrentBridgeRPCs  = 16
-	maxConcurrentStreams     = 32
+	defaultInventoryInterval    = 8 * time.Second
+	defaultInventoryListTimeout = 8 * time.Second
+	defaultInterruptWait        = 10 * time.Second
+	defaultPingInterval         = 25 * time.Second
+	defaultStaleTimeout         = 65 * time.Second
+	defaultHandshakeTimeout     = 10 * time.Second
+	defaultWriteTimeout         = 10 * time.Second
+	maxConcurrentBridgeRPCs     = 16
+	maxConcurrentStreams        = 32
 )
 
 // ObserveFrame is one channel-1 wire packet from herdr-core (WIRE_DATA, WIRE_RESIZE, or WIRE_CLOSE).
@@ -488,7 +491,7 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 
 	var invTruncWarned atomic.Bool
 	sendInventory := func() error {
-		lCtx, cancel := context.WithTimeout(sessCtx, 4*time.Second)
+		lCtx, cancel := context.WithTimeout(sessCtx, defaultInventoryListTimeout)
 		items, err := b.cfg.Backend.ListTerminals(lCtx)
 		cancel()
 		if err != nil {
@@ -624,34 +627,45 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 			}()
 		case "attach_open":
 			open := frame.AttachOpen
+			aCtx, aCancel := context.WithCancel(sessCtx)
+			var slot *activeBridgeStream
+			streamsMu.Lock()
+			_, dup := streams[open.StreamID]
+			atCap := len(streams) >= maxConcurrentStreams
+			if !dup && !atCap {
+				// Reserve slot synchronously before launching worker or processing subsequent attach_close.
+				slot = &activeBridgeStream{cancel: aCancel}
+				streams[open.StreamID] = slot
+			}
+			streamsMu.Unlock()
+			if dup || atCap {
+				aCancel()
+				if err := bc.writeBridgeJSON(&proto.BridgeFrame{
+					Kind: "attach_ready",
+					AttachReady: &proto.BridgeAttachReady{
+						StreamID: open.StreamID,
+						Error:    &proto.BridgeRpcError{Status: 503, Kind: "busy", Message: "node concurrent attach limit exceeded"},
+					},
+				}); err != nil {
+					cancelSess()
+					return err
+				}
+				return nil
+			}
 			wg.Add(1)
-			go func() {
+			go func(open *proto.BridgeAttachOpen, aCtx context.Context, aCancel context.CancelFunc, slot *activeBridgeStream) {
 				defer wg.Done()
-				aCtx, aCancel := context.WithCancel(sessCtx)
-				streamsMu.Lock()
-				_, dup := streams[open.StreamID]
-				atCap := len(streams) >= maxConcurrentStreams
-				if !dup && !atCap {
-					// Reserve slot without holding mutex during UDS handshake.
-					streams[open.StreamID] = &activeBridgeStream{cancel: aCancel}
-				}
-				streamsMu.Unlock()
-				if dup || atCap {
-					aCancel()
-					_ = bc.writeBridgeJSON(&proto.BridgeFrame{
-						Kind: "attach_ready",
-						AttachReady: &proto.BridgeAttachReady{
-							StreamID: open.StreamID,
-							Error:    &proto.BridgeRpcError{Status: 503, Kind: "busy", Message: "node concurrent attach limit exceeded"},
-						},
-					})
-					return
-				}
 				releaseReservation := func() {
 					streamsMu.Lock()
-					delete(streams, open.StreamID)
+					if streams[open.StreamID] == slot {
+						delete(streams, open.StreamID)
+					}
 					streamsMu.Unlock()
 					aCancel()
+				}
+				if aCtx.Err() != nil {
+					releaseReservation()
+					return
 				}
 
 				oCtx, oCancel := context.WithTimeout(aCtx, 8*time.Second)
@@ -659,28 +673,31 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 				oCancel()
 				if rpcErr != nil {
 					releaseReservation()
-					if err := bc.writeBridgeJSON(&proto.BridgeFrame{
-						Kind: "attach_ready",
-						AttachReady: &proto.BridgeAttachReady{
-							StreamID: open.StreamID,
-							Error:    rpcErr,
-						},
-					}); err != nil {
-						cancelSess()
+					if aCtx.Err() == nil && sessCtx.Err() == nil {
+						if err := bc.writeBridgeJSON(&proto.BridgeFrame{
+							Kind: "attach_ready",
+							AttachReady: &proto.BridgeAttachReady{
+								StreamID: open.StreamID,
+								Error:    rpcErr,
+							},
+						}); err != nil {
+							cancelSess()
+						}
 					}
 					return
 				}
 
 				streamsMu.Lock()
-				cur := streams[open.StreamID]
-				if cur == nil || aCtx.Err() != nil {
-					delete(streams, open.StreamID)
+				if streams[open.StreamID] != slot || aCtx.Err() != nil {
+					if streams[open.StreamID] == slot {
+						delete(streams, open.StreamID)
+					}
 					streamsMu.Unlock()
 					aCancel()
 					_ = obs.Close()
 					return
 				}
-				cur.stream = obs
+				slot.stream = obs
 				streamsMu.Unlock()
 
 				if err := bc.writeBridgeJSON(&proto.BridgeFrame{
@@ -745,7 +762,7 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 						return
 					}
 				}
-			}()
+			}(open, aCtx, aCancel, slot)
 		case "attach_credit":
 			cr := frame.AttachCredit
 			streamsMu.Lock()
@@ -827,13 +844,14 @@ func rpcWaitBudget(cmd proto.BridgeRpcCommand) time.Duration {
 			return time.Duration(ms)*time.Millisecond + base
 		}
 	case "terminal.interrupt":
+		ms := uint64(defaultInterruptWait / time.Millisecond)
 		if cmd.InterruptTimeoutMs != nil {
-			ms := *cmd.InterruptTimeoutMs
-			if ms > 120_000 {
-				ms = 120_000
-			}
-			return time.Duration(ms)*time.Millisecond + base
+			ms = *cmd.InterruptTimeoutMs
 		}
+		if ms > 120_000 {
+			ms = 120_000
+		}
+		return time.Duration(ms)*time.Millisecond + base
 	case "terminal.wait":
 		ms := cmd.WaitMs
 		if ms > 120_000 {
@@ -865,23 +883,43 @@ func fitInventoryFrame(seq uint64, items []proto.NodeTerminalSummary) ([]byte, i
 	if raw, err := encodeSlice(work); err == nil {
 		return raw, len(work), nil
 	}
-	lo, hi := 0, len(work)
+	candidates := make([]proto.NodeTerminalSummary, 0, len(work))
+	candSizes := make([]int, 0, len(work))
+	for i := range work {
+		b, err := json.Marshal(&work[i])
+		if err != nil || len(b) >= proto.MaxBridgeWSPayload {
+			continue
+		}
+		candidates = append(candidates, work[i])
+		candSizes = append(candSizes, len(b))
+	}
+	if len(candidates) == 0 {
+		raw, err := encodeSlice([]proto.NodeTerminalSummary{})
+		return raw, 0, err
+	}
+	if len(candidates) < len(work) {
+		if raw, err := encodeSlice(candidates); err == nil {
+			return raw, len(candidates), nil
+		}
+	}
+	lo, hi := 0, len(candidates)
 	var bestRaw []byte
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
-		if raw, err := encodeSlice(work[:mid]); err == nil {
+		if raw, err := encodeSlice(candidates[:mid]); err == nil {
 			lo = mid
 			bestRaw = raw
 		} else {
 			hi = mid - 1
 		}
 	}
-	if lo > 0 && bestRaw != nil {
-		return bestRaw, lo, nil
-	}
-	kept := make([]proto.NodeTerminalSummary, 0, len(work))
-	for i := range work {
-		kept = append(kept, work[i])
+	kept := make([]proto.NodeTerminalSummary, 0, len(candidates))
+	kept = append(kept, candidates[:lo]...)
+	for i := lo; i < len(candidates); i++ {
+		if bestRaw != nil && len(bestRaw)+candSizes[i] > proto.MaxBridgeWSPayload {
+			continue
+		}
+		kept = append(kept, candidates[i])
 		if raw, err := encodeSlice(kept); err == nil {
 			bestRaw = raw
 		} else {

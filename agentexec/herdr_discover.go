@@ -26,20 +26,27 @@ import (
 )
 
 const (
-	herdrCallLimit    = 5 * time.Second
-	herdrCaptureLimit = 3 * time.Second
-	maxWireFrameBytes = 1024 * 1024
+	herdrCallLimit            = 5 * time.Second
+	herdrCaptureLimit         = 3 * time.Second
+	herdrDefaultInterruptWait = 10 * time.Second
+	herdrBareLookupTimeout    = 3 * time.Second
+	maxConcurrentSocketScans  = 16
+	maxWireFrameBytes         = 1024 * 1024
 )
 
 // HerdrDiscovery discovers local user-owned herdr-core UDS sockets and executes
 // scoped inventory, snapshots, guarded RPCs, and passive observe streams.
 type HerdrDiscovery struct {
-	explicitSocket   string
-	scanHostDirs     bool
-	extraDirs        []string
-	rpcClientTimeout time.Duration
-	mu               sync.Mutex
-	socketByTag      map[string]string
+	explicitSocket       string
+	scanHostDirs         bool
+	extraDirs            []string
+	rpcClientTimeout     time.Duration
+	listTimeout          time.Duration
+	lookupTimeout        time.Duration
+	callLimit            time.Duration
+	defaultInterruptWait time.Duration
+	mu                   sync.Mutex
+	socketByTag          map[string]string
 }
 
 // NewHerdrDiscovery constructs a HerdrDiscovery rooted at explicitSocket (optional)
@@ -69,6 +76,43 @@ func (d *HerdrDiscovery) newClient(sock string) *HerdrClient {
 		c.Timeout = d.rpcClientTimeout
 	}
 	return c
+}
+
+func (d *HerdrDiscovery) effectiveListTimeout() time.Duration {
+	if d.listTimeout > 0 {
+		return d.listTimeout
+	}
+	return HerdrListTimeout
+}
+
+func (d *HerdrDiscovery) effectiveLookupTimeout() time.Duration {
+	if d.lookupTimeout > 0 {
+		return d.lookupTimeout
+	}
+	return herdrBareLookupTimeout
+}
+
+func (d *HerdrDiscovery) effectiveCallLimit() time.Duration {
+	if d.callLimit > 0 {
+		return d.callLimit
+	}
+	return herdrCallLimit
+}
+
+func (d *HerdrDiscovery) interruptCallBudget(cmd proto.BridgeRpcCommand) time.Duration {
+	baseLimit := d.effectiveCallLimit()
+	if cmd.InterruptTimeoutMs != nil {
+		ms := *cmd.InterruptTimeoutMs
+		if ms > 120_000 {
+			ms = 120_000
+		}
+		return time.Duration(ms)*time.Millisecond + baseLimit
+	}
+	wait := herdrDefaultInterruptWait
+	if d.defaultInterruptWait > 0 {
+		wait = d.defaultInterruptWait
+	}
+	return wait + baseLimit
 }
 
 func canonicalSocketPath(sockPath string) string {
@@ -213,53 +257,103 @@ func (d *HerdrDiscovery) DiscoverSockets() []string {
 // ListTerminals aggregates live and retained local terminals across all discovered herdr-core sockets.
 func (d *HerdrDiscovery) ListTerminals(ctx context.Context) ([]proto.NodeTerminalSummary, error) {
 	sockets := d.DiscoverSockets()
+	if len(sockets) == 0 {
+		d.mu.Lock()
+		d.socketByTag = map[string]string{}
+		d.mu.Unlock()
+		return []proto.NodeTerminalSummary{}, nil
+	}
+
+	type socketScanResult struct {
+		tag   string
+		sock  string
+		items []proto.NodeTerminalSummary
+		ok    bool
+	}
+
+	results := make([]socketScanResult, len(sockets))
+	sem := make(chan struct{}, maxConcurrentSocketScans)
+	var wg sync.WaitGroup
+	for i, sock := range sockets {
+		wg.Add(1)
+		go func(idx int, sock string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			c := d.newClient(sock)
+			lCtx, cancel := context.WithTimeout(ctx, d.effectiveListTimeout())
+			res, err := c.callCtx(lCtx, "terminal.list", map[string]any{"all": true}, true)
+			cancel()
+			if err != nil {
+				return
+			}
+			rawItems, err := decodeTerminalListItems(res)
+			if err != nil {
+				return
+			}
+			tag := socketTag(sock)
+			items := make([]proto.NodeTerminalSummary, 0, len(rawItems))
+			for _, rawItem := range rawItems {
+				if ctx.Err() != nil {
+					break
+				}
+				rawAddr := rawAddressOf(rawItem)
+				bridgeLocal, ok := qualifyLocal(sock, rawAddr)
+				if !ok {
+					continue
+				}
+				// If terminal.list omitted labels, query terminal.get cleanly once.
+				if rawItem.Labels == nil {
+					gCtx, gCancel := context.WithTimeout(ctx, 2*time.Second)
+					full, gErr := getRawTerminalItem(gCtx, c, rawAddr)
+					gCancel()
+					if gErr == nil {
+						rawItem = full
+					}
+				}
+				summary := normalizeTerminalSummary(bridgeLocal, rawAddr, rawItem)
+				if summary.Validate() != nil {
+					continue
+				}
+				items = append(items, summary)
+				if len(items) >= proto.MaxTerminalsPerPush {
+					break
+				}
+			}
+			results[idx] = socketScanResult{
+				tag:   tag,
+				sock:  sock,
+				items: items,
+				ok:    true,
+			}
+		}(i, sock)
+	}
+	wg.Wait()
+
 	var (
 		summaries []proto.NodeTerminalSummary
 		newTags   = map[string]string{}
 		seenLocal = map[string]bool{}
 	)
-	for _, sock := range sockets {
-		if ctx.Err() != nil {
-			break
-		}
-		c := d.newClient(sock)
-		lCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		res, err := c.callCtx(lCtx, "terminal.list", map[string]any{"all": true}, true)
-		cancel()
-		if err != nil {
+	for _, res := range results {
+		if !res.ok {
 			continue
 		}
-		items, err := decodeTerminalListItems(res)
-		if err != nil {
-			continue
+		if _, exists := newTags[res.tag]; !exists {
+			newTags[res.tag] = res.sock
 		}
-		tag := socketTag(sock)
-		if _, exists := newTags[tag]; !exists {
-			newTags[tag] = sock
-		}
-		for _, rawItem := range items {
-			rawAddr := rawAddressOf(rawItem)
-			bridgeLocal, ok := qualifyLocal(sock, rawAddr)
-			if !ok {
+		for _, summary := range res.items {
+			if seenLocal[summary.Local] {
 				continue
 			}
-			// If terminal.list omitted labels, query terminal.get cleanly once.
-			if rawItem.Labels == nil {
-				gCtx, gCancel := context.WithTimeout(ctx, 2*time.Second)
-				full, gErr := getRawTerminalItem(gCtx, c, rawAddr)
-				gCancel()
-				if gErr == nil {
-					rawItem = full
-				}
-			}
-			summary := normalizeTerminalSummary(bridgeLocal, rawAddr, rawItem)
-			if summary.Validate() != nil {
-				continue
-			}
-			if seenLocal[bridgeLocal] {
-				continue
-			}
-			seenLocal[bridgeLocal] = true
+			seenLocal[summary.Local] = true
 			summaries = append(summaries, summary)
 			if len(summaries) >= proto.MaxTerminalsPerPush {
 				break
@@ -398,7 +492,7 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 		if cmd.OnlyIf != nil {
 			params["if"] = *cmd.OnlyIf
 		}
-		callTimeout := herdrCallLimit
+		callTimeout := d.effectiveCallLimit()
 		if cmd.WaitTimeoutMs != nil {
 			ms := *cmd.WaitTimeoutMs
 			if ms > 120_000 {
@@ -406,7 +500,7 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 			}
 			params["wait"] = true
 			params["timeout"] = float64(ms) / 1000.0
-			callTimeout = time.Duration(ms)*time.Millisecond + herdrCallLimit
+			callTimeout = time.Duration(ms)*time.Millisecond + d.effectiveCallLimit()
 		}
 		rCtx, cancel := context.WithTimeout(ctx, callTimeout)
 		res, err := c.callCtx(rCtx, "terminal.send", params, true)
@@ -430,7 +524,7 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 		}, nil
 
 	case "terminal.keys":
-		rCtx, cancel := context.WithTimeout(ctx, herdrCallLimit)
+		rCtx, cancel := context.WithTimeout(ctx, d.effectiveCallLimit())
 		res, err := c.callCtx(rCtx, "terminal.keys", map[string]any{
 			"terminal": rawAddr,
 			"keys":     cmd.Keys,
@@ -454,14 +548,13 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 
 	case "terminal.interrupt":
 		params := map[string]any{"terminal": rawAddr}
-		callTimeout := herdrCallLimit
+		callTimeout := d.interruptCallBudget(cmd)
 		if cmd.InterruptTimeoutMs != nil {
 			ms := *cmd.InterruptTimeoutMs
 			if ms > 120_000 {
 				ms = 120_000
 			}
 			params["timeout"] = float64(ms) / 1000.0
-			callTimeout = time.Duration(ms)*time.Millisecond + herdrCallLimit
 		}
 		rCtx, cancel := context.WithTimeout(ctx, callTimeout)
 		res, err := c.callCtx(rCtx, "terminal.interrupt", params, true)
@@ -528,7 +621,7 @@ func (d *HerdrDiscovery) ExecuteRPC(ctx context.Context, local string, scope pro
 		if cmd.OutputContains != nil {
 			params["output"] = *cmd.OutputContains
 		}
-		rCtx, cancel := context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond+herdrCallLimit)
+		rCtx, cancel := context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond+d.effectiveCallLimit())
 		res, err := c.callCtx(rCtx, "terminal.wait", params, true)
 		cancel()
 		if err != nil {
@@ -691,7 +784,7 @@ func (d *HerdrDiscovery) resolveAndAuthorize(
 			}
 		}
 		c := d.newClient(sock)
-		gCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		gCtx, cancel := context.WithTimeout(ctx, d.effectiveLookupTimeout())
 		item, err := getRawTerminalItem(gCtx, c, rawAddr)
 		cancel()
 		if err != nil {
@@ -722,19 +815,25 @@ func (d *HerdrDiscovery) resolveAndAuthorize(
 		matches           []sockMatch
 		firstReachableErr *proto.BridgeRpcError
 		reachable         bool
+		inconclusive      int
 	)
 	for _, sock := range sockets {
 		c := d.newClient(sock)
-		gCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		gCtx, cancel := context.WithTimeout(ctx, d.effectiveLookupTimeout())
 		item, err := getRawTerminalItem(gCtx, c, local)
 		cancel()
 		if err == nil {
 			matches = append(matches, sockMatch{sock: sock, item: item})
 			continue
 		}
+		if IsNotFound(err) {
+			reachable = true
+			continue
+		}
+		inconclusive++
 		if !errors.Is(err, ErrHerdrUnavailable) {
 			reachable = true
-			if !IsNotFound(err) && firstReachableErr == nil {
+			if firstReachableErr == nil {
 				firstReachableErr = mapHerdrRPCError(err)
 			}
 		}
@@ -747,6 +846,13 @@ func (d *HerdrDiscovery) resolveAndAuthorize(
 		}
 	}
 	if len(matches) == 1 {
+		if inconclusive > 0 {
+			return "", "", rawTerminalItem{}, &proto.BridgeRpcError{
+				Status:  409,
+				Kind:    "ambiguous_address",
+				Message: fmt.Sprintf("terminal %q ownership is uncertain because %d other herdr-core socket(s) could not confirm absence; use socket-qualified address", local, inconclusive),
+			}
+		}
 		if rpcErr := authorizeOrigin(matches[0].item, scope); rpcErr != nil {
 			return "", "", rawTerminalItem{}, rpcErr
 		}

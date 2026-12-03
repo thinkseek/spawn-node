@@ -725,3 +725,336 @@ func testGatewayForTLSServer(t *testing.T, srv *httptest.Server) *transport.Gate
 	}
 	return gw
 }
+
+type attachRaceBackend struct {
+	openCalls   atomic.Int32
+	liveCount   atomic.Int32
+	closedCount atomic.Int32
+	openGate    chan struct{}
+	onGateHit   chan struct{}
+	gateArmed   atomic.Bool
+}
+
+func (b *attachRaceBackend) ListTerminals(context.Context) ([]proto.NodeTerminalSummary, error) {
+	return []proto.NodeTerminalSummary{}, nil
+}
+
+func (b *attachRaceBackend) Snapshot(context.Context, string, proto.BridgeScope) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
+	return nil, &proto.BridgeRpcError{Status: 404, Kind: "not_found", Message: "unused"}
+}
+
+func (b *attachRaceBackend) ExecuteRPC(context.Context, string, proto.BridgeScope, proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	return nil, &proto.BridgeRpcError{Status: 404, Kind: "not_found", Message: "unused"}
+}
+
+func (b *attachRaceBackend) OpenObserveAttach(ctx context.Context, local string, _ proto.BridgeScope, _ uint16, _ uint16) (ObserveStream, bool, *proto.BridgeRpcError) {
+	b.openCalls.Add(1)
+	if local == "slow-race" && b.gateArmed.Load() {
+		select {
+		case b.onGateHit <- struct{}{}:
+		default:
+		}
+		// Intentionally ignore ctx cancellation to exercise post-handshake slot/cancel guard in bridge.go.
+		<-b.openGate
+	} else if ctx.Err() != nil {
+		return nil, false, &proto.BridgeRpcError{Status: 499, Kind: "canceled", Message: "attach canceled"}
+	}
+	b.liveCount.Add(1)
+	st := newFakeObserveStream()
+	st.onClose = func() {
+		b.liveCount.Add(-1)
+		b.closedCount.Add(1)
+	}
+	return st, false, nil
+}
+
+type testOutboundFrame struct {
+	Kind string `json:"kind"`
+	TsMs uint64 `json:"ts_ms"`
+	proto.BridgeAttachReady
+}
+
+func readOutboundControlFrame(t *testing.T, br *bufio.Reader) testOutboundFrame {
+	t.Helper()
+	for {
+		op, pl := serverReadMaskedWSFrame(t, br)
+		if op != wsOpcodeText {
+			continue
+		}
+		var f testOutboundFrame
+		if err := json.Unmarshal(pl, &f); err != nil {
+			t.Fatalf("unmarshal bridge frame: %v", err)
+		}
+		if f.Kind == "inventory" || f.Kind == "ping" {
+			continue
+		}
+		return f
+	}
+}
+
+func TestBridgeAttachCloseImmediatelyAfterOpenPreventsLiveObserverAndEnforcesCap(t *testing.T) {
+	backend := &attachRaceBackend{
+		openGate:  make(chan struct{}),
+		onGateHit: make(chan struct{}, 2),
+	}
+	backend.gateArmed.Store(true)
+
+	primaryPriv, primaryPub, nodePub, signer := testBridgeKeys(t)
+	errCh := make(chan error, 1)
+	var done atomic.Bool
+	var closeGateOnce sync.Once
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawReq := &proto.RawRequest{Method: r.Method, Target: r.URL.RequestURI(), Header: r.Header}
+		env, err := proto.CheckRequest(rawReq, nodePub)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		conn, brw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		writeSigned101(brw, primaryPriv, env, r.Header.Get("Sec-WebSocket-Key"))
+
+		// Drain initial inventory.
+		if op, _ := serverReadMaskedWSFrame(t, brw.Reader); op != wsOpcodeText {
+			errCh <- fmt.Errorf("expected initial inventory text frame, got op=%d", op)
+			return
+		}
+
+		// Case 1: attach_open + attach_close back-to-back in one TCP write + ping sync barrier.
+		var burst []byte
+		f1 := func(op byte, pl []byte) []byte {
+			var b []byte
+			b = append(b, 0x80|op)
+			if len(pl) < 126 {
+				b = append(b, byte(len(pl)))
+			} else {
+				var ext [2]byte
+				binary.BigEndian.PutUint16(ext[:], uint16(len(pl)))
+				b = append(b, 126, ext[0], ext[1])
+			}
+			return append(b, pl...)
+		}
+		burst = append(burst, f1(wsOpcodeText, []byte(`{"kind":"attach_open","stream_id":"st_burst","local":"t1","scope":"all","cols":80,"rows":24}`))...)
+		burst = append(burst, f1(wsOpcodeText, []byte(`{"kind":"attach_close","stream_id":"st_burst","reason":"client_gone"}`))...)
+		burst = append(burst, f1(wsOpcodeText, []byte(`{"kind":"ping","ts_ms":100}`))...)
+		if _, err := conn.Write(burst); err != nil {
+			errCh <- err
+			return
+		}
+		for {
+			f := readOutboundControlFrame(t, brw.Reader)
+			if f.Kind == "pong" && f.TsMs == 100 {
+				break
+			}
+			if (f.Kind != "attach_ready" && f.Kind != "attach_close") || f.StreamID != "st_burst" {
+				errCh <- fmt.Errorf("unexpected frame before pong(100): %+v", f)
+				return
+			}
+		}
+		burstDeadline := time.Now().Add(2 * time.Second)
+		for backend.liveCount.Load() != 0 && time.Now().Before(burstDeadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if live := backend.liveCount.Load(); live != 0 {
+			errCh <- fmt.Errorf("st_burst leaked live observer: live=%d", live)
+			return
+		}
+
+		// Case 2: attach_open enters OpenObserveAttach and waits on openGate. Send attach_close + ping(101)
+		// and wait for pong(101) so we know handleInboundText already processed attach_close before openGate opens.
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, []byte(`{"kind":"attach_open","stream_id":"st_mid","local":"slow-race","scope":"all","cols":80,"rows":24}`))
+		select {
+		case <-backend.onGateHit:
+		case <-time.After(2 * time.Second):
+			errCh <- errors.New("timed out waiting for slow-race OpenObserveAttach")
+			return
+		}
+		closedBeforeMid := backend.closedCount.Load()
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, []byte(`{"kind":"attach_close","stream_id":"st_mid","reason":"canceled"}`))
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, []byte(`{"kind":"ping","ts_ms":101}`))
+		for {
+			f := readOutboundControlFrame(t, brw.Reader)
+			if f.Kind == "pong" && f.TsMs == 101 {
+				break
+			}
+			errCh <- fmt.Errorf("unexpected frame while st_mid still blocked: %+v", f)
+			return
+		}
+		closeGateOnce.Do(func() { close(backend.openGate) })
+		midDeadline := time.Now().Add(2 * time.Second)
+		for backend.closedCount.Load() == closedBeforeMid && time.Now().Before(midDeadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if backend.closedCount.Load() == closedBeforeMid || backend.liveCount.Load() != 0 {
+			errCh <- fmt.Errorf("st_mid observer was not immediately closed after attach_close (closed=%d->%d live=%d)", closedBeforeMid, backend.closedCount.Load(), backend.liveCount.Load())
+			return
+		}
+
+		// Fill all maxConcurrentStreams slots cleanly; if st_burst or st_mid leaked a slot or emitted late attach_ready,
+		// st_31 will fail with 503 or StreamID mismatch will fail immediately.
+		for i := 0; i < maxConcurrentStreams; i++ {
+			msg := fmt.Sprintf(`{"kind":"attach_open","stream_id":"st_%d","local":"t1","scope":"all","cols":80,"rows":24}`, i)
+			_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, []byte(msg))
+			resp := readOutboundControlFrame(t, brw.Reader)
+			if resp.Kind != "attach_ready" {
+				errCh <- fmt.Errorf("expected attach_ready for st_%d, got kind=%q (%+v)", i, resp.Kind, resp)
+				return
+			}
+			if resp.Error != nil {
+				errCh <- fmt.Errorf("unexpected error on slot st_%d (slot leak?): %+v", i, resp.Error)
+				return
+			}
+			if resp.StreamID != fmt.Sprintf("st_%d", i) {
+				errCh <- fmt.Errorf("expected st_%d attach_ready next, got unexpected %q (late st_burst/st_mid?)", i, resp.StreamID)
+				return
+			}
+		}
+		if live := backend.liveCount.Load(); live != maxConcurrentStreams {
+			errCh <- fmt.Errorf("expected exactly %d live streams, got %d", maxConcurrentStreams, live)
+			return
+		}
+
+		// Duplicate active stream ID and 33rd stream must both fail synchronously with 503 without calling backend.
+		callsBeforeCap := backend.openCalls.Load()
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, []byte(`{"kind":"attach_open","stream_id":"st_0","local":"t1","scope":"all","cols":80,"rows":24}`))
+		dupResp := readOutboundControlFrame(t, brw.Reader)
+		if dupResp.Kind != "attach_ready" || dupResp.Error == nil || dupResp.Error.Status != 503 {
+			errCh <- fmt.Errorf("expected 503 for duplicate st_0, got %+v", dupResp)
+			return
+		}
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, []byte(`{"kind":"attach_open","stream_id":"st_overflow","local":"t1","scope":"all","cols":80,"rows":24}`))
+		capResp := readOutboundControlFrame(t, brw.Reader)
+		if capResp.Kind != "attach_ready" || capResp.Error == nil || capResp.Error.Status != 503 {
+			errCh <- fmt.Errorf("expected 503 for 33rd st_overflow, got %+v", capResp)
+			return
+		}
+		if callsAfterCap := backend.openCalls.Load(); callsAfterCap != callsBeforeCap {
+			errCh <- fmt.Errorf("rejected attach_open still invoked OpenObserveAttach (%d -> %d)", callsBeforeCap, callsAfterCap)
+			return
+		}
+
+		// Close all 32 active streams and verify zero live observers remain.
+		for i := 0; i < maxConcurrentStreams; i++ {
+			msg := fmt.Sprintf(`{"kind":"attach_close","stream_id":"st_%d","reason":"done"}`, i)
+			_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, []byte(msg))
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for backend.liveCount.Load() != 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if live := backend.liveCount.Load(); live != 0 {
+			errCh <- fmt.Errorf("expected 0 live streams after closing all 32, got %d", live)
+			return
+		}
+		done.Store(true)
+	}))
+	defer srv.Close()
+
+	gw := testGatewayForTLSServer(t, srv)
+	bridge, err := NewBridge(BridgeConfig{
+		Gateway:           gw,
+		Signer:            signer,
+		Primary:           primaryPub,
+		Backend:           backend,
+		InventoryInterval: 30 * time.Second,
+		PingInterval:      30 * time.Second,
+		StaleTimeout:      35 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var runWG sync.WaitGroup
+	runWG.Add(1)
+	go func() {
+		defer runWG.Done()
+		bridge.Run(ctx)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !done.Load() && len(errCh) == 0 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	runWG.Wait()
+
+	select {
+	case srvErr := <-errCh:
+		t.Fatal(srvErr)
+	default:
+	}
+	if !done.Load() {
+		t.Fatal("timed out waiting for attach close race & cap test to finish")
+	}
+}
+
+func TestFitInventoryFrameSkipsMiddleOutlierAndPacksTrailingEntries(t *testing.T) {
+	makeItem := func(local, title string) proto.NodeTerminalSummary {
+		return proto.NodeTerminalSummary{
+			Local:       local,
+			Origin:      proto.BridgeTerminalOrigin{Kind: "external"},
+			State:       proto.BridgeTerminalLiveState{State: "live"},
+			Title:       title,
+			Argv:        []string{"bash"},
+			Labels:      map[string]string{},
+			Cols:        80,
+			Rows:        24,
+			AgentStatus: proto.AgentStatusIdle,
+		}
+	}
+
+	// Case 1: small, >256KiB outlier, small, small -> all three small items must survive.
+	in1 := []proto.NodeTerminalSummary{
+		makeItem("t1", "ok-first"),
+		makeItem("t2", strings.Repeat("X", 270*1024)),
+		makeItem("t3", "ok-third"),
+		makeItem("t4", "ok-fourth"),
+	}
+	raw1, kept1, err := fitInventoryFrame(1, in1)
+	if err != nil || kept1 != 3 || len(raw1) > proto.MaxBridgeWSPayload {
+		t.Fatalf("fitInventoryFrame middle outlier failed: kept=%d len=%d err=%v", kept1, len(raw1), err)
+	}
+	var parsed1 proto.TerminalInventoryPush
+	if err := json.Unmarshal(raw1, &parsed1); err != nil || len(parsed1.Terminals) != 3 {
+		t.Fatalf("invalid parsed inventory frame: err=%v frame=%+v", err, parsed1)
+	}
+	if parsed1.Terminals[0].Local != "t1" || parsed1.Terminals[1].Local != "t3" || parsed1.Terminals[2].Local != "t4" {
+		t.Fatalf("expected t1,t3,t4; got %+v", parsed1.Terminals)
+	}
+
+	// Case 2: aggregate overflow after prefix: [140KiB, 140KiB, small_tail] -> [140KiB, small_tail].
+	in2 := []proto.NodeTerminalSummary{
+		makeItem("a", strings.Repeat("A", 140*1024)),
+		makeItem("b", strings.Repeat("B", 140*1024)),
+		makeItem("c", "tail-ok"),
+	}
+	raw2, kept2, err := fitInventoryFrame(2, in2)
+	if err != nil || kept2 != 2 || len(raw2) > proto.MaxBridgeWSPayload {
+		t.Fatalf("fitInventoryFrame aggregate overflow failed: kept=%d len=%d err=%v", kept2, len(raw2), err)
+	}
+	var parsed2 proto.TerminalInventoryPush
+	if err := json.Unmarshal(raw2, &parsed2); err != nil || len(parsed2.Terminals) != 2 {
+		t.Fatalf("invalid parsed inventory2: err=%v", err)
+	}
+	if parsed2.Terminals[0].Local != "a" || parsed2.Terminals[1].Local != "c" {
+		t.Fatalf("expected a,c; got %+v", parsed2.Terminals)
+	}
+}
+
+func TestRpcWaitBudgetDefaultInterruptIncludesHerdrDefault(t *testing.T) {
+	if got := rpcWaitBudget(proto.BridgeRpcCommand{Method: "terminal.interrupt"}); got != 20*time.Second {
+		t.Fatalf("default terminal.interrupt budget = %v, want 20s", got)
+	}
+	ms := uint64(30_000)
+	if got := rpcWaitBudget(proto.BridgeRpcCommand{Method: "terminal.interrupt", InterruptTimeoutMs: &ms}); got != 40*time.Second {
+		t.Fatalf("explicit 30s terminal.interrupt budget = %v, want 40s", got)
+	}
+	over := uint64(999_999)
+	if got := rpcWaitBudget(proto.BridgeRpcCommand{Method: "terminal.interrupt", InterruptTimeoutMs: &over}); got != 130*time.Second {
+		t.Fatalf("clamped terminal.interrupt budget = %v, want 130s", got)
+	}
+}

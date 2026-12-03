@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -684,5 +685,314 @@ func TestHerdrDiscoveryOversizedVTSnapshotFallsBackToBoundedPlainText(t *testing
 	}).Encode()
 	if err != nil || len(raw) > proto.MaxBridgeWSPayload {
 		t.Fatalf("encoded snapshot exceeds 256 KiB: len=%d err=%v", len(raw), err)
+	}
+}
+
+func TestHerdrDiscoveryInconclusiveBareLookupFailsClosed(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "hinc-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	_ = os.Chmod(dir, 0o700)
+
+	releaseHang := make(chan struct{})
+	sockA := filepath.Join(dir, "a_hang.sock")
+	stopA := startCustomMockHerdr(t, sockA, func(_ net.Conn, br *bufio.Reader) {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(line, &req)
+		if req.Method == "terminal.send" || req.Method == "terminal.keys" || req.Method == "terminal.interrupt" {
+			t.Errorf("inconclusive socket unexpectedly received mutating RPC %s", req.Method)
+			return
+		}
+		<-releaseHang
+	})
+
+	var bSends atomic.Int32
+	sockB := filepath.Join(dir, "b_ok.sock")
+	stopB := startCustomMockHerdr(t, sockB, func(conn net.Conn, br *bufio.Reader) {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(line, &req)
+		var result any
+		switch req.Method {
+		case "terminal.get":
+			result = map[string]any{
+				"address": "t1",
+				"labels":  map[string]string{"spawn_owner": "supervisor", "spawn_terminal": "t1"},
+				"state":   "running",
+				"pid":     os.Getpid(),
+			}
+		case "terminal.send":
+			bSends.Add(1)
+			result = map[string]any{"status": "idle", "turn": 2, "started": true}
+		}
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		_, _ = conn.Write(append(b, '\n'))
+	})
+	defer func() {
+		close(releaseHang)
+		stopA()
+		stopB()
+	}()
+
+	disc := NewHerdrDiscoveryIsolated("", dir)
+	disc.lookupTimeout = 80 * time.Millisecond
+	disc.rpcClientTimeout = 80 * time.Millisecond
+
+	ctx := context.Background()
+	_, rpcErr := disc.ExecuteRPC(ctx, "t1", proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
+		Method: "terminal.send",
+		Text:   "hello",
+		Force:  true,
+	})
+	if rpcErr == nil || rpcErr.Status != 409 || rpcErr.Kind != "ambiguous_address" {
+		t.Fatalf("expected 409 ambiguous_address when another socket is inconclusive, got %+v", rpcErr)
+	}
+	if bSends.Load() != 0 {
+		t.Fatalf("responding socket received %d terminal.send calls despite inconclusive sibling lookup", bSends.Load())
+	}
+
+	qB, ok := qualifyLocal(sockB, "t1")
+	if !ok {
+		t.Fatal("qualifyLocal failed")
+	}
+	res, rpcErr := disc.ExecuteRPC(ctx, qB, proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
+		Method: "terminal.send",
+		Text:   "hello-qualified",
+		Force:  true,
+	})
+	if rpcErr != nil || res == nil || bSends.Load() != 1 {
+		t.Fatalf("qualified RPC on sockB failed: res=%+v err=%+v sends=%d", res, rpcErr, bSends.Load())
+	}
+
+	// Verify bare lookup succeeds when sibling definitively returns not_found.
+	dir2, err := os.MkdirTemp("/tmp", "hnf-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir2)
+	_ = os.Chmod(dir2, 0o700)
+
+	stopC := startCustomMockHerdr(t, filepath.Join(dir2, "c_notfound.sock"), func(conn net.Conn, br *bufio.Reader) {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID any `json:"id"`
+		}
+		_ = json.Unmarshal(line, &req)
+		b, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"error":   map[string]any{"code": -32000, "message": "not found", "data": map[string]any{"kind": "not_found"}},
+		})
+		_, _ = conn.Write(append(b, '\n'))
+	})
+	defer stopC()
+
+	var dSends atomic.Int32
+	stopD := startCustomMockHerdr(t, filepath.Join(dir2, "d_ok.sock"), func(conn net.Conn, br *bufio.Reader) {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal(line, &req)
+		var result any
+		switch req.Method {
+		case "terminal.get":
+			result = map[string]any{
+				"address": "t1",
+				"labels":  map[string]string{"spawn_owner": "supervisor", "spawn_terminal": "t1"},
+				"state":   "running",
+				"pid":     os.Getpid(),
+			}
+		case "terminal.send":
+			dSends.Add(1)
+			result = map[string]any{"status": "idle", "turn": 3, "started": true}
+		}
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		_, _ = conn.Write(append(b, '\n'))
+	})
+	defer stopD()
+
+	disc2 := NewHerdrDiscoveryIsolated("", dir2)
+	if _, rpcErr := disc2.ExecuteRPC(ctx, "t1", proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
+		Method: "terminal.send",
+		Text:   "hello-bare",
+		Force:  true,
+	}); rpcErr != nil || dSends.Load() != 1 {
+		t.Fatalf("bare lookup with definitive not_found sibling should succeed, got err=%+v sends=%d", rpcErr, dSends.Load())
+	}
+}
+
+func TestHerdrDiscoverySlowPeerAndStalledSocketDoNotHideHealthyTerminals(t *testing.T) {
+	if got := NewHerdrDiscovery("").effectiveListTimeout(); got != HerdrListTimeout {
+		t.Fatalf("default effectiveListTimeout = %v, want %v", got, HerdrListTimeout)
+	}
+
+	dir, err := os.MkdirTemp("/tmp", "hslow-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	_ = os.Chmod(dir, 0o700)
+
+	releaseHang := make(chan struct{})
+	stopHang := startCustomMockHerdr(t, filepath.Join(dir, "01_hang.sock"), func(_ net.Conn, br *bufio.Reader) {
+		_, _ = br.ReadBytes('\n')
+		<-releaseHang
+	})
+	stopSlow := startCustomMockHerdr(t, filepath.Join(dir, "02_slow.sock"), func(conn net.Conn, br *bufio.Reader) {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID any `json:"id"`
+		}
+		_ = json.Unmarshal(line, &req)
+		time.Sleep(120 * time.Millisecond)
+		res, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result": []map[string]any{{
+				"address": "t_slow",
+				"labels":  map[string]string{"spawn_owner": "supervisor", "spawn_terminal": "s1"},
+				"state":   "running",
+				"pid":     os.Getpid(),
+				"cols":    80,
+				"rows":    24,
+			}},
+		})
+		_, _ = conn.Write(append(res, '\n'))
+	})
+	stopFast := startCustomMockHerdr(t, filepath.Join(dir, "03_fast.sock"), func(conn net.Conn, br *bufio.Reader) {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID any `json:"id"`
+		}
+		_ = json.Unmarshal(line, &req)
+		res, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result": []map[string]any{{
+				"address": "t_fast",
+				"labels":  map[string]string{"spawn_owner": "supervisor", "spawn_terminal": "f1"},
+				"state":   "running",
+				"pid":     os.Getpid(),
+				"cols":    80,
+				"rows":    24,
+			}},
+		})
+		_, _ = conn.Write(append(res, '\n'))
+	})
+	defer func() {
+		close(releaseHang)
+		stopHang()
+		stopSlow()
+		stopFast()
+	}()
+
+	disc := NewHerdrDiscoveryIsolated("", dir)
+	disc.listTimeout = 250 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 450*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	items, err := disc.ListTerminals(ctx)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ListTerminals failed: %v", err)
+	}
+	if elapsed >= 420*time.Millisecond {
+		t.Fatalf("ListTerminals took %v, expected concurrent scans to finish < 420ms", elapsed)
+	}
+	seenNames := map[string]bool{}
+	for _, it := range items {
+		if it.Name != nil {
+			seenNames[*it.Name] = true
+		}
+	}
+	if !seenNames["t_slow"] || !seenNames["t_fast"] {
+		t.Fatalf("expected both t_slow and t_fast in inventory despite stalled socket, got %+v", items)
+	}
+}
+
+func TestHerdrDiscoveryDefaultInterruptHonorsHerdrDefaultWindow(t *testing.T) {
+	if got := NewHerdrDiscovery("").interruptCallBudget(proto.BridgeRpcCommand{Method: "terminal.interrupt"}); got != 15*time.Second {
+		t.Fatalf("default interruptCallBudget = %v, want 15s", got)
+	}
+
+	dir, err := os.MkdirTemp("/tmp", "hint-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	_ = os.Chmod(dir, 0o700)
+
+	sock := filepath.Join(dir, "int.sock")
+	stop := startCustomMockHerdr(t, sock, func(conn net.Conn, br *bufio.Reader) {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.Unmarshal(line, &req)
+		var result any
+		switch req.Method {
+		case "terminal.get":
+			result = map[string]any{
+				"address": "t1",
+				"labels":  map[string]string{"spawn_owner": "supervisor", "spawn_terminal": "t1"},
+				"state":   "running",
+				"pid":     os.Getpid(),
+			}
+		case "terminal.interrupt":
+			if _, hasTimeout := req.Params["timeout"]; hasTimeout {
+				t.Errorf("default terminal.interrupt unexpectedly sent timeout param: %v", req.Params)
+			}
+			time.Sleep(90 * time.Millisecond)
+			result = map[string]any{"outcome": "interrupted", "key": "C-c"}
+		}
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		_, _ = conn.Write(append(b, '\n'))
+	})
+	defer stop()
+
+	disc := NewHerdrDiscoveryIsolated(sock)
+	disc.callLimit = 40 * time.Millisecond
+	disc.rpcClientTimeout = 40 * time.Millisecond
+	disc.defaultInterruptWait = 150 * time.Millisecond
+
+	res, rpcErr := disc.ExecuteRPC(context.Background(), "t1", proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{
+		Method: "terminal.interrupt",
+	})
+	if rpcErr != nil || res == nil || res.Outcome != "interrupted" {
+		t.Fatalf("default terminal.interrupt failed under default interrupt window: res=%+v err=%+v", res, rpcErr)
 	}
 }
