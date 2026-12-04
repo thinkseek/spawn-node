@@ -311,7 +311,15 @@ func TestPrepareFailsClosedOnStaleL1SlotWithMount(t *testing.T) {
 	if err := os.Chmod(mnt, 0o555); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chmod(mnt, 0o700) })
+	// Restore writability and remove the simulated mount subtree ourselves
+	// first: under a restrictive umask a read-only (0o555) mountpoint left
+	// for t.TempDir's recursive RemoveAll can surface an ENOTEMPTY teardown
+	// error on some runners. Cleaning it explicitly makes the fixture's
+	// teardown deterministic and leaves the framework cleanup a no-op.
+	t.Cleanup(func() {
+		_ = os.Chmod(mnt, 0o700)
+		_ = os.RemoveAll(mnt)
+	})
 	h.exec.cfg.fsOf = func(p string, _ *os.Root) (safedir.FSID, error) {
 		if p == mnt || strings.HasPrefix(p, mnt+"/") {
 			return safedir.FSID{Dev: 1, Mnt: 2}, nil
