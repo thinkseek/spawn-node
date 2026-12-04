@@ -311,7 +311,9 @@ sleep 60
 			}
 		}
 		h := newNamespaceExecutorHarness(t, gatePath, pgBin, nil)
-		shortWork, serr := os.MkdirTemp("", "snm2-")
+		// ADR-012: keep the work root under short /tmp so nothing beneath
+		// it (including UNIX sockets) inherits a long TMPDIR path.
+		shortWork, serr := os.MkdirTemp("/tmp", "sn-m2-")
 		if serr != nil {
 			t.Fatal(serr)
 		}

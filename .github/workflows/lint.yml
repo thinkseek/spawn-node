@@ -42,6 +42,39 @@ jobs:
       - name: Run go vet
         run: CGO_ENABLED=0 go vet ./...
 
+  go-test:
+    name: Go tests under ADR-012 (umask 0077, long TMPDIR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run go test with umask 0077 and a >=90-byte TMPDIR
+        run: |
+          set -euo pipefail
+          # ADR-012 (Cross-Repo CI & Test Hygiene Contract): the whole
+          # suite must pass under umask 0077 and with TMPDIR pointing at a
+          # path that is itself >=90 bytes long, so t.TempDir()-derived
+          # UNIX domain socket paths exercise the 108-byte sun_path bound
+          # instead of silently hiding SUN_LEN failures behind short paths.
+          long_tmp="${RUNNER_TEMP}/thinkseek_spawn_node-999-0123456789ab-20261204T033000Z-123456/work/tmp"
+          mkdir -p "$long_tmp"
+          if [ "${#long_tmp}" -lt 90 ]; then
+            echo "ADR-012 TMPDIR path is only ${#long_tmp} bytes; need >=90" >&2
+            exit 1
+          fi
+          umask 0077
+          export TMPDIR="$long_tmp"
+          # CGO_ENABLED=0 is mandatory on Linux: the sandbox package
+          # refuses to compile with cgo linked (sandbox/nocgo_linux.go).
+          CGO_ENABLED=0 go test -count=1 ./...
+
   scripts-lint:
     name: Shell / Python / whitespace lint
     runs-on: ubuntu-latest

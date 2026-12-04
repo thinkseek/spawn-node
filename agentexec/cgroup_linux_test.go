@@ -15,7 +15,11 @@ func TestHerdrCgroupSelfServedSocketShared(t *testing.T) {
 	if !ok {
 		t.Skip("no cgroup v2 on this host")
 	}
-	dir, err := os.MkdirTemp("", "hc") // short: unix socket paths are bounded
+	// Pin the socket directory under short /tmp instead of TMPDIR: the
+	// ADR-012 contract runs with a >=90-byte TMPDIR, and t.TempDir()/
+	// MkdirTemp("") paths would push core.sock past the 108-byte sun_path
+	// limit, so net.Listen would fail with "bind: invalid argument".
+	dir, err := os.MkdirTemp("/tmp", "sn-hc")
 	if err != nil {
 		t.Fatal(err)
 	}
