@@ -5,6 +5,7 @@ package agentexec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -16,8 +17,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thinkseek/spawn-node/sandbox"
 	"github.com/thinkseek/spawn-node/tiers"
 )
+
+func init() {
+	// Route the sandbox mount probe through the agentexec test binary's
+	// re-exec helper registry (TestMain in runtime2_test.go). Only tests
+	// whose helper itself performs a Go-side syscall.Mount use this; the
+	// bwrap-only jails probe mount capability through bwrap in bwrapOrSkip.
+	testHelpers[sandbox.MountProbeHelper] = func([]string) int {
+		return sandbox.RunMountProbe()
+	}
+}
 
 // bwrapOrSkip is bwrap's path, or a skip when it (or unprivileged user
 // namespaces) is unavailable, unless SPAWN_REQUIRE_BWRAP=1 (N199, N252).
@@ -451,6 +463,16 @@ func jailAliasRun(args []string) int {
 // and JailProbe.Run fail closed; without one, Argv passes.
 func TestJailRefusesMaskAliases(t *testing.T) {
 	bwrap := bwrapOrSkip(t)
+	// This test's jail-alias-run helper performs a Go-side syscall.Mount
+	// inside its own user+mount namespace (not a bwrap mount), so it needs
+	// the Go-side mount capability in addition to a runnable bwrap. Skip
+	// only on the environmental denial; an unexpected probe error fails.
+	if err := sandbox.ProbeUnprivilegedMount(); err != nil {
+		if errors.Is(err, sandbox.ErrUnprivilegedMountDenied) {
+			t.Skipf("Go-side mounts unavailable here: %v", err)
+		}
+		t.Fatalf("sandbox mount probe failed unexpectedly: %v", err)
+	}
 	root := t.TempDir()
 	for _, d := range []string{"state", "homes/claude/sub", "homes/codex", "job/l0", "job/out", "pub"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
