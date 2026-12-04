@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -34,6 +35,9 @@ import (
 
 // TestMain lets the executor test binary re-exec itself as `sandbox-init`.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == sandbox.MountProbeHelper {
+		os.Exit(sandbox.RunMountProbe())
+	}
 	if len(os.Args) > 1 && os.Args[1] == "sandbox-init" {
 		os.Exit(sandbox.RunInit())
 	}
@@ -53,6 +57,16 @@ func requireNamespaceAndBwrap(t *testing.T) string {
 	}
 	if err := nsCmd.Run(); err != nil {
 		t.Skipf("user/mount namespaces unavailable: %v", err)
+	}
+	// clone alone can succeed where mount(2) inside the namespace is denied
+	// (locked-down CI hosts); require the real mount capability the
+	// bwrap/sandbox jobs need. Skip only on the environmental denial; an
+	// unexpected probe error is a defect and fails the test.
+	if err := sandbox.ProbeUnprivilegedMount(); err != nil {
+		if errors.Is(err, sandbox.ErrUnprivilegedMountDenied) {
+			t.Skipf("unprivileged mounts unavailable: %v", err)
+		}
+		t.Fatalf("sandbox mount probe failed unexpectedly: %v", err)
 	}
 	for _, cand := range []string{"/data00/spawn-toolchain/m2/bin/bwrap"} {
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
@@ -311,7 +325,9 @@ sleep 60
 			}
 		}
 		h := newNamespaceExecutorHarness(t, gatePath, pgBin, nil)
-		shortWork, serr := os.MkdirTemp("", "snm2-")
+		// ADR-012: keep the work root under short /tmp so nothing beneath
+		// it (including UNIX sockets) inherits a long TMPDIR path.
+		shortWork, serr := os.MkdirTemp("/tmp", "sn-m2-")
 		if serr != nil {
 			t.Fatal(serr)
 		}

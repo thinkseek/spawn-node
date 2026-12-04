@@ -88,6 +88,13 @@ func Extract(r io.Reader, dst string, opt Options) error {
 			if werr != nil || cerr != nil {
 				return errors.Join(werr, cerr)
 			}
+			// OpenFile mode bits are narrowed by the process umask, so
+			// apply the pack-declared mode explicitly (ADR-012 runs the
+			// suite under umask 0077): extraction must be deterministic and
+			// keep an executable pack entry executable regardless of umask.
+			if err := os.Chmod(target, mode); err != nil {
+				return fmt.Errorf("untar: %w", err)
+			}
 		case tar.TypeSymlink:
 			if opt.NoSymlinks {
 				return fmt.Errorf("untar: %s: symbolic link refused", h.Name)

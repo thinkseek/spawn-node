@@ -5,6 +5,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -34,6 +35,16 @@ func requireUserNS(t *testing.T) {
 	}
 	if err := ns.Run(); err != nil {
 		t.Skipf("user namespaces unavailable: %v", err)
+	}
+	// A clone-only probe passes on hosts whose LSM still denies mount(2)
+	// inside the namespace; the gate jobs need that mount, so probe it.
+	// Skip only on the environmental denial; an unexpected probe error is
+	// a real defect and fails the test.
+	if err := sandbox.ProbeUnprivilegedMount(); err != nil {
+		if errors.Is(err, sandbox.ErrUnprivilegedMountDenied) {
+			t.Skipf("unprivileged mounts unavailable: %v", err)
+		}
+		t.Fatalf("sandbox mount probe failed unexpectedly: %v", err)
 	}
 }
 
@@ -107,9 +118,20 @@ func TestGateCargoSubdirAliasedToCargoHomeHidesCredentials(t *testing.T) {
 // (both secrets) and a slot, both in fresh temporary directories.
 func gateFixture(t *testing.T) (home, cargo, slot string) {
 	t.Helper()
-	home = filepath.Join(resolved(t.TempDir()), "home")
+	// ADR-012: root the fixture in a short /tmp directory rather than
+	// TMPDIR. A test binds a herdr UNIX socket under home, and the
+	// contract's >=90-byte TMPDIR would make a t.TempDir() home push that
+	// socket past the 108-byte sun_path limit, failing net.Listen with
+	// EINVAL. /tmp is itself a gate shield root, so the home stays hidden
+	// inside the namespace exactly as it was under t.TempDir().
+	root, err := os.MkdirTemp("/tmp", "sn-gate-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	home = filepath.Join(root, "home")
 	cargo = filepath.Join(home, ".cargo")
-	slot = filepath.Join(resolved(t.TempDir()), "g14")
+	slot = filepath.Join(root, "g14")
 	for _, d := range []string{cargo, slot} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
