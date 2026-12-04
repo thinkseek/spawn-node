@@ -73,7 +73,11 @@ jobs:
           export TMPDIR="$long_tmp"
           # CGO_ENABLED=0 is mandatory on Linux: the sandbox package
           # refuses to compile with cgo linked (sandbox/nocgo_linux.go).
-          CGO_ENABLED=0 go test -count=1 ./...
+          # One authoritative -json run; the checked-in summary makes the
+          # privilege-gated skips (no unprivileged mount on stock runners)
+          # visible instead of letting a green run hide an untested sandbox.
+          CGO_ENABLED=0 go test -json -count=1 ./... | tee "$long_tmp/go-test.json"
+          python3 -I scripts/ci-go-test-summary.py "$long_tmp/go-test.json"
 
   scripts-lint:
     name: Shell / Python / whitespace lint
@@ -125,7 +129,7 @@ jobs:
           fi
 
       - name: Compile Python scripts
-        run: python3 -m py_compile scripts/check-docs.py
+        run: python3 -m py_compile scripts/check-docs.py scripts/ci-go-test-summary.py
 
       - name: ShellCheck
         # scripts/*.sh already includes scripts/test-check-docs.sh.
