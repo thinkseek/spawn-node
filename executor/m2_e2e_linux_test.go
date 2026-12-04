@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -59,9 +60,13 @@ func requireNamespaceAndBwrap(t *testing.T) string {
 	}
 	// clone alone can succeed where mount(2) inside the namespace is denied
 	// (locked-down CI hosts); require the real mount capability the
-	// bwrap/sandbox jobs need so those environments skip instead of failing.
+	// bwrap/sandbox jobs need. Skip only on the environmental denial; an
+	// unexpected probe error is a defect and fails the test.
 	if err := sandbox.ProbeUnprivilegedMount(); err != nil {
-		t.Skipf("unprivileged mounts unavailable: %v", err)
+		if errors.Is(err, sandbox.ErrUnprivilegedMountDenied) {
+			t.Skipf("unprivileged mounts unavailable: %v", err)
+		}
+		t.Fatalf("sandbox mount probe failed unexpectedly: %v", err)
 	}
 	for _, cand := range []string{"/data00/spawn-toolchain/m2/bin/bwrap"} {
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
