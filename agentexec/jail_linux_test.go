@@ -16,17 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thinkseek/spawn-node/sandbox"
 	"github.com/thinkseek/spawn-node/tiers"
 )
-
-func init() {
-	// Route the cross-package mount probe through the agentexec test
-	// binary's re-exec helper registry (TestMain in runtime2_test.go).
-	testHelpers[sandbox.MountProbeHelper] = func([]string) int {
-		return sandbox.RunMountProbe()
-	}
-}
 
 // bwrapOrSkip is bwrap's path, or a skip when it (or unprivileged user
 // namespaces) is unavailable, unless SPAWN_REQUIRE_BWRAP=1 (N199, N252).
@@ -45,11 +36,19 @@ func bwrapOrSkip(t *testing.T) string {
 		fail("bwrap cannot make namespaces here: %v: %s", err, out)
 		return ""
 	}
-	// bwrap may launch while the LSM still denies the sandbox helper's
-	// mount(2); require the same unprivileged-mount capability the jail
-	// uses so locked-down CI hosts skip instead of failing inside bwrap.
-	if err := sandbox.ProbeUnprivilegedMount(); err != nil {
-		fail("unprivileged mounts unavailable here: %v", err)
+	// The jail delegates its mounts to bwrap itself (see Argv in jail.go:
+	// --ro-bind/--tmpfs with --unshare-pid/--unshare-ipc), so mount
+	// capability must be probed through the selected bwrap binary rather
+	// than through the Go sandbox helper. A setuid bwrap or an AppArmor
+	// profile may grant bwrap mounts while Go-side mount(2) stays denied;
+	// probing the wrong mechanism would skip (or, under
+	// SPAWN_REQUIRE_BWRAP=1, fail) runnable jails.
+	if out, err := exec.Command(p,
+		"--ro-bind", "/", "/",
+		"--unshare-pid", "--unshare-ipc",
+		"--size", "65536", "--tmpfs", "/tmp",
+		"--", "/bin/true").CombinedOutput(); err != nil {
+		fail("bwrap cannot mount tmpfs here: %v: %s", err, out)
 		return ""
 	}
 	return p

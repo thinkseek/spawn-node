@@ -5,6 +5,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -36,10 +37,14 @@ func requireUserNS(t *testing.T) {
 		t.Skipf("user namespaces unavailable: %v", err)
 	}
 	// A clone-only probe passes on hosts whose LSM still denies mount(2)
-	// inside the namespace; the gate jobs need that mount, so probe it and
-	// skip on locked-down CI runners rather than failing mid-sandbox.
+	// inside the namespace; the gate jobs need that mount, so probe it.
+	// Skip only on the environmental denial; an unexpected probe error is
+	// a real defect and fails the test.
 	if err := sandbox.ProbeUnprivilegedMount(); err != nil {
-		t.Skipf("unprivileged mounts unavailable: %v", err)
+		if errors.Is(err, sandbox.ErrUnprivilegedMountDenied) {
+			t.Skipf("unprivileged mounts unavailable: %v", err)
+		}
+		t.Fatalf("sandbox mount probe failed unexpectedly: %v", err)
 	}
 }
 
