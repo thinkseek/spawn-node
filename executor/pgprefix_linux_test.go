@@ -35,6 +35,12 @@ func requireUserNS(t *testing.T) {
 	if err := ns.Run(); err != nil {
 		t.Skipf("user namespaces unavailable: %v", err)
 	}
+	// A clone-only probe passes on hosts whose LSM still denies mount(2)
+	// inside the namespace; the gate jobs need that mount, so probe it and
+	// skip on locked-down CI runners rather than failing mid-sandbox.
+	if err := sandbox.ProbeUnprivilegedMount(); err != nil {
+		t.Skipf("unprivileged mounts unavailable: %v", err)
+	}
 }
 
 // runGatePlan runs plan in the namespace helper; its outcome and output.

@@ -22,6 +22,9 @@ import (
 
 // TestMain lets the test binary act as `spawn-node sandbox-init`.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == MountProbeHelper {
+		os.Exit(RunMountProbe())
+	}
 	if len(os.Args) > 1 && os.Args[1] == "sandbox-init" {
 		os.Exit(RunInit())
 	}
@@ -76,6 +79,12 @@ func userNamespacesWork(t *testing.T) {
 	}
 	if err := cmd.Run(); err != nil {
 		t.Skipf("user namespaces unavailable here (probe P1 fails): %v", err)
+	}
+	// P2: clone can succeed while mount(2) inside the namespace is denied
+	// (EPERM/EACCES under locked-down CI LSMs); exercise the real mount so
+	// such a host skips instead of failing every sandbox test at runtime.
+	if err := ProbeUnprivilegedMount(); err != nil {
+		t.Skipf("unprivileged mounts unavailable here (probe P2 fails): %v", err)
 	}
 	if os.Getuid() == 0 {
 		t.Skip("run as a normal user: as root the ro000 assertion is moot (CAP_DAC_OVERRIDE in the parent namespace)")
