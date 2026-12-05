@@ -622,6 +622,9 @@ func Run(ctx context.Context, o Options) error {
 	rustupHome := resolveRustupHome(c.RustupHome, os.Getenv("RUSTUP_HOME"), home)
 	n.Syncer, err = nodesync.New(nodesync.Config{
 		Root: o.Root, Store: store, Fetcher: fetcher, Static: base.HoldsMap(),
+		// Platform holds derived from the enrolled spec's labels satisfy
+		// os/arch gate requirements without being written into spec.holds.
+		Derived:    base.DerivedPlatformHolds(),
 		WebInstall: c.WebInstall, ToolchainInstall: c.ToolchainInstall,
 		RustupHome: rustupHome, Logf: logf,
 	})

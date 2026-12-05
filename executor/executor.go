@@ -679,7 +679,17 @@ func (j *Job) run() {
 	}()
 	j.setPhase("fetching")
 	meta := result.Meta{JobID: j.g.JobID, LeaseEpoch: j.g.LeaseEpoch}
+	// Env is snapshotted in Config at daemon startup, before need_sync has
+	// installed the toolchain; refresh the reported toolchain from the
+	// syncer's current hold so meta.Env.Toolchain reflects the live synced
+	// channel rather than the stale boot-time value. Only a non-empty live
+	// hold overrides the configured snapshot.
 	env := e.cfg.Env
+	if e.cfg.Syncer != nil {
+		if toolchain := e.cfg.Syncer.Holds()["toolchain"]; toolchain != "" {
+			env.Toolchain = toolchain
+		}
+	}
 	meta.Env = &env
 	in, err := j.prepare(&cleanups, &meta)
 	if err != nil {

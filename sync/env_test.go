@@ -438,3 +438,110 @@ func TestRustupHomeTrailingSlashCleaned(t *testing.T) {
 		t.Fatalf("stamp = %q, want cleaned path %q with no trailing slash", got, want)
 	}
 }
+
+// TestSyncerDerivedPlatformHolds verifies that label-derived platform
+// holds satisfy Has for os/arch requirements, are rejected on mismatch or
+// empty values, and stay out of Holds() (the wire spec.holds).
+func TestSyncerDerivedPlatformHolds(t *testing.T) {
+	root := t.TempDir()
+	derived := map[string]string{"os": "linux", "arch": "x86_64", "empty": ""}
+	s := newEnvSyncer(t, root, Config{
+		Static:  map[string]string{"pg": "16"},
+		Derived: derived,
+	})
+
+	// New clones Derived and drops empty values.
+	if v, ok := s.cfg.Derived["empty"]; ok || v != "" {
+		t.Fatalf("Derived clone kept an empty-value entry: %v", s.cfg.Derived)
+	}
+	if s.cfg.Derived["os"] != "linux" || s.cfg.Derived["arch"] != "x86_64" || len(s.cfg.Derived) != 2 {
+		t.Fatalf("Derived clone = %v, want os=linux arch=x86_64", s.cfg.Derived)
+	}
+
+	for _, tc := range []struct {
+		key, value string
+		want       bool
+	}{
+		{"os", "linux", true},
+		{"arch", "x86_64", true},
+		{"pg", "16", true}, // explicit Static holds keep working
+		{"os", "macos", false},
+		{"arch", "aarch64", false},
+		{"os", "linux ", false}, // exact value match only
+		{"os", "LINUX", false},
+		{"os", "", false}, // an empty requirement value is never held
+		{"arch", "", false},
+		{"gpu", "x", false}, // a key with no derived/static hold
+	} {
+		if got := s.Has(tc.key, tc.value); got != tc.want {
+			t.Errorf("Has(%q, %q) = %v, want %v", tc.key, tc.value, got, tc.want)
+		}
+	}
+
+	// Derived keys must not be reported by Holds(): that map is what feeds
+	// the registered wire spec.holds and the sync need computation.
+	h := s.Holds()
+	for _, key := range []string{"os", "arch"} {
+		if v, ok := h[key]; ok {
+			t.Errorf("Holds() leaked derived key %s=%q: %v", key, v, h)
+		}
+	}
+	if h["pg"] != "16" {
+		t.Errorf("Holds()[pg] = %q, want 16; full %v", h["pg"], h)
+	}
+}
+
+// Explicit Static holds take precedence over Derived for the same key, while
+// other derived keys still apply.
+func TestSyncerExplicitStaticPrecedenceOverDerived(t *testing.T) {
+	root := t.TempDir()
+	s := newEnvSyncer(t, root, Config{
+		Static:  map[string]string{"os": "macos"},
+		Derived: map[string]string{"os": "linux", "arch": "x86_64"},
+	})
+	if !s.Has("os", "macos") {
+		t.Error("explicit Static os=macos must satisfy Has(os, macos)")
+	}
+	if s.Has("os", "linux") {
+		t.Error("Derived os=linux must not override explicit Static os=macos")
+	}
+	if !s.Has("arch", "x86_64") {
+		t.Error("Derived arch=x86_64 still applies when os is explicitly held")
+	}
+	if h := s.Holds(); h["os"] != "macos" {
+		t.Errorf("Holds()[os] = %q, want explicit macos; full %v", h["os"], h)
+	}
+}
+
+// New snapshots the caller's Derived map: mutating, replacing or deleting
+// entries in that map after construction cannot change the Syncer's answers.
+func TestSyncerDerivedCloneImmuneToCallerMutation(t *testing.T) {
+	root := t.TempDir()
+	caller := map[string]string{"os": "linux", "arch": "x86_64"}
+	s := newEnvSyncer(t, root, Config{Derived: caller})
+
+	if !s.Has("os", "linux") || !s.Has("arch", "x86_64") {
+		t.Fatalf("initial derived holds not satisfied: %v", s.cfg.Derived)
+	}
+
+	caller["os"] = "macos"
+	caller["arch"] = "aarch64"
+	caller["new"] = "value"
+	delete(caller, "arch")
+
+	if !s.Has("os", "linux") {
+		t.Error("caller mutation changed the cloned Derived os from linux")
+	}
+	if s.Has("os", "macos") {
+		t.Error("caller mutation leaked os=macos into the Syncer")
+	}
+	if !s.Has("arch", "x86_64") {
+		t.Error("caller delete of arch changed the cloned Derived")
+	}
+	if s.Has("arch", "aarch64") {
+		t.Error("caller mutation leaked arch=aarch64 into the Syncer")
+	}
+	if s.Has("new", "value") {
+		t.Error("caller-added key leaked into the cloned Derived")
+	}
+}

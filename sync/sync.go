@@ -46,6 +46,14 @@ type Config struct {
 	ToolchainInstall []string
 	// Static holds fixed at setup (pg, and toolchain when not synced).
 	Static map[string]string
+	// Derived holds are platform facts computed from spec.Labels (for
+	// example "os" -> "linux"/"macos" and "arch" -> "x86_64"/"aarch64").
+	// They satisfy Has(key, value) for gate requirements when the key is
+	// not explicitly held in Static/Holds, but they are never included in
+	// Holds(), so the wire spec.holds the node registers is unchanged. New
+	// copies the map (dropping empty values); the caller may mutate its own
+	// map afterwards without affecting the Syncer.
+	Derived map[string]string
 	// Env is the environment handed to the install commands. When nil,
 	// New inherits only a strict allowlist from the process environment:
 	// PATH, HOME, LANG, TMPDIR, RUSTUP_HOME and CARGO_HOME. Database
@@ -88,6 +96,18 @@ func New(cfg Config) (*Syncer, error) {
 	}
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
+	}
+	// Snapshot Derived into a fresh map with empty values dropped, so a
+	// later mutation of the caller's map (or reuse of the same Config map)
+	// cannot race or change what Has reports.
+	if len(cfg.Derived) > 0 {
+		derived := make(map[string]string, len(cfg.Derived))
+		for key, value := range cfg.Derived {
+			if value != "" {
+				derived[key] = value
+			}
+		}
+		cfg.Derived = derived
 	}
 	if cfg.Env == nil {
 		cfg.Env = defaultEnv()
@@ -176,7 +196,15 @@ func (s *Syncer) Has(key, value string) bool {
 	case "web_lock":
 		return proto.IsLowerHex(value, 64) && isDir(filepath.Join(s.WebDir(value), "node_modules"))
 	}
-	return s.Holds()[key] == value
+	if value == "" {
+		return false
+	}
+	// Explicit holds (Static plus the live registry/web_lock/toolchain
+	// versions) win over label-derived platform holds.
+	if v, ok := s.Holds()[key]; ok && v != "" {
+		return v == value
+	}
+	return s.cfg.Derived[key] == value
 }
 
 func isDir(p string) bool {
