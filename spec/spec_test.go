@@ -178,11 +178,11 @@ func TestDerivedPlatformHoldsAndEffectiveHoldsMap(t *testing.T) {
 			wantEff: map[string]string{"os": "macos", "arch": "x86_64"},
 		},
 		{
-			name:     "explicit empty os value is filled by derivation",
+			name:     "explicit empty os value is preserved, no derivation fallback",
 			labels:   []string{"linux"},
 			rawHolds: spec.Ordered[string]{{K: "os", V: ""}, {K: "pg", V: "16"}},
 			wantDer:  map[string]string{"os": "linux"},
-			wantEff:  map[string]string{"os": "linux", "pg": "16"},
+			wantEff:  map[string]string{"os": "", "pg": "16"},
 		},
 	}
 	for _, tc := range cases {
@@ -240,5 +240,44 @@ func TestEffectiveHoldsMapDoesNotChangeWireHolds(t *testing.T) {
 	}
 	if got := s.HoldsMap(); !maps.Equal(got, map[string]string{"pg": "16"}) {
 		t.Fatalf("wire HoldsMap changed after EffectiveHoldsMap: %v", got)
+	}
+}
+
+// TestEffectiveHoldsMapPreservesExplicitEmptyPlatformHolds pins the
+// key-presence precedence from review R1 P1 #2: an explicit holds.os or
+// holds.arch present with an empty value must stay "" in EffectiveHoldsMap
+// and must NOT be back-filled from the labels, matching the gateway's
+// `not (spec.holds ? 'os')` and the Rust `holds.os.is_none()` semantics.
+func TestEffectiveHoldsMapPreservesExplicitEmptyPlatformHolds(t *testing.T) {
+	s := &spec.Spec{
+		Name:   "n",
+		CellID: "c0",
+		Labels: []string{"linux", "x86_64"},
+		Holds: spec.Ordered[string]{
+			{K: "os", V: ""},
+			{K: "arch", V: ""},
+			{K: "pg", V: "16"},
+		},
+	}
+	if der := s.DerivedPlatformHolds(); !maps.Equal(der, map[string]string{"os": "linux", "arch": "x86_64"}) {
+		t.Fatalf("DerivedPlatformHolds = %v, want linux/x86_64 from labels", der)
+	}
+	eff := s.EffectiveHoldsMap()
+	for _, key := range []string{"os", "arch"} {
+		v, ok := eff[key]
+		if !ok {
+			t.Errorf("EffectiveHoldsMap dropped the explicit empty key %q: %v", key, eff)
+			continue
+		}
+		if v != "" {
+			t.Errorf("EffectiveHoldsMap[%q] = %q, want preserved empty; label derivation must not fill an explicit key (map=%v)", key, v, eff)
+		}
+	}
+	if eff["pg"] != "16" {
+		t.Errorf("EffectiveHoldsMap[pg] = %q, want 16; map=%v", eff["pg"], eff)
+	}
+	// The wire ordered holds are untouched by the effective view.
+	if wire := s.HoldsMap(); wire["os"] != "" || wire["arch"] != "" || wire["pg"] != "16" {
+		t.Fatalf("HoldsMap = %v", wire)
 	}
 }

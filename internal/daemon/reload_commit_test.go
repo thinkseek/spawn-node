@@ -287,3 +287,41 @@ func TestGCPassKeepsItsWorkDirs(t *testing.T) {
 		return k == quota/object/4
 	})
 }
+
+// TestReloadUpdatesDerivedPlatformHolds covers review R1 P1 #1/#3 at the
+// daemon boundary: a node booted with labels that carry no arch token does
+// not hold arch=x86_64, and a config reload that adds the amd64 alias
+// commits a new spec whose DerivedPlatformHolds are pushed into the live
+// Syncer via SetDerived, so gate admission flips to arch=x86_64 without a
+// restart. The tier label is held constant so the reload is not refused on
+// a tier change.
+func TestReloadUpdatesDerivedPlatformHolds(t *testing.T) {
+	n := newNode(t)
+	path := filepath.Join(t.TempDir(), "node.json")
+	boot := `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"labels":["linux","tier:tmpfs-bwrap"]}`
+	writeConfig(t, path, boot)
+	n.cfg, _ = LoadConfig(path)
+	d := n.startWith(func(o *Options) { o.ConfigPath = path })
+
+	if d.Syncer.Has("arch", "x86_64") {
+		t.Fatal("boot node with no arch label already holds arch=x86_64")
+	}
+	if !d.Syncer.Has("os", "linux") {
+		t.Fatal("boot node should derive os=linux from its labels")
+	}
+
+	writeConfig(t, path, `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"labels":["linux","tier:tmpfs-bwrap","amd64"]}`)
+	res := d.Reload(context.Background(), path)
+	if res.Event != EventReloaded {
+		t.Fatalf("labels reload = %+v", res)
+	}
+	if !d.Syncer.Has("arch", "x86_64") {
+		t.Error("after adding amd64 to labels, the Syncer does not derive arch=x86_64")
+	}
+	if d.Syncer.Has("arch", "aarch64") {
+		t.Error("the amd64 label must derive arch=x86_64, not aarch64")
+	}
+	if !d.Syncer.Has("os", "linux") {
+		t.Error("the os=linux derived hold was lost across the reload")
+	}
+}
