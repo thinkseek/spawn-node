@@ -5,6 +5,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,17 @@ import (
 type Gateway struct {
 	base   url.URL
 	Client *http.Client
+}
+
+// TLSConfig returns a shallow clone of the gateway client's TLSConfig when configured.
+func (g *Gateway) TLSConfig() *tls.Config {
+	if g == nil || g.Client == nil || g.Client.Transport == nil {
+		return nil
+	}
+	if tr, ok := g.Client.Transport.(*http.Transport); ok && tr.TLSClientConfig != nil {
+		return tr.TLSClientConfig.Clone()
+	}
+	return nil
 }
 
 // ParseGateway accepts https://host[:port][/prefix]. Plain http is

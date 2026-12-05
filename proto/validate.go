@@ -32,6 +32,7 @@ const (
 	MaxEventKeyBytes          = 256
 	MaxNodeLocalTerminalBytes = 128
 	AgentEventsPath           = "/node/v1/agent-events"
+	TerminalBridgePath        = "/node/v1/terminal-bridge"
 )
 
 var targetRE = regexp.MustCompile(`^/node/v1/[A-Za-z0-9._:/-]{1,220}(\?[A-Za-z0-9._=&-]{1,200})?$`)
@@ -257,7 +258,7 @@ func CapFor(method, target string) (int, bool) {
 		return MaxCheckpointBody, true
 	case method == "POST" && strings.HasPrefix(path, "/node/v1/jobs/") && strings.HasSuffix(path, "/result"):
 		return MaxResultMeta, true // the signed metadata line
-	case method == "GET" && (strings.HasPrefix(path, "/node/v1/artifacts/") || path == "/node/v1/registry-manifest"):
+	case method == "GET" && (strings.HasPrefix(path, "/node/v1/artifacts/") || path == "/node/v1/registry-manifest" || path == TerminalBridgePath):
 		return 0, true
 	}
 	return 0, false
