@@ -159,13 +159,11 @@ func pemPrivateKeys(text string) string {
 	// marker (which rescanned the whole remainder for thousands of
 	// markers packed on one line).
 	cachedNL := -1
-	// noRowsBelowLineEnd records a line end whose below-line region was
-	// actually scanned and counted zero key rows. A later lone BEGIN
-	// sharing that line end sees the identical below region and may skip
-	// its rescan: with zero rows neither beyondGutter (needs count>0)
-	// nor beyondText (needs count>=pemKeyRun) can produce a below cut.
-	// It is updated only from a rowsBelow call that ran the scan.
-	noRowsBelowLineEnd := -1
+	// belowCache memoizes the scan of the region after that line's
+	// newline; all lone BEGINs on the same line share the region, so it
+	// is scanned at most once per line end regardless of how many key
+	// rows lie below (0, 1 or 2+).
+	var belowCache belowLineCache
 	for {
 		start, stop, begins, ok := pemMarker(text, at, []string{"BEGIN ", "END "})
 		if !ok {
@@ -198,16 +196,42 @@ func pemPrivateKeys(text string) string {
 					cachedNL = stop + nl
 				}
 			}
-			below := text[stop:]
-			lineLen := cachedNL - stop
-			skipBelow := cachedNL == noRowsBelowLineEnd
-			inline, rs, re, rowsFound := rowsBelow(below, lineLen, skipBelow)
-			if !skipBelow && lineLen < len(below) && !rowsFound {
-				noRowsBelowLineEnd = cachedNL
-			}
+			lineEnd := cachedNL
+			inline, beyond := besideMarker(text[stop:lineEnd], false)
 			cuts[0] = cutRange{start, stop + inline}
-			cuts[1] = cutRange{stop + rs, stop + re}
+			cuts[1] = cutRange{}
 			ncuts = 2
+			// beyondEnd closes the key on the marker's own line: never scan
+			// the rows below, so N same-line beyondEnd markers stay linear
+			// instead of each re-scanning the below block.
+			if beyond != beyondEnd {
+				// The region below this physical line is identical for every
+				// lone BEGIN on the line; scan it at most once per line end.
+				var count, rs, re int
+				if lineEnd < len(text) {
+					count, rs, re = belowCache.scan(text, lineEnd)
+				}
+				switch beyond {
+				case beyondGutter:
+					if count > 0 {
+						// Gutter-only marker line: the below rows join the
+						// marker's contiguous cut, extended to the last row.
+						cuts[0] = cutRange{start, lineEnd + 1 + re}
+					}
+				case beyondText:
+					if count >= pemKeyRun {
+						// A run of rows past the marker-line prose is its own
+						// cut. An armor prelude (rs > 0) is included from the
+						// first byte after the line newline; otherwise the cut
+						// starts at the body start (lineEnd+1+rs).
+						from := lineEnd + 1 + rs
+						if rs > 0 {
+							from = lineEnd + 1
+						}
+						cuts[1] = cutRange{from, lineEnd + 1 + re}
+					}
+				}
+			}
 		default:
 			block := strings.HasSuffix(text[:stop], " BLOCK-----")
 			inline, rs, re := rowsAbove(text[at:start], block)
@@ -369,22 +393,20 @@ func armorHeader(line string) bool {
 	return true
 }
 
-// armorBodyStart returns the offset in below where the base64 body starts
+// armorBodyStart returns the offset in afterNL where the base64 body starts
 // after the armor prelude immediately following a lone BEGIN marker's own
-// line, whose remainder is lineLen bytes of below: zero or more armorHeader
-// lines followed by exactly one blank line (a bare blank line is the
-// zero-header case). It returns (0, false) when the first line is a key row
-// or other text, or when header lines are not closed by a blank line: a
-// malformed prelude is not stepped over so it cannot over-redact prose.
-func armorBodyStart(below string, lineLen int) (int, bool) {
-	offset := lineLen + 1
-	if offset > len(below) {
-		return 0, false
-	}
+// line; afterNL is the text strictly after that line's '\n' (text[lineEnd+1:]).
+// The prelude is zero or more armorHeader lines followed by exactly one blank
+// line (a bare blank line is the zero-header case). It returns (0, false)
+// when the first line is a key row or other text, or when header lines are
+// not closed by a blank line: a malformed prelude is not stepped over so it
+// cannot over-redact prose.
+func armorBodyStart(afterNL string) (int, bool) {
+	offset := 0
 	// SplitSeq yields lines lazily: the scan returns at the first
 	// non-header/blank line, so a huge remaining suffix is never split
 	// into a full []string up front.
-	for line := range strings.SplitSeq(below[offset:], "\n") {
+	for line := range strings.SplitSeq(afterNL, "\n") {
 		start := offset
 		end := start + len(line)
 		if armorHeader(line) {
@@ -392,7 +414,7 @@ func armorBodyStart(below string, lineLen int) (int, bool) {
 			continue
 		}
 		if trimGutter(unnumbered(line)) == "" {
-			return min(end+1, len(below)), true
+			return min(end+1, len(afterNL)), true
 		}
 		return 0, false
 	}
@@ -573,33 +595,52 @@ func besideMarkerBackward(line string) (far int, beyond pemBeyond) {
 	return 0, classifyMarkerRest(line)
 }
 
-// rowsBelow scans the key rows after a lone BEGIN marker's own line (below is
-// text immediately after the marker stop). lineLen is the byte length of the
-// marker's own line within below (its '\n' is at below[lineLen]; when the
-// line runs to EOF lineLen == len(below)). When skipBelow is set, an earlier
-// lone BEGIN on the same physical line already scanned the identical region
-// below the line and found zero key rows, so only the marker-line token
-// classification runs. It returns the marker-cut extension (lastEnd when
-// gutter-only, else the inline distance), an optional own cut
-// [cutStart, cutEnd) relative to below for a run of rows past other text,
-// and rowsFound reporting whether the below scan counted at least one key
-// row (always false when the scan is skipped).
-func rowsBelow(below string, lineLen int, skipBelow bool) (inline int, cutStart, cutEnd int, rowsFound bool) {
-	line := below[:lineLen]
-	inline, beyond := besideMarker(line, false)
-	if skipBelow {
-		return inline, 0, 0, false
+// belowLineCache memoizes the key-row scan of the region immediately below a
+// marker line. Every lone BEGIN packed on the same physical line shares that
+// region (text[lineEnd+1:], where lineEnd is the absolute offset of the
+// line's '\n'), so the armor-prelude walk and the row loop run at most once
+// per line end; markers on later lines use a different lineEnd and rescan.
+type belowLineCache struct {
+	lineEnd int // absolute '\n' offset of the cached marker line
+	count   int // key rows counted in text[lineEnd+1:]
+	rs      int // counted-run/body start relative to text[lineEnd+1:]
+	re      int // counted-run exclusive end relative to text[lineEnd+1:]
+	ready   bool
+}
+
+// scan returns the cached below-line scan for lineEnd, running scanRowsBelow
+// once on text[lineEnd+1:] when the line end changes. The caller must only
+// call it when lineEnd < len(text) (so the suffix slice is in bounds).
+func (c *belowLineCache) scan(text string, lineEnd int) (count, rs, re int) {
+	if !c.ready || c.lineEnd != lineEnd {
+		c.lineEnd = lineEnd
+		c.count, c.rs, c.re = scanRowsBelow(text[lineEnd+1:])
+		c.ready = true
 	}
-	bodyStart, ok := armorBodyStart(below, lineLen)
+	return c.count, c.rs, c.re
+}
+
+// scanRowsBelow scans the key rows in afterNL, the text strictly after a lone
+// BEGIN marker's own line newline. It steps over an armor prelude (headers
+// closed by a blank line) and then counts key rows lazily until the first
+// rejected row. It returns count and the [rs, re) span of the counted run
+// relative to afterNL: rs is the body start (0 when no prelude was stepped
+// over) and re is the exclusive end of the last counted row. It allocates no
+// slice and is O(len(afterNL) visited) — the loop stops at the first row
+// that is not a key row.
+func scanRowsBelow(afterNL string) (count, rs, re int) {
+	if afterNL == "" {
+		return 0, 0, 0
+	}
+	bodyStart, ok := armorBodyStart(afterNL)
 	if !ok {
-		bodyStart = min(lineLen+1, len(below))
+		bodyStart = 0
 	}
 	pos := bodyStart
-	count := 0
 	lastEnd := bodyStart
 	// Lazy line iteration: the loop breaks at the first row that is not a
 	// key row, so the rest of the suffix is never eagerly split.
-	for row := range strings.SplitSeq(below[bodyStart:], "\n") {
+	for row := range strings.SplitSeq(afterNL[bodyStart:], "\n") {
 		end := pos + len(row)
 		length := len(keyRow(row))
 		if length >= pemLastRowMin {
@@ -611,28 +652,7 @@ func rowsBelow(below string, lineLen int, skipBelow bool) (inline int, cutStart,
 		}
 		pos = end + 1
 	}
-	rowsFound = count > 0
-	// beyondEnd means the key's short last token already ends the key on the
-	// marker line; the below scan above only feeds the zero-row cache.
-	if beyond == beyondEnd {
-		return inline, 0, 0, rowsFound
-	}
-	prelude := bodyStart > lineLen+1
-	switch beyond {
-	case beyondGutter:
-		if count > 0 {
-			return lastEnd, 0, 0, rowsFound
-		}
-	case beyondText:
-		if count >= pemKeyRun {
-			start := bodyStart
-			if prelude {
-				start = lineLen + 1
-			}
-			return inline, start, lastEnd, rowsFound
-		}
-	}
-	return inline, 0, 0, rowsFound
+	return count, bodyStart, lastEnd
 }
 
 // rowsAbove scans the key rows before a lone END marker, where above is the
