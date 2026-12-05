@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,22 @@ const (
 	MaxBridgeWSPayload  = 256 * 1024
 	MaxStreamIDLen      = 64
 	MaxSnapshotVTBytes  = 192 * 1024
+
+	// Bridge attach modes carried by BridgeFrame.Mode on attach_open. An
+	// empty Mode is treated as observe so older gateways keep working.
+	BridgeAttachModeObserve     = "observe"
+	BridgeAttachModeInteractive = "interactive"
+
+	// MaxBridgeInteractiveDataPayload bounds a single gateway→node WireData
+	// frame written into an interactive attach stream.
+	MaxBridgeInteractiveDataPayload = 64 * 1024
+
+	// Bridge resize geometry contract for WireResize payloads
+	// (u16le cols + u16le rows, exactly 4 bytes).
+	BridgeResizeMinCols = 2
+	BridgeResizeMaxCols = 500
+	BridgeResizeMinRows = 2
+	BridgeResizeMaxRows = 200
 
 	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 )
@@ -169,23 +186,27 @@ type BridgeRpcError struct {
 }
 
 type BridgeFrame struct {
-	Kind                string                `json:"kind"`
-	Seq                 *uint64               `json:"seq,omitempty"`
-	Terminals           []NodeTerminalSummary `json:"terminals,omitempty"`
-	ID                  string                `json:"id,omitempty"`
-	Local               string                `json:"local,omitempty"`
-	Scope               BridgeScope           `json:"scope,omitempty"`
-	Snapshot            *RemoteRawSnapshot    `json:"snapshot,omitempty"`
-	Command             *BridgeRpcCommand     `json:"command,omitempty"`
-	Result              *BridgeRpcResult      `json:"result,omitempty"`
-	Error               *BridgeRpcError       `json:"error,omitempty"`
-	StreamID            string                `json:"stream_id,omitempty"`
-	Cols                *uint16               `json:"cols,omitempty"`
-	Rows                *uint16               `json:"rows,omitempty"`
-	ResizeNotifications *bool                 `json:"resize_notifications,omitempty"`
-	Bytes               *uint32               `json:"bytes,omitempty"`
-	Reason              string                `json:"reason,omitempty"`
-	TsMs                *uint64               `json:"ts_ms,omitempty"`
+	Kind      string                `json:"kind"`
+	Seq       *uint64               `json:"seq,omitempty"`
+	Terminals []NodeTerminalSummary `json:"terminals,omitempty"`
+	ID        string                `json:"id,omitempty"`
+	Local     string                `json:"local,omitempty"`
+	Scope     BridgeScope           `json:"scope,omitempty"`
+	// Mode is the optional attach mode for attach_open frames:
+	// "observe" (default when empty) or "interactive". Any other value is
+	// rejected with HTTP 400 invalid_params by the node session.
+	Mode                string             `json:"mode,omitempty"`
+	Snapshot            *RemoteRawSnapshot `json:"snapshot,omitempty"`
+	Command             *BridgeRpcCommand  `json:"command,omitempty"`
+	Result              *BridgeRpcResult   `json:"result,omitempty"`
+	Error               *BridgeRpcError    `json:"error,omitempty"`
+	StreamID            string             `json:"stream_id,omitempty"`
+	Cols                *uint16            `json:"cols,omitempty"`
+	Rows                *uint16            `json:"rows,omitempty"`
+	ResizeNotifications *bool              `json:"resize_notifications,omitempty"`
+	Bytes               *uint32            `json:"bytes,omitempty"`
+	Reason              string             `json:"reason,omitempty"`
+	TsMs                *uint64            `json:"ts_ms,omitempty"`
 }
 
 func EncodeInventoryFrame(seq uint64, terminals []NodeTerminalSummary) ([]byte, error) {
@@ -241,6 +262,54 @@ func DecodeBridgeBinaryFrame(frame []byte) (string, byte, []byte, error) {
 		return "", 0, nil, errors.New("bridge binary frame: invalid stream_id or wire_type")
 	}
 	return sid, wt, frame[3+idLen:], nil
+}
+
+// NormalizeBridgeAttachMode validates the optional attach_open Mode field.
+// An empty mode (frames from older gateways) normalizes to observe, which
+// keeps the protocol 100% backward compatible. A non-empty mode other than
+// "observe" or "interactive" is an invalid request.
+func NormalizeBridgeAttachMode(mode string) (string, error) {
+	switch mode {
+	case "":
+		return BridgeAttachModeObserve, nil
+	case BridgeAttachModeObserve, BridgeAttachModeInteractive:
+		return mode, nil
+	default:
+		return "", fmt.Errorf("bridge attach mode %q invalid: only %q or %q are allowed",
+			mode, BridgeAttachModeObserve, BridgeAttachModeInteractive)
+	}
+}
+
+// IsInteractiveAttachMode reports whether a normalized or raw Mode value
+// requests a bidirectional interactive attach. Only the exact
+// "interactive" value qualifies; everything else (including empty) is
+// fail-closed observe.
+func IsInteractiveAttachMode(mode string) bool {
+	return mode == BridgeAttachModeInteractive
+}
+
+// EncodeBridgeResizePayload encodes a WireResize payload as exactly four
+// bytes: u16le columns followed by u16le rows.
+func EncodeBridgeResizePayload(cols, rows uint16) [4]byte {
+	var p [4]byte
+	binary.LittleEndian.PutUint16(p[0:2], cols)
+	binary.LittleEndian.PutUint16(p[2:4], rows)
+	return p
+}
+
+// DecodeBridgeResizePayload decodes a WireResize payload. ok is false unless
+// the payload is exactly the 4-byte u16le cols+rows frame.
+func DecodeBridgeResizePayload(payload []byte) (cols, rows uint16, ok bool) {
+	if len(payload) != 4 {
+		return 0, 0, false
+	}
+	return binary.LittleEndian.Uint16(payload[0:2]), binary.LittleEndian.Uint16(payload[2:4]), true
+}
+
+// ValidBridgeResizeSize enforces the bridge resize geometry contract.
+func ValidBridgeResizeSize(cols, rows uint16) bool {
+	return cols >= BridgeResizeMinCols && cols <= BridgeResizeMaxCols &&
+		rows >= BridgeResizeMinRows && rows <= BridgeResizeMaxRows
 }
 
 func WSAcceptKey(secWebSocketKey string) string {

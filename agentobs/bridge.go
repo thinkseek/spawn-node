@@ -23,6 +23,14 @@ const (
 
 type BridgeAttachStream interface {
 	Credit(bytes uint32) error
+	// Write forwards raw gateway→node keyboard/input bytes into the
+	// attached terminal. Implementations MUST reject writes on
+	// observe-only streams; the session only calls Write for streams
+	// opened with Mode=interactive (fail-closed).
+	Write(data []byte) error
+	// Resize applies a new terminal geometry (u16le cols/rows contract).
+	// Implementations MUST reject resizes on observe-only streams.
+	Resize(cols, rows uint16) error
 	Close()
 }
 
@@ -30,7 +38,10 @@ type BridgeBackend interface {
 	List(ctx context.Context) ([]proto.NodeTerminalSummary, error)
 	Snapshot(ctx context.Context, local string, scope proto.BridgeScope) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError)
 	Rpc(ctx context.Context, local string, scope proto.BridgeScope, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError)
-	Attach(ctx context.Context, local string, scope proto.BridgeScope, cols, rows uint16, emit func(wireType byte, payload []byte) bool) (BridgeAttachStream, bool, *proto.BridgeRpcError)
+	// Attach opens a terminal stream. interactive is true only when the
+	// attach_open frame carried Mode="interactive"; observe attaches
+	// (including the default empty Mode) must stay read-only.
+	Attach(ctx context.Context, local string, scope proto.BridgeScope, interactive bool, cols, rows uint16, emit func(wireType byte, payload []byte) bool) (BridgeAttachStream, bool, *proto.BridgeRpcError)
 }
 
 type BridgeConfig struct {
@@ -96,7 +107,7 @@ func (b *TerminalBridge) runOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s := &bridgeSession{b: b, ws: ws, streams: map[string]BridgeAttachStream{}}
+	s := &bridgeSession{b: b, ws: ws, streams: map[string]*bridgeStreamEntry{}}
 	defer s.closeAllStreams()
 	sCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -119,42 +130,54 @@ func (b *TerminalBridge) runOnce(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if op != wsOpText {
-			continue
+		switch op {
+		case wsOpText:
+			var frame proto.BridgeFrame
+			if err := json.Unmarshal(pl, &frame); err != nil {
+				return err
+			}
+			s.handleFrame(sCtx, frame)
+		case wsOpBinary:
+			// Gateway→node binary frames carry browser input/resize for
+			// interactive streams (same EncodeBridgeBinaryFrame codec).
+			s.handleBinaryFrame(pl)
 		}
-		var frame proto.BridgeFrame
-		if err := json.Unmarshal(pl, &frame); err != nil {
-			return err
-		}
-		s.handleFrame(sCtx, frame)
 	}
+}
+
+// bridgeStreamEntry pairs an attached stream with its negotiated mode. The
+// interactive flag is the fail-closed gate for every inbound binary frame:
+// observe streams are never written or resized, even if a peer sends bytes.
+type bridgeStreamEntry struct {
+	st          BridgeAttachStream
+	interactive bool
 }
 
 type bridgeSession struct {
 	b        *TerminalBridge
 	ws       *wsConn
 	streamMu sync.Mutex
-	streams  map[string]BridgeAttachStream
+	streams  map[string]*bridgeStreamEntry
 }
 
 func (s *bridgeSession) closeAllStreams() {
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
-	for id, st := range s.streams {
-		st.Close()
+	for id, e := range s.streams {
+		e.st.Close()
 		delete(s.streams, id)
 	}
 }
 
 func (s *bridgeSession) removeStream(id string) {
 	s.streamMu.Lock()
-	st, ok := s.streams[id]
+	e, ok := s.streams[id]
 	if ok {
 		delete(s.streams, id)
 	}
 	s.streamMu.Unlock()
 	if ok {
-		st.Close()
+		e.st.Close()
 	}
 }
 
@@ -246,10 +269,10 @@ func (s *bridgeSession) handleFrame(ctx context.Context, f proto.BridgeFrame) {
 	case "attach_credit":
 		if f.Bytes != nil && *f.Bytes > 0 {
 			s.streamMu.Lock()
-			st := s.streams[f.StreamID]
+			e := s.streams[f.StreamID]
 			s.streamMu.Unlock()
-			if st != nil {
-				_ = st.Credit(*f.Bytes)
+			if e != nil {
+				_ = e.st.Credit(*f.Bytes)
 			}
 		}
 	case "attach_close":
@@ -267,6 +290,12 @@ func (s *bridgeSession) handleAttachOpen(ctx context.Context, f proto.BridgeFram
 		s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: f.StreamID, Error: &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: "invalid attach request"}})
 		return
 	}
+	mode, err := proto.NormalizeBridgeAttachMode(f.Mode)
+	if err != nil {
+		s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: f.StreamID, Error: &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: err.Error()}})
+		return
+	}
+	interactive := proto.IsInteractiveAttachMode(mode)
 	s.streamMu.Lock()
 	tooMany := len(s.streams) >= maxBridgeStreams
 	s.streamMu.Unlock()
@@ -294,7 +323,7 @@ func (s *bridgeSession) handleAttachOpen(ctx context.Context, f proto.BridgeFram
 		}
 		return ok
 	}
-	st, rn, rpcErr := s.b.cfg.Backend.Attach(ctx, f.Local, f.Scope, *f.Cols, *f.Rows, emit)
+	st, rn, rpcErr := s.b.cfg.Backend.Attach(ctx, f.Local, f.Scope, interactive, *f.Cols, *f.Rows, emit)
 	if rpcErr != nil {
 		s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: sid, Error: rpcErr})
 		return
@@ -306,7 +335,49 @@ func (s *bridgeSession) handleAttachOpen(ctx context.Context, f proto.BridgeFram
 		s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: sid, Error: &proto.BridgeRpcError{Status: 409, Kind: "conflict", Message: "duplicate stream_id"}})
 		return
 	}
-	s.streams[sid] = st
+	s.streams[sid] = &bridgeStreamEntry{st: st, interactive: interactive}
 	s.streamMu.Unlock()
 	s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: sid, ResizeNotifications: &rn})
+}
+
+// handleBinaryFrame dispatches a gateway→node binary bridge frame to the
+// stream it names. The gate is deliberately fail-closed: a frame for an
+// unknown stream, a malformed frame, or any frame targeting an
+// observe-mode stream is ignored without touching the terminal. Only
+// validated WireData (non-empty, <= 64 KiB) and WireResize (exactly
+// 4 bytes, geometry within the contract bounds) reach the stream.
+func (s *bridgeSession) handleBinaryFrame(pl []byte) {
+	sid, wt, payload, err := proto.DecodeBridgeBinaryFrame(pl)
+	if err != nil {
+		s.b.cfg.Logf("terminal-bridge: ignoring malformed inbound binary frame: %v", err)
+		return
+	}
+	s.streamMu.Lock()
+	entry := s.streams[sid]
+	s.streamMu.Unlock()
+	if entry == nil || !entry.interactive {
+		return
+	}
+	switch wt {
+	case proto.WireData:
+		if len(payload) == 0 || len(payload) > proto.MaxBridgeInteractiveDataPayload {
+			return
+		}
+		// Stream implementations bound their own write deadline so a
+		// stalled terminal cannot wedge this read loop.
+		if err := entry.st.Write(payload); err != nil {
+			s.b.cfg.Logf("terminal-bridge: stream %s write failed: %v", sid, err)
+		}
+	case proto.WireResize:
+		cols, rows, ok := proto.DecodeBridgeResizePayload(payload)
+		if !ok || !proto.ValidBridgeResizeSize(cols, rows) {
+			return
+		}
+		if err := entry.st.Resize(cols, rows); err != nil {
+			s.b.cfg.Logf("terminal-bridge: stream %s resize failed: %v", sid, err)
+		}
+	default:
+		// WireCredit/WireClose ingress control is carried as JSON text
+		// (attach_credit/attach_close); other wire types are not input.
+	}
 }

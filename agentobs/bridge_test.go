@@ -29,15 +29,33 @@ func (s *stubSigner) NewRequest(method, target string, body []byte) (*proto.Sign
 }
 
 type fakeAttach struct {
-	mu      sync.Mutex
-	credits []uint32
-	closed  bool
+	mu       sync.Mutex
+	credits  []uint32
+	writes   [][]byte
+	resizes  [][2]uint16
+	closed   bool
+	writeErr error
 }
 
 func (f *fakeAttach) Credit(n uint32) error {
 	f.mu.Lock()
 	f.credits = append(f.credits, n)
 	f.mu.Unlock()
+	return nil
+}
+func (f *fakeAttach) Write(data []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.writeErr != nil {
+		return f.writeErr
+	}
+	f.writes = append(f.writes, append([]byte(nil), data...))
+	return nil
+}
+func (f *fakeAttach) Resize(cols, rows uint16) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resizes = append(f.resizes, [2]uint16{cols, rows})
 	return nil
 }
 func (f *fakeAttach) Close() {
@@ -64,7 +82,7 @@ func (b *stubBackend) Rpc(context.Context, string, proto.BridgeScope, proto.Brid
 	return &proto.BridgeRpcResult{Method: "terminal.send", Turn: &turn}, nil
 }
 
-func (b *stubBackend) Attach(_ context.Context, _ string, _ proto.BridgeScope, _, _ uint16, emit func(byte, []byte) bool) (BridgeAttachStream, bool, *proto.BridgeRpcError) {
+func (b *stubBackend) Attach(_ context.Context, _ string, _ proto.BridgeScope, _ bool, _, _ uint16, emit func(byte, []byte) bool) (BridgeAttachStream, bool, *proto.BridgeRpcError) {
 	go func() {
 		time.Sleep(15 * time.Millisecond)
 		emit(proto.WireData, []byte("stream-bytes"))

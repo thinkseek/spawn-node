@@ -19,9 +19,15 @@ const (
 	MaxHeartbeatBody = 4 * 1024
 	MaxSpecBody      = 64 * 1024
 	MaxEnrollBody    = MaxSpecBody + 1024 // the spec plus token, key and framing
-	MaxGrantBytes    = 8 * 1024
-	MaxResultMeta    = 256 * 1024
-	MaxResultLog     = 32 * 1024 * 1024
+	// MaxGrantBytes bounds one signed grant's exact JSON bytes. Raised from
+	// 8 KiB to 32 KiB (2026-12-05): the Spawn control plane auto-assigns
+	// rsi/backlog objective briefs (e.g. Objective 4 at ~6.4 KiB) plus the
+	// impacted-crates env list, and whole grants were rejected over 8 KiB,
+	// leaving tasks permanently task_undelivered. The sibling long-brief
+	// governance keeps the underlying briefs bounded separately.
+	MaxGrantBytes = 32 * 1024
+	MaxResultMeta = 256 * 1024
+	MaxResultLog  = 32 * 1024 * 1024
 	// MaxResultBundle bounds an agent result's git bundle (Limit::ResultBundle).
 	MaxResultBundle = 64 * 1024 * 1024
 	// MaxAgentReport bounds an agent result's report (.spawn/report.md).

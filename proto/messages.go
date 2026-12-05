@@ -325,7 +325,7 @@ var ForbiddenGrantEnv = []string{
 // integrator's GATE_FLAGS (AR-5C §3.1), each checked by CheckGateFlag.
 var AllowedGrantEnv = []string{
 	"LANG", "SPAWN_GATE_MIN_FREE_GB", "SPAWN_GATE_JOBS", "SPAWN_GATE_HOST_JOBS",
-	"SPAWN_GATE_BUILD_JOBS", "SUPPLY_PA_DEPS",
+	"SPAWN_GATE_BUILD_JOBS", "SPAWN_GATE_IMPACTED_CRATES", "SUPPLY_PA_DEPS",
 	GateBaseCheck, GateRedUnsolved, GateOwnerCandidate,
 }
 
@@ -381,7 +381,7 @@ func VerifyGrant(primary ed25519.PublicKey, sg SignedGrant, nodeID string, nowMs
 		return nil, nil, fmt.Errorf("grant: %w", err)
 	}
 	if len(raw) > MaxGrantBytes {
-		return nil, nil, errors.New("grant: over 8 KiB")
+		return nil, nil, fmt.Errorf("grant: over %d KiB", MaxGrantBytes/1024)
 	}
 	if err := verifyB64(primary, GrantSigningInput(raw), sg.Sig); err != nil {
 		return nil, nil, fmt.Errorf("grant: %w", err)
