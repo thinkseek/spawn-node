@@ -1,11 +1,18 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -553,5 +560,162 @@ func TestResolveRustupHome(t *testing.T) {
 					tc.configured, tc.envRustup, tc.homeDir, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestObserveOnlyDaemonRunsTerminalBridge(t *testing.T) {
+	seed, _ := hex.DecodeString("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
+	primaryPriv := ed25519.NewKeyFromSeed(seed)
+	gw := fakegw.New(primaryPriv)
+	gw.AddToken(token, "orb")
+
+	// Start fake herdr-core UDS with one spawn_managed terminal t1.
+	sockDir, err := os.MkdirTemp("/tmp", "hd-obs-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	_ = os.Chmod(sockDir, 0o700)
+	sockPath := filepath.Join(sockDir, "default.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				line, err := bufio.NewReader(conn).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req struct {
+					ID     any    `json:"id"`
+					Method string `json:"method"`
+				}
+				_ = json.Unmarshal(line, &req)
+				if req.Method == "terminal.list" {
+					resp, _ := json.Marshal(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"terminals": []map[string]any{{
+								"address": "t1",
+								"labels":  map[string]string{"spawn_owner": "sup", "spawn_terminal": "t1"},
+								"state":   "running",
+								"pid":     os.Getpid(),
+								"cols":    80,
+								"rows":    24,
+							}},
+						},
+					})
+					_, _ = conn.Write(append(resp, '\n'))
+				}
+			}(c)
+		}
+	}()
+	t.Setenv("HC_SOCKET", sockPath)
+
+	invReceived := make(chan string, 1)
+	var nodePubOnce sync.Mutex
+	var enrolledPub ed25519.PublicKey
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != proto.TerminalBridgePath {
+			if r.URL.Path == "/node/v1/enroll" {
+				raw, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(strings.NewReader(string(raw)))
+				var body struct {
+					PubKey string `json:"pubkey"`
+				}
+				_ = json.Unmarshal(raw, &body)
+				if pk, err := base64.RawURLEncoding.DecodeString(body.PubKey); err == nil {
+					nodePubOnce.Lock()
+					enrolledPub = ed25519.PublicKey(pk)
+					nodePubOnce.Unlock()
+				}
+			}
+			gw.ServeHTTP(w, r)
+			return
+		}
+		nodePubOnce.Lock()
+		pub := enrolledPub
+		nodePubOnce.Unlock()
+		env, err := proto.CheckRequest(&proto.RawRequest{Method: r.Method, Target: r.URL.RequestURI(), Header: r.Header}, pub)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		hj := w.(http.Hijacker)
+		conn, brw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		accept := base64.StdEncoding.EncodeToString(sum[:])
+		stMs := uint64(time.Now().UnixMilli())
+		sigH, _ := proto.SignResponse(primaryPriv, env, 101, stMs, nil)
+		fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: %s\r\nSpawn-Primary-Key: %s\r\nSpawn-Primary-Sig: %s\r\nSpawn-Server-Time-Ms: %d\r\n\r\n",
+			accept, proto.BridgeWSSubprotocol, sigH.Get(proto.HeaderPrimaryKey), sigH.Get(proto.HeaderPrimarySig), stMs)
+		_ = brw.Flush()
+
+		var hdr [2]byte
+		if _, err := io.ReadFull(brw.Reader, hdr[:]); err == nil {
+			n := int(hdr[1] & 0x7F)
+			if n == 126 {
+				var ext [2]byte
+				_, _ = io.ReadFull(brw.Reader, ext[:])
+				n = int(binary.BigEndian.Uint16(ext[:]))
+			}
+			var mask [4]byte
+			_, _ = io.ReadFull(brw.Reader, mask[:])
+			pl := make([]byte, n)
+			_, _ = io.ReadFull(brw.Reader, pl)
+			for i := range pl {
+				pl[i] ^= mask[i%4]
+			}
+			select {
+			case invReceived <- string(pl):
+			default:
+			}
+		}
+	}))
+	defer srv.Close()
+
+	g, err := transport.ParseGateway(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	defer cas.RemoveTree(root)
+	st, err := identity.Open(filepath.Join(root, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _ := enroll.ParseToken(token)
+	obsSpec := []byte(`{"v":1,"name":"orb","cell_id":"c0","labels":["darwin","observe-only"],"resources_total":{"cores":8,"mem_mb":16000,"disk_mb":100000},"capacities_total":{},"tmpfs_budget_mb":0,"holds":{}}`)
+	if _, err := enroll.Enroll(context.Background(), enroll.Config{Gateway: g, Token: tok, State: st, Spec: obsSpec}); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	nn := &node{t: t, gw: gw, g: g, root: root, host: roomyHost(), cfg: &Config{Sandbox: "direct-unsafe", HerdrSocket: sockPath}}
+	d := nn.start()
+	defer nn.stop()
+	if d.TerminalBridge == nil {
+		t.Fatal("observe-only node did not instantiate TerminalBridge")
+	}
+	select {
+	case rawInv := <-invReceived:
+		if !strings.Contains(rawInv, "--t1\"") || !strings.Contains(rawInv, "\"name\":\"t1\"") {
+			t.Fatalf("unexpected inventory pushed from observe-only node: %s", rawInv)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for observe-only node to push terminal inventory")
 	}
 }

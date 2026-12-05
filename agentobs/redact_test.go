@@ -597,3 +597,61 @@ func TestRedactPEMIssue46SameLineRepeatedMarkers(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactArgvSplitSecretFlags(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{
+			name: "split password and passwd flags",
+			in:   []string{"/usr/bin/tool", "--password", "plain-secret-999", "--passwd", "second-secret", "--mode", "fast"},
+			want: []string{"/usr/bin/tool", "--password", agentobs.Redacted, "--passwd", agentobs.Redacted, "--mode", "fast"},
+		},
+		{
+			name: "split user colon pass",
+			in:   []string{"curl", "-u", "alice:s3cr3tPass", "https://example.com"},
+			want: []string{"curl", "-u", "alice:" + agentobs.Redacted, "https://example.com"},
+		},
+		{
+			name: "split generic secret flag and dash-prefixed password",
+			in:   []string{"cli", "--api-token", "--weird-tok", "--client-secret", "opaqueClientSec", "--password", "--dash-secret", "--password=--inline-dash"},
+			want: []string{"cli", "--api-token", agentobs.Redacted, "--client-secret", agentobs.Redacted, "--password", agentobs.Redacted, "--password=" + agentobs.Redacted},
+		},
+		{
+			name: "mysql and sshpass -p split and inline",
+			in:   []string{"mysql", "-pmysqlinline", "-p", "mysqlsplit"},
+			want: []string{"mysql", "-p" + agentobs.Redacted, "-p", agentobs.Redacted},
+		},
+		{
+			name: "curl sensitive headers with and without spaces",
+			in:   []string{"curl", "-H", "Authorization: CustomOpaqueScheme xyz987", "-H", "X-Access-Token:raw123", "--header=X-Api-Key:raw456", "-HX-Auth-Token:raw789", "-H", "Accept: application/json", "X-Access-Token:opaqueVal99", "https://example.com/a", "host:8080", "token://example.com/path"},
+			want: []string{"curl", "-H", "Authorization: " + agentobs.Redacted, "-H", "X-Access-Token:" + agentobs.Redacted, "--header=X-Api-Key:" + agentobs.Redacted, "-HX-Auth-Token:" + agentobs.Redacted, "-H", "Accept: application/json", "X-Access-Token:" + agentobs.Redacted, "https://example.com/a", "host:8080", "token://example.com/path"},
+		},
+		{
+			name: "explicit header slash-slash values and RFC 9110 tchar header names",
+			in:   []string{"curl", "-H", "X-Access-Token://opaqueSlash1", "--header=X-Access-Token://opaqueSlash2", "-HX-Access-Token://opaqueSlash3", "-H", "X!Access-Token:bangSecret", "X!Access-Token:bangStandalone"},
+			want: []string{"curl", "-H", "X-Access-Token:" + agentobs.Redacted, "--header=X-Access-Token:" + agentobs.Redacted, "-HX-Access-Token:" + agentobs.Redacted, "-H", "X!Access-Token:" + agentobs.Redacted, "X!Access-Token:" + agentobs.Redacted},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := agentobs.RedactArgv(tc.in)
+			if len(got) != len(tc.want) {
+				t.Fatalf("len mismatch: got %q want %q", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("argv[%d]: got %q want %q (all=%q)", i, got[i], tc.want[i], got)
+				}
+			}
+			twice := agentobs.RedactArgv(got)
+			for i := range got {
+				if twice[i] != got[i] {
+					t.Fatalf("not idempotent at [%d]: once=%q twice=%q", i, got[i], twice[i])
+				}
+			}
+		})
+	}
+}

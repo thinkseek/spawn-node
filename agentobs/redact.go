@@ -5,6 +5,7 @@ package agentobs
 import (
 	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -40,6 +41,158 @@ func RedactString(s string) string {
 	out = jsonKeys(out)
 	out = flags(out)
 	out = assignments(out)
+	return out
+}
+
+func isHTTPTokenChar(c byte) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
+}
+
+func isHTTPHeaderName(s string, standalone bool) bool {
+	if s == "" || (standalone && s[0] == '-') {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isHTTPTokenChar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func redactHeaderArg(raw string, standalone bool) (string, bool) {
+	colon := strings.IndexByte(raw, ':')
+	if colon <= 0 {
+		return "", false
+	}
+	hdrName := strings.TrimSpace(raw[:colon])
+	if !isHTTPHeaderName(hdrName, standalone) {
+		return "", false
+	}
+	lowerHdr := strings.ToLower(hdrName)
+	normHdr := strings.ReplaceAll(lowerHdr, "-", "_")
+	sensitive := credentialHeader(hdrName) || secretName(normHdr) ||
+		lowerHdr == "authorization" || lowerHdr == "proxy-authorization" ||
+		lowerHdr == "cookie" || lowerHdr == "set-cookie"
+	if !sensitive {
+		return "", false
+	}
+	valPart := raw[colon+1:]
+	if standalone && strings.HasPrefix(valPart, "//") {
+		return "", false
+	}
+	lead := ""
+	if strings.HasPrefix(valPart, " ") {
+		lead = " "
+	}
+	trimmedVal := strings.TrimSpace(valPart)
+	if trimmedVal == "" || trimmedVal == Redacted {
+		return "", false
+	}
+	return raw[:colon+1] + lead + Redacted, true
+}
+
+// RedactArgv scrubs secrets from a process argument vector, handling both
+// inline tokens (including `-H...` and `--flag=--value`) and split flag/value
+// pairs (`--password <secret>`, `-H X-Access-Token:<secret>`).
+func RedactArgv(argv []string) []string {
+	if argv == nil {
+		return nil
+	}
+	out := make([]string, len(argv))
+	if len(argv) == 0 {
+		return out
+	}
+	binBase := strings.ToLower(filepath.Base(argv[0]))
+	isMySQL := strings.Contains(binBase, "mysql") || strings.Contains(binBase, "mariadb")
+	isSSHPass := binBase == "sshpass"
+
+	for i := 0; i < len(argv); i++ {
+		tok := argv[i]
+		red := RedactString(tok)
+		if isMySQL && strings.HasPrefix(tok, "-p") && !strings.HasPrefix(tok, "--") && len(tok) > 2 {
+			suffix := tok[2:]
+			if strings.HasPrefix(suffix, "=") {
+				suffix = tok[3:]
+			}
+			if suffix != "" && suffix != Redacted {
+				red = "-p" + Redacted
+			}
+		} else if strings.HasPrefix(tok, "-H") && len(tok) > 2 {
+			if hdrRed, ok := redactHeaderArg(tok[2:], false); ok {
+				red = "-H" + hdrRed
+			}
+		} else if eq := strings.IndexByte(tok, '='); eq > 2 && strings.HasPrefix(tok, "--") {
+			flagName := strings.ToLower(tok[2:eq])
+			val := tok[eq+1:]
+			if flagName == "header" {
+				if hdrRed, ok := redactHeaderArg(val, false); ok {
+					red = tok[:eq+1] + hdrRed
+				}
+			} else if flagName == "password" || flagName == "passwd" || secretName(strings.ReplaceAll(flagName, "-", "_")) {
+				if val != "" && val != Redacted {
+					red = tok[:eq+1] + Redacted
+				}
+			}
+		} else if hdrRed, ok := redactHeaderArg(tok, true); ok {
+			red = hdrRed
+		}
+		out[i] = red
+
+		if i+1 >= len(argv) {
+			continue
+		}
+		if strings.IndexByte(tok, '=') >= 0 {
+			continue
+		}
+		next := argv[i+1]
+		if next == "" || next == Redacted {
+			continue
+		}
+
+		lowerTok := strings.ToLower(tok)
+		switch lowerTok {
+		case "-u", "--user":
+			if colon := strings.IndexByte(next, ':'); colon >= 0 && colon+1 < len(next) {
+				if next[colon+1:] != Redacted {
+					out[i+1] = RedactString(next[:colon+1]) + Redacted
+				} else {
+					out[i+1] = RedactString(next)
+				}
+				i++
+			}
+		case "--password", "--passwd":
+			out[i+1] = Redacted
+			i++
+		case "-p":
+			if isSSHPass || isMySQL {
+				out[i+1] = Redacted
+				i++
+			}
+		case "-h", "--header":
+			if tok == "-H" || lowerTok == "--header" {
+				if hdrRed, ok := redactHeaderArg(next, false); ok {
+					out[i+1] = hdrRed
+					i++
+				}
+			}
+		default:
+			if len(lowerTok) > 2 && strings.HasPrefix(lowerTok, "--") {
+				norm := strings.ReplaceAll(lowerTok[2:], "-", "_")
+				if secretName(norm) {
+					out[i+1] = Redacted
+					i++
+				}
+			}
+		}
+	}
 	return out
 }
 

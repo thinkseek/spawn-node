@@ -95,25 +95,26 @@ type Options struct {
 
 // Node is the assembled daemon (exposed for tests).
 type Node struct {
-	Loop          *heartbeat.Loop
-	Leases        *leases.Manager
-	Store         *cas.Store
-	Fetcher       *artifacts.Fetcher
-	Syncer        *nodesync.Syncer
-	Executor      *executor.Executor
-	AgentExecutor *agentexec.Executor
-	AgentPusher   *agentobs.Pusher
-	AgentCursors  *agentobs.CursorStore
-	Router        *KindRouter
-	Submitter     *result.Submitter
-	Budget        *watchdog.Budget
-	Tiers         *tiers.Tiers
-	Watchdog      *watchdog.Watchdog
-	Readiness     *readiness.Monitor
-	baseMu        sync.Mutex
-	base          *spec.Spec
-	results       string
-	stateDir      string
+	Loop           *heartbeat.Loop
+	Leases         *leases.Manager
+	Store          *cas.Store
+	Fetcher        *artifacts.Fetcher
+	Syncer         *nodesync.Syncer
+	Executor       *executor.Executor
+	AgentExecutor  *agentexec.Executor
+	AgentPusher    *agentobs.Pusher
+	TerminalBridge *agentobs.Bridge
+	AgentCursors   *agentobs.CursorStore
+	Router         *KindRouter
+	Submitter      *result.Submitter
+	Budget         *watchdog.Budget
+	Tiers          *tiers.Tiers
+	Watchdog       *watchdog.Watchdog
+	Readiness      *readiness.Monitor
+	baseMu         sync.Mutex
+	base           *spec.Spec
+	results        string
+	stateDir       string
 	// l1IDs is each known L1 root's id (RootIDFile; "": not known yet),
 	// under l1Mu; l1Gen counts its changes, l1SavedGen the last one
 	// L1RootsFile was saved at (a failed save leaves them apart: saved
@@ -676,6 +677,12 @@ func Run(ctx context.Context, o Options) error {
 	}
 	bg, stopBG := context.WithCancel(ctx)
 	var wg sync.WaitGroup
+	var closeDiscovery func()
+	defer func() {
+		if closeDiscovery != nil {
+			closeDiscovery()
+		}
+	}()
 	defer func() { _ = n.PersistTelemetry() }()
 	defer func() { stopBG(); wg.Wait(); n.syncWG.Wait() }()
 
@@ -781,6 +788,20 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	if o.Gateway != nil {
+		discovery := agentexec.NewCompositeDiscovery(c.HerdrSocket)
+		closeDiscovery = func() { _ = discovery.Close() }
+		n.TerminalBridge, err = agentobs.NewBridge(agentobs.BridgeConfig{
+			Gateway: o.Gateway,
+			Signer:  n.Loop,
+			Primary: primary,
+			Backend: discovery,
+			Logf:    logf,
+		})
+		if err != nil {
+			return err
+		}
+	}
 	n.AgentExecutor, err = agentexec.New(agentexec.Config{
 		WorkRoot:       agentWorkRoot,
 		ForbiddenRoots: []string{st.Dir, filepath.Join(o.Root, "cas")},
@@ -865,10 +886,16 @@ func Run(ctx context.Context, o Options) error {
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(6)
+	wg.Add(7)
 	go func() { defer wg.Done(); n.reloadLoop(bg, o.Reload, o.ConfigPath) }()
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
 	go func() { defer wg.Done(); n.AgentPusher.Run(bg) }()
+	go func() {
+		defer wg.Done()
+		if n.TerminalBridge != nil {
+			n.TerminalBridge.Run(bg)
+		}
+	}()
 	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
 	go func() { defer wg.Done(); n.gcLoop(bg, logf) }()
 	go func() { defer wg.Done(); n.telemetryLoop(bg, o.TelemetryFlushInterval) }()
