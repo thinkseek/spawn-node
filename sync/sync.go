@@ -46,10 +46,21 @@ type Config struct {
 	ToolchainInstall []string
 	// Static holds fixed at setup (pg, and toolchain when not synced).
 	Static map[string]string
-	// Env is the environment of the install commands (default: the
-	// daemon's PATH and HOME).
-	Env  []string
-	Logf func(format string, a ...any)
+	// Env is the environment handed to the install commands. When nil,
+	// New inherits only a strict allowlist from the process environment:
+	// PATH, HOME, LANG, TMPDIR, RUSTUP_HOME and CARGO_HOME. Database
+	// URLs, credentials and other daemon-only variables are never passed
+	// to a sync command. A non-nil slice is copied and used as supplied,
+	// with the RUSTUP_HOME override from RustupHome applied on top.
+	Env []string
+	// RustupHome optionally overrides RUSTUP_HOME for the toolchain
+	// install. It matches daemon.Config.RustupHome and
+	// executor.Config.RustupHome, so the toolchain rustup installs is the
+	// same rustup home the gate's build jobs use. When non-empty it
+	// replaces any RUSTUP_HOME entry inherited or supplied in Env, leaving
+	// exactly one RUSTUP_HOME key.
+	RustupHome string
+	Logf       func(format string, a ...any)
 }
 
 // Defaults of the install commands.
@@ -79,11 +90,14 @@ func New(cfg Config) (*Syncer, error) {
 		cfg.Logf = func(string, ...any) {}
 	}
 	if cfg.Env == nil {
-		for _, k := range []string{"PATH", "HOME", "LANG"} {
-			if v, ok := os.LookupEnv(k); ok {
-				cfg.Env = append(cfg.Env, k+"="+v)
-			}
-		}
+		cfg.Env = defaultEnv()
+	} else {
+		// Copy the caller's slice so the RUSTUP_HOME override below and
+		// every later use never mutate the caller's backing array.
+		cfg.Env = append([]string(nil), cfg.Env...)
+	}
+	if cfg.RustupHome != "" {
+		cfg.Env = setEnvEntry(cfg.Env, "RUSTUP_HOME", cfg.RustupHome)
 	}
 	for _, d := range []string{"cargo-homes", "web-deps", "toolchains"} {
 		if err := os.MkdirAll(filepath.Join(cfg.Root, d), 0o700); err != nil {
@@ -91,6 +105,47 @@ func New(cfg Config) (*Syncer, error) {
 		}
 	}
 	return &Syncer{cfg: cfg}, nil
+}
+
+// envAllowlist is the complete set of host variables inherited by sync
+// commands when Config.Env is nil. It is a strict safe allowlist: database
+// URLs, credentials and other daemon-only configuration must never reach
+// the installers.
+var envAllowlist = []string{"PATH", "HOME", "LANG", "TMPDIR", "RUSTUP_HOME", "CARGO_HOME"}
+
+// defaultEnv returns the allowlisted "KEY=VALUE" entries present in the
+// process environment, in allowlist order.
+func defaultEnv() []string {
+	env := make([]string, 0, len(envAllowlist))
+	for _, key := range envAllowlist {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
+}
+
+// setEnvEntry returns env with key=value present exactly once. Every
+// existing entry carrying key (duplicates included) is removed and a single
+// key=value entry is appended; the input slice is never modified.
+func setEnvEntry(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	set := false
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			if !set {
+				out = append(out, prefix+value)
+				set = true
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !set {
+		out = append(out, prefix+value)
+	}
+	return out
 }
 
 // RegistryDir is cargo-homes/<R> (the gate's CARGO_HOME).

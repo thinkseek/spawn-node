@@ -600,7 +600,8 @@ func Run(ctx context.Context, o Options) error {
 	n.Fetcher = fetcher
 	n.Syncer, err = nodesync.New(nodesync.Config{
 		Root: o.Root, Store: store, Fetcher: fetcher, Static: base.HoldsMap(),
-		WebInstall: c.WebInstall, ToolchainInstall: c.ToolchainInstall, Logf: logf,
+		WebInstall: c.WebInstall, ToolchainInstall: c.ToolchainInstall,
+		RustupHome: c.RustupHome, Logf: logf,
 	})
 	if err != nil {
 		return err
