@@ -189,8 +189,13 @@ func TestObserveBackendDiscoveryScopeAndRedaction(t *testing.T) {
 		t.Fatalf("Rpc(tmux-p9 interrupt) = (%+v, %+v, %v)", tInt, rpcE, sentKeys)
 	}
 	needle := "hello"
-	if tWait, rpcE := be.Rpc(context.Background(), "tmux-p9", proto.BridgeScopeAll, proto.BridgeRpcCommand{Method: "terminal.wait", OutputContains: &needle}); rpcE != nil || tWait.Reason != "output" || tWait.Ended == nil || *tWait.Ended {
-		t.Fatalf("Rpc(tmux-p9 wait) = (%+v, %+v)", tWait, rpcE)
+	if tWait, rpcE := be.Rpc(context.Background(), "tmux-p9", proto.BridgeScopeAll, proto.BridgeRpcCommand{Method: "terminal.wait", OutputContains: &needle}); rpcE != nil || tWait.Reason != "output" || tWait.Ended == nil || !*tWait.Ended {
+		t.Fatalf("Rpc(tmux-p9 wait output) = (%+v, %+v)", tWait, rpcE)
+	}
+	miss := "never_matches"
+	shortMs := uint64(50)
+	if tWait, rpcE := be.Rpc(context.Background(), "tmux-p9", proto.BridgeScopeAll, proto.BridgeRpcCommand{Method: "terminal.wait", OutputContains: &miss, TimeoutMs: &shortMs}); rpcE != nil || tWait.Reason != "timeout" || tWait.Ended == nil || *tWait.Ended {
+		t.Fatalf("Rpc(tmux-p9 wait timeout) = (%+v, %+v)", tWait, rpcE)
 	}
 
 	_ = resized // ResizeTmux exercised via attachTmux when Attached == 0

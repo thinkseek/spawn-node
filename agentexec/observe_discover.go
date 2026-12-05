@@ -457,12 +457,18 @@ func execHerdrRPC(ctx context.Context, c *HerdrClient, local string, cmd proto.B
 		if cmd.WaitTimeoutMs != nil {
 			params["wait"] = true
 			setWait(*cmd.WaitTimeoutMs)
+		} else {
+			callCtx, cancel = context.WithTimeout(ctx, 20*time.Second)
+			useDead = true
 		}
 	case "terminal.keys":
 		params["keys"] = cmd.Keys
 	case "terminal.interrupt":
 		if cmd.TimeoutMs != nil {
 			setWait(*cmd.TimeoutMs)
+		} else {
+			callCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+			useDead = true
 		}
 	case "terminal.wait":
 		ms := uint64(5000)
@@ -931,7 +937,7 @@ func (b *ObserveBackend) execTmuxRPC(ctx context.Context, p TmuxPane, cmd proto.
 				return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: p.Local, Ended: &ended, Reason: "exit", Turn: &turn}, true
 			}
 			if cmd.OutputContains != nil && strings.Contains(stripANSI(cur), *cmd.OutputContains) {
-				ended := false
+				ended := true
 				return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: p.Local, Ended: &ended, Reason: "output", Status: ptrStr("idle"), Turn: &turn}, true
 			}
 			return nil, false
