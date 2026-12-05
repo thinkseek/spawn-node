@@ -44,8 +44,35 @@ func RedactString(s string) string {
 	return out
 }
 
+func redactHeaderArg(raw string) (string, bool) {
+	colon := strings.IndexByte(raw, ':')
+	if colon <= 0 {
+		return "", false
+	}
+	hdrName := strings.TrimSpace(raw[:colon])
+	lowerHdr := strings.ToLower(hdrName)
+	normHdr := strings.ReplaceAll(lowerHdr, "-", "_")
+	sensitive := credentialHeader(hdrName) || secretName(normHdr) ||
+		lowerHdr == "authorization" || lowerHdr == "proxy-authorization" ||
+		lowerHdr == "cookie" || lowerHdr == "set-cookie"
+	if !sensitive {
+		return "", false
+	}
+	valPart := raw[colon+1:]
+	lead := ""
+	if strings.HasPrefix(valPart, " ") {
+		lead = " "
+	}
+	trimmedVal := strings.TrimSpace(valPart)
+	if trimmedVal == "" || trimmedVal == Redacted {
+		return "", false
+	}
+	return raw[:colon+1] + lead + Redacted, true
+}
+
 // RedactArgv scrubs secrets from a process argument vector, handling both
-// inline tokens and split flag/value pairs (`--password <secret>`).
+// inline tokens (including `-H...` and `--flag=--value`) and split flag/value
+// pairs (`--password <secret>`, `-H X-Access-Token:<secret>`).
 func RedactArgv(argv []string) []string {
 	if argv == nil {
 		return nil
@@ -69,6 +96,22 @@ func RedactArgv(argv []string) []string {
 			if suffix != "" && suffix != Redacted {
 				red = "-p" + Redacted
 			}
+		} else if strings.HasPrefix(tok, "-H") && len(tok) > 2 {
+			if hdrRed, ok := redactHeaderArg(tok[2:]); ok {
+				red = "-H" + hdrRed
+			}
+		} else if eq := strings.IndexByte(tok, '='); eq > 2 && strings.HasPrefix(tok, "--") {
+			flagName := strings.ToLower(tok[2:eq])
+			val := tok[eq+1:]
+			if flagName == "header" {
+				if hdrRed, ok := redactHeaderArg(val); ok {
+					red = tok[:eq+1] + hdrRed
+				}
+			} else if flagName == "password" || flagName == "passwd" || secretName(strings.ReplaceAll(flagName, "-", "_")) {
+				if val != "" && val != Redacted {
+					red = tok[:eq+1] + Redacted
+				}
+			}
 		}
 		out[i] = red
 
@@ -79,7 +122,7 @@ func RedactArgv(argv []string) []string {
 			continue
 		}
 		next := argv[i+1]
-		if next == "" || next == Redacted || strings.HasPrefix(next, "--") {
+		if next == "" || next == Redacted {
 			continue
 		}
 
@@ -104,20 +147,9 @@ func RedactArgv(argv []string) []string {
 			}
 		case "-h", "--header":
 			if tok == "-H" || lowerTok == "--header" {
-				if colon := strings.IndexByte(next, ':'); colon > 0 {
-					hdrName := strings.ToLower(strings.TrimSpace(next[:colon]))
-					switch hdrName {
-					case "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "cookie", "set-cookie":
-						valPart := next[colon+1:]
-						lead := ""
-						if strings.HasPrefix(valPart, " ") {
-							lead = " "
-						}
-						if strings.TrimSpace(valPart) != "" && strings.TrimSpace(valPart) != Redacted {
-							out[i+1] = next[:colon+1] + lead + Redacted
-							i++
-						}
-					}
+				if hdrRed, ok := redactHeaderArg(next); ok {
+					out[i+1] = hdrRed
+					i++
 				}
 			}
 		default:

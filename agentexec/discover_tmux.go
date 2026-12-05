@@ -38,6 +38,7 @@ type tmuxPaneTarget struct {
 	SessionName string
 	WindowID    string
 	WindowIdx   string
+	WindowPanes int
 	PaneID      string
 	PaneIdx     string
 	PanePID     int
@@ -243,7 +244,7 @@ func listTmuxPanes(ctx context.Context, tmuxBin, sock string) ([]tmuxPaneTarget,
 	tCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 
-	const formatStr = "#{session_id}\t#{session_name}\t#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_index}\t#{pane_pid}\t#{pane_width}\t#{pane_height}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_title}"
+	const formatStr = "#{session_id}\t#{session_name}\t#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_index}\t#{pane_pid}\t#{pane_width}\t#{pane_height}\t#{window_panes}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_title}"
 	args := []string{}
 	if sock != "" {
 		args = append(args, "-S", sock)
@@ -268,8 +269,8 @@ func parseTmuxListPanes(raw, sock string) []tmuxPaneTarget {
 		if line == "" {
 			continue
 		}
-		cols := strings.SplitN(line, "\t", 12)
-		if len(cols) < 12 {
+		cols := strings.SplitN(line, "\t", 13)
+		if len(cols) < 13 {
 			continue
 		}
 		sessID := strings.TrimSpace(cols[0])
@@ -298,20 +299,25 @@ func parseTmuxListPanes(raw, sock string) []tmuxPaneTarget {
 		if h <= 0 || h > 256 {
 			h = 24
 		}
+		winPanes, err := strconv.Atoi(strings.TrimSpace(cols[9]))
+		if err != nil || winPanes < 1 {
+			winPanes = 1
+		}
 		out = append(out, tmuxPaneTarget{
 			Socket:      sock,
 			SessionID:   sessID,
 			SessionName: sessName,
 			WindowID:    winID,
 			WindowIdx:   strings.TrimSpace(cols[3]),
+			WindowPanes: winPanes,
 			PaneID:      paneID,
 			PaneIdx:     strings.TrimSpace(cols[5]),
 			PanePID:     panePID,
 			Cols:        uint16(w),
 			Rows:        uint16(h),
-			Cwd:         strings.TrimSpace(cols[9]),
-			Command:     strings.TrimSpace(cols[10]),
-			Title:       strings.TrimSpace(cols[11]),
+			Cwd:         strings.TrimSpace(cols[10]),
+			Command:     strings.TrimSpace(cols[11]),
+			Title:       strings.TrimSpace(cols[12]),
 		})
 	}
 	return out
@@ -453,11 +459,14 @@ func buildTmuxSummary(
 	targetPtr := optStringPtr(sanitizeWireText(agentobs.RedactString(targetLabel)))
 
 	var ctrl proto.BridgeAgentControlMode
-	if ttydBin != "" {
-		ctrl = proto.BridgeAgentControlMode{Mode: "observe_with_ttyd", TargetKind: "tmux_attach"}
-	} else {
+	if ttydBin == "" {
 		reason := "ttyd binary not found on host"
 		ctrl = proto.BridgeAgentControlMode{Mode: "observe_only", Reason: &reason}
+	} else if pane.WindowPanes != 1 {
+		reason := "multi-pane tmux window: observe-only to prevent cross-pane input misrouting"
+		ctrl = proto.BridgeAgentControlMode{Mode: "observe_only", Reason: &reason}
+	} else {
+		ctrl = proto.BridgeAgentControlMode{Mode: "observe_with_ttyd", TargetKind: "tmux_attach"}
 	}
 
 	activeCmd := optStringPtr(sanitizeWireText(agentobs.RedactString(pane.Command)))

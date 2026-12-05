@@ -615,9 +615,9 @@ func TestRedactArgvSplitSecretFlags(t *testing.T) {
 			want: []string{"curl", "-u", "alice:" + agentobs.Redacted, "https://example.com"},
 		},
 		{
-			name: "split generic secret flag and token flag",
-			in:   []string{"cli", "--api-token", "opaqueTokValue12", "--client-secret", "opaqueClientSec", "--password", "--help"},
-			want: []string{"cli", "--api-token", agentobs.Redacted, "--client-secret", agentobs.Redacted, "--password", "--help"},
+			name: "split generic secret flag and dash-prefixed password",
+			in:   []string{"cli", "--api-token", "--weird-tok", "--client-secret", "opaqueClientSec", "--password", "--dash-secret", "--password=--inline-dash"},
+			want: []string{"cli", "--api-token", agentobs.Redacted, "--client-secret", agentobs.Redacted, "--password", agentobs.Redacted, "--password=" + agentobs.Redacted},
 		},
 		{
 			name: "mysql and sshpass -p split and inline",
@@ -625,9 +625,9 @@ func TestRedactArgvSplitSecretFlags(t *testing.T) {
 			want: []string{"mysql", "-p" + agentobs.Redacted, "-p", agentobs.Redacted},
 		},
 		{
-			name: "curl sensitive header value redacted",
-			in:   []string{"curl", "-H", "Authorization: CustomOpaqueScheme xyz987", "-H", "Accept: application/json"},
-			want: []string{"curl", "-H", "Authorization: " + agentobs.Redacted, "-H", "Accept: application/json"},
+			name: "curl sensitive headers with and without spaces",
+			in:   []string{"curl", "-H", "Authorization: CustomOpaqueScheme xyz987", "-H", "X-Access-Token:raw123", "--header=X-Api-Key:raw456", "-HX-Auth-Token:raw789", "-H", "Accept: application/json"},
+			want: []string{"curl", "-H", "Authorization: " + agentobs.Redacted, "-H", "X-Access-Token:" + agentobs.Redacted, "--header=X-Api-Key:" + agentobs.Redacted, "-HX-Auth-Token:" + agentobs.Redacted, "-H", "Accept: application/json"},
 		},
 	}
 	for _, tc := range cases {

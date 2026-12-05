@@ -533,6 +533,42 @@ func TestLiveSmokeUniversalDiscoveryAndTtyd(t *testing.T) {
 	if lsErr == nil && strings.Contains(string(lsOut), ephemeralTtydTmuxSessionPrefix) {
 		t.Fatalf("expected ephemeral grouped tmux session to be cleaned up on Close, got sessions:\n%s", string(lsOut))
 	}
+
+	// Verify live split-window teardown: splitting the window while ttyd is attached
+	// must kill the ephemeral grouped session, and re-opening ttyd on the 2-pane
+	// window must fail closed with 409 pane_not_isolated.
+	st2, _, splitOpenErr := openTtydTmuxStream(ctx, comp.ttydBin, comp.tmuxBin, target, 80, 24)
+	if splitOpenErr != nil {
+		t.Fatalf("openTtydTmuxStream before split failed: %+v", splitOpenErr)
+	}
+	if err := exec.Command(comp.tmuxBin, "-S", tmuxSock, "split-window", "-t", target.WindowID, "/bin/sh").Run(); err != nil {
+		_ = st2.Close()
+		t.Fatalf("split-window failed: %v", err)
+	}
+	splitClosed := make(chan error, 1)
+	go func() {
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer drainCancel()
+		for {
+			_, fErr := st2.NextFrame(drainCtx)
+			if fErr != nil {
+				splitClosed <- fErr
+				return
+			}
+		}
+	}()
+	select {
+	case <-splitClosed:
+	case <-time.After(3500 * time.Millisecond):
+		_ = st2.Close()
+		t.Fatal("expected ephemeral ttyd stream to close immediately after tmux split-window")
+	}
+	_ = st2.Close()
+
+	_, _, multiErr := openTtydTmuxStream(ctx, comp.ttydBin, comp.tmuxBin, target, 80, 24)
+	if multiErr == nil || multiErr.Kind != "pane_not_isolated" {
+		t.Fatalf("expected openTtydTmuxStream on multi-pane window to fail with pane_not_isolated, got %+v", multiErr)
+	}
 }
 
 func TestBareProcessRedactsSplitPasswordArgv(t *testing.T) {
@@ -634,22 +670,44 @@ func TestTmuxGroupedSessionArgsAndWindowLease(t *testing.T) {
 		PaneID:    "%3",
 	}, "spawn-ttyd-deadbeef")
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"new-session -d -t $1 -s spawn-ttyd-deadbeef", "select-window -t spawn-ttyd-deadbeef:@2", "select-pane -t %3", "attach-session -t spawn-ttyd-deadbeef"} {
+	if strings.Contains(joined, "select-pane") {
+		t.Fatalf("grouped attach args must NOT mutate focus with select-pane: %q", joined)
+	}
+	for _, want := range []string{
+		"new-session -d -t $1 -s spawn-ttyd-deadbeef",
+		"select-window -t spawn-ttyd-deadbeef:@2",
+		"window-layout-changed",
+		"window-pane-changed",
+		"session-window-changed",
+		"attach-session -t spawn-ttyd-deadbeef",
+	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("grouped attach args missing %q: %q", want, joined)
 		}
 	}
 
-	// parseTmuxListPanes skips ephemeral grouped sessions and deduplicates pane IDs.
+	// parseTmuxListPanes skips ephemeral grouped sessions, deduplicates pane IDs, and records window_panes.
 	raw := strings.Join([]string{
-		"$1\tmain\t@1\t0\t%0\t0\t9999\t80\t24\t/tmp\tbash\tpane0",
-		"$2\t" + ephemeralTtydTmuxSessionPrefix + "1234\t@1\t0\t%0\t0\t9999\t80\t24\t/tmp\tbash\tpane0",
-		"$3\tuser-grouped\t@1\t0\t%0\t0\t9999\t80\t24\t/tmp\tbash\tpane0",
-		"$1\tmain\t@1\t0\t%1\t1\t9998\t80\t24\t/tmp\tbash\tpane1",
+		"$1\tmain\t@1\t0\t%0\t0\t9999\t80\t24\t2\t/tmp\tcodex\tpane0",
+		"$2\t" + ephemeralTtydTmuxSessionPrefix + "1234\t@1\t0\t%0\t0\t9999\t80\t24\t2\t/tmp\tcodex\tpane0",
+		"$3\tuser-grouped\t@1\t0\t%0\t0\t9999\t80\t24\t2\t/tmp\tcodex\tpane0",
+		"$1\tmain\t@1\t0\t%1\t1\t9998\t80\t24\t2\t/tmp\tbash\tpane1",
+		"$1\tmain\t@2\t1\t%2\t0\t9997\t80\t24\t1\t/tmp\tcodex\tpane2",
 	}, "\n")
 	parsed := parseTmuxListPanes(raw, "")
-	if len(parsed) != 2 || parsed[0].PaneID != "%0" || parsed[1].PaneID != "%1" {
-		t.Fatalf("expected 2 unique non-ephemeral panes, got %+v", parsed)
+	if len(parsed) != 3 || parsed[0].PaneID != "%0" || parsed[0].WindowPanes != 2 || parsed[2].WindowPanes != 1 {
+		t.Fatalf("expected 3 unique non-ephemeral panes with window_panes, got %+v", parsed)
+	}
+
+	// Discovery marks multi-pane tmux windows ObserveOnly and single-pane windows ObserveWithTtyd.
+	emptySnap := NewHostProcSnapshot(nil, time.Now())
+	multiSum, _, _, okMulti := buildTmuxSummary("", parsed[0], emptySnap, nil, "/usr/bin/ttyd")
+	if !okMulti || multiSum.ControlMode.Mode != "observe_only" {
+		t.Fatalf("expected multi-pane window to downgrade to observe_only, got ok=%v mode=%+v", okMulti, multiSum.ControlMode)
+	}
+	singleSum, _, _, okSingle := buildTmuxSummary("", parsed[2], emptySnap, nil, "/usr/bin/ttyd")
+	if !okSingle || singleSum.ControlMode.Mode != "observe_with_ttyd" {
+		t.Fatalf("expected single-pane window to enable observe_with_ttyd, got ok=%v mode=%+v", okSingle, singleSum.ControlMode)
 	}
 
 	comp := NewCompositeDiscovery("")
