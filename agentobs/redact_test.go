@@ -597,3 +597,56 @@ func TestRedactPEMIssue46SameLineRepeatedMarkers(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactArgvSplitSecretFlags(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{
+			name: "split password and passwd flags",
+			in:   []string{"/usr/bin/tool", "--password", "plain-secret-999", "--passwd", "second-secret", "--mode", "fast"},
+			want: []string{"/usr/bin/tool", "--password", agentobs.Redacted, "--passwd", agentobs.Redacted, "--mode", "fast"},
+		},
+		{
+			name: "split user colon pass",
+			in:   []string{"curl", "-u", "alice:s3cr3tPass", "https://example.com"},
+			want: []string{"curl", "-u", "alice:" + agentobs.Redacted, "https://example.com"},
+		},
+		{
+			name: "split generic secret flag and token flag",
+			in:   []string{"cli", "--api-token", "opaqueTokValue12", "--client-secret", "opaqueClientSec", "--password", "--help"},
+			want: []string{"cli", "--api-token", agentobs.Redacted, "--client-secret", agentobs.Redacted, "--password", "--help"},
+		},
+		{
+			name: "mysql and sshpass -p split and inline",
+			in:   []string{"mysql", "-pmysqlinline", "-p", "mysqlsplit"},
+			want: []string{"mysql", "-p" + agentobs.Redacted, "-p", agentobs.Redacted},
+		},
+		{
+			name: "curl sensitive header value redacted",
+			in:   []string{"curl", "-H", "Authorization: CustomOpaqueScheme xyz987", "-H", "Accept: application/json"},
+			want: []string{"curl", "-H", "Authorization: " + agentobs.Redacted, "-H", "Accept: application/json"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := agentobs.RedactArgv(tc.in)
+			if len(got) != len(tc.want) {
+				t.Fatalf("len mismatch: got %q want %q", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("argv[%d]: got %q want %q (all=%q)", i, got[i], tc.want[i], got)
+				}
+			}
+			twice := agentobs.RedactArgv(got)
+			for i := range got {
+				if twice[i] != got[i] {
+					t.Fatalf("not idempotent at [%d]: once=%q twice=%q", i, got[i], twice[i])
+				}
+			}
+		})
+	}
+}

@@ -30,6 +30,11 @@ type universalRoute struct {
 	container containerProcTarget
 }
 
+type activeTtydWindowLease struct {
+	paneID string
+	count  int
+}
+
 // CompositeDiscovery unifies herdr-core managed/unmanaged terminals with host
 // tmux panes, local T3 Code threads, standalone OS agent processes, and
 // container processes while strictly enforcing observe-first & non-injection
@@ -45,20 +50,24 @@ type CompositeDiscovery struct {
 
 	mu     sync.RWMutex
 	routes map[string]universalRoute
+
+	ttydMu            sync.Mutex
+	activeTtydWindows map[string]activeTtydWindowLease
 }
 
 // NewCompositeDiscovery constructs a universal terminal discovery backend
 // backed by HerdrDiscovery plus host-wide external agent detectors.
 func NewCompositeDiscovery(explicitHerdrSocket string) *CompositeDiscovery {
 	return &CompositeDiscovery{
-		herdr:      NewHerdrDiscovery(explicitHerdrSocket),
-		procs:      NewHostProcCache(defaultHostProcTTL, nil),
-		t3:         NewT3Detector(),
-		containers: newContainerDiscoverCache(),
-		tmuxBin:    resolveExternalBinary("tmux"),
-		ttydBin:    resolveExternalBinary("ttyd"),
-		claudeDir:  defaultClaudeDir(),
-		routes:     map[string]universalRoute{},
+		herdr:             NewHerdrDiscovery(explicitHerdrSocket),
+		procs:             NewHostProcCache(defaultHostProcTTL, nil),
+		t3:                NewT3Detector(),
+		containers:        newContainerDiscoverCache(),
+		tmuxBin:           resolveExternalBinary("tmux"),
+		ttydBin:           resolveExternalBinary("ttyd"),
+		claudeDir:         defaultClaudeDir(),
+		routes:            map[string]universalRoute{},
+		activeTtydWindows: map[string]activeTtydWindowLease{},
 	}
 }
 
@@ -344,6 +353,48 @@ func (d *CompositeDiscovery) OpenObserveAttach(
 	}
 }
 
+func (d *CompositeDiscovery) acquireTtydWindowLease(socket, windowID, paneID string) (func(), *proto.BridgeRpcError) {
+	key := socket + "\x00" + windowID
+	d.ttydMu.Lock()
+	if d.activeTtydWindows == nil {
+		d.activeTtydWindows = make(map[string]activeTtydWindowLease)
+	}
+	if cur, ok := d.activeTtydWindows[key]; ok && cur.count > 0 && cur.paneID != paneID {
+		d.ttydMu.Unlock()
+		return nil, &proto.BridgeRpcError{
+			Status:  409,
+			Kind:    "pane_conflict",
+			Message: "another active ttyd session is attached to a different pane in this tmux window",
+		}
+	}
+	cur := d.activeTtydWindows[key]
+	cur.paneID = paneID
+	cur.count++
+	d.activeTtydWindows[key] = cur
+	d.ttydMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			d.ttydMu.Lock()
+			defer d.ttydMu.Unlock()
+			if d.activeTtydWindows == nil {
+				return
+			}
+			cur, ok := d.activeTtydWindows[key]
+			if !ok {
+				return
+			}
+			cur.count--
+			if cur.count <= 0 {
+				delete(d.activeTtydWindows, key)
+			} else {
+				d.activeTtydWindows[key] = cur
+			}
+		})
+	}, nil
+}
+
 // OpenInteractiveAttach starts an ephemeral single-client UDS ttyd bridge
 // strictly for Owner-scoped host tmux panes when ttyd is available.
 func (d *CompositeDiscovery) OpenInteractiveAttach(
@@ -376,7 +427,23 @@ func (d *CompositeDiscovery) OpenInteractiveAttach(
 			Message: "ttyd binary is not available on this host",
 		}
 	}
-	return openTtydTmuxStream(ctx, d.ttydBin, d.tmuxBin, route.tmux, cols, rows)
+	target := route.tmux
+	if target.Socket != "" {
+		safeSock, err := validateSafeTmuxSocketPath(target.Socket, os.Getuid())
+		if err != nil {
+			return nil, false, &proto.BridgeRpcError{
+				Status:  403,
+				Kind:    "unsafe_socket",
+				Message: fmt.Sprintf("refusing unsafe tmux socket path: %v", err),
+			}
+		}
+		target.Socket = safeSock
+	}
+	release, rpcErr := d.acquireTtydWindowLease(target.Socket, target.WindowID, target.PaneID)
+	if rpcErr != nil {
+		return nil, false, rpcErr
+	}
+	return openTtydTmuxStreamWithRelease(ctx, d.ttydBin, d.tmuxBin, target, cols, rows, release)
 }
 
 func scrubSummaryStrings(s *proto.NodeTerminalSummary) {

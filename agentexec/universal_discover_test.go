@@ -529,6 +529,199 @@ func TestLiveSmokeUniversalDiscoveryAndTtyd(t *testing.T) {
 			t.Fatalf("expected temporary ttyd dir %s to be removed on Close", socketDirCreated)
 		}
 	}
+	lsOut, lsErr := exec.Command(comp.tmuxBin, "-S", tmuxSock, "list-sessions", "-F", "#{session_name}").CombinedOutput()
+	if lsErr == nil && strings.Contains(string(lsOut), ephemeralTtydTmuxSessionPrefix) {
+		t.Fatalf("expected ephemeral grouped tmux session to be cleaned up on Close, got sessions:\n%s", string(lsOut))
+	}
+}
+
+func TestBareProcessRedactsSplitPasswordArgv(t *testing.T) {
+	snap := NewHostProcSnapshot([]HostProc{
+		{
+			PID:     4242,
+			PPID:    1,
+			UID:     os.Getuid(),
+			Comm:    "codex",
+			Argv:    []string{"/usr/local/bin/codex", "--password", "plain-secret-999", "--api-key", "opaqueKeyABC123"},
+			StartID: "12345",
+		},
+	}, time.Now())
+	res := discoverBareProcesses(snap, nil, nil)
+	if len(res.Summaries) != 1 {
+		t.Fatalf("expected 1 bare process, got %d", len(res.Summaries))
+	}
+	joined := strings.Join(res.Summaries[0].Argv, " ")
+	if strings.Contains(joined, "plain-secret-999") || strings.Contains(joined, "opaqueKeyABC123") {
+		t.Fatalf("split secret survived into inventory argv: %q", res.Summaries[0].Argv)
+	}
+	if !strings.Contains(joined, agentobs.Redacted) {
+		t.Fatalf("expected redaction marker in argv: %q", res.Summaries[0].Argv)
+	}
+}
+
+func TestValidateSafeTmuxSocketPath(t *testing.T) {
+	uid := os.Getuid()
+	safeParent, err := os.MkdirTemp("/tmp", "sntsafe-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(safeParent)
+	_ = os.Chmod(safeParent, 0o700)
+
+	realSock := filepath.Join(safeParent, "real.sock")
+	ln, err := net.Listen("unix", realSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	canon, err := validateSafeTmuxSocketPath(realSock, uid)
+	if err != nil {
+		t.Fatalf("expected safe 0700 socket dir to validate, got error: %v", err)
+	}
+	if canon == "" {
+		t.Fatal("expected canonical socket path")
+	}
+
+	// Non-sticky 0777 directory under safeParent must be rejected.
+	worldDir := filepath.Join(safeParent, "world")
+	if err := os.Mkdir(worldDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(worldDir, 0o777)
+	worldSock := filepath.Join(worldDir, "w.sock")
+	if lnW, err := net.Listen("unix", worldSock); err == nil {
+		defer lnW.Close()
+		if _, vErr := validateSafeTmuxSocketPath(worldSock, uid); vErr == nil {
+			t.Fatalf("expected world-writable non-sticky ancestor %s to be rejected", worldDir)
+		}
+	}
+
+	// Symlink ancestor below `/` must be rejected, and openTtydTmuxStream must refuse it too.
+	symDir := filepath.Join(safeParent, "sym")
+	if err := os.Symlink(safeParent, symDir); err != nil {
+		t.Fatal(err)
+	}
+	swappedSock := filepath.Join(symDir, "real.sock")
+	if _, vErr := validateSafeTmuxSocketPath(swappedSock, uid); vErr == nil {
+		t.Fatalf("expected symlink ancestor %s to be rejected", swappedSock)
+	}
+	_, _, rpcErr := openTtydTmuxStream(context.Background(), "/nonexistent/ttyd", "/nonexistent/tmux", tmuxPaneTarget{
+		Socket:    swappedSock,
+		SessionID: "$0",
+		WindowID:  "@0",
+		PaneID:    "%0",
+	}, 80, 24)
+	if rpcErr == nil || rpcErr.Kind != "unsafe_socket" {
+		t.Fatalf("expected openTtydTmuxStream to reject symlinked socket with unsafe_socket, got %+v", rpcErr)
+	}
+
+	// Symlink pointing directly at the socket must be rejected.
+	symSock := filepath.Join(safeParent, "link.sock")
+	if err := os.Symlink(realSock, symSock); err != nil {
+		t.Fatal(err)
+	}
+	if _, vErr := validateSafeTmuxSocketPath(symSock, uid); vErr == nil {
+		t.Fatalf("expected symlink socket %s to be rejected", symSock)
+	}
+}
+
+func TestTmuxGroupedSessionArgsAndWindowLease(t *testing.T) {
+	args := buildSafeTmuxAttachArgs("/usr/bin/tmux", tmuxPaneTarget{
+		Socket:    "/tmp/custom.sock",
+		SessionID: "$1",
+		WindowID:  "@2",
+		PaneID:    "%3",
+	}, "spawn-ttyd-deadbeef")
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"new-session -d -t $1 -s spawn-ttyd-deadbeef", "select-window -t spawn-ttyd-deadbeef:@2", "select-pane -t %3", "attach-session -t spawn-ttyd-deadbeef"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("grouped attach args missing %q: %q", want, joined)
+		}
+	}
+
+	// parseTmuxListPanes skips ephemeral grouped sessions and deduplicates pane IDs.
+	raw := strings.Join([]string{
+		"$1\tmain\t@1\t0\t%0\t0\t9999\t80\t24\t/tmp\tbash\tpane0",
+		"$2\t" + ephemeralTtydTmuxSessionPrefix + "1234\t@1\t0\t%0\t0\t9999\t80\t24\t/tmp\tbash\tpane0",
+		"$3\tuser-grouped\t@1\t0\t%0\t0\t9999\t80\t24\t/tmp\tbash\tpane0",
+		"$1\tmain\t@1\t0\t%1\t1\t9998\t80\t24\t/tmp\tbash\tpane1",
+	}, "\n")
+	parsed := parseTmuxListPanes(raw, "")
+	if len(parsed) != 2 || parsed[0].PaneID != "%0" || parsed[1].PaneID != "%1" {
+		t.Fatalf("expected 2 unique non-ephemeral panes, got %+v", parsed)
+	}
+
+	comp := NewCompositeDiscovery("")
+	defer comp.Close()
+	relA, rpcErr := comp.acquireTtydWindowLease("/tmp/s", "@0", "%0")
+	if rpcErr != nil {
+		t.Fatalf("unexpected conflict on first pane lease: %+v", rpcErr)
+	}
+	// Same pane in same window is allowed; different pane in same window is rejected.
+	relSame, rpcErrSame := comp.acquireTtydWindowLease("/tmp/s", "@0", "%0")
+	if rpcErrSame != nil {
+		t.Fatalf("unexpected conflict attaching same pane: %+v", rpcErrSame)
+	}
+	if _, rpcErrDiff := comp.acquireTtydWindowLease("/tmp/s", "@0", "%1"); rpcErrDiff == nil || rpcErrDiff.Kind != "pane_conflict" {
+		t.Fatalf("expected pane_conflict for different pane in same window, got %+v", rpcErrDiff)
+	}
+	// Different window is allowed concurrently.
+	relWin2, rpcErrWin2 := comp.acquireTtydWindowLease("/tmp/s", "@1", "%2")
+	if rpcErrWin2 != nil {
+		t.Fatalf("unexpected conflict for different window: %+v", rpcErrWin2)
+	}
+	relWin2()
+	relA()
+	// Still held by relSame on %0 until both release.
+	if _, rpcErrStill := comp.acquireTtydWindowLease("/tmp/s", "@0", "%1"); rpcErrStill == nil {
+		t.Fatal("expected pane_conflict until all leases on %0 release")
+	}
+	relSame()
+	relB, rpcErrAfter := comp.acquireTtydWindowLease("/tmp/s", "@0", "%1")
+	if rpcErrAfter != nil {
+		t.Fatalf("expected %%1 to succeed after %%0 released, got %+v", rpcErrAfter)
+	}
+	relB()
+}
+
+func TestTtydCloseDoesNotBlockOnStalledPeer(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+
+	tmpDir, err := os.MkdirTemp("/tmp", "snt-stall-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(tmpDir, 0o700)
+
+	st := &ttydInteractiveStream{
+		conn:     clientConn,
+		tmpDir:   tmpDir,
+		frames:   make(chan agentobs.ObserveFrame, 4),
+		closedCh: make(chan struct{}),
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- st.WriteInput([]byte("stalled-input"))
+	}()
+	// Give WriteInput a moment to enter writeMu and block on unbuffered net.Pipe write.
+	time.Sleep(30 * time.Millisecond)
+
+	start := time.Now()
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Close took too long (%v) on stalled peer", elapsed)
+	}
+	if err := <-writeDone; err == nil {
+		t.Fatal("expected stalled WriteInput to fail after Close")
+	}
+	if _, statErr := os.Stat(tmpDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected tmpDir %s to be deleted by Close", tmpDir)
+	}
 }
 
 func derefStr(p *string) string {

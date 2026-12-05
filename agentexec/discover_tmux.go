@@ -23,6 +23,8 @@ import (
 	"github.com/thinkseek/spawn-node/proto"
 )
 
+const ephemeralTtydTmuxSessionPrefix = "spawn-ttyd-"
+
 var (
 	reTmuxSessionID = regexp.MustCompile(`^\$[0-9]+$`)
 	reTmuxWindowID  = regexp.MustCompile(`^@[0-9]+$`)
@@ -108,6 +110,89 @@ func discoverTmuxPanes(
 	return res
 }
 
+func validateSafeTmuxSocketPath(rawPath string, uid int) (string, error) {
+	clean := filepath.Clean(strings.TrimSpace(rawPath))
+	if clean == "" || !filepath.IsAbs(clean) || clean == "/" {
+		return "", fmt.Errorf("tmux socket path must be a non-root absolute path")
+	}
+	curPath := clean
+	for hops := 0; hops <= 4; hops++ {
+		trimmed := strings.TrimPrefix(curPath, "/")
+		if trimmed == "" {
+			return "", fmt.Errorf("tmux socket path cannot be /")
+		}
+		parts := strings.Split(trimmed, "/")
+		cur := "/"
+		restarted := false
+		for idx, part := range parts {
+			if part == "" || part == "." || part == ".." {
+				return "", fmt.Errorf("invalid path component in %q", curPath)
+			}
+			next := filepath.Join(cur, part)
+			info, err := os.Lstat(next)
+			if err != nil {
+				return "", err
+			}
+			isLast := idx == len(parts)-1
+			if info.Mode()&os.ModeSymlink != 0 {
+				if isLast {
+					return "", fmt.Errorf("tmux socket cannot be a symlink: %s", next)
+				}
+				// Allow only root-owned top-level OS symlinks (e.g. macOS /tmp -> private/tmp, /var -> private/var).
+				st, ok := info.Sys().(*syscall.Stat_t)
+				if cur != "/" || !ok || st.Uid != 0 {
+					return "", fmt.Errorf("refusing symlink ancestor in tmux socket path: %s", next)
+				}
+				linkTarget, err := os.Readlink(next)
+				if err != nil {
+					return "", err
+				}
+				var resolvedBase string
+				if filepath.IsAbs(linkTarget) {
+					resolvedBase = filepath.Clean(linkTarget)
+				} else {
+					resolvedBase = filepath.Clean(filepath.Join(cur, linkTarget))
+				}
+				tailParts := parts[idx+1:]
+				curPath = filepath.Clean(filepath.Join(append([]string{resolvedBase}, tailParts...)...))
+				restarted = true
+				break
+			}
+			if isLast {
+				if info.Mode()&os.ModeSocket == 0 {
+					return "", fmt.Errorf("not a unix socket: %s", next)
+				}
+				st, ok := info.Sys().(*syscall.Stat_t)
+				if !ok || int(st.Uid) != uid {
+					return "", fmt.Errorf("tmux socket %s not owned by uid %d", next, uid)
+				}
+				return next, nil
+			}
+			if !info.IsDir() {
+				return "", fmt.Errorf("tmux socket ancestor is not a directory: %s", next)
+			}
+			st, ok := info.Sys().(*syscall.Stat_t)
+			if !ok {
+				return "", fmt.Errorf("missing stat_t for %s", next)
+			}
+			if int(st.Uid) != uid && st.Uid != 0 {
+				return "", fmt.Errorf("tmux socket ancestor %s owned by uid %d (expected %d or 0)", next, st.Uid, uid)
+			}
+			perm := info.Mode().Perm()
+			if perm&0o022 != 0 {
+				if st.Uid != 0 || info.Mode()&os.ModeSticky == 0 {
+					return "", fmt.Errorf("tmux socket ancestor %s is group/world writable without sticky bit", next)
+				}
+			}
+			cur = next
+		}
+		if !restarted {
+			break
+		}
+	}
+	return "", fmt.Errorf("too many symlinks resolving tmux socket path %q", rawPath)
+}
+
 func collectTmuxSockets(procSnap *HostProcSnapshot) []string {
 	uid := os.Getuid()
 	tmpDir := strings.TrimSpace(os.Getenv("TMUX_TMPDIR"))
@@ -115,27 +200,21 @@ func collectTmuxSockets(procSnap *HostProcSnapshot) []string {
 		tmpDir = "/tmp"
 	}
 	defaultSockPath := filepath.Clean(filepath.Join(tmpDir, fmt.Sprintf("tmux-%d", uid), "default"))
+	canonicalDefault, _ := validateSafeTmuxSocketPath(defaultSockPath, uid)
 
 	seen := map[string]struct{}{"": {}}
 	out := []string{""}
 
 	addIfValidSocket := func(rawPath string) {
-		clean := filepath.Clean(strings.TrimSpace(rawPath))
-		if clean == "" || !filepath.IsAbs(clean) || clean == defaultSockPath {
+		canonical, err := validateSafeTmuxSocketPath(rawPath, uid)
+		if err != nil || canonical == defaultSockPath || (canonicalDefault != "" && canonical == canonicalDefault) {
 			return
 		}
-		if _, dup := seen[clean]; dup {
+		if _, dup := seen[canonical]; dup {
 			return
 		}
-		info, err := os.Lstat(clean)
-		if err != nil || info.Mode()&os.ModeSocket == 0 {
-			return
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != uid {
-			return
-		}
-		seen[clean] = struct{}{}
-		out = append(out, clean)
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
 	}
 
 	// Check standard tmux socket directory without requiring shell env captures.
@@ -183,6 +262,7 @@ func listTmuxPanes(ctx context.Context, tmuxBin, sock string) ([]tmuxPaneTarget,
 func parseTmuxListPanes(raw, sock string) []tmuxPaneTarget {
 	lines := strings.Split(raw, "\n")
 	out := make([]tmuxPaneTarget, 0, len(lines))
+	seenPane := make(map[string]struct{}, len(lines))
 	for _, line := range lines {
 		line = strings.TrimRight(line, "\r")
 		if line == "" {
@@ -193,11 +273,19 @@ func parseTmuxListPanes(raw, sock string) []tmuxPaneTarget {
 			continue
 		}
 		sessID := strings.TrimSpace(cols[0])
+		sessName := strings.TrimSpace(cols[1])
 		winID := strings.TrimSpace(cols[2])
 		paneID := strings.TrimSpace(cols[4])
+		if strings.HasPrefix(sessName, ephemeralTtydTmuxSessionPrefix) {
+			continue
+		}
 		if !reTmuxSessionID.MatchString(sessID) || !reTmuxWindowID.MatchString(winID) || !reTmuxPaneID.MatchString(paneID) {
 			continue
 		}
+		if _, dup := seenPane[paneID]; dup {
+			continue
+		}
+		seenPane[paneID] = struct{}{}
 		panePID, err := strconv.Atoi(strings.TrimSpace(cols[6]))
 		if err != nil || panePID <= 1 {
 			continue
@@ -213,7 +301,7 @@ func parseTmuxListPanes(raw, sock string) []tmuxPaneTarget {
 		out = append(out, tmuxPaneTarget{
 			Socket:      sock,
 			SessionID:   sessID,
-			SessionName: strings.TrimSpace(cols[1]),
+			SessionName: sessName,
 			WindowID:    winID,
 			WindowIdx:   strings.TrimSpace(cols[3]),
 			PaneID:      paneID,
@@ -622,9 +710,10 @@ func optStringPtr(s string) *string {
 }
 
 func redactStringSlice(in []string) []string {
-	out := make([]string, len(in))
-	for i, s := range in {
-		out[i] = sanitizeWireText(agentobs.RedactString(s))
+	redacted := agentobs.RedactArgv(in)
+	out := make([]string, len(redacted))
+	for i, s := range redacted {
+		out[i] = sanitizeWireText(s)
 	}
 	return out
 }

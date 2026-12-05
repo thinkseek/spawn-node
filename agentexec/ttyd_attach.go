@@ -7,6 +7,7 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,15 +38,19 @@ const (
 // agentobs.InteractiveStream. On Close it kills the ttyd process and removes
 // the private 0700 UDS directory so zero ports or temp sockets leak.
 type ttydInteractiveStream struct {
-	cmd       *exec.Cmd
-	conn      net.Conn
-	br        *bufio.Reader
-	tmpDir    string
-	writeMu   sync.Mutex
-	frames    chan agentobs.ObserveFrame
-	closedCh  chan struct{}
-	closeOnce sync.Once
-	ttlTimer  *time.Timer
+	cmd              *exec.Cmd
+	conn             net.Conn
+	br               *bufio.Reader
+	tmpDir           string
+	tmuxBin          string
+	tmuxSocket       string
+	ephemeralSession string
+	onClose          func()
+	writeMu          sync.Mutex
+	frames           chan agentobs.ObserveFrame
+	closedCh         chan struct{}
+	closeOnce        sync.Once
+	ttlTimer         *time.Timer
 }
 
 func openTtydTmuxStream(
@@ -55,6 +60,23 @@ func openTtydTmuxStream(
 	target tmuxPaneTarget,
 	cols, rows uint16,
 ) (agentobs.InteractiveStream, bool, *proto.BridgeRpcError) {
+	return openTtydTmuxStreamWithRelease(ctx, ttydBin, tmuxBin, target, cols, rows, nil)
+}
+
+func openTtydTmuxStreamWithRelease(
+	ctx context.Context,
+	ttydBin string,
+	tmuxBin string,
+	target tmuxPaneTarget,
+	cols, rows uint16,
+	onClose func(),
+) (agentobs.InteractiveStream, bool, *proto.BridgeRpcError) {
+	handedOff := false
+	defer func() {
+		if !handedOff && onClose != nil {
+			onClose()
+		}
+	}()
 	if ttydBin == "" {
 		return nil, false, &proto.BridgeRpcError{
 			Status:  409,
@@ -70,6 +92,17 @@ func openTtydTmuxStream(
 			Message: "tmux pane identifiers failed validation",
 		}
 	}
+	if target.Socket != "" {
+		safeSock, err := validateSafeTmuxSocketPath(target.Socket, os.Getuid())
+		if err != nil {
+			return nil, false, &proto.BridgeRpcError{
+				Status:  403,
+				Kind:    "unsafe_socket",
+				Message: fmt.Sprintf("refusing unsafe tmux socket path: %v", err),
+			}
+		}
+		target.Socket = safeSock
+	}
 	cols = clampTermDim(cols, target.Cols, 80, 500)
 	rows = clampTermDim(rows, target.Rows, 24, 500)
 
@@ -84,7 +117,8 @@ func openTtydTmuxStream(
 	_ = os.Chmod(tmpDir, 0o700)
 	sockPath := filepath.Join(tmpDir, "t.sock")
 
-	tmuxArgs := buildSafeTmuxAttachArgs(tmuxBin, target)
+	ephemeralSession := newEphemeralTtydSessionName()
+	tmuxArgs := buildSafeTmuxAttachArgs(tmuxBin, target, ephemeralSession)
 	ttydArgs := append([]string{"-i", sockPath, "-o", "-W", "-T", "xterm-256color", "--"}, tmuxArgs...)
 	cmd := exec.Command(ttydBin, ttydArgs...)
 	cmd.Env = sanitizedSubprocessEnv()
@@ -99,6 +133,7 @@ func openTtydTmuxStream(
 
 	cleanupBoot := func() {
 		stopProcessGracefully(cmd)
+		killTmuxSessionBestEffort(tmuxBin, target.Socket, ephemeralSession)
 		_ = os.RemoveAll(tmpDir)
 	}
 
@@ -113,12 +148,16 @@ func openTtydTmuxStream(
 	}
 
 	st := &ttydInteractiveStream{
-		cmd:      cmd,
-		conn:     conn,
-		br:       br,
-		tmpDir:   tmpDir,
-		frames:   make(chan agentobs.ObserveFrame, 32),
-		closedCh: make(chan struct{}),
+		cmd:              cmd,
+		conn:             conn,
+		br:               br,
+		tmpDir:           tmpDir,
+		tmuxBin:          tmuxBin,
+		tmuxSocket:       target.Socket,
+		ephemeralSession: ephemeralSession,
+		onClose:          onClose,
+		frames:           make(chan agentobs.ObserveFrame, 32),
+		closedCh:         make(chan struct{}),
 	}
 	st.ttlTimer = time.AfterFunc(ttydMaxSessionTTL, func() {
 		_ = st.Close()
@@ -129,14 +168,37 @@ func openTtydTmuxStream(
 	binary.LittleEndian.PutUint16(sz[2:4], rows)
 	st.frames <- agentobs.ObserveFrame{WireType: proto.WireResize, Payload: sz[:]}
 
+	handedOff = true
 	go st.readLoop()
 	return st, true, nil
 }
 
-func buildSafeTmuxAttachArgs(tmuxBin string, target tmuxPaneTarget) []string {
+func newEphemeralTtydSessionName() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("%s%d", ephemeralTtydTmuxSessionPrefix, time.Now().UnixNano())
+	}
+	return ephemeralTtydTmuxSessionPrefix + hex.EncodeToString(raw[:])
+}
+
+func buildSafeTmuxAttachArgs(tmuxBin string, target tmuxPaneTarget, ephemeralSession string) []string {
 	args := []string{tmuxBin}
 	if target.Socket != "" {
 		args = append(args, "-S", target.Socket)
+	}
+	if ephemeralSession != "" {
+		// Isolate the active window per attached ttyd client via a grouped session
+		// that cleans itself up on detach/close instead of mutating other clients'
+		// active window focus on the target session.
+		args = append(args,
+			"new-session", "-d", "-t", target.SessionID, "-s", ephemeralSession, ";",
+			"select-window", "-t", ephemeralSession+":"+target.WindowID, ";",
+			"select-pane", "-t", target.PaneID, ";",
+			"set-hook", "-t", ephemeralSession, "client-attached",
+			fmt.Sprintf("set-option -t %s destroy-unattached on", ephemeralSession), ";",
+			"attach-session", "-t", ephemeralSession,
+		)
+		return args
 	}
 	args = append(args,
 		"select-window", "-t", target.WindowID, ";",
@@ -144,6 +206,22 @@ func buildSafeTmuxAttachArgs(tmuxBin string, target tmuxPaneTarget) []string {
 		"attach-session", "-t", target.SessionID,
 	)
 	return args
+}
+
+func killTmuxSessionBestEffort(tmuxBin, sock, session string) {
+	if tmuxBin == "" || session == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	args := []string{}
+	if sock != "" {
+		args = append(args, "-S", sock)
+	}
+	args = append(args, "kill-session", "-t", session)
+	cmd := exec.CommandContext(ctx, tmuxBin, args...)
+	cmd.Env = sanitizedSubprocessEnv()
+	_ = cmd.Run()
 }
 
 func clampTermDim(req, fallback, defVal, maxVal uint16) uint16 {
@@ -378,9 +456,7 @@ func (s *ttydInteractiveStream) WriteInput(data []byte) error {
 	default:
 	}
 	_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	err := writeMaskedWSFrame(s.conn, 0x2, payload)
-	_ = s.conn.SetWriteDeadline(time.Time{})
-	return err
+	return writeMaskedWSFrame(s.conn, 0x2, payload)
 }
 
 func (s *ttydInteractiveStream) Resize(cols, rows uint16) error {
@@ -401,9 +477,7 @@ func (s *ttydInteractiveStream) Resize(cols, rows uint16) error {
 	default:
 	}
 	_ = s.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	err := writeMaskedWSFrame(s.conn, 0x2, payload)
-	_ = s.conn.SetWriteDeadline(time.Time{})
-	return err
+	return writeMaskedWSFrame(s.conn, 0x2, payload)
 }
 
 func (s *ttydInteractiveStream) Close() error {
@@ -413,14 +487,22 @@ func (s *ttydInteractiveStream) Close() error {
 		}
 		close(s.closedCh)
 		if s.conn != nil {
+			// Immediately expire any active I/O deadline so a stalled WriteInput
+			// or Resize holding writeMu unblocks instead of delaying teardown.
+			_ = s.conn.SetDeadline(time.Now())
 			s.writeMu.Lock()
+			_ = s.conn.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
 			_ = writeMaskedWSFrame(s.conn, 0x8, nil)
 			_ = s.conn.Close()
 			s.writeMu.Unlock()
 		}
 		stopProcessGracefully(s.cmd)
+		killTmuxSessionBestEffort(s.tmuxBin, s.tmuxSocket, s.ephemeralSession)
 		if s.tmpDir != "" {
 			_ = os.RemoveAll(s.tmpDir)
+		}
+		if s.onClose != nil {
+			s.onClose()
 		}
 	})
 	return nil

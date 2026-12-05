@@ -5,6 +5,7 @@ package agentobs
 import (
 	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -40,6 +41,95 @@ func RedactString(s string) string {
 	out = jsonKeys(out)
 	out = flags(out)
 	out = assignments(out)
+	return out
+}
+
+// RedactArgv scrubs secrets from a process argument vector, handling both
+// inline tokens and split flag/value pairs (`--password <secret>`).
+func RedactArgv(argv []string) []string {
+	if argv == nil {
+		return nil
+	}
+	out := make([]string, len(argv))
+	if len(argv) == 0 {
+		return out
+	}
+	binBase := strings.ToLower(filepath.Base(argv[0]))
+	isMySQL := strings.Contains(binBase, "mysql") || strings.Contains(binBase, "mariadb")
+	isSSHPass := binBase == "sshpass"
+
+	for i := 0; i < len(argv); i++ {
+		tok := argv[i]
+		red := RedactString(tok)
+		if isMySQL && strings.HasPrefix(tok, "-p") && !strings.HasPrefix(tok, "--") && len(tok) > 2 {
+			suffix := tok[2:]
+			if strings.HasPrefix(suffix, "=") {
+				suffix = tok[3:]
+			}
+			if suffix != "" && suffix != Redacted {
+				red = "-p" + Redacted
+			}
+		}
+		out[i] = red
+
+		if i+1 >= len(argv) {
+			continue
+		}
+		if strings.IndexByte(tok, '=') >= 0 {
+			continue
+		}
+		next := argv[i+1]
+		if next == "" || next == Redacted || strings.HasPrefix(next, "--") {
+			continue
+		}
+
+		lowerTok := strings.ToLower(tok)
+		switch lowerTok {
+		case "-u", "--user":
+			if colon := strings.IndexByte(next, ':'); colon >= 0 && colon+1 < len(next) {
+				if next[colon+1:] != Redacted {
+					out[i+1] = RedactString(next[:colon+1]) + Redacted
+				} else {
+					out[i+1] = RedactString(next)
+				}
+				i++
+			}
+		case "--password", "--passwd":
+			out[i+1] = Redacted
+			i++
+		case "-p":
+			if isSSHPass || isMySQL {
+				out[i+1] = Redacted
+				i++
+			}
+		case "-h", "--header":
+			if tok == "-H" || lowerTok == "--header" {
+				if colon := strings.IndexByte(next, ':'); colon > 0 {
+					hdrName := strings.ToLower(strings.TrimSpace(next[:colon]))
+					switch hdrName {
+					case "authorization", "proxy-authorization", "x-api-key", "x-auth-token", "cookie", "set-cookie":
+						valPart := next[colon+1:]
+						lead := ""
+						if strings.HasPrefix(valPart, " ") {
+							lead = " "
+						}
+						if strings.TrimSpace(valPart) != "" && strings.TrimSpace(valPart) != Redacted {
+							out[i+1] = next[:colon+1] + lead + Redacted
+							i++
+						}
+					}
+				}
+			}
+		default:
+			if len(lowerTok) > 2 && strings.HasPrefix(lowerTok, "--") {
+				norm := strings.ReplaceAll(lowerTok[2:], "-", "_")
+				if secretName(norm) {
+					out[i+1] = Redacted
+					i++
+				}
+			}
+		}
+	}
 	return out
 }
 
