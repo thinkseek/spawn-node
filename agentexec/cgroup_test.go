@@ -47,6 +47,34 @@ func TestClassifyPlacement(t *testing.T) {
 	}
 }
 
+// Issue #39: under a private cgroup namespace an outside peer can be reported
+// as the literal "/.." or "/../..." even when self is the namespace root
+// "/". Those paths escape self's cgroup subtree and must be Separate; the
+// ordinary root-self cases (self == "/" or a child path) stay Shared.
+func TestClassifyPlacementPrivateCgroupNamespaceDotDot(t *testing.T) {
+	for _, tc := range []struct {
+		self, peer string
+		want       Placement
+	}{
+		{"/", "/..", PlacementSeparate},
+		{"/", "/../other.service", PlacementSeparate},
+		{"/", "/../user.slice/other.service", PlacementSeparate},
+		{"/", "/", PlacementShared},
+		{"/", "/child", PlacementShared},
+		// The dot-dot rule also wins for a non-root self (previously these
+		// already fell through to Separate, but pin the precedence).
+		{"/user.slice/spawn-node.service", "/..", PlacementSeparate},
+		{"/user.slice/spawn-node.service", "/../other.service", PlacementSeparate},
+		// A path that merely starts with a normal sibling prefix is not the
+		// namespace-escape spelling and keeps the subtree rules.
+		{"/", "/..child", PlacementShared},
+	} {
+		if got := classifyPlacement(tc.self, tc.peer); got != tc.want {
+			t.Errorf("classifyPlacement(%q, %q) = %v, want %v", tc.self, tc.peer, got, tc.want)
+		}
+	}
+}
+
 func TestHerdrCgroupMissingSocketUnknown(t *testing.T) {
 	r := HerdrCgroup(filepath.Join(t.TempDir(), "absent.sock"))
 	if r.Placement != PlacementUnknown || r.Detail == "" {

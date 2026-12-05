@@ -85,8 +85,15 @@ func HerdrCgroup(sockPath string) CgroupReport {
 }
 
 // classifyPlacement: peer shares self's fate iff it is self's cgroup or
-// one below it.
+// one below it. Under a private cgroup namespace the kernel can report a
+// peer outside the namespace as the literal path "/.." or "/../..." (for
+// example when this process's own cgroup is the namespace root "/"); such
+// a peer escapes self's subtree and must be classified Separate before the
+// root-self shared rule would label every peer Shared.
 func classifyPlacement(self, peer string) Placement {
+	if peer == "/.." || strings.HasPrefix(peer, "/../") {
+		return PlacementSeparate
+	}
 	if self == "/" || peer == self || strings.HasPrefix(peer, self+"/") {
 		return PlacementShared
 	}

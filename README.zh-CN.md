@@ -117,6 +117,8 @@ CGO_ENABLED=0 go build -trimpath \
 
 三个前端 unit 从 `~/.config/spawn/node-{edge,gw,out}.env`（即 `node-edge.env`、`node-gw.env`、`node-out.env`）读取可选覆盖；worker unit `spawn-node.service` 读取 `~/.config/spawn/node.env`。这四个文件均为可选（unit 使用 `EnvironmentFile=-...`）。核心一侧 `thinkseek/spawn` 发布的 Rust `spawn-node-gateway.service` 读取 `~/.config/spawn/node-gateway.env`（在该 unit 中为非可选的 `EnvironmentFile=` 指令）。
 
+带 agent 的节点启动时会记一行 `herdr cgroup:`，说明 herdr-core 是否运行在 `spawn-node.service` 的 cgroup 之外。若在之外（例如在临时的 `hc-*` 用户 unit 里），停止或升级节点不会杀掉其 agent。这一行仅供参考：需 Linux 与 cgroup v2，通过 socket 的 `SO_PEERCRED` 读取。
+
 ## 环境变量
 
 [`deploy/systemd/`](./deploy/systemd/) 中的用户 unit 接线了下面这些面向运维的变量；也可以在可选的 `~/.config/spawn/node.env` 与 `node-{edge,gw,out}.env` 文件中设置同名变量（unit 注释称其为可选的非密覆盖）。它们全部是非密配置：凭据经 `LoadCredential` 或凭据文件投递，绝不经过这些变量。时长与 flag 的解析顺序为：显式 CLI flag → 环境变量 → `node.json` / 内建默认值。
@@ -152,8 +154,6 @@ CGO_ENABLED=0 go build -trimpath \
 | `SPAWN_OUT_ALLOWLIST` | `https://api.typesafe.ai/v1/systemone`（`spawn-node-out.service`） | `/out/v1/jev/call` 的逗号分隔严格出站 HTTPS URL 白名单；`--jev-allowlist`。 |
 
 授权与子进程环境变量名——`AGENT_GRANT_ENV` 允许列表与八个 `NODE_OWNED_ENV` 名称（`PATH`、`HOME`、`TMPDIR`、`CARGO_HOME`、`RUSTUP_HOME`、`SPAWN_TEST_DATABASE_URL`、`SPAWN_GATE_PG_IMAGE`、`SPAWN_GATE_PG_BIN`）——是由 Rust 核心强制的线协议/契约变量，而非运维 unit 设置；见 `thinkseek/spawn` 中的[节点协议 v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md)与 [AR-5B 远程 agent 契约](https://github.com/thinkseek/spawn/blob/main/docs/ar-5b-remote-agent-contract.md)。
-
-带 agent 的节点启动时会记一行 `herdr cgroup:`，说明 herdr-core 是否运行在 `spawn-node.service` 的 cgroup 之外。若在之外（例如在临时的 `hc-*` 用户 unit 里），停止或升级节点不会杀掉其 agent。这一行仅供参考：需 Linux 与 cgroup v2，通过 socket 的 `SO_PEERCRED` 读取。
 
 ## 构建与测试
 

@@ -152,6 +152,20 @@ func pemPrivateKeys(text string) string {
 	at := 0
 	// Once a BEGIN finds no END after it, no later BEGIN looks again.
 	endsLeft := true
+	// cachedNL is the absolute offset of the end of the line holding the
+	// current lone BEGIN (its '\n', or len(text) when the line runs to
+	// EOF). Every later lone BEGIN on the same line reuses it, so the
+	// newline search is paid once per physical line instead of once per
+	// marker (which rescanned the whole remainder for thousands of
+	// markers packed on one line).
+	cachedNL := -1
+	// noRowsBelowLineEnd records a line end whose below-line region was
+	// actually scanned and counted zero key rows. A later lone BEGIN
+	// sharing that line end sees the identical below region and may skip
+	// its rescan: with zero rows neither beyondGutter (needs count>0)
+	// nor beyondText (needs count>=pemKeyRun) can produce a below cut.
+	// It is updated only from a rowsBelow call that ran the scan.
+	noRowsBelowLineEnd := -1
 	for {
 		start, stop, begins, ok := pemMarker(text, at, []string{"BEGIN ", "END "})
 		if !ok {
@@ -176,7 +190,21 @@ func pemPrivateKeys(text string) string {
 			cuts[1] = cutRange{endStop, endStop}
 			ncuts = 2
 		case begins:
-			inline, rs, re := rowsBelow(text[stop:])
+			if cachedNL < stop {
+				nl := strings.IndexByte(text[stop:], '\n')
+				if nl < 0 {
+					cachedNL = len(text)
+				} else {
+					cachedNL = stop + nl
+				}
+			}
+			below := text[stop:]
+			lineLen := cachedNL - stop
+			skipBelow := cachedNL == noRowsBelowLineEnd
+			inline, rs, re, rowsFound := rowsBelow(below, lineLen, skipBelow)
+			if !skipBelow && lineLen < len(below) && !rowsFound {
+				noRowsBelowLineEnd = cachedNL
+			}
 			cuts[0] = cutRange{start, stop + inline}
 			cuts[1] = cutRange{stop + rs, stop + re}
 			ncuts = 2
@@ -381,21 +409,48 @@ const (
 	beyondEnd                     // the key's short last token ends the key
 )
 
-// splitMarkerPieces splits line on spaces, tabs and CRs, preserving empty
-// pieces (consecutive separators and leading/trailing ones), matching Rust's
-// `split([' ', '\t', '\r'])`.
-func splitMarkerPieces(line string) []string {
-	pieces := make([]string, 0, strings.Count(line, " ")+strings.Count(line, "\t")+strings.Count(line, "\r")+1)
-	start := 0
-	for i := 0; i < len(line); i++ {
-		switch line[i] {
-		case ' ', '\t', '\r':
-			pieces = append(pieces, line[start:i])
-			start = i + 1
+// markerTokenDelim reports whether b is one of the exact separators the
+// marker-line token scan splits on: ASCII space, tab or CR, matching the
+// Rust `split([' ', '\t', '\r'])` rule. Other white space (vertical tab,
+// U+0085, ...) is not a separator and stays inside a token.
+func markerTokenDelim(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r'
+}
+
+// isOnlyGutter reports whether every rune of s is a TUI gutter rune (see
+// isGutter). It decodes runes lazily and returns false on the very first
+// non-gutter rune, so classifying the remainder of a long marker line whose
+// first token is prose costs only the leading gutter runes plus that first
+// rune instead of trimming and scanning the whole remainder.
+func isOnlyGutter(s string) bool {
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if !isGutter(r) {
+			return false
 		}
+		s = s[size:]
 	}
-	pieces = append(pieces, line[start:])
-	return pieces
+	return true
+}
+
+// prevBackwardToken returns the next non-empty token strictly to the left of
+// byte boundary right in line: it skips marker delimiters immediately left
+// of right, then walks back over the token's non-delimiter bytes. The token
+// span is [start, end) with end <= right; ok is false when no token remains.
+// It allocates nothing.
+func prevBackwardToken(line string, right int) (start, end int, length int, ok bool) {
+	e := right
+	for e > 0 && markerTokenDelim(line[e-1]) {
+		e--
+	}
+	if e == 0 {
+		return 0, 0, 0, false
+	}
+	s := e
+	for s > 0 && !markerTokenDelim(line[s-1]) {
+		s--
+	}
+	return s, e, len(bareBase64(line[s:e])), true
 }
 
 // besideMarker inspects the tokens on a lone marker's own line, counted from
@@ -404,82 +459,140 @@ func splitMarkerPieces(line string) []string {
 // past the taken tokens. Tokens are bare strict base64; full tokens need
 // pemRowMin characters, and the key's short last token (>= pemLastRowMin) is
 // taken only next to a full one (touching END, or after BEGIN's full run).
+//
+// The scan is lazy and allocation-free: it walks token spans directly over
+// the line's bytes and stops at the first rejected token, so thousands of
+// markers packed on one line never split the line or allocate a token slice
+// per marker.
 func besideMarker(line string, beforeEnd bool) (far int, beyond pemBeyond) {
 	if beforeEnd {
 		// Offsets are measured leftward from the right end touching END, so
 		// stripping a left-side gutter/line number is safe.
 		line = unnumbered(line)
+		return besideMarkerBackward(line)
 	}
-	pieces := splitMarkerPieces(line)
-	if beforeEnd {
-		// Rust's rsplit yields the rightmost piece first.
-		for i, j := 0, len(pieces)-1; i < j; i, j = i+1, j-1 {
-			pieces[i], pieces[j] = pieces[j], pieces[i]
-		}
+	return besideMarkerForward(line)
+}
+
+// classifyMarkerRest classifies the line prefix left outside the taken run:
+// gutter alone joins the marker's cut; any other rune means prose stays.
+func classifyMarkerRest(rest string) pemBeyond {
+	if isOnlyGutter(rest) {
+		return beyondGutter
 	}
-	type tokenInfo struct{ length, edge int }
-	tokens := make([]tokenInfo, 0, len(pieces))
-	edge := 0
-	for _, piece := range pieces {
-		edge += len(piece)
-		if piece != "" {
-			tokens = append(tokens, tokenInfo{len(bareBase64(piece)), edge})
-		}
-		edge++
-	}
-	lengthAt := func(i int) int {
-		if i < 0 || i >= len(tokens) {
-			return 0
-		}
-		return tokens[i].length
-	}
+	return beyondText
+}
+
+// besideMarkerForward is the BEGIN direction: tokens run left-to-right from
+// the marker stop. It consumes the leading run of full (>= pemRowMin)
+// base64 tokens. The first token shorter than pemRowMin stops the run; when
+// at least one full token was taken and that rejected token still reaches
+// pemLastRowMin it is the key's padded short last row and the key ends
+// (beyondEnd). Otherwise the scan stops immediately at that first rejected
+// token.
+func besideMarkerForward(line string) (far int, beyond pemBeyond) {
+	i := 0
 	taken := 0
-	if beforeEnd && lengthAt(0) >= pemLastRowMin && lengthAt(1) >= pemRowMin {
-		taken = 1
-	}
-	for lengthAt(taken) >= pemRowMin {
+	for {
+		for i < len(line) && markerTokenDelim(line[i]) {
+			i++
+		}
+		if i >= len(line) {
+			break
+		}
+		tokStart := i
+		for i < len(line) && !markerTokenDelim(line[i]) {
+			i++
+		}
+		tokenLen := len(bareBase64(line[tokStart:i]))
+		if tokenLen < pemRowMin {
+			if taken > 0 && tokenLen >= pemLastRowMin {
+				return i, beyondEnd
+			}
+			break
+		}
 		taken++
+		far = i
 	}
-	last := !beforeEnd && taken > 0 && lengthAt(taken) >= pemLastRowMin
-	if last {
-		taken++
+	return far, classifyMarkerRest(line[far:])
+}
+
+// besideMarkerBackward is the END direction: tokens run right-to-left from
+// the line end that touches the END marker. The rightmost token may be the
+// key's short last row (>= pemLastRowMin) only when the next token to its
+// left is a full row (>= pemRowMin); otherwise the scan consumes the
+// right-to-left run of full tokens starting at the rightmost token. `far` is
+// the byte distance from len(line) to the start of the leftmost taken token
+// (0 when nothing is taken), i.e. how many line bytes the marker cut extends
+// leftward.
+func besideMarkerBackward(line string) (far int, beyond pemBeyond) {
+	n := len(line)
+	t0Start, _, l0, ok0 := prevBackwardToken(line, n)
+	if !ok0 {
+		// Empty line or only exact separator bytes: every rune is gutter.
+		return 0, beyondGutter
 	}
-	if taken > 0 {
-		far = tokens[taken-1].edge
+
+	// The short-last rule touching END: T0 (rightmost) may be short only if
+	// T1 (the next token left) is a full row.
+	if l0 >= pemLastRowMin {
+		if _, _, l1, ok1 := prevBackwardToken(line, t0Start); ok1 && l1 >= pemRowMin {
+			leftmostStart := t0Start
+			cur := t0Start
+			for {
+				s, _, l, ok := prevBackwardToken(line, cur)
+				if !ok || l < pemRowMin {
+					break
+				}
+				leftmostStart = s
+				cur = s
+			}
+			far = n - leftmostStart
+			return far, classifyMarkerRest(line[:leftmostStart])
+		}
 	}
-	var rest string
-	if beforeEnd {
-		rest = line[:len(line)-far]
-	} else {
-		rest = line[far:]
+
+	// Plain right-to-left run of full tokens starting at T0.
+	if l0 >= pemRowMin {
+		leftmostStart := t0Start
+		cur := t0Start
+		for {
+			s, _, l, ok := prevBackwardToken(line, cur)
+			if !ok || l < pemRowMin {
+				break
+			}
+			leftmostStart = s
+			cur = s
+		}
+		far = n - leftmostStart
+		return far, classifyMarkerRest(line[:leftmostStart])
 	}
-	switch {
-	case last:
-		beyond = beyondEnd
-	case trimGutter(rest) == "":
-		beyond = beyondGutter
-	default:
-		beyond = beyondText
-	}
-	return far, beyond
+
+	// The rightmost token is rejected and the short-touch rule does not
+	// apply: nothing is taken and the whole line is the remainder.
+	return 0, classifyMarkerRest(line)
 }
 
 // rowsBelow scans the key rows after a lone BEGIN marker's own line (below is
-// text immediately after the marker stop). It returns the marker-cut extension
-// (lastEnd when gutter-only, else the inline distance) and an optional own cut
-// [cutStart, cutEnd) relative to below for a run of rows past other text.
-func rowsBelow(below string) (inline int, cutStart, cutEnd int) {
-	line := below
-	if i := strings.IndexByte(below, '\n'); i >= 0 {
-		line = below[:i]
-	}
+// text immediately after the marker stop). lineLen is the byte length of the
+// marker's own line within below (its '\n' is at below[lineLen]; when the
+// line runs to EOF lineLen == len(below)). When skipBelow is set, an earlier
+// lone BEGIN on the same physical line already scanned the identical region
+// below the line and found zero key rows, so only the marker-line token
+// classification runs. It returns the marker-cut extension (lastEnd when
+// gutter-only, else the inline distance), an optional own cut
+// [cutStart, cutEnd) relative to below for a run of rows past other text,
+// and rowsFound reporting whether the below scan counted at least one key
+// row (always false when the scan is skipped).
+func rowsBelow(below string, lineLen int, skipBelow bool) (inline int, cutStart, cutEnd int, rowsFound bool) {
+	line := below[:lineLen]
 	inline, beyond := besideMarker(line, false)
-	if beyond == beyondEnd {
-		return inline, 0, 0
+	if skipBelow {
+		return inline, 0, 0, false
 	}
-	bodyStart, ok := armorBodyStart(below, len(line))
+	bodyStart, ok := armorBodyStart(below, lineLen)
 	if !ok {
-		bodyStart = min(len(line)+1, len(below))
+		bodyStart = min(lineLen+1, len(below))
 	}
 	pos := bodyStart
 	count := 0
@@ -498,22 +611,28 @@ func rowsBelow(below string) (inline int, cutStart, cutEnd int) {
 		}
 		pos = end + 1
 	}
-	prelude := bodyStart > len(line)+1
+	rowsFound = count > 0
+	// beyondEnd means the key's short last token already ends the key on the
+	// marker line; the below scan above only feeds the zero-row cache.
+	if beyond == beyondEnd {
+		return inline, 0, 0, rowsFound
+	}
+	prelude := bodyStart > lineLen+1
 	switch beyond {
 	case beyondGutter:
 		if count > 0 {
-			return lastEnd, 0, 0
+			return lastEnd, 0, 0, rowsFound
 		}
 	case beyondText:
 		if count >= pemKeyRun {
 			start := bodyStart
 			if prelude {
-				start = len(line) + 1
+				start = lineLen + 1
 			}
-			return inline, start, lastEnd
+			return inline, start, lastEnd, rowsFound
 		}
 	}
-	return inline, 0, 0
+	return inline, 0, 0, rowsFound
 }
 
 // rowsAbove scans the key rows before a lone END marker, where above is the
