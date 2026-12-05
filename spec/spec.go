@@ -208,6 +208,82 @@ func (s *Spec) HoldsMap() map[string]string {
 	return m
 }
 
+// Platform label tokens. The canonical hold values are the ones the gateway
+// derives (os: linux|macos; arch: x86_64|aarch64); the aliases are accepted
+// because enrollment and older specs may carry runtime.GOOS/runtime.GOARCH
+// spellings (darwin, macos, amd64, arm64).
+const (
+	labelOSLinux  = "linux"
+	labelOSDarwin = "darwin"
+	labelOSMacOS  = "macos"
+
+	labelArchX8664   = "x86_64"
+	labelArchAMD64   = "amd64"
+	labelArchAArch64 = "aarch64"
+	labelArchARM64   = "arm64"
+)
+
+// DerivedPlatformHolds derives the platform holds "os" and "arch" from
+// Labels, matching the gateway's spawn_node_effective_holds(p_spec) and
+// spawn_core::node_proto::spec::NodeSpec::effective_holds.
+//
+// Each family is emitted only when exactly one side of its alias pair is
+// present among the labels:
+//
+//   - OS: a lone linux label yields os=linux; a lone darwin/macos label
+//     yields os=macos; both families (contradictory) or neither omit "os".
+//   - Arch: a lone x86_64/amd64 label yields arch=x86_64; a lone
+//     aarch64/arm64 label yields arch=aarch64; both families or neither
+//     omit "arch".
+//
+// The returned map is fresh on every call and never mutates the spec.
+func (s *Spec) DerivedPlatformHolds() map[string]string {
+	out := map[string]string{}
+	var hasLinux, hasMacOS bool
+	var hasX86, hasArm bool
+	for _, label := range s.Labels {
+		switch label {
+		case labelOSLinux:
+			hasLinux = true
+		case labelOSDarwin, labelOSMacOS:
+			hasMacOS = true
+		case labelArchX8664, labelArchAMD64:
+			hasX86 = true
+		case labelArchAArch64, labelArchARM64:
+			hasArm = true
+		}
+	}
+	switch {
+	case hasLinux && !hasMacOS:
+		out["os"] = labelOSLinux
+	case hasMacOS && !hasLinux:
+		out["os"] = labelOSMacOS
+	}
+	switch {
+	case hasX86 && !hasArm:
+		out["arch"] = labelArchX8664
+	case hasArm && !hasX86:
+		out["arch"] = labelArchAArch64
+	}
+	return out
+}
+
+// EffectiveHoldsMap returns the spec's explicit HoldsMap with the
+// label-derived platform holds ("os", "arch") filled in for every key the
+// explicit holds do not already set to a non-empty value. Explicit holds
+// take precedence over label derivation, exactly as the gateway's
+// effective_holds merges them. The result is a fresh map; the spec's
+// ordered Holds and the map returned by HoldsMap are never modified.
+func (s *Spec) EffectiveHoldsMap() map[string]string {
+	m := s.HoldsMap()
+	for key, value := range s.DerivedPlatformHolds() {
+		if m[key] == "" {
+			m[key] = value
+		}
+	}
+	return m
+}
+
 // Marshal is the spec's exact bytes: compact, no HTML escaping, the key
 // order of section 3.3, versions omitted when empty, at most 64 KiB.
 func (s *Spec) Marshal() ([]byte, error) {
