@@ -117,6 +117,8 @@ User units in [`deploy/systemd/`](./deploy/systemd/), all free of database crede
 
 The three front units read optional overrides from `~/.config/spawn/node-{edge,gw,out}.env` (`node-edge.env`, `node-gw.env`, `node-out.env`); the worker unit `spawn-node.service` reads `~/.config/spawn/node.env`. All four files are optional (the units use `EnvironmentFile=-...`). The Rust `spawn-node-gateway.service` shipped by the core side in `thinkseek/spawn` reads `~/.config/spawn/node-gateway.env` (a non-optional `EnvironmentFile=` directive there).
 
+At startup, a node with agents logs one `herdr cgroup:` line saying whether herdr-core runs outside `spawn-node.service`'s cgroup. Outside, for example in a transient `hc-*` user unit, stopping or upgrading the node spares its agents. This is informational only: Linux and cgroup v2, read via the socket's `SO_PEERCRED`.
+
 ## Environment variables
 
 The user units in [`deploy/systemd/`](./deploy/systemd/) wire the operator-facing variables below; the same names may be supplied through the optional `~/.config/spawn/node.env` and `node-{edge,gw,out}.env` files (the units call them optional non-secret overrides). Every value is non-secret configuration: credentials are delivered via `LoadCredential` or the credential file, never through these variables. For durations and flag values the resolution order is explicit CLI flag, then environment variable, then `node.json` / built-in default.
@@ -152,8 +154,6 @@ The user units in [`deploy/systemd/`](./deploy/systemd/) wire the operator-facin
 | `SPAWN_OUT_ALLOWLIST` | `https://api.typesafe.ai/v1/systemone` (`spawn-node-out.service`) | Comma-separated strict allowlist of outbound HTTPS URLs for `/out/v1/jev/call`; `--jev-allowlist`. |
 
 Grant and child-process environment names — the `AGENT_GRANT_ENV` allowlist and the eight `NODE_OWNED_ENV` names (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`) — are wire/contract variables enforced by the Rust core rather than operator unit settings; see [Node protocol v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md) and the [AR-5B remote agent contract](https://github.com/thinkseek/spawn/blob/main/docs/ar-5b-remote-agent-contract.md) in `thinkseek/spawn`.
-
-At startup, a node with agents logs one `herdr cgroup:` line saying whether herdr-core runs outside `spawn-node.service`'s cgroup. Outside, for example in a transient `hc-*` user unit, stopping or upgrading the node spares its agents. This is informational only: Linux and cgroup v2, read via the socket's `SO_PEERCRED`.
 
 ## Build & test
 

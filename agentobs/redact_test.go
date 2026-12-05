@@ -503,3 +503,97 @@ func TestRedactPEMScalingRepeatedMarkersLinear(t *testing.T) {
 		})
 	}
 }
+
+// Issue #46 cache-safety crux: two lone BEGIN markers on ONE line followed
+// by exactly ONE key row below. The first marker's own line stops at the
+// word "prose" (the first token is too short), so it is beyondText and a
+// single below row is ignored (pemKeyRun=2). The second marker has only the
+// newline as gutter before the row, so it is beyondGutter and MUST take that
+// one row. The zero-row below cache may only be populated after a scan that
+// actually counted zero rows; here the first scan counts one, so the second
+// marker rescans and redacts the row.
+func TestRedactPEMIssue46SameLineTwoBeginsOneRowBelow(t *testing.T) {
+	r := agentobs.Redacted
+	const beginRSA = "-----BEGIN RSA PRIVATE KEY-----"
+	in := "foo " + beginRSA + " prose " + beginRSA + "\nMIIEowIBAAK"
+	want := "foo " + r + " prose " + r
+
+	got := agentobs.RedactString(in)
+	if got != want {
+		t.Fatalf("two same-line BEGINs with one row below:\n got: %q\nwant: %q", got, want)
+	}
+	if strings.Contains(got, "MIIEowIBAAK") {
+		t.Fatalf("the single key row below survived:\n got: %q", got)
+	}
+	if twice := agentobs.RedactString(got); twice != got {
+		t.Fatalf("not idempotent:\nonce:  %q\ntwice: %q", got, twice)
+	}
+}
+
+// Issue #46 end-to-end shapes for repeated lone markers packed on one line:
+// the lazy scanner and the line-end/zero-row caches must keep the exact
+// redaction boundaries (marker-only cuts, preserved separators/prose) and
+// stay idempotent.
+func TestRedactPEMIssue46SameLineRepeatedMarkers(t *testing.T) {
+	r := agentobs.Redacted
+	const beginRSA = "-----BEGIN RSA PRIVATE KEY-----"
+	const endRSA = "-----END RSA PRIVATE KEY-----"
+	full := strings.Repeat("A", 64)
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "two lone BEGIN on one line no newline",
+			in:   beginRSA + " " + beginRSA,
+			want: r + " " + r,
+		},
+		{
+			name: "three lone BEGIN separated by tabs",
+			in:   beginRSA + "\t" + beginRSA + "\t" + beginRSA,
+			want: r + "\t" + r + "\t" + r,
+		},
+		{
+			name: "two lone END on one line",
+			in:   endRSA + " " + endRSA,
+			want: r + " " + r,
+		},
+		{
+			name: "BEGIN with full beside token then another BEGIN",
+			in:   beginRSA + " " + full + " " + beginRSA,
+			// The first marker takes its full 64-char beside token
+			// (far ends at the token); the separating space stays.
+			want: r + " " + r,
+		},
+		{
+			name: "two BEGIN one line with zero-row prose below",
+			in:   beginRSA + " prose " + beginRSA + "\nordinary prose line with spaces only\n",
+			want: r + " prose " + r + "\nordinary prose line with spaces only\n",
+		},
+		{
+			name: "crucial one-row shape with CRLF",
+			in:   "foo " + beginRSA + " prose " + beginRSA + "\r\nMIIEowIBAAK\r\n",
+			// The second marker's gutter-only line takes the CRLF after the
+			// marker and the single row plus its trailing CR into its cut;
+			// the final LF after the row survives (same newline boundary as
+			// the LF PEM fixtures).
+			want: "foo " + r + " prose " + r + "\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := agentobs.RedactString(tc.in)
+			if got != tc.want {
+				t.Fatalf("got %q\nwant %q", got, tc.want)
+			}
+			if strings.Contains(got, "PRIVATE KEY-----") {
+				t.Fatalf("marker text survived: %q", got)
+			}
+			if twice := agentobs.RedactString(got); twice != got {
+				t.Fatalf("not idempotent:\nonce:  %q\ntwice: %q", got, twice)
+			}
+		})
+	}
+}
