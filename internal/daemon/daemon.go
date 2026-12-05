@@ -276,6 +276,25 @@ func CheckZeroDatabaseEnv(environ []string) error {
 	return nil
 }
 
+// resolveRustupHome picks the single RUSTUP_HOME the node's toolchain sync
+// and the gate executor must share. Precedence: the explicit
+// rustup_home config, then RUSTUP_HOME from the daemon environment, then
+// $HOME/.rustup; an empty result means none is known. Every non-empty
+// value is filepath.Clean'ed so trailing slashes and ".." do not produce
+// divergent keys or stamp comparisons.
+func resolveRustupHome(configured, envRustupHome, home string) string {
+	if configured != "" {
+		return filepath.Clean(configured)
+	}
+	if envRustupHome != "" {
+		return filepath.Clean(envRustupHome)
+	}
+	if home != "" {
+		return filepath.Clean(filepath.Join(home, ".rustup"))
+	}
+	return ""
+}
+
 // Run beats until ctx ends or the protocol demands an exit
 // (*heartbeat.ExitError).
 func Run(ctx context.Context, o Options) error {
@@ -598,10 +617,13 @@ func Run(ctx context.Context, o Options) error {
 		OnTelemetry: n.MarkTelemetryDirty,
 	}
 	n.Fetcher = fetcher
+	// One effective RUSTUP_HOME for both the toolchain sync and the gate
+	// executor, so the channel nodesync installs is the home the jobs use.
+	rustupHome := resolveRustupHome(c.RustupHome, os.Getenv("RUSTUP_HOME"), home)
 	n.Syncer, err = nodesync.New(nodesync.Config{
 		Root: o.Root, Store: store, Fetcher: fetcher, Static: base.HoldsMap(),
 		WebInstall: c.WebInstall, ToolchainInstall: c.ToolchainInstall,
-		RustupHome: c.RustupHome, Logf: logf,
+		RustupHome: rustupHome, Logf: logf,
 	})
 	if err != nil {
 		return err
@@ -612,7 +634,7 @@ func Run(ctx context.Context, o Options) error {
 		Root: o.Root, WorkRoot: workRoot, AgentWorkRoot: agentWorkRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
 		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, EnsureL1JobDirs: n.ensureConfiguredJobDirs, Watchdog: n.Watchdog, Git: c.Git,
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen, HerdrSocket: c.HerdrSocket,
-		Path: c.GatePath, Home: home, RustupHome: c.RustupHome, GatePGBin: c.GatePGBin,
+		Path: c.GatePath, Home: home, RustupHome: rustupHome, GatePGBin: c.GatePGBin,
 		GateCapMB: c.GateCapMB, MinFreeGB: c.MinFreeGB,
 		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
 		Logf:                   logf,

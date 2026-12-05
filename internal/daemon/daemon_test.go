@@ -503,3 +503,55 @@ func TestWorkerZeroDatabaseBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveRustupHome(t *testing.T) {
+	const home = "/home/node"
+	cases := []struct {
+		name       string
+		configured string
+		envRustup  string
+		homeDir    string
+		want       string
+	}{
+		{
+			name:       "configured wins over env and home",
+			configured: "/data00/spawn-toolchain/rustup/",
+			envRustup:  "/env/rustup",
+			homeDir:    home,
+			want:       "/data00/spawn-toolchain/rustup",
+		},
+		{
+			name:      "env RUSTUP_HOME wins over home fallback",
+			envRustup: "/opt/rustup//",
+			homeDir:   home,
+			want:      "/opt/rustup",
+		},
+		{
+			name:    "home dot rustup fallback cleans trailing slash",
+			homeDir: home + "/",
+			want:    filepath.Join(home, ".rustup"),
+		},
+		{
+			name:       "configured dotdot is cleaned",
+			configured: "/data00/toolchain/rustup/../rustup",
+			homeDir:    home,
+			want:       "/data00/toolchain/rustup",
+		},
+		{
+			name:       "all sources empty",
+			configured: "",
+			envRustup:  "",
+			homeDir:    "",
+			want:       "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveRustupHome(tc.configured, tc.envRustup, tc.homeDir)
+			if got != tc.want {
+				t.Fatalf("resolveRustupHome(%q, %q, %q) = %q, want %q",
+					tc.configured, tc.envRustup, tc.homeDir, got, tc.want)
+			}
+		})
+	}
+}
