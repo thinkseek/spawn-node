@@ -625,7 +625,7 @@ func Run(ctx context.Context, o Options) error {
 		// Platform holds derived from the enrolled spec's labels satisfy
 		// os/arch gate requirements without being written into spec.holds.
 		Derived:    base.DerivedPlatformHolds(),
-		WebInstall: c.WebInstall, ToolchainInstall: c.ToolchainInstall,
+		WebInstall: c.WebInstall, PnpmWebInstall: c.PnpmWebInstall, ToolchainInstall: c.ToolchainInstall,
 		RustupHome: rustupHome, Logf: logf,
 	})
 	if err != nil {
