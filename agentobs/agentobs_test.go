@@ -251,7 +251,10 @@ func TestRedactStringUpstreamGoldenAndOpusVectors(t *testing.T) {
 		{"json_api_key", `{"api_key": "abcd1234efgh5678ijkl"}`, `{"api_key": "` + r + `"}`},
 		{"cli_token_flag", "spawn login --token abcd1234efgh5678ijkl", "spawn login --token " + r},
 		{"https_userinfo", "https://alice:hunter2pass@github.com/x/y", "https://alice:" + r + "@github.com/x/y"},
-		{"openssh_pem_trunc", "-----BEGIN OPENSSH PRIVATE KEY----- ...", r},
+		// Issue #29 item 3: prose after a lone BEGIN marker on its own line
+		// stays; only the marker itself is redacted (the old rule swallowed
+		// the whole marker line).
+		{"openssh_pem_trunc", "-----BEGIN OPENSSH PRIVATE KEY----- ...", r + " ..."},
 		{"openssh_pem_full", "key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA=\n-----END OPENSSH PRIVATE KEY-----\ndone", "key:\n" + r + "\ndone"},
 		{"password_hdr", "password: hunter2hunter2", "password: " + r},
 		{"slack_xoxb", "xoxb-1234567890-abcdefghijkl", r},
