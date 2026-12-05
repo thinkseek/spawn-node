@@ -5,7 +5,6 @@ package agentobs
 import (
 	"bytes"
 	"encoding/json"
-	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -23,11 +22,6 @@ const (
 	MaxMetadataBytes = 4096
 )
 
-var (
-	pemBeginRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
-	pemEndRE   = regexp.MustCompile(`-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
-)
-
 // RedactString scrubs API keys, elided sk- keys, PEM private keys, bearer and
 // credential headers, URL userinfo passwords, JSON secret fields, credential
 // CLI flags, and token/password/key assignments before text leaves the node.
@@ -38,7 +32,7 @@ func RedactString(s string) string {
 	if s == "" {
 		return ""
 	}
-	out := pemBlocks(s)
+	out := pemPrivateKeys(s)
 	out = prefixedKeys(out)
 	out = bearer(out)
 	out = headers(out)
@@ -127,157 +121,500 @@ func isASCIIGraphic(b byte) bool {
 	return b >= 0x21 && b <= 0x7e
 }
 
-// pemBlocks redacts PEM private keys: a whole BEGIN...END block, the key rows
-// next to a lone BEGIN or END marker, and long key rows anywhere.
-func pemBlocks(text string) string {
-	var out strings.Builder
-	at := 0
-	for at < len(text) {
-		loc := pemBeginRE.FindStringIndex(text[at:])
-		if loc == nil {
-			out.WriteString(text[at:])
-			break
-		}
-		beg := at + loc[0]
-		hdrEnd := at + loc[1]
-		out.WriteString(text[at:beg])
-
-		if endLoc := pemEndRE.FindStringIndex(text[hdrEnd:]); endLoc != nil {
-			out.WriteString(Redacted)
-			at = hdrEnd + endLoc[1]
-			continue
-		}
-
-		// Truncated PEM block without END marker: consume the BEGIN line and
-		// the key rows after it; a short row is the key's last and ends the run.
-		pos := hdrEnd
-		if nl := strings.IndexByte(text[pos:], '\n'); nl >= 0 {
-			pos += nl + 1
-			for pos < len(text) {
-				nextNL := strings.IndexByte(text[pos:], '\n')
-				var line string
-				if nextNL >= 0 {
-					line = text[pos : pos+nextNL]
-				} else {
-					line = text[pos:]
-				}
-				n := len(pemToken(line))
-				if n < pemLastRowMin {
-					break
-				}
-				if nextNL >= 0 {
-					pos += nextNL + 1
-				} else {
-					pos = len(text)
-				}
-				if n < pemRowMin {
-					break
-				}
-			}
-			// Keep trailing newline if we stopped at line end.
-			if pos > hdrEnd && pos <= len(text) && text[pos-1] == '\n' {
-				pos--
-			}
-		} else {
-			pos = len(text)
-		}
-		out.WriteString(Redacted)
-		at = pos
-	}
-	return longKeyRows(lonePEMEndBlocks(out.String()))
-}
-
-// lonePEMEndBlocks catches the tail of a PEM private key whose BEGIN header scrolled off
-// or arrived in an earlier chunk, scrubbing the key rows immediately above END.
-func lonePEMEndBlocks(text string) string {
-	var out strings.Builder
-	cur := text
-	for {
-		endLoc := pemEndRE.FindStringIndex(cur)
-		if endLoc == nil {
-			out.WriteString(cur)
-			break
-		}
-		endStart, endStop := endLoc[0], endLoc[1]
-		cutStart := endStart
-		minLen := pemLastRowMin // the row touching END may be the key's short last row
-		searchEnd := strings.LastIndexByte(cur[:endStart], '\n')
-		for searchEnd > 0 {
-			prevNL := strings.LastIndexByte(cur[:searchEnd], '\n')
-			prevLineStart := 0
-			if prevNL >= 0 {
-				prevLineStart = prevNL + 1
-			}
-			if len(pemToken(cur[prevLineStart:searchEnd])) < minLen {
-				break
-			}
-			minLen = pemRowMin
-			cutStart = prevLineStart
-			if prevNL < 0 {
-				break
-			}
-			searchEnd = prevNL
-		}
-		out.WriteString(cur[:cutStart])
-		out.WriteString(Redacted)
-		cur = cur[endStop:]
-	}
-	return out.String()
-}
-
-// longKeyRows redacts, in any text, each row whose token has pemLongRowMin+
-// characters and both upper- and lower-case letters: a key row whose markers
-// came in other reads, or a long path spelled only in base64 characters. Hex
-// digests are single-case, so they stay. It scans the text in place and copies
-// only from the first change; a text without such a row comes back as is.
-func longKeyRows(text string) string {
-	var out strings.Builder
-	done, at := 0, 0
-	for row := range strings.SplitSeq(text, "\n") {
-		if len(row) >= pemLongRowMin && strings.ContainsFunc(row, unicode.IsUpper) &&
-			strings.ContainsFunc(row, unicode.IsLower) && len(pemToken(row)) >= pemLongRowMin {
-			out.WriteString(text[done:at])
-			out.WriteString(Redacted)
-			done = at + len(row)
-		}
-		at += len(row) + 1
-	}
-	if done == 0 {
-		return text
-	}
-	out.WriteString(text[done:])
-	return out.String()
-}
-
-// A key row is redacted whole, gutter included. Next to a marker it needs
-// pemRowMin characters, except the key's short last row (touching END, or
-// ending a BEGIN run).
-// Limit: a row must not wrap; agent terminals are 200 columns wide.
-// Fails closed: any base64- or number-shaped row by a lone marker is taken,
-// and so is a markerless 60+ mixed-case one (for example a SHA-512 manifest).
+// PEM row thresholds, mirrored from spawn-core/src/redact.rs (`private_keys`).
 const (
-	pemRowMin     = 8
-	pemLastRowMin = 2 // padding included
+	// pemRowMin is the minimum strict base64 row length next to a lone marker
+	// (a PEM body row is 64, an OpenSSH row 70).
+	pemRowMin = 8
+	// pemLastRowMin is the short last row of a key, padding included (`QQ==`).
+	pemLastRowMin = 2
+	// pemKeyRun is the minimum run of key rows that goes in its own cut past
+	// other text on a lone marker's line; a single word beside prose stays.
+	pemKeyRun = 2
+	// pemLongRowMin is the markerless mixed-case stray base64 row threshold.
 	pemLongRowMin = 60
 )
 
-// gutter is one character a TUI draws around a row: a space, a box bar
-// (│ ┃ ║ |) or the tool-result hook ⎿.
-const gutter = `\s\pZ\x{2502}\x{2503}\x{2551}|\x{23BF}`
-
-// pemRowRE matches a row that is one strict base64 token (group 1; = only as
-// padding at the end, at most two) inside a TUI gutter: gutter characters and
-// line numbers, a number followed by →, : or a gutter character. A terminal
-// renders the tab of cat -n as one to eight spaces.
-var pemRowRE = regexp.MustCompile(`^(?:[` + gutter + `]|[0-9]+[\x{2192}:` + gutter + `])*` +
-	`([A-Za-z0-9+/]+={0,2})[` + gutter + `]*$`)
-
-// pemToken returns the base64 token a row holds, or "" for any other row.
-func pemToken(row string) string {
-	if m := pemRowRE.FindStringSubmatch(row); m != nil {
-		return m[1]
+// pemPrivateKeys redacts PEM private keys in one linear pass that copies text
+// only from its first change, matching spawn-core's `private_keys`: a whole
+// BEGIN...END block goes as one Redacted whatever its label; a marker without
+// its pair takes the key tokens beside it and the directional row scans; and
+// markerless long mixed-case base64 rows go wherever they are. Every cut is at
+// an ASCII byte, so the pieces stay UTF-8.
+func pemPrivateKeys(text string) string {
+	var out strings.Builder
+	copied := 0
+	cut := func(start, stop int) {
+		out.WriteString(text[copied:start])
+		out.WriteString(Redacted)
+		copied = stop
 	}
-	return ""
+	at := 0
+	// Once a BEGIN finds no END after it, no later BEGIN looks again.
+	endsLeft := true
+	for {
+		start, stop, begins, ok := pemMarker(text, at, []string{"BEGIN ", "END "})
+		if !ok {
+			break
+		}
+		var endStop int
+		hasEnd := false
+		if begins && endsLeft {
+			if _, ep, _, eok := pemMarker(text, stop, []string{"END "}); eok {
+				endStop = ep
+				hasEnd = true
+			}
+		}
+		endsLeft = endsLeft && (!begins || hasEnd)
+
+		// The marker's cut, and the rows' own cut past other text, in order.
+		var cuts [2]cutRange
+		ncuts := 0
+		switch {
+		case begins && hasEnd:
+			cuts[0] = cutRange{start, endStop}
+			cuts[1] = cutRange{endStop, endStop}
+			ncuts = 2
+		case begins:
+			inline, rs, re := rowsBelow(text[stop:])
+			cuts[0] = cutRange{start, stop + inline}
+			cuts[1] = cutRange{stop + rs, stop + re}
+			ncuts = 2
+		default:
+			block := strings.HasSuffix(text[:stop], " BLOCK-----")
+			inline, rs, re := rowsAbove(text[at:start], block)
+			cuts[0] = cutRange{at + rs, at + re}
+			cuts[1] = cutRange{start - inline, stop}
+			ncuts = 2
+		}
+		for i := 0; i < ncuts; i++ {
+			from, to := cuts[i].from, cuts[i].to
+			if from >= to {
+				continue
+			}
+			strayRows(text, at, from, cut)
+			cut(from, to)
+			at = to
+		}
+	}
+	strayRows(text, at, len(text), cut)
+	if copied == 0 {
+		return text
+	}
+	out.WriteString(text[copied:])
+	return out.String()
+}
+
+type cutRange struct{ from, to int }
+
+// pemMarker returns the first PEM marker from `from` whose word is one of
+// words ("BEGIN " or "END "): its byte start and stop, and whether it begins a
+// key. Its label is upper-case letters, digits and spaces ending in
+// "PRIVATE KEY" or "PRIVATE KEY BLOCK", immediately followed by the closing
+// "-----".
+func pemMarker(text string, from int, words []string) (start, stop int, begins bool, ok bool) {
+	at := from
+	for {
+		rel := strings.Index(text[at:], "-----")
+		if rel < 0 {
+			return 0, 0, false, false
+		}
+		start = at + rel
+		at = start + 1
+		after := text[start+5:]
+		word := ""
+		for _, w := range words {
+			if strings.HasPrefix(after, w) {
+				word = w
+				break
+			}
+		}
+		if word == "" {
+			continue
+		}
+		label := after[len(word):]
+		length := 0
+		for length < len(label) {
+			b := label[length]
+			if !(isASCIIUpper(b) || isASCIIDigit(b) || b == ' ') {
+				break
+			}
+			length++
+		}
+		name := label[:length]
+		if !strings.HasSuffix(strings.TrimSuffix(name, " BLOCK"), "PRIVATE KEY") {
+			continue
+		}
+		if !strings.HasPrefix(label[length:], "-----") {
+			continue
+		}
+		stop = len(text) - len(label) + length + 5
+		return start, stop, word == "BEGIN ", true
+	}
+}
+
+// isASCIIUpper reports whether b is an ASCII upper-case letter.
+func isASCIIUpper(b byte) bool {
+	return b >= 'A' && b <= 'Z'
+}
+
+// isGutter reports whether r is one character a TUI draws around a row:
+// white space except vertical tab and U+0085 (matching the node's rule), a
+// box/bar character (│ ┃ ║ |) or the tool-result hook ⎿.
+func isGutter(r rune) bool {
+	return (unicode.IsSpace(r) && r != '\v' && r != '\u0085') ||
+		r == '│' || r == '┃' || r == '║' || r == '|' || r == '⎿'
+}
+
+func trimLeftGutter(s string) string  { return strings.TrimLeftFunc(s, isGutter) }
+func trimRightGutter(s string) string { return strings.TrimRightFunc(s, isGutter) }
+func trimGutter(s string) string      { return strings.TrimFunc(s, isGutter) }
+
+// unnumbered strips a leading TUI gutter, repeated line-number prefixes
+// ("12→", "12:", "12 " as in cat -n/less -N/bat/grep -n), and at most one
+// glued unified-diff '-' from a removed line (`-MII…`). Exactly one dash comes
+// off: `--flag` and `- prose` keep their leading dash/space and fail the
+// strict base64 row test.
+func unnumbered(row string) string {
+	token := trimLeftGutter(row)
+	for {
+		if len(token) == 0 || !isASCIIDigit(token[0]) {
+			break
+		}
+		rest := token[1:]
+		rest = strings.TrimLeft(rest, "0123456789")
+		r, size := utf8.DecodeRuneInString(rest)
+		if r != '→' && r != ':' && !isGutter(r) {
+			break
+		}
+		rest = rest[size:]
+		token = trimLeftGutter(rest)
+	}
+	return strings.TrimPrefix(token, "-")
+}
+
+// isBase64Digit reports whether b is a strict base64 alphabet byte
+// (A-Za-z0-9+/); padding '=' is handled separately.
+func isBase64Digit(b byte) bool {
+	return isASCIIAlnum(b) || b == '+' || b == '/'
+}
+
+// bareBase64 returns token unchanged when it is a non-empty run of strict
+// base64 characters followed by at most two '=' padding bytes; otherwise it
+// returns "".
+func bareBase64(token string) string {
+	data := strings.TrimRight(token, "=")
+	if data == "" || len(token)-len(data) > 2 {
+		return ""
+	}
+	for i := 0; i < len(data); i++ {
+		if !isBase64Digit(data[i]) {
+			return ""
+		}
+	}
+	return token
+}
+
+// keyRow returns the strict base64 token a whole row holds once its right
+// gutter and leading gutter/line-number/diff dash are off, or "".
+func keyRow(row string) string {
+	return bareBase64(unnumbered(trimRightGutter(row)))
+}
+
+// armorHeader reports whether line is a PEM/OpenPGP armor header (`Name:
+// value`) with an RFC-style name: an ASCII letter first, then ASCII letters,
+// digits or '-'. A terminal gutter, line number or diff '-' comes off first.
+// The value is not inspected; a header block is stepped over only when a blank
+// line closes it and key rows follow.
+func armorHeader(line string) bool {
+	line = unnumbered(trimRightGutter(line))
+	name, _, ok := strings.Cut(line, ":")
+	if !ok || name == "" || !isASCIIAlpha(name[0]) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		if !isASCIIAlnum(b) && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// armorBodyStart returns the offset in below where the base64 body starts
+// after the armor prelude immediately following a lone BEGIN marker's own
+// line, whose remainder is lineLen bytes of below: zero or more armorHeader
+// lines followed by exactly one blank line (a bare blank line is the
+// zero-header case). It returns (0, false) when the first line is a key row
+// or other text, or when header lines are not closed by a blank line: a
+// malformed prelude is not stepped over so it cannot over-redact prose.
+func armorBodyStart(below string, lineLen int) (int, bool) {
+	offset := lineLen + 1
+	if offset > len(below) {
+		return 0, false
+	}
+	for _, line := range strings.Split(below[offset:], "\n") {
+		start := offset
+		end := start + len(line)
+		if armorHeader(line) {
+			offset = end + 1
+			continue
+		}
+		if trimGutter(unnumbered(line)) == "" {
+			return min(end+1, len(below)), true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+// pemBeyond classifies what a lone marker's own line holds past the key tokens
+// beside it.
+type pemBeyond int
+
+const (
+	beyondGutter pemBeyond = iota // gutter alone: rows join the marker's cut
+	beyondText                    // other text stays; rows need a run of 2+
+	beyondEnd                     // the key's short last token ends the key
+)
+
+// splitMarkerPieces splits line on spaces, tabs and CRs, preserving empty
+// pieces (consecutive separators and leading/trailing ones), matching Rust's
+// `split([' ', '\t', '\r'])`.
+func splitMarkerPieces(line string) []string {
+	pieces := make([]string, 0, strings.Count(line, " ")+strings.Count(line, "\t")+strings.Count(line, "\r")+1)
+	start := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ', '\t', '\r':
+			pieces = append(pieces, line[start:i])
+			start = i + 1
+		}
+	}
+	pieces = append(pieces, line[start:])
+	return pieces
+}
+
+// besideMarker inspects the tokens on a lone marker's own line, counted from
+// the marker outward (END: right-to-left; BEGIN: left-to-right), and returns
+// the byte distance `far` the marker's cut takes of the line and what lies
+// past the taken tokens. Tokens are bare strict base64; full tokens need
+// pemRowMin characters, and the key's short last token (>= pemLastRowMin) is
+// taken only next to a full one (touching END, or after BEGIN's full run).
+func besideMarker(line string, beforeEnd bool) (far int, beyond pemBeyond) {
+	if beforeEnd {
+		// Offsets are measured leftward from the right end touching END, so
+		// stripping a left-side gutter/line number is safe.
+		line = unnumbered(line)
+	}
+	pieces := splitMarkerPieces(line)
+	if beforeEnd {
+		// Rust's rsplit yields the rightmost piece first.
+		for i, j := 0, len(pieces)-1; i < j; i, j = i+1, j-1 {
+			pieces[i], pieces[j] = pieces[j], pieces[i]
+		}
+	}
+	type tokenInfo struct{ length, edge int }
+	tokens := make([]tokenInfo, 0, len(pieces))
+	edge := 0
+	for _, piece := range pieces {
+		edge += len(piece)
+		if piece != "" {
+			tokens = append(tokens, tokenInfo{len(bareBase64(piece)), edge})
+		}
+		edge++
+	}
+	lengthAt := func(i int) int {
+		if i < 0 || i >= len(tokens) {
+			return 0
+		}
+		return tokens[i].length
+	}
+	taken := 0
+	if beforeEnd && lengthAt(0) >= pemLastRowMin && lengthAt(1) >= pemRowMin {
+		taken = 1
+	}
+	for lengthAt(taken) >= pemRowMin {
+		taken++
+	}
+	last := !beforeEnd && taken > 0 && lengthAt(taken) >= pemLastRowMin
+	if last {
+		taken++
+	}
+	if taken > 0 {
+		far = tokens[taken-1].edge
+	}
+	var rest string
+	if beforeEnd {
+		rest = line[:len(line)-far]
+	} else {
+		rest = line[far:]
+	}
+	switch {
+	case last:
+		beyond = beyondEnd
+	case trimGutter(rest) == "":
+		beyond = beyondGutter
+	default:
+		beyond = beyondText
+	}
+	return far, beyond
+}
+
+// rowsBelow scans the key rows after a lone BEGIN marker's own line (below is
+// text immediately after the marker stop). It returns the marker-cut extension
+// (lastEnd when gutter-only, else the inline distance) and an optional own cut
+// [cutStart, cutEnd) relative to below for a run of rows past other text.
+func rowsBelow(below string) (inline int, cutStart, cutEnd int) {
+	line := below
+	if i := strings.IndexByte(below, '\n'); i >= 0 {
+		line = below[:i]
+	}
+	inline, beyond := besideMarker(line, false)
+	if beyond == beyondEnd {
+		return inline, 0, 0
+	}
+	bodyStart, ok := armorBodyStart(below, len(line))
+	if !ok {
+		bodyStart = min(len(line)+1, len(below))
+	}
+	pos := bodyStart
+	count := 0
+	lastEnd := bodyStart
+	for _, row := range strings.Split(below[bodyStart:], "\n") {
+		end := pos + len(row)
+		length := len(keyRow(row))
+		if length >= pemLastRowMin {
+			count++
+			lastEnd = end
+		}
+		if length < pemRowMin {
+			break
+		}
+		pos = end + 1
+	}
+	prelude := bodyStart > len(line)+1
+	switch beyond {
+	case beyondGutter:
+		if count > 0 {
+			return lastEnd, 0, 0
+		}
+	case beyondText:
+		if count >= pemKeyRun {
+			start := bodyStart
+			if prelude {
+				start = len(line) + 1
+			}
+			return inline, start, lastEnd
+		}
+	}
+	return inline, 0, 0
+}
+
+// rowsAbove scans the key rows before a lone END marker, where above is the
+// text since the last cut up to the marker start. It returns the marker-cut
+// extension (len(line)+taken when gutter-only) and an optional own cut
+// [cutStart, cutEnd) relative to above for a run past other text. When isBlock
+// (an OpenPGP PRIVATE KEY BLOCK END), an optional `=XXXX` CRC-24 checksum
+// line directly above the END is stepped over without counting as a payload
+// row.
+func rowsAbove(above string, isBlock bool) (inline int, cutStart, cutEnd int) {
+	var rowsPart, line string
+	hasNL := false
+	if i := strings.LastIndexByte(above, '\n'); i >= 0 {
+		rowsPart = above[:i]
+		line = above[i+1:]
+		hasNL = true
+	} else {
+		rowsPart = ""
+		line = above
+	}
+	inline, beyond := besideMarker(line, true)
+
+	taken := 0
+	count := 0
+	if hasNL {
+		rows := strings.Split(rowsPart, "\n")
+		idx := len(rows) - 1
+		rowIndex := 0
+		if isBlock && idx >= 0 {
+			rowTrim := unnumbered(trimRightGutter(rows[idx]))
+			if len(rowTrim) == 5 && rowTrim[0] == '=' && allBase64Digits(rowTrim[1:]) {
+				taken += len(rows[idx]) + 1
+				idx--
+			}
+		}
+		for ; idx >= 0; idx-- {
+			row := rows[idx]
+			length := len(keyRow(row))
+			if length < pemRowMin && (rowIndex > 0 || inline > 0 || length < pemLastRowMin) {
+				break
+			}
+			taken += len(row) + 1
+			count++
+			rowIndex++
+		}
+	}
+	first := len(above) - len(line) - taken
+	switch beyond {
+	case beyondGutter:
+		if taken > 0 {
+			return len(line) + taken, 0, 0
+		}
+	case beyondText:
+		if count >= pemKeyRun {
+			return inline, first, first + taken - 1
+		}
+	}
+	return inline, 0, 0
+}
+
+// allBase64Digits reports whether s is non-empty and every byte is a strict
+// base64 alphabet digit (no padding).
+func allBase64Digits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isBase64Digit(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// strayRows hands cut each whole line of text[from:to] that only a key
+// explains: a row of pemLongRowMin or more bytes whose stripped base64 token
+// is also pemLongRowMin+ and carries both ASCII upper- and lower-case
+// letters. Hex digests are single-case and a base64 SHA-256 is 44 chars, so
+// they stay.
+func strayRows(text string, from, to int, cut func(int, int)) {
+	start := from
+	for row := range strings.SplitSeq(text[from:to], "\n") {
+		token := keyRow(row)
+		if len(row) >= pemLongRowMin && len(token) >= pemLongRowMin && hasBothCases(token) {
+			cut(start, start+len(row))
+		}
+		start += len(row) + 1
+	}
+}
+
+// hasBothCases reports whether token contains at least one ASCII upper-case
+// and one ASCII lower-case letter.
+func hasBothCases(token string) bool {
+	upper, lower := false, false
+	for i := 0; i < len(token); i++ {
+		switch {
+		case isASCIIUpper(token[i]):
+			upper = true
+		case token[i] >= 'a' && token[i] <= 'z':
+			lower = true
+		}
+		if upper && lower {
+			return true
+		}
+	}
+	return false
 }
 
 type keyPrefixRule struct {

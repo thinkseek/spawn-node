@@ -5,13 +5,17 @@ import (
 	"testing"
 )
 
-// A log without a long key row comes back as is, with no row slice and no copy
-// (PR #27 review). A long padded mixed-case row of the row shape still costs
-// one small submatch allocation; these rows are short or single-case.
-func TestLongKeyRowsUnchangedLogDoesNotAllocate(t *testing.T) {
+// A log without a key shape comes back as the same string, with no builder
+// copy and no allocation (parity with spawn-core's Cow::Borrowed fast path).
+// The repeated long rows are single-case lower-case, so the markerless stray
+// rule deliberately skips them.
+func TestPemPrivateKeysUnchangedLogDoesNotAllocate(t *testing.T) {
 	text := strings.Repeat("\n", 4096) + strings.Repeat("ok\n", 4096) +
 		strings.Repeat("a lower-case row long enough to pass the length check, and more\n", 64)
-	if allocs := testing.AllocsPerRun(10, func() { _ = longKeyRows(text) }); allocs != 0 {
-		t.Fatalf("longKeyRows allocated %v times on a log without a key row", allocs)
+	if got := pemPrivateKeys(text); got != text {
+		t.Fatalf("pemPrivateKeys changed a log without a key shape:\n got: %q\nwant: %q", got, text)
+	}
+	if allocs := testing.AllocsPerRun(10, func() { _ = pemPrivateKeys(text) }); allocs != 0 {
+		t.Fatalf("pemPrivateKeys allocated %v times on a log without a key row", allocs)
 	}
 }
