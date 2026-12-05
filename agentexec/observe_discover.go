@@ -39,10 +39,10 @@ var (
 )
 
 type TmuxPane struct {
-	Local, Socket, PaneID, Session, Cwd, Title, Command string
-	PID                                                 uint32
-	Cols, Rows                                          uint16
-	Attached                                            int
+	Local, Socket, PaneID, Session, SessionName, Cwd, Title, Command string
+	PID                                                              uint32
+	Cols, Rows                                                       uint16
+	Attached                                                         int
 }
 
 type HostProcess struct {
@@ -61,8 +61,16 @@ type ObserveOptions struct {
 	SendTmuxText    func(context.Context, TmuxPane, string) error
 	SendTmuxKeys    func(context.Context, TmuxPane, []string) error
 	ResizeTmux      func(context.Context, TmuxPane, uint16, uint16) error
-	ListProcesses   func(context.Context) []HostProcess
-	ReadClaudeTail  func(string) string
+	// WriteTmuxRaw is the no-PTY fallback input path (tmux send-keys -H
+	// hex bytes). The native PTY path writes directly to the PTY master.
+	WriteTmuxRaw func(context.Context, TmuxPane, []byte) error
+	// OpenPTY opens a native Unix PTY for the tmux attach path. Tests
+	// inject a failing opener to exercise the capture-pane fallback.
+	OpenPTY func(cols, rows uint16) (ptyDevice, *os.File, error)
+	// TmuxBin overrides the tmux executable resolved from PATH.
+	TmuxBin        string
+	ListProcesses  func(context.Context) []HostProcess
+	ReadClaudeTail func(string) string
 }
 
 type ObserveBackend struct {
@@ -101,6 +109,12 @@ func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
 	}
 	if opts.ResizeTmux == nil {
 		opts.ResizeTmux = defaultResizeTmuxPane
+	}
+	if opts.WriteTmuxRaw == nil {
+		opts.WriteTmuxRaw = defaultWriteTmuxRaw
+	}
+	if opts.OpenPTY == nil {
+		opts.OpenPTY = openSystemPTY
 	}
 	if opts.ListProcesses == nil {
 		opts.ListProcesses = defaultListHostProcesses
@@ -240,13 +254,24 @@ func (b *ObserveBackend) Rpc(ctx context.Context, local string, scope proto.Brid
 	return execHerdrRPC(ctx, c, local, cmd)
 }
 
-func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.BridgeScope, cols, rows uint16, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
+func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.BridgeScope, interactive bool, cols, rows uint16, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
 	if !proto.IsSafeLocalTerminal(local) {
 		return nil, false, rpcErr(400, "invalid_params", "invalid local terminal address")
+	}
+	// ScopeSpawnManagedOnly is the read-only viewer perspective: even for
+	// spawn-managed terminals an interactive (keyboard/resize) attach is
+	// refused at the node boundary with 403 forbidden_readonly.
+	if interactive && scope == proto.BridgeScopeSpawnManagedOnly {
+		return nil, false, rpcErr(403, "forbidden_readonly", "read-only viewer scope cannot open an interactive terminal")
 	}
 	if strings.HasPrefix(local, "proc-") {
 		if scope == proto.BridgeScopeSpawnManagedOnly {
 			return nil, false, rpcErr(403, "forbidden_external", "viewer cannot attach external process "+local)
+		}
+		if interactive {
+			// Bare host processes are observation-only: never pretend a
+			// writable channel exists or silently degrade to send-keys.
+			return nil, false, rpcErr(409, "unobservable_or_readonly", local+" is a bare host process with no interactive PTY channel")
 		}
 		return nil, false, rpcErr(409, "observe_only", local+" has no PTY attach stream")
 	}
@@ -256,7 +281,7 @@ func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.B
 				if scope == proto.BridgeScopeSpawnManagedOnly {
 					return nil, false, rpcErr(403, "forbidden_external", "viewer cannot attach external tmux pane "+local)
 				}
-				return b.attachTmux(ctx, p, cols, rows, emit)
+				return b.attachTmux(ctx, p, cols, rows, emit, interactive)
 			}
 		}
 		return nil, false, rpcErr(404, "not_found", "tmux pane not found: "+local)
@@ -265,7 +290,7 @@ func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.B
 	if rpcE != nil {
 		return nil, false, rpcE
 	}
-	return openHerdrAttachStream(ctx, c.SocketPath, local, cols, rows, emit)
+	return openHerdrAttachStream(ctx, c.SocketPath, local, cols, rows, emit, interactive)
 }
 
 func (b *ObserveBackend) herdrForScoped(ctx context.Context, local string, scope proto.BridgeScope) (*HerdrClient, herdrListItem, *proto.BridgeRpcError) {
@@ -519,11 +544,17 @@ func execHerdrRPC(ctx context.Context, c *HerdrClient, local string, cmd proto.B
 }
 
 type herdrAttachHandle struct {
-	conn    net.Conn
-	channel uint32
-	mu      sync.Mutex
-	closed  bool
+	conn        net.Conn
+	channel     uint32
+	interactive bool
+	mu          sync.Mutex
+	closed      bool
 }
+
+// herdrWireWriteDeadline bounds a single framed write so a stalled herdr
+// socket cannot block the bridge read loop indefinitely (all frame writes
+// on the handle are serialized by h.mu).
+const herdrWireWriteDeadline = 5 * time.Second
 
 func (h *herdrAttachHandle) Credit(n uint32) error {
 	var buf [4]byte
@@ -533,7 +564,51 @@ func (h *herdrAttachHandle) Credit(n uint32) error {
 	if h.closed {
 		return net.ErrClosed
 	}
+	_ = h.conn.SetWriteDeadline(time.Now().Add(herdrWireWriteDeadline))
 	return writeHerdrWireFrame(h.conn, h.channel, herdrWireCredit, buf[:])
+}
+
+// Write sends raw keyboard bytes as herdr WireData frames on the attach
+// channel. It is a defense-in-depth guard: the bridge session only invokes
+// Write for streams negotiated Mode=interactive, and dialHerdrFramed tells
+// herdr-core "observe": false for those.
+func (h *herdrAttachHandle) Write(data []byte) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return net.ErrClosed
+	}
+	if !h.interactive {
+		return errors.New("herdr attach stream is observe-only; write refused")
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	if len(data) > proto.MaxBridgeInteractiveDataPayload {
+		return fmt.Errorf("herdr write payload exceeds %d bytes", proto.MaxBridgeInteractiveDataPayload)
+	}
+	_ = h.conn.SetWriteDeadline(time.Now().Add(herdrWireWriteDeadline))
+	return writeHerdrWireFrame(h.conn, h.channel, herdrWireData, data)
+}
+
+// Resize sends a 4-byte u16le cols+rows herdr WireResize frame.
+func (h *herdrAttachHandle) Resize(cols, rows uint16) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return net.ErrClosed
+	}
+	if !h.interactive {
+		return errors.New("herdr attach stream is observe-only; resize refused")
+	}
+	if !proto.ValidBridgeResizeSize(cols, rows) {
+		return fmt.Errorf("invalid herdr resize geometry %dx%d", cols, rows)
+	}
+	var buf [4]byte
+	binary.LittleEndian.PutUint16(buf[0:2], cols)
+	binary.LittleEndian.PutUint16(buf[2:4], rows)
+	_ = h.conn.SetWriteDeadline(time.Now().Add(herdrWireWriteDeadline))
+	return writeHerdrWireFrame(h.conn, h.channel, herdrWireResize, buf[:])
 }
 
 func (h *herdrAttachHandle) Close() {
@@ -541,12 +616,13 @@ func (h *herdrAttachHandle) Close() {
 	defer h.mu.Unlock()
 	if !h.closed {
 		h.closed = true
+		_ = h.conn.SetWriteDeadline(time.Now().Add(herdrWireWriteDeadline))
 		_ = writeHerdrWireFrame(h.conn, h.channel, herdrWireClose, nil)
 		_ = h.conn.Close()
 	}
 }
 
-func dialHerdrFramed(ctx context.Context, sock, local string, cols, rows uint16, resizeNotif bool) (net.Conn, *bufio.Reader, uint32, bool, error) {
+func dialHerdrFramed(ctx context.Context, sock, local string, cols, rows uint16, resizeNotif, interactive bool) (net.Conn, *bufio.Reader, uint32, bool, error) {
 	if err := verifySocketOwnerAndMode(sock, false); err != nil {
 		return nil, nil, 0, false, socketCheckError("terminal.attach", sock, err)
 	}
@@ -570,7 +646,7 @@ func dialHerdrFramed(ctx context.Context, sock, local string, cols, rows uint16,
 	}
 	reqBytes, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "terminal.attach",
-		"params": map[string]any{"terminal": local, "observe": true, "history": 0, "cols": cols, "rows": rows, "resize_notifications": resizeNotif},
+		"params": map[string]any{"terminal": local, "observe": !interactive, "history": 0, "cols": cols, "rows": rows, "resize_notifications": resizeNotif},
 	})
 	if err := writeHerdrWireFrame(conn, 0, herdrWireData, reqBytes); err != nil {
 		_ = conn.Close()
@@ -610,12 +686,12 @@ func dialHerdrFramed(ctx context.Context, sock, local string, cols, rows uint16,
 	}
 }
 
-func openHerdrAttachStream(ctx context.Context, sock, local string, cols, rows uint16, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
-	conn, br, ch, rn, err := dialHerdrFramed(ctx, sock, local, cols, rows, true)
+func openHerdrAttachStream(ctx context.Context, sock, local string, cols, rows uint16, emit func(byte, []byte) bool, interactive bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
+	conn, br, ch, rn, err := dialHerdrFramed(ctx, sock, local, cols, rows, true, interactive)
 	if err != nil {
 		return nil, false, mapHerdrError(err)
 	}
-	h := &herdrAttachHandle{conn: conn, channel: ch}
+	h := &herdrAttachHandle{conn: conn, channel: ch, interactive: interactive}
 	go func() {
 		defer h.Close()
 		for {
@@ -639,7 +715,7 @@ func openHerdrAttachStream(ctx context.Context, sock, local string, cols, rows u
 func captureHerdrFirstPaint(ctx context.Context, sock, local string, cols, rows uint16) string {
 	cCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	conn, br, ch, _, err := dialHerdrFramed(cCtx, sock, local, cols, rows, false)
+	conn, br, ch, _, err := dialHerdrFramed(cCtx, sock, local, cols, rows, false, false)
 	if err != nil {
 		return ""
 	}
@@ -739,7 +815,7 @@ func defaultListTmuxPanes(ctx context.Context) []TmuxPane {
 func listTmuxSocketPanes(ctx context.Context, socket, localPrefix string) []TmuxPane {
 	cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	const format = "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{pane_title}\t#{pane_width}\t#{pane_height}\t#{pane_current_command}\t#{session_attached}"
+	const format = "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{pane_title}\t#{pane_width}\t#{pane_height}\t#{pane_current_command}\t#{session_attached}\t#{session_name}"
 	out, err := exec.CommandContext(cCtx, "tmux", tmuxArgs(socket, "list-panes", "-a", "-F", format)...).Output()
 	if err != nil {
 		return nil
@@ -758,8 +834,12 @@ func listTmuxSocketPanes(ctx context.Context, socket, localPrefix string) []Tmux
 		cols, _ := strconv.ParseUint(f[5], 10, 16)
 		rows, _ := strconv.ParseUint(f[6], 10, 16)
 		attached, _ := strconv.Atoi(strings.TrimSpace(f[8]))
+		sessionName := ""
+		if len(f) >= 10 {
+			sessionName = f[9]
+		}
 		panes = append(panes, TmuxPane{
-			Local: local, Socket: socket, PaneID: f[0], Session: f[1], PID: uint32(pid),
+			Local: local, Socket: socket, PaneID: f[0], Session: f[1], SessionName: sessionName, PID: uint32(pid),
 			Cwd: f[3], Title: f[4], Cols: uint16(max(1, cols)), Rows: uint16(max(1, rows)),
 			Command: f[7], Attached: attached,
 		})
@@ -993,12 +1073,96 @@ func (b *ObserveBackend) snapshotTmux(ctx context.Context, p TmuxPane) (*proto.R
 	}, nil
 }
 
-type tmuxAttachStream struct{ cancel context.CancelFunc }
+// tmuxPollingAttachStream is the degraded attach used when no native PTY can
+// be opened: it keeps the historical 250 ms capture-pane refresh and routes
+// interactive bytes through tmux send-keys -H. It never pretends to be a
+// raw PTY.
+type tmuxPollingAttachStream struct {
+	cancel      context.CancelFunc
+	b           *ObserveBackend
+	p           TmuxPane
+	interactive bool
+}
 
-func (t *tmuxAttachStream) Credit(uint32) error { return nil }
-func (t *tmuxAttachStream) Close()              { t.cancel() }
+func (t *tmuxPollingAttachStream) Credit(uint32) error { return nil }
+func (t *tmuxPollingAttachStream) Close()              { t.cancel() }
 
-func (b *ObserveBackend) attachTmux(ctx context.Context, p TmuxPane, cols, rows uint16, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
+func (t *tmuxPollingAttachStream) Write(data []byte) error {
+	if !t.interactive {
+		return errors.New("tmux polling attach is observe-only; write refused")
+	}
+	return t.b.opts.WriteTmuxRaw(context.Background(), t.p, data)
+}
+
+func (t *tmuxPollingAttachStream) Resize(cols, rows uint16) error {
+	if !t.interactive {
+		return errors.New("tmux polling attach is observe-only; resize refused")
+	}
+	if !proto.ValidBridgeResizeSize(cols, rows) {
+		return fmt.Errorf("invalid tmux resize geometry %dx%d", cols, rows)
+	}
+	return t.b.opts.ResizeTmux(context.Background(), t.p, cols, rows)
+}
+
+func (b *ObserveBackend) tmuxPath() string {
+	if b.opts.TmuxBin != "" {
+		return b.opts.TmuxBin
+	}
+	if p, err := exec.LookPath("tmux"); err == nil && p != "" {
+		return p
+	}
+	return "tmux"
+}
+
+// tmuxSessionName extracts the bare session name from TmuxPane. SessionName
+// is populated by the real lister; Session historically carries the
+// "session:window.pane" target descriptor.
+func tmuxSessionName(p TmuxPane) string {
+	if p.SessionName != "" {
+		return p.SessionName
+	}
+	if name, _, ok := strings.Cut(p.Session, ":"); ok && name != "" {
+		return name
+	}
+	return p.Session
+}
+
+// defaultWriteTmuxRaw is the no-PTY fallback input path: every raw byte is
+// sent as a hexadecimal ASCII character via `tmux send-keys -H`, so control
+// bytes (CR, Ctrl-C, Tab, Esc) and printable UTF-8 bytes reach the pane.
+func defaultWriteTmuxRaw(ctx context.Context, p TmuxPane, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	hexKeys := make([]string, 0, len(data))
+	for _, c := range data {
+		hexKeys = append(hexKeys, fmt.Sprintf("%02x", c))
+	}
+	args := append(tmuxArgs(p.Socket, "send-keys", "-H", "-t", p.PaneID), hexKeys...)
+	if out, err := exec.CommandContext(cCtx, "tmux", args...).CombinedOutput(); err != nil {
+		return fmt.Errorf("tmux send-keys -H raw fallback: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (b *ObserveBackend) attachTmux(ctx context.Context, p TmuxPane, cols, rows uint16, emit func(byte, []byte) bool, interactive bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
+	opener := b.opts.OpenPTY
+	if opener == nil {
+		opener = openSystemPTY
+	}
+	ptyDev, slave, err := opener(cols, rows)
+	if err != nil || ptyDev == nil {
+		// Rare environments without /dev/ptmx (or an injected opener
+		// failure): keep the capture-pane polling stream alive instead of
+		// failing the whole attach.
+		return b.attachTmuxPolling(ctx, p, cols, rows, emit, interactive)
+	}
+	return b.attachTmuxPTY(ctx, p, cols, rows, emit, interactive, ptyDev, slave)
+}
+
+func (b *ObserveBackend) attachTmuxPolling(ctx context.Context, p TmuxPane, cols, rows uint16, emit func(byte, []byte) bool, interactive bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
 	sCtx, cancel := context.WithCancel(ctx)
 	curCols, curRows := p.Cols, p.Rows
 	if p.Attached == 0 && cols >= 20 && rows >= 5 && (cols != p.Cols || rows != p.Rows) {
@@ -1043,7 +1207,7 @@ func (b *ObserveBackend) attachTmux(ctx context.Context, p TmuxPane, cols, rows 
 			}
 		}
 	}()
-	return &tmuxAttachStream{cancel: cancel}, true, nil
+	return &tmuxPollingAttachStream{cancel: cancel, b: b, p: p, interactive: interactive}, true, nil
 }
 
 func defaultListHostProcesses(ctx context.Context) []HostProcess {
