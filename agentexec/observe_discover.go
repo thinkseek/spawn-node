@@ -1,0 +1,990 @@
+package agentexec
+
+import (
+	"bufio"
+	"cmp"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+const (
+	herdrOwnerLabel, herdrTerminalLabel, herdrWorkspaceLabel = "spawn_owner", "spawn_terminal", "spawn_workspace"
+	carrierLabelKey, controlLabelKey, tmuxSessionKey         = "spawn.carrier", "spawn.control", "spawn.tmux_session"
+	herdrWireData, herdrWireCredit, herdrWireClose           = byte(0), byte(1), byte(2)
+	herdrWireResize                                          = byte(3)
+)
+
+var (
+	agentRuntimeNames = []string{"claude", "codex", "gemini", "opencode", "aider", "cline", "goose", "cursor-agent", "agy", "antigravity"}
+	skipProcNames     = map[string]bool{"spawn": true, "spawn-node": true, "spawn-hc": true, "herdr": true, "herdr-core": true, "tmux": true, "ps": true, "sh": true, "bash": true, "zsh": true, "grep": true, "rg": true}
+	secretFlagNames   = map[string]bool{"--api-key": true, "--apikey": true, "--token": true, "--auth-token": true, "--password": true, "--secret": true, "--client-secret": true, "-h": true, "--header": true}
+)
+
+type TmuxPane struct {
+	Local, PaneID, Session, Cwd, Title, Command string
+	PID                                         uint32
+	Cols, Rows                                  uint16
+}
+
+type HostProcess struct {
+	PID, PPID        uint32
+	RSSKB            uint64
+	Comm, Agent, Cwd string
+	Argv             []string
+}
+
+type ObserveOptions struct {
+	HerdrSocket     string
+	DisableHostScan bool
+	DiscoverHerdr   func() []string
+	ListTmux        func(context.Context) []TmuxPane
+	CaptureTmux     func(context.Context, string) (string, error)
+	ListProcesses   func(context.Context) []HostProcess
+	ReadClaudeTail  func(string) string
+}
+
+type ObserveBackend struct{ opts ObserveOptions }
+
+func NewObserveBackend(herdrSocket string, disableHostScan bool) *ObserveBackend {
+	opts := ObserveOptions{HerdrSocket: herdrSocket, DisableHostScan: disableHostScan}
+	if disableHostScan {
+		opts.DiscoverHerdr = func() []string { return nil }
+	}
+	return NewObserveBackendWithOptions(opts)
+}
+
+func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
+	if opts.DiscoverHerdr == nil {
+		opts.DiscoverHerdr = func() []string {
+			if opts.HerdrSocket != "" {
+				return []string{opts.HerdrSocket}
+			}
+			return DiscoverHerdrSockets(os.Environ())
+		}
+	}
+	if opts.ListTmux == nil {
+		opts.ListTmux = defaultListTmuxPanes
+	}
+	if opts.CaptureTmux == nil {
+		opts.CaptureTmux = defaultCaptureTmuxPane
+	}
+	if opts.ListProcesses == nil {
+		opts.ListProcesses = defaultListHostProcesses
+	}
+	if opts.ReadClaudeTail == nil {
+		opts.ReadClaudeTail = defaultReadClaudeTail
+	}
+	return &ObserveBackend{opts: opts}
+}
+
+type herdrListItem struct {
+	Address  string            `json:"address"`
+	Terminal string            `json:"terminal"`
+	Name     *string           `json:"name"`
+	Labels   map[string]string `json:"labels"`
+	Cwd      string            `json:"cwd"`
+	Title    string            `json:"title"`
+	Argv     []string          `json:"argv"`
+	Cols     uint16            `json:"cols"`
+	Rows     uint16            `json:"rows"`
+	PID      *uint32           `json:"pid"`
+	Alive    *bool             `json:"alive"`
+	Running  *bool             `json:"running"`
+	Exit     *int              `json:"exit"`
+	ExitCode *int              `json:"exit_code"`
+	Signal   *int              `json:"signal"`
+	State    string            `json:"state"`
+	Reason   *string           `json:"reason"`
+	Status   *herdrOscRaw      `json:"status"`
+	Turn     uint64            `json:"turn"`
+	Keep     bool              `json:"keep"`
+}
+
+type herdrOscRaw struct {
+	State    string `json:"state"`
+	Kind     string `json:"kind"`
+	Progress *uint8 `json:"progress"`
+	App      string `json:"app"`
+	Title    string `json:"title"`
+	Msg      string `json:"msg"`
+}
+
+func (b *ObserveBackend) List(ctx context.Context) ([]proto.NodeTerminalSummary, error) {
+	herdrList, ownerPIDs := b.listHerdr(ctx)
+	out := make([]proto.NodeTerminalSummary, 0, len(herdrList))
+	seen := make(map[string]bool, len(herdrList))
+	addUnique := func(s proto.NodeTerminalSummary) {
+		if proto.IsSafeLocalTerminal(s.Local) && !seen[s.Local] {
+			seen[s.Local] = true
+			out = append(out, s)
+		}
+	}
+	for _, s := range herdrList {
+		addUnique(s)
+	}
+	if !b.opts.DisableHostScan {
+		for _, p := range b.opts.ListTmux(ctx) {
+			if p.PID > 0 {
+				ownerPIDs[p.PID] = true
+			}
+			addUnique(tmuxToSummary(p))
+		}
+		procs := b.opts.ListProcesses(ctx)
+		ppid := make(map[uint32]uint32, len(procs))
+		for _, p := range procs {
+			ppid[p.PID] = p.PPID
+		}
+		for _, p := range procs {
+			if p.Agent != "" && !hasOwnedAncestor(p.PID, ownerPIDs, ppid) {
+				addUnique(procToSummary(p, fmt.Sprintf("proc-%d", p.PID)))
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Local < out[j].Local })
+	if len(out) > proto.MaxTerminalsPerPush {
+		out = out[:proto.MaxTerminalsPerPush]
+	}
+	return out, nil
+}
+
+func (b *ObserveBackend) Snapshot(ctx context.Context, local string, scope proto.BridgeScope) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
+	if !proto.IsSafeLocalTerminal(local) {
+		return nil, rpcErr(400, "invalid_params", "invalid local terminal address")
+	}
+	if sock := b.findHerdrSocketFor(ctx, local); sock != "" {
+		return b.snapshotHerdr(ctx, NewHerdrClient(sock), local, scope)
+	}
+	if !b.opts.DisableHostScan {
+		if strings.HasPrefix(local, "tmux-") {
+			for _, p := range b.opts.ListTmux(ctx) {
+				if p.Local == local {
+					if scope == proto.BridgeScopeSpawnManagedOnly {
+						return nil, rpcErr(403, "forbidden_external", "viewer cannot inspect external tmux pane "+local)
+					}
+					return b.snapshotTmux(ctx, p)
+				}
+			}
+		} else if strings.HasPrefix(local, "proc-") {
+			for _, p := range b.opts.ListProcesses(ctx) {
+				if p.Agent != "" && fmt.Sprintf("proc-%d", p.PID) == local {
+					if scope == proto.BridgeScopeSpawnManagedOnly {
+						return nil, rpcErr(403, "forbidden_external", "viewer cannot inspect external host process "+local)
+					}
+					return b.snapshotProc(p), nil
+				}
+			}
+		}
+	}
+	return nil, rpcErr(404, "not_found", "terminal not found: "+local)
+}
+
+func (b *ObserveBackend) Rpc(ctx context.Context, local string, scope proto.BridgeScope, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	if !proto.IsSafeLocalTerminal(local) {
+		return nil, rpcErr(400, "invalid_params", "invalid local terminal address")
+	}
+	if strings.HasPrefix(local, "tmux-") || strings.HasPrefix(local, "proc-") {
+		if scope == proto.BridgeScopeSpawnManagedOnly {
+			return nil, rpcErr(403, "forbidden_external", "viewer cannot access external terminal "+local)
+		}
+		return nil, rpcErr(409, "observe_only", local+" is observe-only and rejects remote control RPCs")
+	}
+	c, _, rpcE := b.herdrForScoped(ctx, local, scope)
+	if rpcE != nil {
+		return nil, rpcE
+	}
+	return execHerdrRPC(ctx, c, local, cmd)
+}
+
+func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.BridgeScope, cols, rows uint16, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
+	if !proto.IsSafeLocalTerminal(local) {
+		return nil, false, rpcErr(400, "invalid_params", "invalid local terminal address")
+	}
+	if strings.HasPrefix(local, "proc-") {
+		if scope == proto.BridgeScopeSpawnManagedOnly {
+			return nil, false, rpcErr(403, "forbidden_external", "viewer cannot attach external process "+local)
+		}
+		return nil, false, rpcErr(409, "observe_only", local+" has no PTY attach stream")
+	}
+	if strings.HasPrefix(local, "tmux-") && !b.opts.DisableHostScan {
+		for _, p := range b.opts.ListTmux(ctx) {
+			if p.Local == local {
+				if scope == proto.BridgeScopeSpawnManagedOnly {
+					return nil, false, rpcErr(403, "forbidden_external", "viewer cannot attach external tmux pane "+local)
+				}
+				return b.attachTmux(ctx, p, emit)
+			}
+		}
+		return nil, false, rpcErr(404, "not_found", "tmux pane not found: "+local)
+	}
+	c, _, rpcE := b.herdrForScoped(ctx, local, scope)
+	if rpcE != nil {
+		return nil, false, rpcE
+	}
+	return openHerdrAttachStream(ctx, c.SocketPath, local, cols, rows, emit)
+}
+
+func (b *ObserveBackend) herdrForScoped(ctx context.Context, local string, scope proto.BridgeScope) (*HerdrClient, herdrListItem, *proto.BridgeRpcError) {
+	sock := b.findHerdrSocketFor(ctx, local)
+	if sock == "" {
+		return nil, herdrListItem{}, rpcErr(404, "not_found", "terminal not found: "+local)
+	}
+	c := NewHerdrClient(sock)
+	raw, err := c.call(ctx, "terminal.get", map[string]any{"terminal": local})
+	if err != nil {
+		return nil, herdrListItem{}, mapHerdrError(err)
+	}
+	var item herdrListItem
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return nil, herdrListItem{}, rpcErr(502, "internal", "malformed terminal.get json")
+	}
+	if scope == proto.BridgeScopeSpawnManagedOnly && deriveOrigin(item.Labels).Kind != "spawn_managed" {
+		return nil, herdrListItem{}, rpcErr(403, "forbidden_external", "viewer cannot access external terminal "+local)
+	}
+	return c, item, nil
+}
+
+func (b *ObserveBackend) listHerdr(ctx context.Context) ([]proto.NodeTerminalSummary, map[uint32]bool) {
+	owners := map[uint32]bool{}
+	var out []proto.NodeTerminalSummary
+	for _, sock := range b.opts.DiscoverHerdr() {
+		res, err := NewHerdrClient(sock).call(ctx, "terminal.list", map[string]any{"all": true})
+		if err != nil {
+			continue
+		}
+		var items []herdrListItem
+		if json.Unmarshal(res, &items) != nil {
+			var wrap struct {
+				Terminals []herdrListItem `json:"terminals"`
+			}
+			_ = json.Unmarshal(res, &wrap)
+			items = wrap.Terminals
+		}
+		for _, it := range items {
+			local := cmp.Or(it.Address, it.Terminal)
+			if !isLocalTerminalAddr(local) {
+				continue
+			}
+			if it.PID != nil && *it.PID > 0 {
+				owners[*it.PID] = true
+			}
+			out = append(out, herdrItemToSummary(local, it))
+		}
+	}
+	return out, owners
+}
+
+func (b *ObserveBackend) findHerdrSocketFor(ctx context.Context, local string) string {
+	for _, sock := range b.opts.DiscoverHerdr() {
+		if _, err := NewHerdrClient(sock).call(ctx, "terminal.get", map[string]any{"terminal": local}); err == nil {
+			return sock
+		}
+	}
+	return ""
+}
+
+func herdrItemToSummary(local string, it herdrListItem) proto.NodeTerminalSummary {
+	alive := it.State != "finished" && it.Signal == nil && it.Exit == nil && it.ExitCode == nil &&
+		(it.Alive == nil || *it.Alive) && (it.Running == nil || *it.Running)
+	exitCode := cmp.Or(it.Exit, it.ExitCode)
+	var pid int
+	if it.PID != nil {
+		pid = int(*it.PID)
+	}
+	var reason string
+	if it.Reason != nil {
+		reason = *it.Reason
+	}
+	cols, rows := cmp.Or(it.Cols, 80), cmp.Or(it.Rows, 24)
+	argv := redactArgv(it.Argv)
+	labels := it.Labels
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	agent, status := detectHerdrAgent(argv, it.Title, "", it.Status)
+	return proto.NodeTerminalSummary{
+		Local: local, Name: it.Name, Origin: deriveOrigin(labels), State: liveStateFromFields(alive, pid, exitCode, it.Signal, reason),
+		Cwd: it.Cwd, Title: it.Title, Argv: argv, Labels: labels, Cols: cols, Rows: rows,
+		Agent: agent, AgentStatus: status, Turn: it.Turn, Keep: it.Keep,
+	}
+}
+
+func deriveOrigin(labels map[string]string) proto.TerminalOrigin {
+	if owner, term := labels[herdrOwnerLabel], labels[herdrTerminalLabel]; owner != "" && term != "" {
+		var ws *string
+		if v := labels[herdrWorkspaceLabel]; v != "" {
+			ws = &v
+		}
+		return proto.TerminalOrigin{Kind: "spawn_managed", OwnerSession: owner, TerminalName: term, Workspace: ws}
+	}
+	return proto.TerminalOrigin{Kind: "external"}
+}
+
+func liveStateFromFields(alive bool, pid int, exit, signal *int, reason string) proto.TerminalLiveState {
+	if alive {
+		var p *uint32
+		if pid > 0 {
+			u := uint32(pid)
+			p = &u
+		}
+		return proto.TerminalLiveState{State: "live", PID: p}
+	}
+	switch {
+	case exit != nil:
+		return proto.TerminalLiveState{State: "exited", Cause: &proto.ExitCause{Kind: "code", Code: exit}}
+	case signal != nil:
+		return proto.TerminalLiveState{State: "exited", Cause: &proto.ExitCause{Kind: "signal", Signal: signal}}
+	default:
+		var rPtr *string
+		if reason != "" {
+			rPtr = &reason
+		}
+		return proto.TerminalLiveState{State: "exited", Cause: &proto.ExitCause{Kind: "lost", Reason: rPtr}}
+	}
+}
+
+func (b *ObserveBackend) snapshotHerdr(ctx context.Context, c *HerdrClient, local string, scope proto.BridgeScope) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
+	_, item, rpcE := b.herdrForScoped(ctx, local, scope)
+	if rpcE != nil {
+		return nil, rpcE
+	}
+	sum := herdrItemToSummary(local, item)
+	var rawText, how, why, rawVT *string
+	complete := true
+	if sum.State.State == "live" {
+		if readRaw, err := c.call(ctx, "terminal.read", map[string]any{"terminal": local, "lines": 0}); err == nil {
+			var rr struct {
+				Text, Output string
+				How, Why     *string
+				Complete     *bool
+			}
+			if json.Unmarshal(readRaw, &rr) == nil {
+				txt := cmp.Or(rr.Text, rr.Output)
+				if len(txt) > proto.MaxSnapshotVTBytes {
+					txt = agentobs.TailUTF8(txt, proto.MaxSnapshotVTBytes)
+					complete = false
+				}
+				rawText, how, why = &txt, rr.How, rr.Why
+				if rr.Complete != nil {
+					complete = complete && *rr.Complete
+				}
+			}
+		}
+		if vt := captureHerdrFirstPaint(ctx, c.SocketPath, local, sum.Cols, sum.Rows); vt != "" {
+			rawVT = &vt
+		}
+	}
+	var txtStr string
+	if rawText != nil {
+		txtStr = *rawText
+	}
+	agent, status := detectHerdrAgent(item.Argv, item.Title, txtStr, item.Status)
+	var titlePtr *string
+	if item.Title != "" {
+		titlePtr = &item.Title
+	}
+	var osc *proto.BridgeOscStatus
+	if item.Status != nil && item.Status.State != "" {
+		osc = &proto.BridgeOscStatus{State: item.Status.State, Kind: item.Status.Kind, Progress: item.Status.Progress, App: item.Status.App, Title: item.Status.Title, Msg: item.Status.Msg}
+	}
+	return &proto.RemoteRawSnapshot{
+		Local: local, Origin: sum.Origin, State: sum.State, Cols: sum.Cols, Rows: sum.Rows,
+		Title: titlePtr, RawVT: rawVT, RawText: rawText, How: how, Complete: complete, Why: why,
+		OscStatus: osc, Agent: agent, AgentStatus: status, Turn: item.Turn,
+	}, nil
+}
+
+func execHerdrRPC(ctx context.Context, c *HerdrClient, local string, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	params := map[string]any{"terminal": local}
+	callCtx, useDead := ctx, false
+	var cancel context.CancelFunc
+	setWait := func(ms uint64) {
+		d := time.Duration(ms) * time.Millisecond
+		params["timeout"] = d.Seconds()
+		callCtx, cancel = context.WithTimeout(ctx, d+5*time.Second)
+		useDead = true
+	}
+	switch cmd.Method {
+	case "terminal.send":
+		params["text"], params["force"] = cmd.Text, cmd.Force
+		if cmd.OnlyIf != nil {
+			params["if"] = *cmd.OnlyIf
+		}
+		if cmd.WaitTimeoutMs != nil {
+			params["wait"] = true
+			setWait(*cmd.WaitTimeoutMs)
+		}
+	case "terminal.keys":
+		params["keys"] = cmd.Keys
+	case "terminal.interrupt":
+		if cmd.TimeoutMs != nil {
+			setWait(*cmd.TimeoutMs)
+		}
+	case "terminal.wait":
+		ms := uint64(5000)
+		if cmd.TimeoutMs != nil {
+			ms = *cmd.TimeoutMs
+		}
+		if cmd.OutputContains != nil {
+			params["output"] = *cmd.OutputContains
+		}
+		setWait(ms)
+	default:
+		return nil, rpcErr(400, "invalid_params", "unsupported bridge rpc method: "+cmd.Method)
+	}
+	if cancel != nil {
+		defer cancel()
+	}
+	raw, err := c.callCtx(callCtx, cmd.Method, params, useDead)
+	if err != nil {
+		return nil, mapHerdrError(err)
+	}
+	var out struct {
+		Status   *string `json:"status"`
+		Turn     uint64  `json:"turn"`
+		Started  *bool   `json:"started"`
+		Outcome  string  `json:"outcome"`
+		Key      *string `json:"key"`
+		Terminal string  `json:"terminal"`
+		Ended    bool    `json:"ended"`
+		Reason   string  `json:"reason"`
+		ExitCode *int    `json:"exit_code"`
+		Signal   *int    `json:"signal"`
+		From     *string `json:"from"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	res := &proto.BridgeRpcResult{Method: cmd.Method}
+	switch cmd.Method {
+	case "terminal.send":
+		res.Status, res.Turn, res.Started = out.Status, &out.Turn, out.Started
+	case "terminal.keys":
+		res.Status, res.Turn = out.Status, &out.Turn
+	case "terminal.interrupt":
+		res.Outcome, res.Key = cmp.Or(out.Outcome, "stopped"), out.Key
+	case "terminal.wait":
+		res.Terminal, res.Ended, res.Reason = cmp.Or(out.Terminal, local), &out.Ended, cmp.Or(out.Reason, "timeout")
+		res.ExitCode, res.Signal, res.From, res.Status, res.Turn = out.ExitCode, out.Signal, out.From, out.Status, &out.Turn
+	}
+	return res, nil
+}
+
+type herdrAttachHandle struct {
+	conn    net.Conn
+	channel uint32
+	mu      sync.Mutex
+	closed  bool
+}
+
+func (h *herdrAttachHandle) Credit(n uint32) error {
+	var buf [4]byte
+	binary.LittleEndian.PutUint32(buf[:], n)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return net.ErrClosed
+	}
+	return writeHerdrWireFrame(h.conn, h.channel, herdrWireCredit, buf[:])
+}
+
+func (h *herdrAttachHandle) Close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.closed {
+		h.closed = true
+		_ = writeHerdrWireFrame(h.conn, h.channel, herdrWireClose, nil)
+		_ = h.conn.Close()
+	}
+}
+
+func dialHerdrFramed(ctx context.Context, sock, local string, cols, rows uint16, resizeNotif bool) (net.Conn, *bufio.Reader, uint32, bool, error) {
+	if err := verifySocketOwnerAndMode(sock, false); err != nil {
+		return nil, nil, 0, false, socketCheckError("terminal.attach", sock, err)
+	}
+	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", sock)
+	if err != nil {
+		return nil, nil, 0, false, err
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte(`{"jsonrpc":"2.0","id":0,"method":"hello","params":{"generation":1,"framed":true}}` + "\n")); err != nil {
+		_ = conn.Close()
+		return nil, nil, 0, false, err
+	}
+	br := bufio.NewReader(conn)
+	line, err := br.ReadBytes('\n')
+	var hResp struct {
+		Result struct{ Framed bool }
+	}
+	if err != nil || json.Unmarshal(line, &hResp) != nil || !hResp.Result.Framed {
+		_ = conn.Close()
+		return nil, nil, 0, false, cmp.Or(err, errors.New("herdr-core refused framed hello"))
+	}
+	reqBytes, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "terminal.attach",
+		"params": map[string]any{"terminal": local, "observe": true, "history": 0, "cols": cols, "rows": rows, "resize_notifications": resizeNotif},
+	})
+	if err := writeHerdrWireFrame(conn, 0, herdrWireData, reqBytes); err != nil {
+		_ = conn.Close()
+		return nil, nil, 0, false, err
+	}
+	for {
+		ch, kind, payload, err := readHerdrWireFrame(br)
+		if err != nil {
+			_ = conn.Close()
+			return nil, nil, 0, false, err
+		}
+		if ch != 0 || kind != herdrWireData {
+			continue
+		}
+		var reply struct {
+			Result *struct {
+				Channel             uint32 `json:"channel"`
+				ResizeNotifications bool   `json:"resize_notifications"`
+			} `json:"result"`
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+				Data    struct {
+					Kind string `json:"kind"`
+				} `json:"data"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(payload, &reply); err != nil || reply.Error != nil || reply.Result == nil {
+			_ = conn.Close()
+			if reply.Error != nil {
+				return nil, nil, 0, false, &HerdrRefusedError{Method: "terminal.attach", Code: reply.Error.Code, Kind: cmp.Or(reply.Error.Data.Kind, "internal"), Message: reply.Error.Message}
+			}
+			return nil, nil, 0, false, cmp.Or(err, errors.New("terminal.attach missing result"))
+		}
+		_ = conn.SetDeadline(time.Time{})
+		return conn, br, reply.Result.Channel, reply.Result.ResizeNotifications, nil
+	}
+}
+
+func openHerdrAttachStream(ctx context.Context, sock, local string, cols, rows uint16, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
+	conn, br, ch, rn, err := dialHerdrFramed(ctx, sock, local, cols, rows, true)
+	if err != nil {
+		return nil, false, mapHerdrError(err)
+	}
+	h := &herdrAttachHandle{conn: conn, channel: ch}
+	go func() {
+		defer h.Close()
+		for {
+			fCh, kind, payload, err := readHerdrWireFrame(br)
+			if err != nil {
+				emit(proto.WireClose, nil)
+				return
+			}
+			if fCh == ch && (kind == herdrWireData || kind == herdrWireResize) && !emit(kind, payload) {
+				return
+			}
+			if fCh == ch && kind == herdrWireClose {
+				emit(proto.WireClose, payload)
+				return
+			}
+		}
+	}()
+	return h, rn, nil
+}
+
+func captureHerdrFirstPaint(ctx context.Context, sock, local string, cols, rows uint16) string {
+	cCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	conn, br, ch, _, err := dialHerdrFramed(cCtx, sock, local, cols, rows, false)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = writeHerdrWireFrame(conn, ch, herdrWireClose, nil); _ = conn.Close() }()
+	var out []byte
+	for len(out) < proto.MaxSnapshotVTBytes {
+		dl := 800 * time.Millisecond
+		if len(out) > 0 {
+			dl = 60 * time.Millisecond
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(dl))
+		fCh, kind, payload, err := readHerdrWireFrame(br)
+		if err != nil || (fCh == ch && kind == herdrWireClose) {
+			break
+		}
+		if fCh == ch && kind == herdrWireData {
+			out = append(out, payload[:min(len(payload), proto.MaxSnapshotVTBytes-len(out))]...)
+			var cBuf [4]byte
+			binary.LittleEndian.PutUint32(cBuf[:], uint32(len(payload)))
+			_ = writeHerdrWireFrame(conn, ch, herdrWireCredit, cBuf[:])
+			if s := string(out); strings.Contains(s, "\x1b[?9001h") || strings.Contains(s, "\x1b[?9001l") {
+				break
+			}
+		}
+	}
+	return string(out)
+}
+
+func writeHerdrWireFrame(w io.Writer, channel uint32, kind byte, payload []byte) error {
+	hdr := make([]byte, 9+len(payload))
+	binary.LittleEndian.PutUint32(hdr[0:4], channel)
+	hdr[4] = kind
+	binary.LittleEndian.PutUint32(hdr[5:9], uint32(len(payload)))
+	copy(hdr[9:], payload)
+	_, err := w.Write(hdr)
+	return err
+}
+
+func readHerdrWireFrame(r io.Reader) (uint32, byte, []byte, error) {
+	var hdr [9]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, 0, nil, err
+	}
+	n := int(binary.LittleEndian.Uint32(hdr[5:9]))
+	if n > proto.MaxBridgeWSPayload {
+		return 0, 0, nil, errors.New("herdr wire frame exceeds cap")
+	}
+	payload := make([]byte, n)
+	_, err := io.ReadFull(r, payload)
+	return binary.LittleEndian.Uint32(hdr[0:4]), hdr[4], payload, err
+}
+
+func defaultListTmuxPanes(ctx context.Context) []TmuxPane {
+	cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cCtx, "tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{pane_title}\t#{pane_width}\t#{pane_height}\t#{pane_current_command}").Output()
+	if err != nil {
+		return nil
+	}
+	var panes []TmuxPane
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		f := strings.Split(line, "\t")
+		if len(f) < 8 {
+			continue
+		}
+		local := sanitizeLocal("tmux-p" + strings.TrimPrefix(f[0], "%"))
+		if !proto.IsSafeLocalTerminal(local) {
+			continue
+		}
+		pid, _ := strconv.ParseUint(f[2], 10, 32)
+		cols, _ := strconv.ParseUint(f[5], 10, 16)
+		rows, _ := strconv.ParseUint(f[6], 10, 16)
+		panes = append(panes, TmuxPane{Local: local, PaneID: f[0], Session: f[1], PID: uint32(pid), Cwd: f[3], Title: f[4], Cols: uint16(max(1, cols)), Rows: uint16(max(1, rows)), Command: f[7]})
+	}
+	return panes
+}
+
+func defaultCaptureTmuxPane(ctx context.Context, paneID string) (string, error) {
+	cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cCtx, "tmux", "capture-pane", "-p", "-e", "-t", paneID).Output()
+	return string(out), err
+}
+
+func tmuxToSummary(p TmuxPane) proto.NodeTerminalSummary {
+	return proto.NodeTerminalSummary{
+		Local: p.Local, Origin: proto.TerminalOrigin{Kind: "external"},
+		State: liveStateFromFields(p.PID > 0, int(p.PID), nil, nil, ""), Cwd: p.Cwd, Title: cmp.Or(p.Title, p.Session),
+		Argv:   slices.DeleteFunc([]string{p.Command}, func(s string) bool { return s == "" }),
+		Labels: map[string]string{carrierLabelKey: "tmux", controlLabelKey: "observe_only", tmuxSessionKey: p.Session},
+		Cols:   p.Cols, Rows: p.Rows, Agent: detectAgentName(p.Command, p.Title), AgentStatus: "unknown",
+	}
+}
+
+func (b *ObserveBackend) snapshotTmux(ctx context.Context, p TmuxPane) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
+	vt, err := b.opts.CaptureTmux(ctx, p.PaneID)
+	if err != nil {
+		return nil, rpcErr(404, "not_found", "tmux capture failed: "+err.Error())
+	}
+	if len(vt) > proto.MaxSnapshotVTBytes {
+		vt = agentobs.TailUTF8(vt, proto.MaxSnapshotVTBytes)
+	}
+	plain, how, title := stripANSI(vt), "screen", cmp.Or(p.Title, p.Session)
+	return &proto.RemoteRawSnapshot{
+		Local: p.Local, Origin: proto.TerminalOrigin{Kind: "external"},
+		State: liveStateFromFields(p.PID > 0, int(p.PID), nil, nil, ""), Cols: p.Cols, Rows: p.Rows,
+		Title: &title, RawVT: &vt, RawText: &plain, How: &how, Complete: true,
+		Agent: detectAgentName(p.Command, title), AgentStatus: "unknown",
+	}, nil
+}
+
+type tmuxAttachStream struct{ cancel context.CancelFunc }
+
+func (t *tmuxAttachStream) Credit(uint32) error { return nil }
+func (t *tmuxAttachStream) Close()              { t.cancel() }
+
+func (b *ObserveBackend) attachTmux(ctx context.Context, p TmuxPane, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
+	sCtx, cancel := context.WithCancel(ctx)
+	last, err := b.opts.CaptureTmux(sCtx, p.PaneID)
+	if err != nil {
+		cancel()
+		return nil, false, rpcErr(404, "not_found", "tmux attach failed: "+err.Error())
+	}
+	go func() {
+		defer cancel()
+		if !emit(proto.WireData, []byte(strings.ReplaceAll(last, "\n", "\r\n"))) {
+			return
+		}
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-sCtx.Done():
+				return
+			case <-t.C:
+				cur, err := b.opts.CaptureTmux(sCtx, p.PaneID)
+				if err != nil {
+					emit(proto.WireClose, nil)
+					return
+				}
+				if cur != last {
+					last = cur
+					if !emit(proto.WireData, []byte("\x1b[2J\x1b[H"+strings.ReplaceAll(cur, "\n", "\r\n"))) {
+						return
+					}
+				}
+			}
+		}
+	}()
+	return &tmuxAttachStream{cancel: cancel}, false, nil
+}
+
+func defaultListHostProcesses(ctx context.Context) []HostProcess {
+	cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cCtx, "ps", "-eo", "pid=,ppid=,rss=,comm=,args=").Output()
+	if err != nil {
+		return nil
+	}
+	var procs []HostProcess
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			continue
+		}
+		pid, err1 := strconv.ParseUint(f[0], 10, 32)
+		ppid, err2 := strconv.ParseUint(f[1], 10, 32)
+		rss, _ := strconv.ParseUint(f[2], 10, 64)
+		if err1 != nil || err2 != nil || pid == 0 {
+			continue
+		}
+		comm, argv, agent := filepath.Base(f[3]), f[4:], ""
+		if !skipProcNames[strings.ToLower(comm)] {
+			agent = cmp.Or(matchAgentName(comm), matchAgentName(filepath.Base(argv[0])))
+			if agent == "" && (comm == "node" || comm == "bun" || strings.HasPrefix(comm, "python")) {
+				for _, a := range argv[1:] {
+					if a != "" && !strings.HasPrefix(a, "-") {
+						agent = matchAgentName(filepath.Base(a))
+						break
+					}
+				}
+			}
+		}
+		cwd, _ := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+		procs = append(procs, HostProcess{PID: uint32(pid), PPID: uint32(ppid), RSSKB: rss, Comm: comm, Argv: redactArgv(argv), Agent: agent, Cwd: cwd})
+	}
+	return procs
+}
+
+func procToSummary(p HostProcess, local string) proto.NodeTerminalSummary {
+	agent := p.Agent
+	return proto.NodeTerminalSummary{
+		Local: local, Origin: proto.TerminalOrigin{Kind: "external"},
+		State: liveStateFromFields(true, int(p.PID), nil, nil, ""), Cwd: p.Cwd, Title: agent,
+		Argv: p.Argv, Labels: map[string]string{carrierLabelKey: "process", controlLabelKey: "observe_only"},
+		Cols: 80, Rows: 24, Agent: &agent, AgentStatus: "unknown",
+	}
+}
+
+func (b *ObserveBackend) snapshotProc(p HostProcess) *proto.RemoteRawSnapshot {
+	var body strings.Builder
+	fmt.Fprintf(&body, "Host agent process: %s (PID %d, RSS %d KiB)\n", p.Agent, p.PID, p.RSSKB)
+	if p.Cwd != "" {
+		fmt.Fprintf(&body, "CWD: %s\n", p.Cwd)
+	}
+	if len(p.Argv) > 0 {
+		fmt.Fprintf(&body, "Cmd: %s\n", strings.Join(redactArgv(p.Argv), " "))
+	}
+	if p.Agent == "claude" {
+		if tail := b.opts.ReadClaudeTail(p.Cwd); tail != "" {
+			body.WriteString("\n--- Recent output ---\n" + agentobs.RedactString(tail))
+		}
+	}
+	txt, how, agent := body.String(), "screen", p.Agent
+	return &proto.RemoteRawSnapshot{
+		Local: fmt.Sprintf("proc-%d", p.PID), Origin: proto.TerminalOrigin{Kind: "external"},
+		State: liveStateFromFields(true, int(p.PID), nil, nil, ""), Cols: 80, Rows: 24,
+		Title: &agent, RawText: &txt, How: &how, Complete: true, Agent: &agent, AgentStatus: "unknown",
+	}
+}
+
+func defaultReadClaudeTail(cwd string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" || cwd == "" {
+		return ""
+	}
+	slug := strings.Map(func(r rune) rune {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return '-'
+	}, cwd)
+	dir := filepath.Join(home, ".claude", "projects", slug)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var newest string
+	var newestT time.Time
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
+			if fi, err := e.Info(); err == nil && fi.ModTime().After(newestT) {
+				newestT, newest = fi.ModTime(), filepath.Join(dir, e.Name())
+			}
+		}
+	}
+	f, err := os.Open(newest)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil && fi.Size() > 8192 {
+		_, _ = f.Seek(-8192, io.SeekEnd)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(f, 8192))
+	return string(raw)
+}
+
+func hasOwnedAncestor(pid uint32, owners map[uint32]bool, ppids map[uint32]uint32) bool {
+	seen := map[uint32]bool{}
+	for i, cur := 0, pid; i < 64 && cur > 1 && !seen[cur]; i++ {
+		if owners[cur] {
+			return true
+		}
+		seen[cur] = true
+		next, ok := ppids[cur]
+		if !ok || next == cur {
+			break
+		}
+		cur = next
+	}
+	return false
+}
+
+func redactArgv(argv []string) []string {
+	if len(argv) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(argv))
+	maskNext := false
+	for i, arg := range argv {
+		if maskNext {
+			out[i], maskNext = "[REDACTED]", false
+		} else if secretFlagNames[strings.ToLower(arg)] {
+			out[i], maskNext = arg, true
+		} else {
+			out[i] = agentobs.RedactString(arg)
+		}
+	}
+	return out
+}
+
+func detectHerdrAgent(argv []string, title, text string, osc *herdrOscRaw) (*string, string) {
+	status, app := "unknown", ""
+	if osc != nil {
+		app = osc.App
+		switch strings.ToLower(strings.TrimSpace(osc.State)) {
+		case "idle", "working", "blocked":
+			status = strings.ToLower(strings.TrimSpace(osc.State))
+		}
+	}
+	var cmd0 string
+	if len(argv) > 0 {
+		cmd0 = filepath.Base(argv[0])
+	}
+	return detectAgentName(cmd0, app, title, text), status
+}
+
+func detectAgentName(hints ...string) *string {
+	for _, h := range hints {
+		if n := matchAgentName(h); n != "" {
+			return &n
+		}
+	}
+	return nil
+}
+
+func matchAgentName(s string) string {
+	lower := strings.ToLower(s)
+	for _, name := range agentRuntimeNames {
+		if strings.Contains(lower, name) {
+			return name
+		}
+	}
+	return ""
+}
+
+func sanitizeLocal(s string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			return r
+		}
+		return '_'
+	}, s)
+}
+
+func stripANSI(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0x1b && i+1 < len(s) {
+			if s[i+1] == '[' {
+				for i += 2; i < len(s) && (s[i] < 0x40 || s[i] > 0x7e); i++ {
+				}
+				continue
+			} else if s[i+1] == ']' {
+				for i += 2; i < len(s) && s[i] != 0x07 && !(s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\'); i++ {
+				}
+				if i+1 < len(s) && s[i] == 0x1b {
+					i++
+				}
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func rpcErr(status uint16, kind, msg string) *proto.BridgeRpcError {
+	return &proto.BridgeRpcError{Status: status, Kind: kind, Message: msg}
+}
+
+func mapHerdrError(err error) *proto.BridgeRpcError {
+	var ref *HerdrRefusedError
+	if errors.As(err, &ref) {
+		switch ref.Kind {
+		case "not_found":
+			return rpcErr(404, "not_found", ref.Message)
+		case "busy", "finished", "not_idle", "conflict":
+			return rpcErr(409, ref.Kind, ref.Message)
+		case "invalid_params":
+			return rpcErr(400, "invalid_params", ref.Message)
+		default:
+			return rpcErr(502, cmp.Or(ref.Kind, "herdr_error"), ref.Message)
+		}
+	}
+	if errors.Is(err, ErrHerdrUnavailable) {
+		return rpcErr(503, "unavailable", err.Error())
+	}
+	return rpcErr(502, "internal", err.Error())
+}

@@ -1,0 +1,216 @@
+package agentobs
+
+import (
+	"bufio"
+	"context"
+	"crypto/ed25519"
+	"encoding/binary"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/thinkseek/spawn-node/internal/transport"
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+type stubSigner struct {
+	priv         ed25519.PrivateKey
+	nodeID, boot string
+	seq          atomic.Uint64
+}
+
+func (s *stubSigner) NewRequest(method, target string, body []byte) (*proto.SignedRequest, error) {
+	return proto.NewSignedRequest(s.priv, method, target, s.nodeID, s.boot, s.seq.Add(1), 1795600000000, body)
+}
+
+type fakeAttach struct {
+	mu      sync.Mutex
+	credits []uint32
+	closed  bool
+}
+
+func (f *fakeAttach) Credit(n uint32) error {
+	f.mu.Lock()
+	f.credits = append(f.credits, n)
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeAttach) Close() {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+}
+
+type stubBackend struct {
+	attach *fakeAttach
+}
+
+func (b *stubBackend) List(context.Context) ([]proto.NodeTerminalSummary, error) {
+	return []proto.NodeTerminalSummary{{Local: "t1", Origin: proto.TerminalOrigin{Kind: "external"}, State: proto.TerminalLiveState{State: "live"}, AgentStatus: "unknown"}}, nil
+}
+
+func (b *stubBackend) Snapshot(context.Context, string, proto.BridgeScope) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
+	txt := "ok"
+	return &proto.RemoteRawSnapshot{Local: "t1", Origin: proto.TerminalOrigin{Kind: "external"}, State: proto.TerminalLiveState{State: "live"}, Cols: 80, Rows: 24, RawText: &txt, AgentStatus: "unknown"}, nil
+}
+
+func (b *stubBackend) Rpc(context.Context, string, proto.BridgeScope, proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	turn := uint64(1)
+	return &proto.BridgeRpcResult{Method: "terminal.send", Turn: &turn}, nil
+}
+
+func (b *stubBackend) Attach(_ context.Context, _ string, _ proto.BridgeScope, _, _ uint16, emit func(byte, []byte) bool) (BridgeAttachStream, bool, *proto.BridgeRpcError) {
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		emit(proto.WireData, []byte("stream-bytes"))
+	}()
+	return b.attach, false, nil
+}
+
+func TestTerminalBridgeSessionFlow(t *testing.T) {
+	nodePub, nodePriv, _ := ed25519.GenerateKey(nil)
+	gwPub, gwPriv, _ := ed25519.GenerateKey(nil)
+	signer := &stubSigner{priv: nodePriv, nodeID: proto.SHA256Hex(nodePub), boot: strings.Repeat("b", 32)}
+	backend := &stubBackend{attach: &fakeAttach{}}
+
+	doneCh := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawReq := &proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header}
+		env, err := proto.CheckRequest(rawReq, nodePub)
+		if err != nil {
+			t.Errorf("CheckRequest: %v", err)
+			w.WriteHeader(400)
+			return
+		}
+		st := uint64(1795600000123)
+		sig, _ := (proto.RespInput{Status: 101, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: st, BodySHA256Hex: proto.EmptySHA256Hex}).Sign(gwPriv)
+		h := w.Header()
+		h.Set("Upgrade", "websocket")
+		h.Set("Connection", "Upgrade")
+		h.Set("Sec-WebSocket-Accept", proto.WSAcceptKey(r.Header.Get("Sec-WebSocket-Key")))
+		h.Set("Sec-WebSocket-Protocol", proto.BridgeWSSubprotocol)
+		h.Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
+		h.Set(proto.HeaderPrimarySig, sig)
+		h.Set(proto.HeaderServerTimeMs, "1795600000123")
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("no hijacker")
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+		_ = h.Write(rw)
+		_, _ = rw.WriteString("\r\n")
+		_ = rw.Flush()
+
+		op, inv, err := readMaskedClientFrame(rw.Reader)
+		if err != nil || op != wsOpText || !strings.Contains(string(inv), `"kind":"inventory"`) {
+			t.Errorf("initial frame = (%d, %q, %v)", op, inv, err)
+			return
+		}
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"snapshot_req","id":"r1","local":"t1","scope":"all"}`))
+		op, snapResp, err := readMaskedClientFrame(rw.Reader)
+		if err != nil || op != wsOpText || !strings.Contains(string(snapResp), `"snapshot"`) {
+			t.Errorf("snapshot resp = (%d, %q, %v)", op, snapResp, err)
+			return
+		}
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"rpc_req","id":"rpc1","local":"t1","scope":"all","command":{"method":"terminal.send","text":"hi"}}`))
+		op, rpcResp, err := readMaskedClientFrame(rw.Reader)
+		if err != nil || op != wsOpText || !strings.Contains(string(rpcResp), `"rpc_resp"`) || !strings.Contains(string(rpcResp), `"turn":1`) {
+			t.Errorf("rpc resp = (%d, %q, %v)", op, rpcResp, err)
+			return
+		}
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"ping","ts_ms":42}`))
+		op, pongResp, err := readMaskedClientFrame(rw.Reader)
+		if err != nil || op != wsOpText || !strings.Contains(string(pongResp), `"pong"`) || !strings.Contains(string(pongResp), `"ts_ms":42`) {
+			t.Errorf("pong resp = (%d, %q, %v)", op, pongResp, err)
+			return
+		}
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"attach_open","stream_id":"s1","local":"t1","scope":"all","cols":80,"rows":24}`))
+		_, readyRaw, _ := readMaskedClientFrame(rw.Reader)
+		if !strings.Contains(string(readyRaw), `"attach_ready"`) {
+			t.Errorf("expected attach_ready, got %q", readyRaw)
+		}
+		op, binRaw, _ := readMaskedClientFrame(rw.Reader)
+		sid, wt, pl, err := proto.DecodeBridgeBinaryFrame(binRaw)
+		if op != wsOpBinary || err != nil || sid != "s1" || wt != proto.WireData || string(pl) != "stream-bytes" {
+			t.Errorf("binary frame = (%d, %q, %d, %q, %v)", op, sid, wt, pl, err)
+		}
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"attach_credit","stream_id":"s1","bytes":64}`))
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"attach_close","stream_id":"s1","reason":"done"}`))
+		time.Sleep(30 * time.Millisecond)
+		close(doneCh)
+	}))
+	defer srv.Close()
+
+	gw, err := transport.ParseGateway(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, err := NewTerminalBridge(BridgeConfig{Gateway: gw, Signer: signer, Primary: gwPub, Backend: backend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go br.Run(ctx)
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("bridge test timed out")
+	}
+	cancel()
+	backend.attach.mu.Lock()
+	defer backend.attach.mu.Unlock()
+	if len(backend.attach.credits) != 1 || backend.attach.credits[0] != 64 || !backend.attach.closed {
+		t.Fatalf("attach credits/close mismatch: credits=%v closed=%v", backend.attach.credits, backend.attach.closed)
+	}
+}
+
+func readMaskedClientFrame(br *bufio.Reader) (byte, []byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(br, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	if hdr[1]&0x80 == 0 {
+		return 0, nil, io.ErrUnexpectedEOF // client frame MUST be masked
+	}
+	n := int(hdr[1] & 0x7f)
+	if n == 126 {
+		var ext [2]byte
+		_, _ = io.ReadFull(br, ext[:])
+		n = int(binary.BigEndian.Uint16(ext[:]))
+	}
+	var mask [4]byte
+	_, _ = io.ReadFull(br, mask[:])
+	pl := make([]byte, n)
+	if _, err := io.ReadFull(br, pl); err != nil {
+		return 0, nil, err
+	}
+	for i := range pl {
+		pl[i] ^= mask[i%4]
+	}
+	return hdr[0] & 0x0f, pl, nil
+}
+
+func writeServerFrame(rw *bufio.ReadWriter, op byte, payload []byte) {
+	n := len(payload)
+	if n < 126 {
+		_, _ = rw.Write([]byte{0x80 | op, byte(n)})
+	} else {
+		var h [4]byte
+		h[0], h[1] = 0x80|op, 126
+		binary.BigEndian.PutUint16(h[2:4], uint16(n))
+		_, _ = rw.Write(h[:])
+	}
+	_, _ = rw.Write(payload)
+	_ = rw.Flush()
+}

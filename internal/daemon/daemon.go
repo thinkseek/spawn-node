@@ -73,6 +73,7 @@ type Options struct {
 	// ProbeJail replaces the agent jail's smoke probe (tests; nil: run it).
 	ProbeJail              func(ctx context.Context, p agentexec.JailProbe) (string, error)
 	HerdrClient            agentexec.HerdrAPI
+	ObserveBackend         agentobs.BridgeBackend
 	AgentEventPollInterval time.Duration
 	// Storage and gate probes behind readiness, the beat's telemetry and
 	// the GC (tests script them; nil: this host's, and the gate
@@ -95,25 +96,26 @@ type Options struct {
 
 // Node is the assembled daemon (exposed for tests).
 type Node struct {
-	Loop          *heartbeat.Loop
-	Leases        *leases.Manager
-	Store         *cas.Store
-	Fetcher       *artifacts.Fetcher
-	Syncer        *nodesync.Syncer
-	Executor      *executor.Executor
-	AgentExecutor *agentexec.Executor
-	AgentPusher   *agentobs.Pusher
-	AgentCursors  *agentobs.CursorStore
-	Router        *KindRouter
-	Submitter     *result.Submitter
-	Budget        *watchdog.Budget
-	Tiers         *tiers.Tiers
-	Watchdog      *watchdog.Watchdog
-	Readiness     *readiness.Monitor
-	baseMu        sync.Mutex
-	base          *spec.Spec
-	results       string
-	stateDir      string
+	Loop           *heartbeat.Loop
+	Leases         *leases.Manager
+	Store          *cas.Store
+	Fetcher        *artifacts.Fetcher
+	Syncer         *nodesync.Syncer
+	Executor       *executor.Executor
+	AgentExecutor  *agentexec.Executor
+	AgentPusher    *agentobs.Pusher
+	TerminalBridge *agentobs.TerminalBridge
+	AgentCursors   *agentobs.CursorStore
+	Router         *KindRouter
+	Submitter      *result.Submitter
+	Budget         *watchdog.Budget
+	Tiers          *tiers.Tiers
+	Watchdog       *watchdog.Watchdog
+	Readiness      *readiness.Monitor
+	baseMu         sync.Mutex
+	base           *spec.Spec
+	results        string
+	stateDir       string
 	// l1IDs is each known L1 root's id (RootIDFile; "": not known yet),
 	// under l1Mu; l1Gen counts its changes, l1SavedGen the last one
 	// L1RootsFile was saved at (a failed save leaves them apart: saved
@@ -781,6 +783,20 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	obsBackend := o.ObserveBackend
+	if obsBackend == nil {
+		obsBackend = agentexec.NewObserveBackend(c.HerdrSocket, o.HerdrClient != nil)
+	}
+	n.TerminalBridge, err = agentobs.NewTerminalBridge(agentobs.BridgeConfig{
+		Gateway: o.Gateway,
+		Signer:  n.Loop,
+		Primary: primary,
+		Backend: obsBackend,
+		Logf:    logf,
+	})
+	if err != nil {
+		return err
+	}
 	n.AgentExecutor, err = agentexec.New(agentexec.Config{
 		WorkRoot:       agentWorkRoot,
 		ForbiddenRoots: []string{st.Dir, filepath.Join(o.Root, "cas")},
@@ -865,10 +881,11 @@ func Run(ctx context.Context, o Options) error {
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(6)
+	wg.Add(7)
 	go func() { defer wg.Done(); n.reloadLoop(bg, o.Reload, o.ConfigPath) }()
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
 	go func() { defer wg.Done(); n.AgentPusher.Run(bg) }()
+	go func() { defer wg.Done(); n.TerminalBridge.Run(bg) }()
 	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
 	go func() { defer wg.Done(); n.gcLoop(bg, logf) }()
 	go func() { defer wg.Done(); n.telemetryLoop(bg, o.TelemetryFlushInterval) }()
