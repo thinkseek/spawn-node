@@ -92,12 +92,16 @@ func New(cfg Config) (*Syncer, error) {
 	if cfg.Env == nil {
 		cfg.Env = defaultEnv()
 	} else {
-		// Copy the caller's slice so the RUSTUP_HOME override below and
-		// every later use never mutate the caller's backing array.
-		cfg.Env = append([]string(nil), cfg.Env...)
+		// Copy into a freshly allocated slice of the same length. make+copy
+		// (rather than append to a nil slice) keeps a non-nil empty caller
+		// slice (Env: []string{}) non-nil and empty; os/exec treats a nil
+		// Cmd.Env as "inherit the whole process environment".
+		copied := make([]string, len(cfg.Env))
+		copy(copied, cfg.Env)
+		cfg.Env = copied
 	}
 	if cfg.RustupHome != "" {
-		cfg.Env = setEnvEntry(cfg.Env, "RUSTUP_HOME", cfg.RustupHome)
+		cfg.Env = setEnvEntry(cfg.Env, "RUSTUP_HOME", filepath.Clean(cfg.RustupHome))
 	}
 	for _, d := range []string{"cargo-homes", "web-deps", "toolchains"} {
 		if err := os.MkdirAll(filepath.Join(cfg.Root, d), 0o700); err != nil {
@@ -192,10 +196,61 @@ func (s *Syncer) Holds() map[string]string {
 	if w := s.current("web-deps"); w != "" {
 		h["web_lock"] = w
 	}
-	if t := s.current("toolchains"); t != "" {
+	if t := s.currentToolchain(); t != "" {
 		h["toolchain"] = t
 	}
 	return h
+}
+
+// toolchainRustupHomeFile records the effective RUSTUP_HOME a toolchain
+// directory was installed for. A toolchain hold is advertised only when
+// that stamp matches the syncer's current effective home, so a channel
+// installed for another rustup home (or a legacy directory with no stamp)
+// is re-synced instead of being offered to a gate that cannot use it.
+const toolchainRustupHomeFile = "rustup-home"
+
+// effectiveRustupHome is the RUSTUP_HOME the toolchain install and the
+// gate jobs share: the first non-empty RUSTUP_HOME entry in the configured
+// environment, else $HOME/.rustup, else the empty string.
+func (s *Syncer) effectiveRustupHome() string {
+	for _, entry := range s.cfg.Env {
+		if v, ok := strings.CutPrefix(entry, "RUSTUP_HOME="); ok && v != "" {
+			return filepath.Clean(v)
+		}
+	}
+	for _, entry := range s.cfg.Env {
+		if v, ok := strings.CutPrefix(entry, "HOME="); ok && v != "" {
+			return filepath.Clean(filepath.Join(v, ".rustup"))
+		}
+	}
+	return ""
+}
+
+// currentToolchain returns the newest recorded toolchain version whose
+// rustup-home stamp matches the effective RUSTUP_HOME. A version that is
+// not a directory, has no stamp (a legacy pre-upgrade hold) or is stamped
+// for another rustup home is skipped.
+func (s *Syncer) currentToolchain() string {
+	dir := filepath.Join(s.cfg.Root, "toolchains")
+	active := s.effectiveRustupHome()
+	for _, v := range cas.ReadVersions(dir) {
+		chDir := filepath.Join(dir, v)
+		if !isDir(chDir) {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(chDir, toolchainRustupHomeFile))
+		if err != nil {
+			continue // missing or unreadable stamp: not a trusted hold
+		}
+		got := strings.TrimSpace(string(b))
+		if got != "" {
+			got = filepath.Clean(got)
+		}
+		if got == active {
+			return v
+		}
+	}
+	return ""
 }
 
 // InUse names the versions GC must keep besides current and previous.
@@ -432,10 +487,48 @@ func (s *Syncer) syncToolchain(ctx context.Context, ch string) error {
 		return err
 	}
 	dir := filepath.Join(s.cfg.Root, "toolchains")
-	if err := os.MkdirAll(filepath.Join(dir, ch), 0o700); err != nil {
+	chDir := filepath.Join(dir, ch)
+	if err := os.MkdirAll(chDir, 0o700); err != nil {
+		return err
+	}
+	if err := writeToolchainHomeStamp(chDir, s.effectiveRustupHome()); err != nil {
 		return err
 	}
 	return cas.PushVersion(dir, ch)
+}
+
+// writeToolchainHomeStamp atomically records the RUSTUP_HOME a toolchain
+// directory was installed for as <chDir>/rustup-home: a temp file in the
+// same directory is written, chmod'ed 0600, closed and renamed into place.
+// The temp file is removed if any step fails.
+func writeToolchainHomeStamp(chDir, rustupHome string) error {
+	f, err := os.CreateTemp(chDir, ".rustup-home-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.WriteString(rustupHome + "\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(chDir, toolchainRustupHomeFile)); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func (s *Syncer) runCmd(ctx context.Context, dir string, argv []string) error {

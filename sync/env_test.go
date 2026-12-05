@@ -252,3 +252,189 @@ func TestSyncToolchainPropagatesEnv(t *testing.T) {
 		t.Errorf("Holds()[toolchain] = %q, want %q", holds, channel)
 	}
 }
+
+// An explicit non-nil empty Env must survive New as non-nil and empty.
+// os/exec treats a nil Cmd.Env as "inherit the whole process environment",
+// so an empty slice gives the child an empty environment: a secret set only
+// in the test process must not reach the child. The command uses an absolute
+// /bin/sh path and a shell builtin, so it needs no PATH.
+func TestNewEnvEmptySliceStaysEmpty(t *testing.T) {
+	t.Setenv("SPAWN_SECRET_CANARY", "topsecret")
+	root := t.TempDir()
+	s := newEnvSyncer(t, root, Config{Env: []string{}})
+	if s.cfg.Env == nil {
+		t.Fatal("Env: []string{} became nil; os/exec would inherit os.Environ()")
+	}
+	if len(s.cfg.Env) != 0 {
+		t.Fatalf("Env len = %d, want 0: %v", len(s.cfg.Env), s.cfg.Env)
+	}
+	const script = `printf "%s" "$SPAWN_SECRET_CANARY" > canary.txt`
+	if err := s.runCmd(context.Background(), root, []string{"/bin/sh", "-c", script}); err != nil {
+		t.Fatalf("runCmd: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(root, "canary.txt"))
+	if err != nil {
+		t.Fatalf("read canary.txt: %v", err)
+	}
+	if len(b) != 0 {
+		t.Fatalf("child inherited SPAWN_SECRET_CANARY=%q; want an empty value", string(b))
+	}
+}
+
+// toolchainSyncConfig is a Config whose toolchain install succeeds without
+// a real rustup and without relying on PATH; the channel is appended as $0.
+func toolchainSyncConfig(rustupHome string) Config {
+	return Config{
+		RustupHome:       rustupHome,
+		ToolchainInstall: []string{"/bin/sh", "-c", "exit 0"},
+	}
+}
+
+// seedToolchainVersion creates toolchains/<ch>, lists it in .versions and,
+// when rustupHome is non-empty, writes the rustup-home stamp. Passing an
+// empty rustupHome simulates a legacy pre-upgrade hold with no stamp.
+func seedToolchainVersion(t *testing.T, root, ch, rustupHome string) {
+	t.Helper()
+	dir := filepath.Join(root, "toolchains")
+	chDir := filepath.Join(dir, ch)
+	if err := os.MkdirAll(chDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if rustupHome != "" {
+		if err := os.WriteFile(filepath.Join(chDir, toolchainRustupHomeFile),
+			[]byte(rustupHome+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cas.PushVersion(dir, ch); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readToolchainStamp(t *testing.T, root, ch string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, "toolchains", ch, toolchainRustupHomeFile))
+	if err != nil {
+		t.Fatalf("read stamp for %s: %v", ch, err)
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// A legacy unstamped toolchains/<ch> is ignored by Holds/Has; Sync runs
+// the install, writes the stamp bound to the active RUSTUP_HOME and then
+// advertises the channel.
+func TestToolchainLegacyUnstampedReSynced(t *testing.T) {
+	root := t.TempDir()
+	rh := filepath.Join(root, "rustup-home")
+	s := newEnvSyncer(t, root, toolchainSyncConfig(rh))
+	const ch = "1.82.0"
+	seedToolchainVersion(t, root, ch, "")
+
+	if got := s.Holds()["toolchain"]; got != "" {
+		t.Fatalf("legacy unstamped hold advertised as %q", got)
+	}
+	if s.Has("toolchain", ch) {
+		t.Fatal("Has(toolchain, ch) = true for a legacy unstamped hold")
+	}
+	changed, err := s.Sync(context.Background(), map[string]string{"toolchain": ch})
+	if err != nil {
+		t.Fatalf("Sync toolchain: %v", err)
+	}
+	if !changed {
+		t.Fatal("Sync reported no change when re-syncing a legacy toolchain")
+	}
+	if got := s.Holds()["toolchain"]; got != ch {
+		t.Fatalf("Holds()[toolchain] = %q, want %q", got, ch)
+	}
+	if !s.Has("toolchain", ch) {
+		t.Fatal("Has(toolchain, ch) = false after the stamped re-sync")
+	}
+	if got := readToolchainStamp(t, root, ch); got != filepath.Clean(rh) {
+		t.Fatalf("stamp = %q, want %q", got, filepath.Clean(rh))
+	}
+}
+
+// A toolchains/<ch> stamped for a different rustup-home is ignored by
+// Holds/Has; Sync reinstalls it and rewrites the stamp to the active home.
+func TestToolchainMismatchedStampReSynced(t *testing.T) {
+	root := t.TempDir()
+	active := filepath.Join(root, "active-rustup")
+	other := filepath.Join(root, "other-rustup")
+	s := newEnvSyncer(t, root, toolchainSyncConfig(active))
+	const ch = "1.82.0"
+	seedToolchainVersion(t, root, ch, other)
+
+	if got := s.Holds()["toolchain"]; got != "" {
+		t.Fatalf("mismatched-stamp hold advertised as %q", got)
+	}
+	if s.Has("toolchain", ch) {
+		t.Fatal("Has(toolchain, ch) = true for a toolchain stamped for another RUSTUP_HOME")
+	}
+	if _, err := s.Sync(context.Background(), map[string]string{"toolchain": ch}); err != nil {
+		t.Fatalf("Sync toolchain: %v", err)
+	}
+	if got := s.Holds()["toolchain"]; got != ch {
+		t.Fatalf("Holds()[toolchain] = %q, want %q", got, ch)
+	}
+	if got := readToolchainStamp(t, root, ch); got != filepath.Clean(active) {
+		t.Fatalf("stamp after re-sync = %q, want active %q", got, filepath.Clean(active))
+	}
+}
+
+// When the newest (current) version carries a mismatched stamp but the
+// previous version matches the active RUSTUP_HOME, Holds skips current and
+// returns the matching previous channel.
+func TestToolchainCurrentMismatchFallsBackToPrevious(t *testing.T) {
+	root := t.TempDir()
+	active := filepath.Join(root, "rustup-home")
+	s := newEnvSyncer(t, root, toolchainSyncConfig(active))
+	// Seed the matching previous version first, then the mismatched current;
+	// PushVersion keeps newest-first, so .versions orders current then prev.
+	seedToolchainVersion(t, root, "1.70.0", active)
+	seedToolchainVersion(t, root, "1.82.0", filepath.Join(root, "stale-rustup"))
+
+	if got := s.Holds()["toolchain"]; got != "1.70.0" {
+		t.Fatalf("Holds()[toolchain] = %q, want matching previous 1.70.0", got)
+	}
+	if !s.Has("toolchain", "1.70.0") {
+		t.Fatal("Has(toolchain, 1.70.0) = false for the matching previous")
+	}
+	if s.Has("toolchain", "1.82.0") {
+		t.Fatal("Has(toolchain, 1.82.0) = true for the mismatched current")
+	}
+}
+
+// Trailing slashes and redundant "." segments in RustupHome normalize via
+// filepath.Clean in the env entry, the effective home and the written stamp.
+func TestRustupHomeTrailingSlashCleaned(t *testing.T) {
+	root := t.TempDir()
+	raw := filepath.Join(root, "rustup-home") + string(filepath.Separator) + "." + string(filepath.Separator)
+	want := filepath.Clean(raw)
+	s := newEnvSyncer(t, root, Config{
+		RustupHome:       raw,
+		ToolchainInstall: []string{"/bin/sh", "-c", "exit 0"},
+	})
+	if got := s.effectiveRustupHome(); got != want {
+		t.Fatalf("effectiveRustupHome = %q, want cleaned %q", got, want)
+	}
+	wantEntry := "RUSTUP_HOME=" + want
+	found := false
+	for _, entry := range s.cfg.Env {
+		if entry == wantEntry {
+			found = true
+		}
+		if strings.HasPrefix(entry, "RUSTUP_HOME=") && entry != wantEntry {
+			t.Fatalf("RUSTUP_HOME entry %q is not cleaned to %q", entry, wantEntry)
+		}
+	}
+	if !found {
+		t.Fatalf("cleaned entry %q absent from env %v", wantEntry, s.cfg.Env)
+	}
+	const ch = "1.82.0"
+	if err := s.syncToolchain(context.Background(), ch); err != nil {
+		t.Fatalf("syncToolchain: %v", err)
+	}
+	if got := readToolchainStamp(t, root, ch); got != want {
+		t.Fatalf("stamp = %q, want cleaned path %q with no trailing slash", got, want)
+	}
+}
