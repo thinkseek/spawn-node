@@ -24,11 +24,12 @@ func TestPemPrivateKeysUnchangedLogDoesNotAllocate(t *testing.T) {
 
 // R2 scaling guard: thousands of repeated lone BEGIN markers must scan
 // lazily. The pre-R2 implementation eagerly split the whole remaining suffix
-// for every lone BEGIN (armorBodyStart and rowsBelow), allocating O(n^2)
-// bytes of []string headers; the SplitSeq/LastIndexByte scans allocate only
-// O(n) small per-marker pieces plus the output builder. Measure cumulative
-// Go heap bytes for one call and bound them by a loose linear multiple of
-// the input (the eager version ran to roughly 100+ MB at this size).
+// for every lone BEGIN (armorBodyStart and the below-row scan), allocating
+// O(n^2) bytes of []string headers; the SplitSeq/LastIndexByte scans allocate
+// only O(n) small per-marker pieces plus the output builder. Measure
+// cumulative Go heap bytes for one call and bound them by a loose linear
+// multiple of the input (the eager version ran to roughly 100+ MB at this
+// size).
 func TestPemPrivateKeysRepeatedMarkersLinearBytes(t *testing.T) {
 	const beginRSA = "-----BEGIN RSA PRIVATE KEY-----"
 	const n = 3000
@@ -124,21 +125,34 @@ func TestBesideMarkerLazyScanZeroAlloc(t *testing.T) {
 	}
 }
 
-// Issue #46: rowsBelow's rowsFound signal is what gates the zero-row cache
-// in pemPrivateKeys. A region with one key row must report found=true (so
-// the cache never suppresses the second marker's rescan); a prose-only
-// region reports false; skipBelow reports no signal and does not scan.
-func TestRowsBelowCacheSignal(t *testing.T) {
-	oneRow := "\nMIIEowIBAAK"
-	if _, _, _, found := rowsBelow(oneRow, 0, false); !found {
-		t.Fatalf("rowsBelow(%q) rowsFound=false; want true for one key row", oneRow)
+// scanRowsBelow is the pure per-line-end scan memoized by
+// belowLineCache. It counts key rows in the suffix after a marker line's
+// newline and returns the counted run span relative to that suffix.
+func TestScanRowsBelow(t *testing.T) {
+	oneRow := "MIIEowIBAAK"
+	if count, rs, re := scanRowsBelow(oneRow); count != 1 || rs != 0 || re != len(oneRow) {
+		t.Fatalf("single key row: count=%d rs=%d re=%d; want 1,0,%d", count, rs, re, len(oneRow))
 	}
-	proseOnly := "\nthis is ordinary prose with spaces and no base64 row shape"
-	if _, _, _, found := rowsBelow(proseOnly, 0, false); found {
-		t.Fatalf("rowsBelow(%q) rowsFound=true; want false for prose-only below", proseOnly)
+	proseOnly := "this is ordinary prose with spaces and no base64 row shape"
+	if count, rs, re := scanRowsBelow(proseOnly); count != 0 || rs != 0 || re != 0 {
+		t.Fatalf("prose-only: count=%d rs=%d re=%d; want 0,0,0", count, rs, re)
 	}
-	if _, _, _, found := rowsBelow(oneRow, 0, true); found {
-		t.Fatal("rowsBelow with skipBelow=true must report rowsFound=false")
+	if count, rs, re := scanRowsBelow(""); count != 0 || rs != 0 || re != 0 {
+		t.Fatalf("empty suffix: count=%d rs=%d re=%d; want 0,0,0", count, rs, re)
+	}
+	full64 := strings.Repeat("A", 64)
+	after := "Proc-Type: 4,ENCRYPTED\n" +
+		"DEK-Info: AES-128-CBC,0123456789ABCDEF0123456789ABCDEF\n\n" +
+		full64 + "\n" + full64
+	count, rs, re := scanRowsBelow(after)
+	if count != 2 {
+		t.Fatalf("armor prelude plus two rows: count=%d, want 2", count)
+	}
+	if rs <= 0 || rs >= len(after) {
+		t.Fatalf("armor body start rs=%d out of range for afterNL len %d", rs, len(after))
+	}
+	if got := after[rs:re]; got != full64+"\n"+full64 {
+		t.Fatalf("counted span = %q; want the two 64-char rows joined by newline", got)
 	}
 }
 
@@ -215,6 +229,84 @@ func TestPemPrivateKeysRepeatedSameLineMarkersLinear(t *testing.T) {
 			}
 			if twice := pemPrivateKeys(got); twice != got {
 				t.Fatalf("redaction not idempotent at same-line scale")
+			}
+		})
+	}
+}
+
+// Below-scan cache scaling guards for two same-line shapes that would be
+// quadratic without memoization and beyondEnd short-circuiting:
+//  1. N same-line beyondEnd BEGINs above a large multi-row block: beyondEnd
+//     closes the key on the marker line and must skip scanning below.
+//  2. N same-line beyondText BEGINs above one huge key row: count==1 is
+//     below pemKeyRun, so caching only zero-row scans would rescan the row
+//     for every marker.
+//
+// Both shapes must stay linear with a sub-100ms call, a loose linear
+// allocation bound, and full redaction.
+func TestPemPrivateKeysSameLineBelowScanCacheLinear(t *testing.T) {
+	if testing.Short() {
+		t.Skip("below-cache scaling test skipped in -short mode")
+	}
+	const beginRSA = "-----BEGIN RSA PRIVATE KEY-----"
+	const n = 3000
+	full64 := strings.Repeat("AbCdEf01", 8) // 64 strict-base64 mixed-case bytes
+	shortLast := "QQ=="
+
+	// Shape 1: every one of the N same-line BEGINs closes its key on the
+	// marker line (one full token then the padded short last token), above
+	// a large 600-row mixed-case block.
+	beyondEndLine := strings.Repeat(beginRSA+" "+full64+" "+shortLast+" ", n)
+	largeBlock := strings.Repeat(full64+"\n", 600)
+	shapeBeyondEnd := beyondEndLine + "\n" + largeBlock
+
+	// Shape 2: N same-line beyondText BEGINs (each followed by a short
+	// prose token that rejects the full run) above a single 200 KiB row.
+	beyondTextLine := strings.Repeat(beginRSA+" prose ", n)
+	hugeRow := strings.Repeat("AbCdEf01", 25000) // 200,000 bytes
+	shapeOneHugeRow := beyondTextLine + "\n" + hugeRow
+
+	for _, tc := range []struct {
+		name           string
+		in             string
+		wantRedacts    int
+		mustNotContain string
+	}{
+		{"beyondEnd markers above large block", shapeBeyondEnd, n, full64},
+		{"beyondText markers above one huge row", shapeOneHugeRow, n, hugeRow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			start := time.Now()
+			got := pemPrivateKeys(tc.in)
+			elapsed := time.Since(start)
+			runtime.ReadMemStats(&after)
+			allocated := after.TotalAlloc - before.TotalAlloc
+
+			if c := strings.Count(got, Redacted); c < tc.wantRedacts {
+				t.Fatalf("redaction count=%d, want at least %d", c, tc.wantRedacts)
+			}
+			if strings.Contains(got, "PRIVATE KEY-----") {
+				t.Fatalf("marker text survived redaction")
+			}
+			if strings.Contains(got, tc.mustNotContain) {
+				t.Fatalf("below key shape (%d bytes) survived redaction", len(tc.mustNotContain))
+			}
+			bound := uint64(len(tc.in)) * 256
+			t.Logf("n=%d input=%d bytes elapsed=%v allocated=%d linear-bound=%d",
+				n, len(tc.in), elapsed, allocated, bound)
+			if allocated > bound {
+				t.Fatalf("pemPrivateKeys allocated %d bytes > linear bound %d (below scan not cached?)",
+					allocated, bound)
+			}
+			if elapsed > 100*time.Millisecond {
+				t.Fatalf("pemPrivateKeys took %v for %d same-line markers; expected O(n) under 100ms (Theta(N*M) rescan?)",
+					elapsed, n)
+			}
+			if twice := pemPrivateKeys(got); twice != got {
+				t.Fatalf("redaction not idempotent at same-line cache scale")
 			}
 		})
 	}

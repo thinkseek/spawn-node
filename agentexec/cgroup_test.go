@@ -47,27 +47,41 @@ func TestClassifyPlacement(t *testing.T) {
 	}
 }
 
-// Issue #39: under a private cgroup namespace an outside peer can be reported
-// as the literal "/.." or "/../..." even when self is the namespace root
-// "/". Those paths escape self's cgroup subtree and must be Separate; the
-// ordinary root-self cases (self == "/" or a child path) stay Shared.
+// Issue #39: under a private cgroup namespace cgroup paths are reported
+// relative to the namespace root. An outside peer of a root self "/" shows up
+// as "/.." or "/../..." and must be Separate; the ordinary root-self cases
+// (self == "/" or a child path) stay Shared. The same "/.." spelling can
+// also be the real shared cgroup of self itself (self == "/../worker") or a
+// subtree of it, so exact-self and subtree matches must win over the root
+// dot-dot rule.
 func TestClassifyPlacementPrivateCgroupNamespaceDotDot(t *testing.T) {
 	for _, tc := range []struct {
 		self, peer string
 		want       Placement
 	}{
+		// Root self: the /.. spelling escapes the namespace root -> Separate.
 		{"/", "/..", PlacementSeparate},
 		{"/", "/../other.service", PlacementSeparate},
+		{"/", "/../system.slice", PlacementSeparate},
 		{"/", "/../user.slice/other.service", PlacementSeparate},
+		// Root self ordinary cases stay Shared.
 		{"/", "/", PlacementShared},
 		{"/", "/child", PlacementShared},
-		// The dot-dot rule also wins for a non-root self (previously these
-		// already fell through to Separate, but pin the precedence).
+		// "/..child" is not the namespace-escape spelling (no "/../" boundary)
+		// and keeps the root-shared rule.
+		{"/", "/..child", PlacementShared},
+		// Self and peer share the same /..-relative cgroup.
+		{"/../worker", "/../worker", PlacementShared},
+		{"/../worker", "/../worker/agent", PlacementShared},
+		{"/..", "/../worker", PlacementShared},
+		// A different /..-relative sibling is outside self's subtree.
+		{"/../worker", "/../other", PlacementSeparate},
+		// A normal non-root self still classifies unrelated /.. peers Separate.
 		{"/user.slice/spawn-node.service", "/..", PlacementSeparate},
 		{"/user.slice/spawn-node.service", "/../other.service", PlacementSeparate},
-		// A path that merely starts with a normal sibling prefix is not the
-		// namespace-escape spelling and keeps the subtree rules.
-		{"/", "/..child", PlacementShared},
+		// A sibling sharing a string prefix but not a cgroup boundary is not
+		// below self.
+		{"/user.slice/spawn-node.service", "/user.slice/spawn-node.service.d", PlacementSeparate},
 	} {
 		if got := classifyPlacement(tc.self, tc.peer); got != tc.want {
 			t.Errorf("classifyPlacement(%q, %q) = %v, want %v", tc.self, tc.peer, got, tc.want)
