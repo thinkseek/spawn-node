@@ -174,3 +174,127 @@ func TestTerminalBridgeRejectsTraversalFloatsDuplicatesAndVerifies101(t *testing
 		t.Fatal("VerifyUpgradeResponse accepted tampered Spawn-Server-Time-Ms")
 	}
 }
+
+func TestTerminalBridgeCarriersControlModesAndWireInput(t *testing.T) {
+	var rogueCarrier BridgeAgentCarrier
+	if err := json.Unmarshal([]byte(`{"kind":"herdr_terminal","rogue":1}`), &rogueCarrier); err == nil {
+		t.Fatal("accepted unknown field on herdr_terminal carrier")
+	}
+	var rogueMode BridgeAgentControlMode
+	if err := json.Unmarshal([]byte(`{"mode":"full_pty","rogue":1}`), &rogueMode); err == nil {
+		t.Fatal("accepted unknown field on full_pty mode")
+	}
+
+	target := "hostcc:0.0"
+	link := "https://app.t3.codes/threads/1"
+	sid := "550e8400-e29b-41d4-a716-446655440000"
+	cwd := "/Users/flora/repo"
+	cmdName := "claude.exe"
+	zeroRoots := 0
+	sBytes := uint64(4096)
+	sMtime := int64(1700000000000)
+	tmux := NodeTerminalSummary{
+		Local:       "tmux-abc-p4",
+		Origin:      BridgeTerminalOrigin{Kind: "external"},
+		Carrier:     BridgeAgentCarrier{Kind: "tmux_pane", PaneID: "%4", Target: &target},
+		ControlMode: BridgeAgentControlMode{Mode: "observe_with_ttyd", TargetKind: "tmux_attach"},
+		State:       BridgeTerminalLiveState{State: "live"},
+		AgentStatus: AgentStatusWorking,
+		Session: &BridgeSessionAttachment{
+			Path:            "/Users/flora/.claude/projects/-Users-flora-repo/550e8400-e29b-41d4-a716-446655440000.jsonl",
+			Format:          "claude_jsonl",
+			Method:          "process_env_and_cwd",
+			Confidence:      "matched_metadata",
+			NativeSessionID: &sid,
+			Cwd:             &cwd,
+		},
+		Telemetry: &BridgeTerminalTelemetry{
+			ProcessCount:    2,
+			ChildCount:      1,
+			TotalRSSKiB:     123456,
+			ActiveCommand:   &cmdName,
+			DiscoveryStatus: BridgeSessionDiscoveryStatus{Status: "attached", Method: "process_env_and_cwd", Confidence: "matched_metadata"},
+			SessionBytes:    &sBytes,
+			SessionMtimeMs:  &sMtime,
+		},
+	}
+	t3 := NodeTerminalSummary{
+		Local:       "t3-th1",
+		Origin:      BridgeTerminalOrigin{Kind: "external"},
+		Carrier:     BridgeAgentCarrier{Kind: "t3_thread", ThreadID: "th1", Link: &link},
+		ControlMode: BridgeAgentControlMode{Mode: "observe_only"},
+		State:       BridgeTerminalLiveState{State: "live"},
+		AgentStatus: AgentStatusIdle,
+		Telemetry: &BridgeTerminalTelemetry{
+			ProcessCount:    1,
+			DiscoveryStatus: BridgeSessionDiscoveryStatus{Status: "remote_terminal_unscanned"},
+		},
+	}
+	bare := NodeTerminalSummary{
+		Local:       "proc-claude-12",
+		Origin:      BridgeTerminalOrigin{Kind: "external"},
+		Carrier:     BridgeAgentCarrier{Kind: "bare_process"},
+		ControlMode: BridgeAgentControlMode{Mode: "observe_only"},
+		State:       BridgeTerminalLiveState{State: "live"},
+		AgentStatus: AgentStatusIdle,
+		Telemetry: &BridgeTerminalTelemetry{
+			ProcessCount:    1,
+			DiscoveryStatus: BridgeSessionDiscoveryStatus{Status: "no_matching_session_file", ScannedRoots: &zeroRoots},
+		},
+	}
+	ctr := NodeTerminalSummary{
+		Local:       "ctr-docker-12",
+		Origin:      BridgeTerminalOrigin{Kind: "external"},
+		Carrier:     BridgeAgentCarrier{Kind: "container_process", Runtime: "docker", Container: "dev"},
+		ControlMode: BridgeAgentControlMode{Mode: "observe_only"},
+		State:       BridgeTerminalLiveState{State: "live"},
+		AgentStatus: AgentStatusIdle,
+	}
+
+	inv := BridgeFrame{
+		Kind:      "inventory",
+		Inventory: &TerminalInventoryPush{Seq: 9, Terminals: []NodeTerminalSummary{tmux, t3, bare, ctr}},
+	}
+	raw, err := inv.Encode()
+	if err != nil {
+		t.Fatalf("Encode multi-carrier inventory: %v", err)
+	}
+	if !strings.Contains(string(raw), `"discovery_status":{"status":"attached","method":"process_env_and_cwd","confidence":"matched_metadata"}`) {
+		t.Fatalf("expected tagged discovery_status JSON in encoded inventory: %s", string(raw))
+	}
+	parsed, err := ParseBridgeFrame(raw)
+	if err != nil || len(parsed.Inventory.Terminals) != 4 {
+		t.Fatalf("ParseBridgeFrame multi-carrier failed: %v", err)
+	}
+
+	badPair := tmux
+	badPair.ControlMode = BridgeAgentControlMode{Mode: "full_pty"}
+	if err := badPair.Validate(); err == nil {
+		t.Fatal("expected incompatible carrier/mode error")
+	}
+
+	openInteractive := BridgeFrame{
+		Kind:       "attach_open",
+		AttachOpen: &BridgeAttachOpen{StreamID: "att1", Local: "tmux-abc-p4", Scope: BridgeScopeAll, Cols: 80, Rows: 24, Interactive: true},
+	}
+	rawOpen, err := openInteractive.Encode()
+	if err != nil {
+		t.Fatalf("Encode attach_open interactive: %v", err)
+	}
+	parsedOpen, err := ParseBridgeFrame(rawOpen)
+	if err != nil || !parsedOpen.AttachOpen.Interactive {
+		t.Fatalf("ParseBridgeFrame attach_open interactive failed: %+v err=%v", parsedOpen, err)
+	}
+
+	binIn, err := EncodeBridgeBinaryFrame("att1", WireInput, []byte("ls\n"))
+	if err != nil {
+		t.Fatalf("EncodeBridgeBinaryFrame WireInput: %v", err)
+	}
+	sid, wt, pl, err := DecodeBridgeBinaryFrame(binIn)
+	if err != nil || sid != "att1" || wt != WireInput || string(pl) != "ls\n" {
+		t.Fatalf("DecodeBridgeBinaryFrame WireInput mismatch: %q %d %q %v", sid, wt, pl, err)
+	}
+	if _, err := EncodeBridgeBinaryFrame("att1", WireInput, nil); err == nil {
+		t.Fatal("expected error for empty WireInput")
+	}
+}

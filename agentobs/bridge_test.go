@@ -769,8 +769,9 @@ func (b *attachRaceBackend) OpenObserveAttach(ctx context.Context, local string,
 }
 
 type testOutboundFrame struct {
-	Kind string `json:"kind"`
-	TsMs uint64 `json:"ts_ms"`
+	Kind   string `json:"kind"`
+	TsMs   uint64 `json:"ts_ms"`
+	Reason string `json:"reason"`
 	proto.BridgeAttachReady
 }
 
@@ -1056,5 +1057,157 @@ func TestRpcWaitBudgetDefaultInterruptIncludesHerdrDefault(t *testing.T) {
 	over := uint64(999_999)
 	if got := rpcWaitBudget(proto.BridgeRpcCommand{Method: "terminal.interrupt", InterruptTimeoutMs: &over}); got != 130*time.Second {
 		t.Fatalf("clamped terminal.interrupt budget = %v, want 130s", got)
+	}
+}
+
+type fakeInteractiveStream struct {
+	*fakeObserveStream
+	inputs  chan []byte
+	resizes chan [2]uint16
+}
+
+func newFakeInteractiveStream() *fakeInteractiveStream {
+	return &fakeInteractiveStream{
+		fakeObserveStream: newFakeObserveStream(),
+		inputs:            make(chan []byte, 16),
+		resizes:           make(chan [2]uint16, 16),
+	}
+}
+
+func (f *fakeInteractiveStream) WriteInput(data []byte) error {
+	cp := append([]byte(nil), data...)
+	f.inputs <- cp
+	return nil
+}
+
+func (f *fakeInteractiveStream) Resize(cols, rows uint16) error {
+	f.resizes <- [2]uint16{cols, rows}
+	return nil
+}
+
+type interactiveBridgeBackend struct {
+	fakeBridgeBackend
+	ist *fakeInteractiveStream
+}
+
+func (b *interactiveBridgeBackend) OpenInteractiveAttach(_ context.Context, local string, scope proto.BridgeScope, _ uint16, _ uint16) (InteractiveStream, bool, *proto.BridgeRpcError) {
+	if scope != proto.BridgeScopeAll {
+		return nil, false, &proto.BridgeRpcError{Status: 403, Kind: "forbidden_external", Message: "denied"}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.ist = newFakeInteractiveStream()
+	return b.ist, true, nil
+}
+
+func TestBridgeInteractiveAttachAndObserveBinaryRejection(t *testing.T) {
+	primaryPriv, primaryPub, nodePub, signer := testBridgeKeys(t)
+	backend := &interactiveBridgeBackend{}
+
+	var done atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawReq := &proto.RawRequest{Method: r.Method, Target: r.URL.RequestURI(), Header: r.Header}
+		env, err := proto.CheckRequest(rawReq, nodePub)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		hj, _ := w.(http.Hijacker)
+		conn, brw, _ := hj.Hijack()
+		defer conn.Close()
+		writeSigned101(brw, primaryPriv, env, r.Header.Get("Sec-WebSocket-Key"))
+
+		// Drain initial inventory.
+		op, pl := serverReadMaskedWSFrame(t, brw.Reader)
+		if op != wsOpcodeText || !strings.Contains(string(pl), `"kind":"inventory"`) {
+			t.Fatalf("expected inventory, got %s", pl)
+		}
+
+		// 1. Open interactive stream with narrow scope -> 403.
+		badOpen, _ := (&proto.BridgeFrame{
+			Kind:       "attach_open",
+			AttachOpen: &proto.BridgeAttachOpen{StreamID: "s_deny", Local: "tmux1", Scope: proto.BridgeScopeSpawnManagedOnly, Cols: 80, Rows: 24, Interactive: true},
+		}).Encode()
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, badOpen)
+		r1 := readOutboundControlFrame(t, brw.Reader)
+		if r1.Error == nil || r1.Error.Status != 403 {
+			t.Fatalf("expected 403 on interactive spawn_managed_only, got %+v", r1)
+		}
+
+		// 2. Open passive stream and try sending WireInput -> aborted with protocol_error.
+		obsOpen, _ := (&proto.BridgeFrame{
+			Kind:       "attach_open",
+			AttachOpen: &proto.BridgeAttachOpen{StreamID: "s_obs", Local: "t1", Scope: proto.BridgeScopeAll, Cols: 80, Rows: 24, Interactive: false},
+		}).Encode()
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, obsOpen)
+		r2 := readOutboundControlFrame(t, brw.Reader)
+		if r2.Error != nil || r2.StreamID != "s_obs" {
+			t.Fatalf("expected attach_ready for s_obs, got %+v", r2)
+		}
+		badIn, _ := proto.EncodeBridgeBinaryFrame("s_obs", proto.WireInput, []byte("rm"))
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeBinary, badIn)
+		cl := readOutboundControlFrame(t, brw.Reader)
+		if cl.Kind != "attach_close" || !strings.Contains(cl.StreamID, "s_obs") || !strings.Contains(cl.Reason, "protocol_error") {
+			t.Fatalf("expected attach_close with protocol_error on observe WireInput, got %+v", cl)
+		}
+
+		// 3. Open interactive stream and send WireInput + WireResize.
+		intOpen, _ := (&proto.BridgeFrame{
+			Kind:       "attach_open",
+			AttachOpen: &proto.BridgeAttachOpen{StreamID: "s_int", Local: "tmux1", Scope: proto.BridgeScopeAll, Cols: 80, Rows: 24, Interactive: true},
+		}).Encode()
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeText, intOpen)
+		r3 := readOutboundControlFrame(t, brw.Reader)
+		if r3.Error != nil || r3.StreamID != "s_int" {
+			t.Fatalf("expected attach_ready for s_int, got %+v", r3)
+		}
+		inBin, _ := proto.EncodeBridgeBinaryFrame("s_int", proto.WireInput, []byte("hi\n"))
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeBinary, inBin)
+		var sz [4]byte
+		binary.LittleEndian.PutUint16(sz[0:2], 120)
+		binary.LittleEndian.PutUint16(sz[2:4], 40)
+		rsBin, _ := proto.EncodeBridgeBinaryFrame("s_int", proto.WireResize, sz[:])
+		_ = serverWriteUnmaskedWSFrame(conn, wsOpcodeBinary, rsBin)
+
+		backend.mu.Lock()
+		ist := backend.ist
+		backend.mu.Unlock()
+		gotIn := <-ist.inputs
+		gotSz := <-ist.resizes
+		if string(gotIn) != "hi\n" || gotSz != [2]uint16{120, 40} {
+			t.Fatalf("unexpected interactive input=%q resize=%v", gotIn, gotSz)
+		}
+		done.Store(true)
+	}))
+	defer srv.Close()
+
+	gw := testGatewayForTLSServer(t, srv)
+	bridge, err := NewBridge(BridgeConfig{
+		Gateway:    gw,
+		Signer:     signer,
+		Primary:    primaryPub,
+		Backend:    backend,
+		BackoffMin: 20 * time.Millisecond,
+		BackoffMax: 50 * time.Millisecond,
+		Logf:       t.Logf,
+	})
+	if err != nil {
+		t.Fatalf("NewBridge: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var runWG sync.WaitGroup
+	runWG.Add(1)
+	go func() {
+		defer runWG.Done()
+		bridge.Run(ctx)
+	}()
+	deadline := time.Now().Add(4 * time.Second)
+	for !done.Load() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	cancel()
+	runWG.Wait()
+	if !done.Load() {
+		t.Fatal("interactive bridge test did not finish before timeout")
 	}
 }

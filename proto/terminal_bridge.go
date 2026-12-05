@@ -27,6 +27,7 @@ const (
 	WireCredit          = 1
 	WireClose           = 2
 	WireResize          = 3
+	WireInput           = 4
 )
 
 // BridgeScope mirrors Rust BridgeScope ("spawn_managed_only" | "all").
@@ -216,6 +217,30 @@ func (s BridgeTerminalLiveState) Validate() error {
 	}
 }
 
+func validSessionFormat(v string) bool {
+	switch v {
+	case "claude_jsonl", "codex_rollout_jsonl", "agy_full_jsonl", "opencode_jsonl", "generic_jsonl":
+		return true
+	}
+	return false
+}
+
+func validSessionMethod(v string) bool {
+	switch v {
+	case "process_open_fd", "process_env_and_cwd", "driver_hint":
+		return true
+	}
+	return false
+}
+
+func validSessionConfidence(v string) bool {
+	switch v {
+	case "exact_fd", "matched_metadata", "heuristic_recent":
+		return true
+	}
+	return false
+}
+
 // BridgeSessionAttachment mirrors spawn_core::agent_events::SessionAttachment.
 type BridgeSessionAttachment struct {
 	Path            string  `json:"path"`
@@ -226,15 +251,477 @@ type BridgeSessionAttachment struct {
 	Cwd             *string `json:"cwd,omitempty"`
 }
 
+// Validate checks NUL safety and closed enum variants matching spawn-core.
+func (s *BridgeSessionAttachment) Validate() error {
+	if s.Path == "" || hasNUL(s.Path) ||
+		!validSessionFormat(s.Format) ||
+		!validSessionMethod(s.Method) ||
+		!validSessionConfidence(s.Confidence) ||
+		(s.NativeSessionID != nil && hasNUL(*s.NativeSessionID)) ||
+		(s.Cwd != nil && hasNUL(*s.Cwd)) {
+		return errors.New("bridge: invalid session attachment")
+	}
+	return nil
+}
+
+// BridgeSessionDiscoveryStatus mirrors spawn_core::agent_events::SessionDiscoveryStatus tagged "status".
+type BridgeSessionDiscoveryStatus struct {
+	Status       string  `json:"status"`
+	Method       string  `json:"method,omitempty"`
+	Confidence   string  `json:"confidence,omitempty"`
+	ScannedRoots *int    `json:"scanned_roots,omitempty"`
+	Reason       *string `json:"reason,omitempty"`
+}
+
+// Validate enforces closed SessionDiscoveryStatus variants matching spawn-core and web validators.
+func (d BridgeSessionDiscoveryStatus) Validate() error {
+	switch d.Status {
+	case "attached":
+		if !validSessionMethod(d.Method) || !validSessionConfidence(d.Confidence) || d.ScannedRoots != nil || d.Reason != nil {
+			return errors.New("bridge: invalid attached discovery_status")
+		}
+	case "no_live_pid", "remote_terminal_unscanned":
+		if d.Method != "" || d.Confidence != "" || d.ScannedRoots != nil || d.Reason != nil {
+			return errors.New("bridge: invalid unit discovery_status")
+		}
+	case "no_matching_session_file":
+		if d.Method != "" || d.Confidence != "" || d.ScannedRoots == nil || *d.ScannedRoots < 0 || d.Reason != nil {
+			return errors.New("bridge: invalid no_matching_session_file discovery_status")
+		}
+	case "read_failed":
+		if d.Method != "" || d.Confidence != "" || d.ScannedRoots != nil || d.Reason == nil || hasNUL(*d.Reason) {
+			return errors.New("bridge: invalid read_failed discovery_status")
+		}
+	default:
+		return fmt.Errorf("bridge: unknown discovery_status %q", d.Status)
+	}
+	return nil
+}
+
+// MarshalJSON encodes variant-exact JSON matching Rust #[serde(tag = "status", rename_all = "snake_case")].
+func (d BridgeSessionDiscoveryStatus) MarshalJSON() ([]byte, error) {
+	if err := d.Validate(); err != nil {
+		return nil, err
+	}
+	switch d.Status {
+	case "attached":
+		return json.Marshal(struct {
+			Status     string `json:"status"`
+			Method     string `json:"method"`
+			Confidence string `json:"confidence"`
+		}{"attached", d.Method, d.Confidence})
+	case "no_live_pid", "remote_terminal_unscanned":
+		return json.Marshal(struct {
+			Status string `json:"status"`
+		}{d.Status})
+	case "no_matching_session_file":
+		return json.Marshal(struct {
+			Status       string `json:"status"`
+			ScannedRoots int    `json:"scanned_roots"`
+		}{"no_matching_session_file", *d.ScannedRoots})
+	case "read_failed":
+		return json.Marshal(struct {
+			Status string `json:"status"`
+			Reason string `json:"reason"`
+		}{"read_failed", *d.Reason})
+	default:
+		return nil, fmt.Errorf("bridge: unknown discovery_status %q", d.Status)
+	}
+}
+
+// UnmarshalJSON decodes a strictly tagged BridgeSessionDiscoveryStatus.
+func (d *BridgeSessionDiscoveryStatus) UnmarshalJSON(data []byte) error {
+	var head struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return err
+	}
+	dec := func(dst any) error {
+		r := json.NewDecoder(strings.NewReader(string(data)))
+		r.DisallowUnknownFields()
+		return r.Decode(dst)
+	}
+	switch head.Status {
+	case "attached":
+		var v struct {
+			Status     string `json:"status"`
+			Method     string `json:"method"`
+			Confidence string `json:"confidence"`
+		}
+		if err := dec(&v); err != nil {
+			return err
+		}
+		*d = BridgeSessionDiscoveryStatus{Status: "attached", Method: v.Method, Confidence: v.Confidence}
+	case "no_live_pid", "remote_terminal_unscanned":
+		var v struct {
+			Status string `json:"status"`
+		}
+		if err := dec(&v); err != nil {
+			return err
+		}
+		*d = BridgeSessionDiscoveryStatus{Status: head.Status}
+	case "no_matching_session_file":
+		var v struct {
+			Status       string `json:"status"`
+			ScannedRoots *int   `json:"scanned_roots"`
+		}
+		if err := dec(&v); err != nil {
+			return err
+		}
+		*d = BridgeSessionDiscoveryStatus{Status: "no_matching_session_file", ScannedRoots: v.ScannedRoots}
+	case "read_failed":
+		var v struct {
+			Status string  `json:"status"`
+			Reason *string `json:"reason"`
+		}
+		if err := dec(&v); err != nil {
+			return err
+		}
+		*d = BridgeSessionDiscoveryStatus{Status: "read_failed", Reason: v.Reason}
+	default:
+		return fmt.Errorf("bridge: unknown discovery_status %q", head.Status)
+	}
+	return d.Validate()
+}
+
 // BridgeTerminalTelemetry mirrors spawn_core::agent_events::TerminalTelemetrySummary.
 type BridgeTerminalTelemetry struct {
-	ProcessCount    int     `json:"process_count"`
-	ChildCount      int     `json:"child_count"`
-	TotalRSSKiB     uint64  `json:"total_rss_kib"`
-	ActiveCommand   *string `json:"active_command,omitempty"`
-	DiscoveryStatus string  `json:"discovery_status"`
-	SessionBytes    *uint64 `json:"session_bytes,omitempty"`
-	SessionMtimeMs  *int64  `json:"session_mtime_ms,omitempty"`
+	ProcessCount    int                          `json:"process_count"`
+	ChildCount      int                          `json:"child_count"`
+	TotalRSSKiB     uint64                       `json:"total_rss_kib"`
+	ActiveCommand   *string                      `json:"active_command,omitempty"`
+	DiscoveryStatus BridgeSessionDiscoveryStatus `json:"discovery_status"`
+	SessionBytes    *uint64                      `json:"session_bytes,omitempty"`
+	SessionMtimeMs  *int64                       `json:"session_mtime_ms,omitempty"`
+}
+
+// Validate checks bounds and discovery_status consistency.
+func (t *BridgeTerminalTelemetry) Validate() error {
+	if t.ProcessCount < 0 || t.ChildCount < 0 || (t.ActiveCommand != nil && hasNUL(*t.ActiveCommand)) {
+		return errors.New("bridge: invalid terminal telemetry")
+	}
+	return t.DiscoveryStatus.Validate()
+}
+
+// BridgeAgentCarrier mirrors spawn_core::tui::AgentCarrier tagged `"kind"`.
+type BridgeAgentCarrier struct {
+	Kind       string  `json:"kind"`
+	Socket     *string `json:"socket,omitempty"`
+	PaneID     string  `json:"pane_id,omitempty"`
+	Target     *string `json:"target,omitempty"`
+	ThreadID   string  `json:"thread_id,omitempty"`
+	Link       *string `json:"link,omitempty"`
+	StartID    *string `json:"start_id,omitempty"`
+	Entrypoint *string `json:"entrypoint,omitempty"`
+	Runtime    string  `json:"runtime,omitempty"`
+	Container  string  `json:"container,omitempty"`
+}
+
+func isValidOptBounded(v *string, maxLen int) bool {
+	return v == nil || (*v != "" && len(*v) <= maxLen && !hasNUL(*v))
+}
+
+func isValidHTTPLink(link string) bool {
+	if len(link) > 512 || (!strings.HasPrefix(link, "http://") && !strings.HasPrefix(link, "https://")) {
+		return false
+	}
+	for i := 0; i < len(link); i++ {
+		b := link[i]
+		if b <= 0x20 || b == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate checks carrier closed variants, required identifiers, bounds, and NUL safety.
+func (c BridgeAgentCarrier) Validate() error {
+	switch c.Kind {
+	case "herdr_terminal":
+		if c.Socket != nil || c.PaneID != "" || c.Target != nil || c.ThreadID != "" ||
+			c.Link != nil || c.StartID != nil || c.Entrypoint != nil || c.Runtime != "" || c.Container != "" {
+			return errors.New("bridge: herdr_terminal carrier carries unexpected fields")
+		}
+		return nil
+	case "tmux_pane":
+		if c.ThreadID != "" || c.Link != nil || c.StartID != nil || c.Entrypoint != nil || c.Runtime != "" || c.Container != "" {
+			return errors.New("bridge: tmux_pane carrier carries foreign fields")
+		}
+		if c.PaneID == "" || len(c.PaneID) > 64 || hasNUL(c.PaneID) ||
+			!isValidOptBounded(c.Socket, 256) || !isValidOptBounded(c.Target, 256) {
+			return errors.New("bridge: invalid tmux_pane carrier")
+		}
+		return nil
+	case "t3_thread":
+		if c.Socket != nil || c.PaneID != "" || c.Target != nil || c.StartID != nil || c.Entrypoint != nil || c.Runtime != "" || c.Container != "" {
+			return errors.New("bridge: t3_thread carrier carries foreign fields")
+		}
+		if c.ThreadID == "" || len(c.ThreadID) > 128 || hasNUL(c.ThreadID) ||
+			(c.Link != nil && !isValidHTTPLink(*c.Link)) {
+			return errors.New("bridge: invalid t3_thread carrier")
+		}
+		return nil
+	case "bare_process":
+		if c.Socket != nil || c.PaneID != "" || c.Target != nil || c.ThreadID != "" || c.Link != nil || c.Runtime != "" || c.Container != "" {
+			return errors.New("bridge: bare_process carrier carries foreign fields")
+		}
+		if !isValidOptBounded(c.StartID, 128) || !isValidOptBounded(c.Entrypoint, 64) {
+			return errors.New("bridge: invalid bare_process carrier")
+		}
+		return nil
+	case "container_process":
+		if c.Socket != nil || c.PaneID != "" || c.Target != nil || c.ThreadID != "" || c.Link != nil || c.StartID != nil || c.Entrypoint != nil {
+			return errors.New("bridge: container_process carrier carries foreign fields")
+		}
+		if c.Runtime == "" || len(c.Runtime) > 64 || hasNUL(c.Runtime) ||
+			c.Container == "" || len(c.Container) > 256 || hasNUL(c.Container) {
+			return errors.New("bridge: invalid container_process carrier")
+		}
+		return nil
+	default:
+		return fmt.Errorf("bridge: unknown carrier kind %q", c.Kind)
+	}
+}
+
+// MarshalJSON writes variant-exact JSON matching Rust #[serde(deny_unknown_fields)].
+func (c BridgeAgentCarrier) MarshalJSON() ([]byte, error) {
+	eff := c
+	if eff == (BridgeAgentCarrier{}) {
+		eff.Kind = "herdr_terminal"
+	}
+	if err := eff.Validate(); err != nil {
+		return nil, err
+	}
+	switch eff.Kind {
+	case "herdr_terminal":
+		return json.Marshal(struct {
+			Kind string `json:"kind"`
+		}{Kind: "herdr_terminal"})
+	case "tmux_pane":
+		return json.Marshal(struct {
+			Kind   string  `json:"kind"`
+			Socket *string `json:"socket,omitempty"`
+			PaneID string  `json:"pane_id"`
+			Target *string `json:"target,omitempty"`
+		}{"tmux_pane", eff.Socket, eff.PaneID, eff.Target})
+	case "t3_thread":
+		return json.Marshal(struct {
+			Kind     string  `json:"kind"`
+			ThreadID string  `json:"thread_id"`
+			Link     *string `json:"link,omitempty"`
+		}{"t3_thread", eff.ThreadID, eff.Link})
+	case "bare_process":
+		return json.Marshal(struct {
+			Kind       string  `json:"kind"`
+			StartID    *string `json:"start_id,omitempty"`
+			Entrypoint *string `json:"entrypoint,omitempty"`
+		}{"bare_process", eff.StartID, eff.Entrypoint})
+	case "container_process":
+		return json.Marshal(struct {
+			Kind      string `json:"kind"`
+			Runtime   string `json:"runtime"`
+			Container string `json:"container"`
+		}{"container_process", eff.Runtime, eff.Container})
+	default:
+		return nil, fmt.Errorf("bridge: unknown carrier kind %q", eff.Kind)
+	}
+}
+
+// UnmarshalJSON strictly decodes one BridgeAgentCarrier variant rejecting unknown fields.
+func (c *BridgeAgentCarrier) UnmarshalJSON(data []byte) error {
+	var head struct {
+		Kind string `json:"kind"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return err
+	}
+	dec := func(dst any) error {
+		d := json.NewDecoder(strings.NewReader(string(data)))
+		d.DisallowUnknownFields()
+		return d.Decode(dst)
+	}
+	switch head.Kind {
+	case "herdr_terminal":
+		var v struct {
+			Kind string `json:"kind"`
+		}
+		if err := dec(&v); err != nil {
+			return err
+		}
+		*c = BridgeAgentCarrier{Kind: "herdr_terminal"}
+	case "tmux_pane":
+		var v struct {
+			Kind   string  `json:"kind"`
+			Socket *string `json:"socket"`
+			PaneID *string `json:"pane_id"`
+			Target *string `json:"target"`
+		}
+		if err := dec(&v); err != nil || v.PaneID == nil {
+			return errors.New("bridge: invalid tmux_pane carrier")
+		}
+		*c = BridgeAgentCarrier{Kind: "tmux_pane", Socket: v.Socket, PaneID: *v.PaneID, Target: v.Target}
+	case "t3_thread":
+		var v struct {
+			Kind     string  `json:"kind"`
+			ThreadID *string `json:"thread_id"`
+			Link     *string `json:"link"`
+		}
+		if err := dec(&v); err != nil || v.ThreadID == nil {
+			return errors.New("bridge: invalid t3_thread carrier")
+		}
+		*c = BridgeAgentCarrier{Kind: "t3_thread", ThreadID: *v.ThreadID, Link: v.Link}
+	case "bare_process":
+		var v struct {
+			Kind       string  `json:"kind"`
+			StartID    *string `json:"start_id"`
+			Entrypoint *string `json:"entrypoint"`
+		}
+		if err := dec(&v); err != nil {
+			return err
+		}
+		*c = BridgeAgentCarrier{Kind: "bare_process", StartID: v.StartID, Entrypoint: v.Entrypoint}
+	case "container_process":
+		var v struct {
+			Kind      string  `json:"kind"`
+			Runtime   *string `json:"runtime"`
+			Container *string `json:"container"`
+		}
+		if err := dec(&v); err != nil || v.Runtime == nil || v.Container == nil {
+			return errors.New("bridge: invalid container_process carrier")
+		}
+		*c = BridgeAgentCarrier{Kind: "container_process", Runtime: *v.Runtime, Container: *v.Container}
+	default:
+		return fmt.Errorf("bridge: unknown carrier kind %q", head.Kind)
+	}
+	return c.Validate()
+}
+
+// BridgeAgentControlMode mirrors spawn_core::tui::AgentControlMode tagged `"mode"`.
+type BridgeAgentControlMode struct {
+	Mode       string  `json:"mode"`
+	Reason     *string `json:"reason,omitempty"`
+	TargetKind string  `json:"target_kind,omitempty"`
+}
+
+// Validate checks closed control_mode variants and NUL/bound invariants.
+func (m BridgeAgentControlMode) Validate() error {
+	switch m.Mode {
+	case "full_pty":
+		if m.Reason != nil || m.TargetKind != "" {
+			return errors.New("bridge: full_pty carries unexpected fields")
+		}
+		return nil
+	case "observe_only":
+		if m.TargetKind != "" || !isValidOptBounded(m.Reason, 256) {
+			return errors.New("bridge: invalid observe_only control_mode")
+		}
+		return nil
+	case "observe_with_ttyd":
+		if m.Reason != nil || m.TargetKind == "" || len(m.TargetKind) > 64 || hasNUL(m.TargetKind) {
+			return errors.New("bridge: invalid observe_with_ttyd control_mode")
+		}
+		return nil
+	default:
+		return fmt.Errorf("bridge: unknown control_mode %q", m.Mode)
+	}
+}
+
+// MarshalJSON writes variant-exact JSON matching Rust #[serde(deny_unknown_fields)].
+func (m BridgeAgentControlMode) MarshalJSON() ([]byte, error) {
+	eff := m
+	if eff == (BridgeAgentControlMode{}) {
+		eff.Mode = "full_pty"
+	}
+	if err := eff.Validate(); err != nil {
+		return nil, err
+	}
+	switch eff.Mode {
+	case "full_pty":
+		return json.Marshal(struct {
+			Mode string `json:"mode"`
+		}{Mode: "full_pty"})
+	case "observe_only":
+		return json.Marshal(struct {
+			Mode   string  `json:"mode"`
+			Reason *string `json:"reason,omitempty"`
+		}{"observe_only", eff.Reason})
+	case "observe_with_ttyd":
+		return json.Marshal(struct {
+			Mode       string `json:"mode"`
+			TargetKind string `json:"target_kind"`
+		}{"observe_with_ttyd", eff.TargetKind})
+	default:
+		return nil, fmt.Errorf("bridge: unknown control_mode %q", eff.Mode)
+	}
+}
+
+// UnmarshalJSON strictly decodes one BridgeAgentControlMode rejecting unknown fields.
+func (m *BridgeAgentControlMode) UnmarshalJSON(data []byte) error {
+	var head struct {
+		Mode string `json:"mode"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return err
+	}
+	dec := func(dst any) error {
+		d := json.NewDecoder(strings.NewReader(string(data)))
+		d.DisallowUnknownFields()
+		return d.Decode(dst)
+	}
+	switch head.Mode {
+	case "full_pty":
+		var v struct {
+			Mode string `json:"mode"`
+		}
+		if err := dec(&v); err != nil {
+			return err
+		}
+		*m = BridgeAgentControlMode{Mode: "full_pty"}
+	case "observe_only":
+		var v struct {
+			Mode   string  `json:"mode"`
+			Reason *string `json:"reason"`
+		}
+		if err := dec(&v); err != nil {
+			return err
+		}
+		*m = BridgeAgentControlMode{Mode: "observe_only", Reason: v.Reason}
+	case "observe_with_ttyd":
+		var v struct {
+			Mode       string  `json:"mode"`
+			TargetKind *string `json:"target_kind"`
+		}
+		if err := dec(&v); err != nil || v.TargetKind == nil {
+			return errors.New("bridge: invalid observe_with_ttyd control_mode")
+		}
+		*m = BridgeAgentControlMode{Mode: "observe_with_ttyd", TargetKind: *v.TargetKind}
+	default:
+		return fmt.Errorf("bridge: unknown control_mode %q", head.Mode)
+	}
+	return m.Validate()
+}
+
+// ValidateCarrierControlPair mirrors spawn_core::tui::validate_carrier_control_pair.
+func ValidateCarrierControlPair(c BridgeAgentCarrier, m BridgeAgentControlMode) error {
+	switch c.Kind {
+	case "herdr_terminal":
+		if m.Mode == "full_pty" {
+			return nil
+		}
+	case "tmux_pane":
+		if m.Mode == "observe_only" {
+			return nil
+		}
+		if m.Mode == "observe_with_ttyd" && m.TargetKind == "tmux_attach" {
+			return nil
+		}
+	case "t3_thread", "bare_process", "container_process":
+		if m.Mode == "observe_only" {
+			return nil
+		}
+	}
+	return fmt.Errorf("bridge: incompatible carrier %q and control_mode %q", c.Kind, m.Mode)
 }
 
 // NodeTerminalSummary mirrors spawn_node_proto::terminal_bridge::NodeTerminalSummary.
@@ -242,6 +729,8 @@ type NodeTerminalSummary struct {
 	Local       string                   `json:"local"`
 	Name        *string                  `json:"name,omitempty"`
 	Origin      BridgeTerminalOrigin     `json:"origin"`
+	Carrier     BridgeAgentCarrier       `json:"carrier"`
+	ControlMode BridgeAgentControlMode   `json:"control_mode"`
 	State       BridgeTerminalLiveState  `json:"state"`
 	Cwd         string                   `json:"cwd"`
 	Title       string                   `json:"title"`
@@ -257,7 +746,7 @@ type NodeTerminalSummary struct {
 	Keep        bool                     `json:"keep"`
 }
 
-// Normalize ensures non-nil slices/maps so Go never marshals `null` where Rust requires `[]` / `{}`.
+// Normalize ensures non-nil slices/maps and default Herdr carrier/mode when omitted.
 func (t *NodeTerminalSummary) Normalize() {
 	if t.Argv == nil {
 		t.Argv = []string{}
@@ -268,6 +757,12 @@ func (t *NodeTerminalSummary) Normalize() {
 	if !t.AgentStatus.Valid() {
 		t.AgentStatus = AgentStatusUnknown
 	}
+	if t.Carrier == (BridgeAgentCarrier{}) {
+		t.Carrier = BridgeAgentCarrier{Kind: "herdr_terminal"}
+	}
+	if t.ControlMode == (BridgeAgentControlMode{}) {
+		t.ControlMode = BridgeAgentControlMode{Mode: "full_pty"}
+	}
 }
 
 // Validate checks bounds and NUL safety across all NodeTerminalSummary fields.
@@ -277,6 +772,23 @@ func (t *NodeTerminalSummary) Validate() error {
 		return errors.New("bridge: invalid terminal summary string field")
 	}
 	if err := t.Origin.Validate(); err != nil {
+		return err
+	}
+	effCarrier := t.Carrier
+	if effCarrier == (BridgeAgentCarrier{}) {
+		effCarrier = BridgeAgentCarrier{Kind: "herdr_terminal"}
+	}
+	if err := effCarrier.Validate(); err != nil {
+		return err
+	}
+	effMode := t.ControlMode
+	if effMode == (BridgeAgentControlMode{}) {
+		effMode = BridgeAgentControlMode{Mode: "full_pty"}
+	}
+	if err := effMode.Validate(); err != nil {
+		return err
+	}
+	if err := ValidateCarrierControlPair(effCarrier, effMode); err != nil {
 		return err
 	}
 	if err := t.State.Validate(); err != nil {
@@ -294,6 +806,16 @@ func (t *NodeTerminalSummary) Validate() error {
 	}
 	if !t.AgentStatus.Valid() {
 		return fmt.Errorf("bridge: invalid agent_status %q", t.AgentStatus)
+	}
+	if t.Session != nil {
+		if err := t.Session.Validate(); err != nil {
+			return err
+		}
+	}
+	if t.Telemetry != nil {
+		if err := t.Telemetry.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -587,13 +1109,14 @@ type BridgeRpcResponse struct {
 	Error  *BridgeRpcError  `json:"error,omitempty"`
 }
 
-// BridgeAttachOpen requests an observe: true attach stream on a node-local terminal.
+// BridgeAttachOpen requests an observe: true attach stream (or interactive ttyd when Interactive is true).
 type BridgeAttachOpen struct {
-	StreamID string      `json:"stream_id"`
-	Local    string      `json:"local"`
-	Scope    BridgeScope `json:"scope"`
-	Cols     uint16      `json:"cols"`
-	Rows     uint16      `json:"rows"`
+	StreamID    string      `json:"stream_id"`
+	Local       string      `json:"local"`
+	Scope       BridgeScope `json:"scope"`
+	Cols        uint16      `json:"cols"`
+	Rows        uint16      `json:"rows"`
+	Interactive bool        `json:"interactive,omitempty"`
 }
 
 // BridgeAttachReady acknowledges attach stream opening or refusal.
@@ -681,13 +1204,14 @@ func (f *BridgeFrame) Encode() ([]byte, error) {
 		}{"rpc_resp", f.RpcResp.ID, f.RpcResp.Result, f.RpcResp.Error}
 	case "attach_open":
 		payload = struct {
-			Kind     string      `json:"kind"`
-			StreamID string      `json:"stream_id"`
-			Local    string      `json:"local"`
-			Scope    BridgeScope `json:"scope"`
-			Cols     uint16      `json:"cols"`
-			Rows     uint16      `json:"rows"`
-		}{"attach_open", f.AttachOpen.StreamID, f.AttachOpen.Local, f.AttachOpen.Scope, f.AttachOpen.Cols, f.AttachOpen.Rows}
+			Kind        string      `json:"kind"`
+			StreamID    string      `json:"stream_id"`
+			Local       string      `json:"local"`
+			Scope       BridgeScope `json:"scope"`
+			Cols        uint16      `json:"cols"`
+			Rows        uint16      `json:"rows"`
+			Interactive bool        `json:"interactive,omitempty"`
+		}{"attach_open", f.AttachOpen.StreamID, f.AttachOpen.Local, f.AttachOpen.Scope, f.AttachOpen.Cols, f.AttachOpen.Rows, f.AttachOpen.Interactive}
 	case "attach_ready":
 		payload = struct {
 			Kind                string          `json:"kind"`
@@ -781,17 +1305,18 @@ func ParseBridgeFrame(raw []byte) (BridgeFrame, error) {
 		out.RpcReq = &BridgeRpcRequest{ID: body.ID, Local: body.Local, Scope: body.Scope, Command: body.Command}
 	case "attach_open":
 		var body struct {
-			Kind     string      `json:"kind"`
-			StreamID string      `json:"stream_id"`
-			Local    string      `json:"local"`
-			Scope    BridgeScope `json:"scope"`
-			Cols     uint16      `json:"cols"`
-			Rows     uint16      `json:"rows"`
+			Kind        string      `json:"kind"`
+			StreamID    string      `json:"stream_id"`
+			Local       string      `json:"local"`
+			Scope       BridgeScope `json:"scope"`
+			Cols        uint16      `json:"cols"`
+			Rows        uint16      `json:"rows"`
+			Interactive bool        `json:"interactive"`
 		}
 		if err := decodeStrict(&body); err != nil {
 			return BridgeFrame{}, err
 		}
-		out.AttachOpen = &BridgeAttachOpen{StreamID: body.StreamID, Local: body.Local, Scope: body.Scope, Cols: body.Cols, Rows: body.Rows}
+		out.AttachOpen = &BridgeAttachOpen{StreamID: body.StreamID, Local: body.Local, Scope: body.Scope, Cols: body.Cols, Rows: body.Rows, Interactive: body.Interactive}
 	case "attach_credit":
 		var body struct {
 			Kind     string `json:"kind"`
@@ -894,11 +1419,14 @@ func (f *BridgeFrame) Validate() error {
 
 // EncodeBridgeBinaryFrame encodes `[ver=1][stream_id_len][stream_id][wire_type][payload]`.
 func EncodeBridgeBinaryFrame(streamID string, wireType byte, payload []byte) ([]byte, error) {
-	if !IsSafeStreamID(streamID) || wireType > WireResize {
+	if !IsSafeStreamID(streamID) || wireType > WireInput {
 		return nil, errors.New("bridge: invalid binary header")
 	}
 	if (wireType == WireCredit || wireType == WireResize) && len(payload) != 4 {
 		return nil, errors.New("bridge: invalid binary control length")
+	}
+	if wireType == WireInput && len(payload) == 0 {
+		return nil, errors.New("bridge: empty binary input payload")
 	}
 	total := 3 + len(streamID) + len(payload)
 	if total > MaxBridgeWSPayload {
@@ -930,12 +1458,15 @@ func DecodeBridgeBinaryFrame(raw []byte) (streamID string, wireType byte, payloa
 		return "", 0, nil, errors.New("bridge: unsafe binary stream_id")
 	}
 	wireType = raw[2+idLen]
-	if wireType > WireResize {
+	if wireType > WireInput {
 		return "", 0, nil, errors.New("bridge: unknown binary wire_type")
 	}
 	payload = raw[3+idLen:]
 	if (wireType == WireCredit || wireType == WireResize) && len(payload) != 4 {
 		return "", 0, nil, errors.New("bridge: invalid binary control payload length")
+	}
+	if wireType == WireInput && len(payload) == 0 {
+		return "", 0, nil, errors.New("bridge: empty binary input payload")
 	}
 	return streamID, wireType, payload, nil
 }

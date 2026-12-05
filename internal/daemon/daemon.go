@@ -677,6 +677,12 @@ func Run(ctx context.Context, o Options) error {
 	}
 	bg, stopBG := context.WithCancel(ctx)
 	var wg sync.WaitGroup
+	var closeDiscovery func()
+	defer func() {
+		if closeDiscovery != nil {
+			closeDiscovery()
+		}
+	}()
 	defer func() { _ = n.PersistTelemetry() }()
 	defer func() { stopBG(); wg.Wait(); n.syncWG.Wait() }()
 
@@ -783,11 +789,13 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	if o.Gateway != nil {
+		discovery := agentexec.NewCompositeDiscovery(c.HerdrSocket)
+		closeDiscovery = func() { _ = discovery.Close() }
 		n.TerminalBridge, err = agentobs.NewBridge(agentobs.BridgeConfig{
 			Gateway: o.Gateway,
 			Signer:  n.Loop,
 			Primary: primary,
-			Backend: agentexec.NewHerdrDiscovery(c.HerdrSocket),
+			Backend: discovery,
 			Logf:    logf,
 		})
 		if err != nil {

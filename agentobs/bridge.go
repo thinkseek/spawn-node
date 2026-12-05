@@ -62,12 +62,24 @@ type ObserveStream interface {
 	Close() error
 }
 
+// InteractiveStream extends ObserveStream for explicit ephemeral interactive ttyd sessions.
+type InteractiveStream interface {
+	ObserveStream
+	WriteInput(data []byte) error
+	Resize(cols, rows uint16) error
+}
+
 // TerminalBridgeBackend provides local herdr-core discovery, snapshots, guarded RPCs, and observe streams.
 type TerminalBridgeBackend interface {
 	ListTerminals(ctx context.Context) ([]proto.NodeTerminalSummary, error)
 	Snapshot(ctx context.Context, local string, scope proto.BridgeScope) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError)
 	ExecuteRPC(ctx context.Context, local string, scope proto.BridgeScope, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError)
 	OpenObserveAttach(ctx context.Context, local string, scope proto.BridgeScope, cols, rows uint16) (ObserveStream, bool, *proto.BridgeRpcError)
+}
+
+// InteractiveAttachBackend is optionally implemented by backends supporting ephemeral interactive ttyd streams.
+type InteractiveAttachBackend interface {
+	OpenInteractiveAttach(ctx context.Context, local string, scope proto.BridgeScope, cols, rows uint16) (InteractiveStream, bool, *proto.BridgeRpcError)
 }
 
 // BridgeConfig configures the node's outbound persistent WebSocket terminal bridge.
@@ -445,8 +457,26 @@ func headerHasToken(h http.Header, name, token string) bool {
 }
 
 type activeBridgeStream struct {
-	stream ObserveStream
-	cancel context.CancelFunc
+	stream      ObserveStream
+	interactive bool
+	iStream     InteractiveStream
+	cancel      context.CancelFunc
+	closeOnce   sync.Once
+}
+
+func (s *activeBridgeStream) sendClose(bc *bridgeConn, streamID, reason string) {
+	s.closeOnce.Do(func() {
+		if len(reason) > 200 {
+			reason = reason[:200]
+		}
+		_ = bc.writeBridgeJSON(&proto.BridgeFrame{
+			Kind: "attach_close",
+			AttachClose: &proto.BridgeAttachClose{
+				StreamID: streamID,
+				Reason:   reason,
+			},
+		})
+	})
 }
 
 func (b *Bridge) runOnce(ctx context.Context) error {
@@ -472,9 +502,9 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 	defer func() {
 		cancelSess()
 		streamsMu.Lock()
-		snapshot := make([]activeBridgeStream, 0, len(streams))
+		snapshot := make([]*activeBridgeStream, 0, len(streams))
 		for _, s := range streams {
-			snapshot = append(snapshot, *s)
+			snapshot = append(snapshot, s)
 		}
 		streams = map[string]*activeBridgeStream{}
 		streamsMu.Unlock()
@@ -634,7 +664,7 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 			atCap := len(streams) >= maxConcurrentStreams
 			if !dup && !atCap {
 				// Reserve slot synchronously before launching worker or processing subsequent attach_close.
-				slot = &activeBridgeStream{cancel: aCancel}
+				slot = &activeBridgeStream{interactive: open.Interactive, cancel: aCancel}
 				streams[open.StreamID] = slot
 			}
 			streamsMu.Unlock()
@@ -669,11 +699,35 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 				}
 
 				oCtx, oCancel := context.WithTimeout(aCtx, 8*time.Second)
-				obs, resizeNotify, rpcErr := b.cfg.Backend.OpenObserveAttach(oCtx, open.Local, open.Scope, open.Cols, open.Rows)
+				var (
+					obs          ObserveStream
+					iStream      InteractiveStream
+					resizeNotify bool
+					rpcErr       *proto.BridgeRpcError
+				)
+				if open.Interactive {
+					if open.Scope != proto.BridgeScopeAll {
+						rpcErr = &proto.BridgeRpcError{Status: 403, Kind: "forbidden_external", Message: "interactive ttyd requires full owner access"}
+					} else if ib, ok := b.cfg.Backend.(InteractiveAttachBackend); ok {
+						iStream, resizeNotify, rpcErr = ib.OpenInteractiveAttach(oCtx, open.Local, open.Scope, open.Cols, open.Rows)
+						if rpcErr == nil {
+							if iStream == nil {
+								rpcErr = &proto.BridgeRpcError{Status: 500, Kind: "internal", Message: "interactive backend returned nil stream"}
+							} else {
+								obs = iStream
+							}
+						}
+					} else {
+						rpcErr = &proto.BridgeRpcError{Status: 409, Kind: "unsupported_interactive", Message: "node backend does not support interactive attach"}
+					}
+				} else {
+					obs, resizeNotify, rpcErr = b.cfg.Backend.OpenObserveAttach(oCtx, open.Local, open.Scope, open.Cols, open.Rows)
+				}
 				oCancel()
 				if rpcErr != nil {
+					shouldReply := aCtx.Err() == nil && sessCtx.Err() == nil
 					releaseReservation()
-					if aCtx.Err() == nil && sessCtx.Err() == nil {
+					if shouldReply {
 						if err := bc.writeBridgeJSON(&proto.BridgeFrame{
 							Kind: "attach_ready",
 							AttachReady: &proto.BridgeAttachReady{
@@ -698,6 +752,7 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 					return
 				}
 				slot.stream = obs
+				slot.iStream = iStream
 				streamsMu.Unlock()
 
 				if err := bc.writeBridgeJSON(&proto.BridgeFrame{
@@ -725,32 +780,14 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 						if err != io.EOF && aCtx.Err() == nil {
 							reason = err.Error()
 						}
-						if len(reason) > 200 {
-							reason = reason[:200]
-						}
 						if sessCtx.Err() == nil {
-							_ = bc.writeBridgeJSON(&proto.BridgeFrame{
-								Kind: "attach_close",
-								AttachClose: &proto.BridgeAttachClose{
-									StreamID: open.StreamID,
-									Reason:   reason,
-								},
-							})
+							slot.sendClose(bc, open.StreamID, reason)
 						}
 						return
 					}
 					if pkt.WireType == proto.WireClose {
 						reason := strings.TrimSpace(string(pkt.Payload))
-						if len(reason) > 200 {
-							reason = reason[:200]
-						}
-						_ = bc.writeBridgeJSON(&proto.BridgeFrame{
-							Kind: "attach_close",
-							AttachClose: &proto.BridgeAttachClose{
-								StreamID: open.StreamID,
-								Reason:   reason,
-							},
-						})
+						slot.sendClose(bc, open.StreamID, reason)
 						return
 					}
 					bin, err := proto.EncodeBridgeBinaryFrame(open.StreamID, pkt.WireType, pkt.Payload)
@@ -808,6 +845,83 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 		return nil
 	}
 
+	abortStream := func(streamID string, st *activeBridgeStream, reason string) {
+		streamsMu.Lock()
+		if streams[streamID] == st {
+			delete(streams, streamID)
+		}
+		streamsMu.Unlock()
+		if reason != "" && sessCtx.Err() == nil {
+			st.sendClose(bc, streamID, reason)
+		} else {
+			st.closeOnce.Do(func() {})
+		}
+		if st.cancel != nil {
+			st.cancel()
+		}
+		if st.stream != nil {
+			_ = st.stream.Close()
+		}
+	}
+
+	handleInboundBinary := func(payload []byte) error {
+		streamID, wireType, pl, err := proto.DecodeBridgeBinaryFrame(payload)
+		if err != nil {
+			return fmt.Errorf("invalid gateway binary frame: %w", err)
+		}
+		streamsMu.Lock()
+		st := streams[streamID]
+		var (
+			obs     ObserveStream
+			iStream InteractiveStream
+			inter   bool
+		)
+		if st != nil {
+			obs = st.stream
+			iStream = st.iStream
+			inter = st.interactive
+		}
+		streamsMu.Unlock()
+		if st == nil || obs == nil {
+			return nil
+		}
+		if !inter || iStream == nil {
+			abortStream(streamID, st, "protocol_error: inbound binary forbidden on observe stream")
+			return nil
+		}
+		switch wireType {
+		case proto.WireInput:
+			if err := iStream.WriteInput(pl); err != nil {
+				abortStream(streamID, st, "interactive input failed")
+			}
+		case proto.WireResize:
+			cols := binary.LittleEndian.Uint16(pl[0:2])
+			rows := binary.LittleEndian.Uint16(pl[2:4])
+			if cols < 1 {
+				cols = 1
+			} else if cols > 500 {
+				cols = 500
+			}
+			if rows < 1 {
+				rows = 1
+			} else if rows > 500 {
+				rows = 500
+			}
+			if err := iStream.Resize(cols, rows); err != nil {
+				abortStream(streamID, st, "interactive resize failed")
+			}
+		case proto.WireCredit:
+			if err := iStream.SendCredit(binary.LittleEndian.Uint32(pl[0:4])); err != nil {
+				abortStream(streamID, st, "credit failed")
+			}
+		case proto.WireClose:
+			abortStream(streamID, st, "")
+		default:
+			abortStream(streamID, st, "protocol_error: unsupported binary wire_type")
+		}
+		return nil
+	}
+
 	for {
 		op, payload, err := bc.readMessage(b.cfg.StaleTimeout)
 		if err != nil {
@@ -825,7 +939,9 @@ func (b *Bridge) runOnce(ctx context.Context) error {
 				return err
 			}
 		case wsOpcodeBinary:
-			// Current control-plane does not push inbound binary frames to the node.
+			if err := handleInboundBinary(payload); err != nil {
+				return err
+			}
 		default:
 			return fmt.Errorf("unsupported ws opcode 0x%x", op)
 		}
