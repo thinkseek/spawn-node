@@ -46,6 +46,8 @@ type ttydInteractiveStream struct {
 	tmuxBin          string
 	tmuxSocket       string
 	ephemeralSession string
+	targetWindowID   string
+	targetPaneID     string
 	onClose          func()
 	writeMu          sync.Mutex
 	frames           chan agentobs.ObserveFrame
@@ -151,6 +153,13 @@ func openTtydTmuxStreamWithRelease(
 		}
 	}
 
+	if rpcErr := waitEphemeralSessionIsolated(ctx, tmuxBin, target, ephemeralSession); rpcErr != nil {
+		_ = conn.Close()
+		cleanupBoot()
+		killTmuxSessionBestEffort(tmuxBin, target.Socket, ephemeralSession)
+		return nil, false, rpcErr
+	}
+
 	st := &ttydInteractiveStream{
 		cmd:              cmd,
 		conn:             conn,
@@ -159,6 +168,8 @@ func openTtydTmuxStreamWithRelease(
 		tmuxBin:          tmuxBin,
 		tmuxSocket:       target.Socket,
 		ephemeralSession: ephemeralSession,
+		targetWindowID:   target.WindowID,
+		targetPaneID:     target.PaneID,
 		onClose:          onClose,
 		frames:           make(chan agentobs.ObserveFrame, 32),
 		closedCh:         make(chan struct{}),
@@ -174,6 +185,7 @@ func openTtydTmuxStreamWithRelease(
 
 	handedOff = true
 	go st.readLoop()
+	go st.watchIsolation()
 	return st, true, nil
 }
 
@@ -192,7 +204,10 @@ func verifySinglePaneTmuxTarget(ctx context.Context, tmuxBin string, target tmux
 	if target.Socket != "" {
 		args = append(args, "-S", target.Socket)
 	}
-	args = append(args, "display-message", "-p", "-t", target.PaneID, "#{session_id}\t#{window_id}\t#{pane_id}\t#{window_panes}")
+	// Query list-panes on target.SessionID rather than display-message on target.PaneID:
+	// when a grouped session (ephemeral ttyd or user-owned) shares the window, tmux
+	// resolves display-message's #{session_id} to the newest grouped session instead of target.SessionID.
+	args = append(args, "list-panes", "-s", "-t", target.SessionID, "-F", "#{session_id}\t#{window_id}\t#{pane_id}\t#{window_panes}")
 	cmd := exec.CommandContext(qCtx, tmuxBin, args...)
 	cmd.Env = sanitizedSubprocessEnv()
 	out, err := cmd.Output()
@@ -203,33 +218,53 @@ func verifySinglePaneTmuxTarget(ctx context.Context, tmuxBin string, target tmux
 			Message: fmt.Sprintf("tmux pane %s no longer exists: %v", target.PaneID, err),
 		}
 	}
-	cols := strings.SplitN(strings.TrimRight(string(out), "\r\n"), "\t", 4)
-	if len(cols) != 4 {
-		return &proto.BridgeRpcError{
-			Status:  409,
-			Kind:    "pane_not_isolated",
-			Message: "unexpected tmux pane layout response",
+	for _, rawLine := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
+		cols := strings.SplitN(rawLine, "\t", 4)
+		if len(cols) != 4 {
+			continue
 		}
+		gotSess := strings.TrimSpace(cols[0])
+		gotWin := strings.TrimSpace(cols[1])
+		gotPane := strings.TrimSpace(cols[2])
+		if gotPane != target.PaneID {
+			continue
+		}
+		winPanes, parseErr := strconv.Atoi(strings.TrimSpace(cols[3]))
+		if gotSess != target.SessionID || gotWin != target.WindowID {
+			return &proto.BridgeRpcError{
+				Status:  409,
+				Kind:    "pane_not_isolated",
+				Message: "tmux pane target changed since discovery",
+			}
+		}
+		if parseErr != nil || winPanes != 1 {
+			return &proto.BridgeRpcError{
+				Status:  409,
+				Kind:    "pane_not_isolated",
+				Message: "refusing interactive ttyd on multi-pane tmux window",
+			}
+		}
+		return nil
 	}
-	gotSess := strings.TrimSpace(cols[0])
-	gotWin := strings.TrimSpace(cols[1])
-	gotPane := strings.TrimSpace(cols[2])
-	winPanes, parseErr := strconv.Atoi(strings.TrimSpace(cols[3]))
-	if gotSess != target.SessionID || gotWin != target.WindowID || gotPane != target.PaneID {
+	probeArgs := []string{}
+	if target.Socket != "" {
+		probeArgs = append(probeArgs, "-S", target.Socket)
+	}
+	probeArgs = append(probeArgs, "display-message", "-p", "-t", target.PaneID, "#{window_id}")
+	probeCmd := exec.CommandContext(qCtx, tmuxBin, probeArgs...)
+	probeCmd.Env = sanitizedSubprocessEnv()
+	if probeErr := probeCmd.Run(); probeErr == nil {
 		return &proto.BridgeRpcError{
 			Status:  409,
 			Kind:    "pane_not_isolated",
 			Message: "tmux pane target changed since discovery",
 		}
 	}
-	if parseErr != nil || winPanes != 1 {
-		return &proto.BridgeRpcError{
-			Status:  409,
-			Kind:    "pane_not_isolated",
-			Message: "refusing interactive ttyd on multi-pane tmux window",
-		}
+	return &proto.BridgeRpcError{
+		Status:  404,
+		Kind:    "not_found",
+		Message: fmt.Sprintf("tmux pane %s no longer exists", target.PaneID),
 	}
-	return nil
 }
 
 func buildSafeTmuxAttachArgs(tmuxBin string, target tmuxPaneTarget, ephemeralSession string) []string {
@@ -239,19 +274,15 @@ func buildSafeTmuxAttachArgs(tmuxBin string, target tmuxPaneTarget, ephemeralSes
 	}
 	if ephemeralSession != "" {
 		// Isolate the active window per attached ttyd client via a grouped session
-		// and refuse/tear down on any split or focus switch so keystrokes can
-		// never cross into another pane or mutate the user's own session focus.
+		// without setting window-scoped tmux hooks (which in tmux 3.8 mutate shared
+		// window options and outlive ephemeralSession). Isolation is enforced via
+		// preflight, immediate post-attach check, periodic polling, and pre-write
+		// verification against ephemeralSession itself.
 		args = append(args,
 			"new-session", "-d", "-t", target.SessionID, "-s", ephemeralSession, ";",
 			"select-window", "-t", ephemeralSession+":"+target.WindowID, ";",
 			"set-hook", "-t", ephemeralSession, "client-attached",
 			fmt.Sprintf("set-option -t %s destroy-unattached on", ephemeralSession), ";",
-			"set-hook", "-t", ephemeralSession, "window-layout-changed",
-			fmt.Sprintf("if-shell -F '#{!=:#{window_panes},1}' 'kill-session -t %s'", ephemeralSession), ";",
-			"set-hook", "-t", ephemeralSession, "window-pane-changed",
-			fmt.Sprintf("if-shell -F '#{!=:#{pane_id},%s}' 'kill-session -t %s'", target.PaneID, ephemeralSession), ";",
-			"set-hook", "-t", ephemeralSession, "session-window-changed",
-			fmt.Sprintf("if-shell -F '#{!=:#{window_id},%s}' 'kill-session -t %s'", target.WindowID, ephemeralSession), ";",
 			"attach-session", "-t", ephemeralSession,
 		)
 		return args
@@ -261,6 +292,92 @@ func buildSafeTmuxAttachArgs(tmuxBin string, target tmuxPaneTarget, ephemeralSes
 		"attach-session", "-t", target.SessionID,
 	)
 	return args
+}
+
+func verifyEphemeralSessionIsolated(
+	ctx context.Context,
+	tmuxBin, sock, ephemeralSession, wantWin, wantPane string,
+) error {
+	qCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	args := []string{}
+	if sock != "" {
+		args = append(args, "-S", sock)
+	}
+	args = append(args,
+		"display-message", "-p", "-t", ephemeralSession,
+		"#{window_id}\t#{pane_id}\t#{window_panes}",
+	)
+	cmd := exec.CommandContext(qCtx, tmuxBin, args...)
+	cmd.Env = sanitizedSubprocessEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("tmux session %s not isolated: %w (%s)", ephemeralSession, err, string(out))
+	}
+	var gotWin, gotPane string
+	var winPanes int
+	if n, scanErr := fmt.Sscanf(string(out), "%s %s %d", &gotWin, &gotPane, &winPanes); scanErr != nil || n != 3 {
+		return fmt.Errorf("unexpected tmux isolation state %q", string(out))
+	}
+	if winPanes != 1 || gotWin != wantWin || gotPane != wantPane {
+		return fmt.Errorf(
+			"tmux pane %s/%s drifted or split (got window=%s pane=%s panes=%d)",
+			wantWin, wantPane, gotWin, gotPane, winPanes,
+		)
+	}
+	return nil
+}
+
+func waitEphemeralSessionIsolated(ctx context.Context, tmuxBin string, target tmuxPaneTarget, ephemeralSession string) *proto.BridgeRpcError {
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	for {
+		err := verifyEphemeralSessionIsolated(
+			ctx, tmuxBin, target.Socket, ephemeralSession, target.WindowID, target.PaneID,
+		)
+		if err == nil {
+			return nil
+		}
+		if rpcErr := verifySinglePaneTmuxTarget(ctx, tmuxBin, target); rpcErr != nil {
+			return rpcErr
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return &proto.BridgeRpcError{
+				Status:  409,
+				Kind:    "pane_not_isolated",
+				Message: err.Error(),
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func (s *ttydInteractiveStream) watchIsolation() {
+	if s.tmuxBin == "" || s.ephemeralSession == "" {
+		return
+	}
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.closedCh:
+			return
+		case <-ticker.C:
+			if err := verifyEphemeralSessionIsolated(
+				context.Background(),
+				s.tmuxBin,
+				s.tmuxSocket,
+				s.ephemeralSession,
+				s.targetWindowID,
+				s.targetPaneID,
+			); err != nil {
+				_ = s.Close()
+				return
+			}
+		}
+	}
 }
 
 func killTmuxSessionBestEffort(tmuxBin, sock, session string) {
@@ -499,6 +616,19 @@ func (s *ttydInteractiveStream) SendCredit(uint32) error { return nil }
 func (s *ttydInteractiveStream) WriteInput(data []byte) error {
 	if len(data) == 0 || len(data) > 64*1024 {
 		return errors.New("ttyd input size out of bounds")
+	}
+	if s.tmuxBin != "" && s.ephemeralSession != "" {
+		if err := verifyEphemeralSessionIsolated(
+			context.Background(),
+			s.tmuxBin,
+			s.tmuxSocket,
+			s.ephemeralSession,
+			s.targetWindowID,
+			s.targetPaneID,
+		); err != nil {
+			go func() { _ = s.Close() }()
+			return err
+		}
 	}
 	payload := make([]byte, 1+len(data))
 	payload[0] = '0'

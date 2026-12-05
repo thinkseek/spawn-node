@@ -626,8 +626,8 @@ func TestRedactArgvSplitSecretFlags(t *testing.T) {
 		},
 		{
 			name: "curl sensitive headers with and without spaces",
-			in:   []string{"curl", "-H", "Authorization: CustomOpaqueScheme xyz987", "-H", "X-Access-Token:raw123", "--header=X-Api-Key:raw456", "-HX-Auth-Token:raw789", "-H", "Accept: application/json"},
-			want: []string{"curl", "-H", "Authorization: " + agentobs.Redacted, "-H", "X-Access-Token:" + agentobs.Redacted, "--header=X-Api-Key:" + agentobs.Redacted, "-HX-Auth-Token:" + agentobs.Redacted, "-H", "Accept: application/json"},
+			in:   []string{"curl", "-H", "Authorization: CustomOpaqueScheme xyz987", "-H", "X-Access-Token:raw123", "--header=X-Api-Key:raw456", "-HX-Auth-Token:raw789", "-H", "Accept: application/json", "X-Access-Token:opaqueVal99", "https://example.com/a", "host:8080"},
+			want: []string{"curl", "-H", "Authorization: " + agentobs.Redacted, "-H", "X-Access-Token:" + agentobs.Redacted, "--header=X-Api-Key:" + agentobs.Redacted, "-HX-Auth-Token:" + agentobs.Redacted, "-H", "Accept: application/json", "X-Access-Token:" + agentobs.Redacted, "https://example.com/a", "host:8080"},
 		},
 	}
 	for _, tc := range cases {

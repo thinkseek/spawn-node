@@ -133,9 +133,9 @@ func TestClaudeSessionsVerificationAndSymlinkRefusal(t *testing.T) {
 
 func TestParseTmuxListPanesAndLocalIDs(t *testing.T) {
 	raw := strings.Join([]string{
-		"$0\thostcc\t@1\t0\t%4\t0\t500\t120\t40\t/Users/flora/repo\tclaude.exe\tClaude sk-ant-api03-SECRETTOKENVALUE",
-		"bad\thostcc\t@1\t0\t%4\t0\t500\t120\t40\t/tmp\tclaude\tbad session id",
-		"$1\tevil\t@2\t0\t%9;rm\t0\t501\t80\t24\t/tmp\tclaude\tbad pane id",
+		"$0\thostcc\t@1\t0\t%4\t0\t500\t120\t40\t1\t/Users/flora/repo\tclaude.exe\tClaude sk-ant-api03-SECRETTOKENVALUE",
+		"bad\thostcc\t@1\t0\t%4\t0\t500\t120\t40\t1\t/tmp\tclaude\tbad session id",
+		"$1\tevil\t@2\t0\t%9;rm\t0\t501\t80\t24\t1\t/tmp\tclaude\tbad pane id",
 	}, "\n")
 	panes := parseTmuxListPanes(raw, "")
 	if len(panes) != 1 || panes[0].PaneID != "%4" || panes[0].Cols != 120 || panes[0].Rows != 40 {
@@ -534,9 +534,13 @@ func TestLiveSmokeUniversalDiscoveryAndTtyd(t *testing.T) {
 		t.Fatalf("expected ephemeral grouped tmux session to be cleaned up on Close, got sessions:\n%s", string(lsOut))
 	}
 
-	// Verify live split-window teardown: splitting the window while ttyd is attached
-	// must kill the ephemeral grouped session, and re-opening ttyd on the 2-pane
-	// window must fail closed with 409 pane_not_isolated.
+	// Verify live split-window teardown without touching shared window hooks:
+	// arm a user hook first, attach ttyd, split the window, confirm WriteInput
+	// refuses immediately and the stream closes cleanly, user hook survives, and
+	// re-opening ttyd fails closed with 409 pane_not_isolated.
+	if err := exec.Command(comp.tmuxBin, "-S", tmuxSock, "set-hook", "-w", "-t", target.WindowID, "window-layout-changed", "display-message keep-user-hook").Run(); err != nil {
+		t.Fatalf("arm user window-layout-changed hook failed: %v", err)
+	}
 	st2, _, splitOpenErr := openTtydTmuxStream(ctx, comp.ttydBin, comp.tmuxBin, target, 80, 24)
 	if splitOpenErr != nil {
 		t.Fatalf("openTtydTmuxStream before split failed: %+v", splitOpenErr)
@@ -544,6 +548,10 @@ func TestLiveSmokeUniversalDiscoveryAndTtyd(t *testing.T) {
 	if err := exec.Command(comp.tmuxBin, "-S", tmuxSock, "split-window", "-t", target.WindowID, "/bin/sh").Run(); err != nil {
 		_ = st2.Close()
 		t.Fatalf("split-window failed: %v", err)
+	}
+	if wErr := st2.WriteInput([]byte("SHOULD_NOT_SEND\n")); wErr == nil {
+		_ = st2.Close()
+		t.Fatal("expected WriteInput to fail closed immediately after tmux split-window")
 	}
 	splitClosed := make(chan error, 1)
 	go func() {
@@ -564,6 +572,11 @@ func TestLiveSmokeUniversalDiscoveryAndTtyd(t *testing.T) {
 		t.Fatal("expected ephemeral ttyd stream to close immediately after tmux split-window")
 	}
 	_ = st2.Close()
+
+	hooksOut, hooksErr := exec.Command(comp.tmuxBin, "-S", tmuxSock, "show-hooks", "-w", "-t", target.WindowID).CombinedOutput()
+	if hooksErr != nil || !strings.Contains(string(hooksOut), "keep-user-hook") {
+		t.Fatalf("expected user window-layout-changed hook to remain intact after ttyd teardown, err=%v out=%q", hooksErr, string(hooksOut))
+	}
 
 	_, _, multiErr := openTtydTmuxStream(ctx, comp.ttydBin, comp.tmuxBin, target, 80, 24)
 	if multiErr == nil || multiErr.Kind != "pane_not_isolated" {
@@ -670,15 +683,21 @@ func TestTmuxGroupedSessionArgsAndWindowLease(t *testing.T) {
 		PaneID:    "%3",
 	}, "spawn-ttyd-deadbeef")
 	joined := strings.Join(args, " ")
-	if strings.Contains(joined, "select-pane") {
-		t.Fatalf("grouped attach args must NOT mutate focus with select-pane: %q", joined)
+	for _, forbidden := range []string{
+		"select-pane",
+		"window-layout-changed",
+		"window-pane-changed",
+		"session-window-changed",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("grouped attach args must NOT contain %q: %q", forbidden, joined)
+		}
 	}
 	for _, want := range []string{
 		"new-session -d -t $1 -s spawn-ttyd-deadbeef",
 		"select-window -t spawn-ttyd-deadbeef:@2",
-		"window-layout-changed",
-		"window-pane-changed",
-		"session-window-changed",
+		"client-attached",
+		"destroy-unattached on",
 		"attach-session -t spawn-ttyd-deadbeef",
 	} {
 		if !strings.Contains(joined, want) {

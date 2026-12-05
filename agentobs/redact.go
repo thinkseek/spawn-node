@@ -44,12 +44,32 @@ func RedactString(s string) string {
 	return out
 }
 
+func isHTTPHeaderName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlnum {
+			return false
+		}
+		if !isAlnum && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 func redactHeaderArg(raw string) (string, bool) {
 	colon := strings.IndexByte(raw, ':')
 	if colon <= 0 {
 		return "", false
 	}
 	hdrName := strings.TrimSpace(raw[:colon])
+	if !isHTTPHeaderName(hdrName) {
+		return "", false
+	}
 	lowerHdr := strings.ToLower(hdrName)
 	normHdr := strings.ReplaceAll(lowerHdr, "-", "_")
 	sensitive := credentialHeader(hdrName) || secretName(normHdr) ||
@@ -59,6 +79,9 @@ func redactHeaderArg(raw string) (string, bool) {
 		return "", false
 	}
 	valPart := raw[colon+1:]
+	if strings.HasPrefix(valPart, "//") {
+		return "", false
+	}
 	lead := ""
 	if strings.HasPrefix(valPart, " ") {
 		lead = " "
@@ -112,6 +135,8 @@ func RedactArgv(argv []string) []string {
 					red = tok[:eq+1] + Redacted
 				}
 			}
+		} else if hdrRed, ok := redactHeaderArg(tok); ok {
+			red = hdrRed
 		}
 		out[i] = red
 
