@@ -353,7 +353,10 @@ func armorBodyStart(below string, lineLen int) (int, bool) {
 	if offset > len(below) {
 		return 0, false
 	}
-	for _, line := range strings.Split(below[offset:], "\n") {
+	// SplitSeq yields lines lazily: the scan returns at the first
+	// non-header/blank line, so a huge remaining suffix is never split
+	// into a full []string up front.
+	for line := range strings.SplitSeq(below[offset:], "\n") {
 		start := offset
 		end := start + len(line)
 		if armorHeader(line) {
@@ -481,7 +484,9 @@ func rowsBelow(below string) (inline int, cutStart, cutEnd int) {
 	pos := bodyStart
 	count := 0
 	lastEnd := bodyStart
-	for _, row := range strings.Split(below[bodyStart:], "\n") {
+	// Lazy line iteration: the loop breaks at the first row that is not a
+	// key row, so the rest of the suffix is never eagerly split.
+	for row := range strings.SplitSeq(below[bodyStart:], "\n") {
 		end := pos + len(row)
 		length := len(keyRow(row))
 		if length >= pemLastRowMin {
@@ -534,18 +539,40 @@ func rowsAbove(above string, isBlock bool) (inline int, cutStart, cutEnd int) {
 	taken := 0
 	count := 0
 	if hasNL {
-		rows := strings.Split(rowsPart, "\n")
-		idx := len(rows) - 1
+		// Walk rowsPart bottom-up without splitting it into a []string:
+		// lineEnd is the exclusive end of the current line within
+		// rowsPart, and LastIndexByte locates the newline before it. Each
+		// consumed line contributes len(row)+1, the newline that follows
+		// it (the bottom line's following newline is the split newline in
+		// above). The scan stops at the first rejected row, so a long
+		// prefix above a lone END costs only the lines it visits.
+		lineEnd := len(rowsPart)
 		rowIndex := 0
-		if isBlock && idx >= 0 {
-			rowTrim := unnumbered(trimRightGutter(rows[idx]))
-			if len(rowTrim) == 5 && rowTrim[0] == '=' && allBase64Digits(rowTrim[1:]) {
-				taken += len(rows[idx]) + 1
-				idx--
+		firstLine := true
+		for {
+			nl := strings.LastIndexByte(rowsPart[:lineEnd], '\n')
+			var row string
+			nextEnd := -1
+			if nl < 0 {
+				row = rowsPart[:lineEnd]
+			} else {
+				row = rowsPart[nl+1 : lineEnd]
+				nextEnd = nl
 			}
-		}
-		for ; idx >= 0; idx-- {
-			row := rows[idx]
+			if firstLine && isBlock {
+				rowTrim := unnumbered(trimRightGutter(row))
+				if len(rowTrim) == 5 && rowTrim[0] == '=' && allBase64Digits(rowTrim[1:]) {
+					// OpenPGP CRC-24 checksum: stepped over, not a payload row.
+					taken += len(row) + 1
+					firstLine = false
+					if nextEnd < 0 {
+						break
+					}
+					lineEnd = nextEnd
+					continue
+				}
+			}
+			firstLine = false
 			length := len(keyRow(row))
 			if length < pemRowMin && (rowIndex > 0 || inline > 0 || length < pemLastRowMin) {
 				break
@@ -553,6 +580,10 @@ func rowsAbove(above string, isBlock bool) (inline int, cutStart, cutEnd int) {
 			taken += len(row) + 1
 			count++
 			rowIndex++
+			if nextEnd < 0 {
+				break
+			}
+			lineEnd = nextEnd
 		}
 	}
 	first := len(above) - len(line) - taken

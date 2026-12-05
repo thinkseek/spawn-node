@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
 )
@@ -397,6 +398,107 @@ func TestRedactPEMMarkerlessStrayRowsAndHex(t *testing.T) {
 			}
 			if got := agentobs.RedactString(in); got != want {
 				t.Fatalf("row %q:\n got: %q\nwant: %q", tc.row, got, want)
+			}
+		})
+	}
+}
+
+// R2: the zero-allocation backward scan in rowsAbove must keep the exact
+// bottom-up semantics of the former strings.Split indexed walk, including
+// the single-line rowsPart, a blank line directly above END, and the
+// OpenPGP CRC-24 checksum line (plain, gutter-prefixed, CRLF).
+func TestRedactPEMIssue29RowsAboveBackwardScanEdges(t *testing.T) {
+	r := agentobs.Redacted
+	const endRSA = "-----END RSA PRIVATE KEY-----"
+	const endPGP = "-----END PGP PRIVATE KEY BLOCK-----"
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		// A single short last row is the only rowsPart line: taken as the
+		// key's last row (length >= pemLastRowMin at index 0).
+		{"single short row above END", "QQ==\n" + endRSA, r},
+		// A blank line directly above END is the bottom-most row and stops
+		// the upward scan, so the QQ== row above it stays (parity with the
+		// Rust rsplit walk).
+		{"empty line above END stops scan", "QQ==\n\n" + endRSA, "QQ==\n\n" + r},
+		// A lone CRC-24 line directly above a PGP END is stepped over and
+		// joins the marker cut even with no payload row.
+		{"crc alone above PGP END", "=HCeX\n" + endPGP, r},
+		// CRC directly above END with the short last payload row above it.
+		{"short last row plus crc", "QQ==\n=HCeX\n" + endPGP, r},
+		// CRC behind a line-number gutter is recognized after unnumbered.
+		{"gutter prefixed crc alone", "   12→=HCeX\n" + endPGP, r},
+		// CRLF line ends: the trailing CR is gutter for the checksum/row
+		// tests and raw lengths keep the byte offsets exact.
+		{"crlf payload and crc", "Done\r\nQQ==\r\n=HCeX\r\n" + endPGP, "Done\r\n" + r},
+		// A non-checksum padded line above a PGP END stays and only the
+		// marker goes.
+		{"padded non checksum stays", "=QQ==\n" + endPGP, "=QQ==\n" + r},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := agentobs.RedactString(tc.in)
+			if got != tc.want {
+				t.Fatalf("got %q\nwant %q", got, tc.want)
+			}
+			if twice := agentobs.RedactString(got); twice != got {
+				t.Fatalf("not idempotent:\nonce:  %q\ntwice: %q", got, twice)
+			}
+		})
+	}
+}
+
+// R2 scaling guard: thousands of repeated lone markers must be handled in
+// linear time with lazy line scans. The pre-R2 code eagerly split the whole
+// remaining suffix for every lone BEGIN (and split rowsPart above every
+// lone END), which is quadratic in the number of markers/lines.
+func TestRedactPEMScalingRepeatedMarkersLinear(t *testing.T) {
+	if testing.Short() {
+		t.Skip("scaling test skipped in -short mode")
+	}
+	const beginRSA = "-----BEGIN RSA PRIVATE KEY-----"
+	const endRSA = "-----END RSA PRIVATE KEY-----"
+	const n = 4000
+
+	beginOnly := strings.Repeat(beginRSA+"\n", n)
+	endOnly := strings.Repeat(endRSA+"\n", n)
+	// One lone END after thousands of ordinary prefix lines: the backward
+	// rowsAbove scan must visit only the last line and break.
+	longPrefixEnd := strings.Repeat("ordinary log line that is not a key row\n", n) + endRSA
+
+	for _, tc := range []struct {
+		name        string
+		in          string
+		wantRedacts int
+	}{
+		{"repeated lone BEGIN", beginOnly, n},
+		{"repeated lone END", endOnly, n},
+		{"long prefix before lone END", longPrefixEnd, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			got := agentobs.RedactString(tc.in)
+			elapsed := time.Since(start)
+			t.Logf("%s: input=%d bytes elapsed=%v redacts=%d", tc.name, len(tc.in), elapsed, strings.Count(got, agentobs.Redacted))
+			if strings.Contains(got, "PRIVATE KEY-----") {
+				t.Fatalf("marker text survived the scaling input")
+			}
+			if c := strings.Count(got, agentobs.Redacted); c != tc.wantRedacts {
+				t.Fatalf("redaction count=%d, want %d", c, tc.wantRedacts)
+			}
+			if tc.name == "long prefix before lone END" && !strings.HasPrefix(got, strings.Repeat("ordinary log line that is not a key row\n", n)) {
+				t.Fatalf("ordinary prefix was not preserved")
+			}
+			// Generous bound for contended/race CI; the fixed scan is O(n)
+			// with only constant work per marker/visited line.
+			if elapsed > 30*time.Second {
+				t.Fatalf("redaction took %v for %d lines/markers; expected a linear fast scan", elapsed, n)
+			}
+			if twice := agentobs.RedactString(got); twice != got {
+				t.Fatalf("redaction not idempotent at scale")
 			}
 		})
 	}
