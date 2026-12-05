@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
@@ -38,9 +39,10 @@ var (
 )
 
 type TmuxPane struct {
-	Local, PaneID, Session, Cwd, Title, Command string
-	PID                                         uint32
-	Cols, Rows                                  uint16
+	Local, Socket, PaneID, Session, Cwd, Title, Command string
+	PID                                                 uint32
+	Cols, Rows                                          uint16
+	Attached                                            int
 }
 
 type HostProcess struct {
@@ -55,12 +57,18 @@ type ObserveOptions struct {
 	DisableHostScan bool
 	DiscoverHerdr   func() []string
 	ListTmux        func(context.Context) []TmuxPane
-	CaptureTmux     func(context.Context, string) (string, error)
+	CaptureTmux     func(context.Context, TmuxPane) (string, error)
+	SendTmuxText    func(context.Context, TmuxPane, string) error
+	SendTmuxKeys    func(context.Context, TmuxPane, []string) error
+	ResizeTmux      func(context.Context, TmuxPane, uint16, uint16) error
 	ListProcesses   func(context.Context) []HostProcess
 	ReadClaudeTail  func(string) string
 }
 
-type ObserveBackend struct{ opts ObserveOptions }
+type ObserveBackend struct {
+	opts     ObserveOptions
+	tmuxTurn atomic.Uint64
+}
 
 func NewObserveBackend(herdrSocket string, disableHostScan bool) *ObserveBackend {
 	opts := ObserveOptions{HerdrSocket: herdrSocket, DisableHostScan: disableHostScan}
@@ -84,6 +92,15 @@ func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
 	}
 	if opts.CaptureTmux == nil {
 		opts.CaptureTmux = defaultCaptureTmuxPane
+	}
+	if opts.SendTmuxText == nil {
+		opts.SendTmuxText = defaultSendTmuxText
+	}
+	if opts.SendTmuxKeys == nil {
+		opts.SendTmuxKeys = defaultSendTmuxKeys
+	}
+	if opts.ResizeTmux == nil {
+		opts.ResizeTmux = defaultResizeTmuxPane
 	}
 	if opts.ListProcesses == nil {
 		opts.ListProcesses = defaultListHostProcesses
@@ -199,11 +216,22 @@ func (b *ObserveBackend) Rpc(ctx context.Context, local string, scope proto.Brid
 	if !proto.IsSafeLocalTerminal(local) {
 		return nil, rpcErr(400, "invalid_params", "invalid local terminal address")
 	}
-	if strings.HasPrefix(local, "tmux-") || strings.HasPrefix(local, "proc-") {
+	if strings.HasPrefix(local, "proc-") {
 		if scope == proto.BridgeScopeSpawnManagedOnly {
 			return nil, rpcErr(403, "forbidden_external", "viewer cannot access external terminal "+local)
 		}
-		return nil, rpcErr(409, "observe_only", local+" is observe-only and rejects remote control RPCs")
+		return nil, rpcErr(409, "observe_only", local+" has no terminal input channel")
+	}
+	if strings.HasPrefix(local, "tmux-") && !b.opts.DisableHostScan {
+		for _, p := range b.opts.ListTmux(ctx) {
+			if p.Local == local {
+				if scope == proto.BridgeScopeSpawnManagedOnly {
+					return nil, rpcErr(403, "forbidden_external", "viewer cannot access external tmux pane "+local)
+				}
+				return b.execTmuxRPC(ctx, p, cmd)
+			}
+		}
+		return nil, rpcErr(404, "not_found", "tmux pane not found: "+local)
 	}
 	c, _, rpcE := b.herdrForScoped(ctx, local, scope)
 	if rpcE != nil {
@@ -228,7 +256,7 @@ func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.B
 				if scope == proto.BridgeScopeSpawnManagedOnly {
 					return nil, false, rpcErr(403, "forbidden_external", "viewer cannot attach external tmux pane "+local)
 				}
-				return b.attachTmux(ctx, p, emit)
+				return b.attachTmux(ctx, p, cols, rows, emit)
 			}
 		}
 		return nil, false, rpcErr(404, "not_found", "tmux pane not found: "+local)
@@ -300,7 +328,7 @@ func (b *ObserveBackend) findHerdrSocketFor(ctx context.Context, local string) s
 }
 
 func herdrItemToSummary(local string, it herdrListItem) proto.NodeTerminalSummary {
-	alive := it.State != "finished" && it.Signal == nil && it.Exit == nil && it.ExitCode == nil &&
+	alive := it.State != "finished" && it.State != "exited" && it.Signal == nil && it.Exit == nil && it.ExitCode == nil &&
 		(it.Alive == nil || *it.Alive) && (it.Running == nil || *it.Running)
 	exitCode := cmp.Or(it.Exit, it.ExitCode)
 	var pid int
@@ -658,36 +686,278 @@ func readHerdrWireFrame(r io.Reader) (uint32, byte, []byte, error) {
 	return binary.LittleEndian.Uint32(hdr[0:4]), hdr[4], payload, err
 }
 
+var tmuxSpecialKeys = map[string]string{
+	"esc": "Escape", "enter": "Enter", "tab": "Tab", "backspace": "BSpace", "space": "Space",
+	"delete": "DC", "insert": "IC", "home": "Home", "end": "End", "pageup": "PPage", "pagedown": "NPage",
+	"up": "Up", "down": "Down", "left": "Left", "right": "Right",
+	"f1": "F1", "f2": "F2", "f3": "F3", "f4": "F4", "f5": "F5", "f6": "F6",
+	"f7": "F7", "f8": "F8", "f9": "F9", "f10": "F10", "f11": "F11", "f12": "F12",
+}
+
+func ptrStr(s string) *string { return &s }
+func ptrBool(v bool) *bool    { return &v }
+
+func tmuxArgs(socket string, args ...string) []string {
+	if socket == "" {
+		return args
+	}
+	out := make([]string, 0, 2+len(args))
+	return append(append(out, "-S", socket), args...)
+}
+
 func defaultListTmuxPanes(ctx context.Context) []TmuxPane {
+	sockDir := filepath.Join(cmp.Or(os.Getenv("TMUX_TMPDIR"), "/tmp"), fmt.Sprintf("tmux-%d", os.Getuid()))
+	var panes []TmuxPane
+	foundSockets := false
+	if entries, err := os.ReadDir(sockDir); err == nil {
+		for _, entry := range entries {
+			sockPath := filepath.Join(sockDir, entry.Name())
+			fi, err := os.Stat(sockPath)
+			if err != nil || fi.Mode()&os.ModeSocket == 0 {
+				continue
+			}
+			foundSockets = true
+			prefix := "tmux-" + entry.Name() + "-p"
+			if entry.Name() == "default" {
+				prefix = "tmux-p"
+			}
+			panes = append(panes, listTmuxSocketPanes(ctx, sockPath, prefix)...)
+		}
+	}
+	if !foundSockets {
+		return listTmuxSocketPanes(ctx, "", "tmux-p")
+	}
+	return panes
+}
+
+func listTmuxSocketPanes(ctx context.Context, socket, localPrefix string) []TmuxPane {
 	cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cCtx, "tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{pane_title}\t#{pane_width}\t#{pane_height}\t#{pane_current_command}").Output()
+	const format = "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{pane_title}\t#{pane_width}\t#{pane_height}\t#{pane_current_command}\t#{session_attached}"
+	out, err := exec.CommandContext(cCtx, "tmux", tmuxArgs(socket, "list-panes", "-a", "-F", format)...).Output()
 	if err != nil {
 		return nil
 	}
 	var panes []TmuxPane
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		f := strings.Split(line, "\t")
-		if len(f) < 8 {
+		if len(f) < 9 {
 			continue
 		}
-		local := sanitizeLocal("tmux-p" + strings.TrimPrefix(f[0], "%"))
+		local := sanitizeLocal(localPrefix + strings.TrimPrefix(f[0], "%"))
 		if !proto.IsSafeLocalTerminal(local) {
 			continue
 		}
 		pid, _ := strconv.ParseUint(f[2], 10, 32)
 		cols, _ := strconv.ParseUint(f[5], 10, 16)
 		rows, _ := strconv.ParseUint(f[6], 10, 16)
-		panes = append(panes, TmuxPane{Local: local, PaneID: f[0], Session: f[1], PID: uint32(pid), Cwd: f[3], Title: f[4], Cols: uint16(max(1, cols)), Rows: uint16(max(1, rows)), Command: f[7]})
+		attached, _ := strconv.Atoi(strings.TrimSpace(f[8]))
+		panes = append(panes, TmuxPane{
+			Local: local, Socket: socket, PaneID: f[0], Session: f[1], PID: uint32(pid),
+			Cwd: f[3], Title: f[4], Cols: uint16(max(1, cols)), Rows: uint16(max(1, rows)),
+			Command: f[7], Attached: attached,
+		})
 	}
 	return panes
 }
 
-func defaultCaptureTmuxPane(ctx context.Context, paneID string) (string, error) {
+func defaultCaptureTmuxPane(ctx context.Context, p TmuxPane) (string, error) {
 	cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cCtx, "tmux", "capture-pane", "-p", "-e", "-t", paneID).Output()
+	out, err := exec.CommandContext(cCtx, "tmux", tmuxArgs(p.Socket, "capture-pane", "-p", "-e", "-t", p.PaneID)...).Output()
 	return string(out), err
+}
+
+func defaultSendTmuxText(ctx context.Context, p TmuxPane, text string) error {
+	cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if text != "" {
+		if out, err := exec.CommandContext(cCtx, "tmux", tmuxArgs(p.Socket, "send-keys", "-t", p.PaneID, "-l", "--", text)...).CombinedOutput(); err != nil {
+			return fmt.Errorf("tmux send-keys text: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+	}
+	if out, err := exec.CommandContext(cCtx, "tmux", tmuxArgs(p.Socket, "send-keys", "-t", p.PaneID, "Enter")...).CombinedOutput(); err != nil {
+		return fmt.Errorf("tmux send-keys Enter: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func herdrKeyToTmux(spec string) (string, bool, error) {
+	if strings.TrimSpace(spec) == "" || strings.ContainsAny(spec, " \t\r\n") {
+		return "", false, fmt.Errorf("invalid key spec %q", spec)
+	}
+	parts := strings.Split(spec, "+")
+	var ctrl, alt, shift bool
+	for _, mod := range parts[:len(parts)-1] {
+		switch strings.ToLower(mod) {
+		case "ctrl":
+			if ctrl {
+				return "", false, fmt.Errorf("duplicate ctrl modifier in %q", spec)
+			}
+			ctrl = true
+		case "alt":
+			if alt {
+				return "", false, fmt.Errorf("duplicate alt modifier in %q", spec)
+			}
+			alt = true
+		case "shift":
+			if shift {
+				return "", false, fmt.Errorf("duplicate shift modifier in %q", spec)
+			}
+			shift = true
+		default:
+			return "", false, fmt.Errorf("unsupported modifier %q in %q", mod, spec)
+		}
+	}
+	base := parts[len(parts)-1]
+	lower := strings.ToLower(base)
+	prefix := ""
+	if ctrl {
+		prefix += "C-"
+	}
+	if alt {
+		prefix += "M-"
+	}
+	if special, ok := tmuxSpecialKeys[lower]; ok {
+		if special == "Tab" && shift && !ctrl && !alt {
+			return "BTab", false, nil
+		}
+		if shift {
+			prefix += "S-"
+		}
+		return prefix + special, false, nil
+	}
+	if len(base) == 1 && base[0] >= 0x21 && base[0] <= 0x7e {
+		if !ctrl && !alt && !shift {
+			return base, true, nil
+		}
+		if !ctrl && !alt && shift && base[0] >= 'a' && base[0] <= 'z' {
+			return strings.ToUpper(base), true, nil
+		}
+		if shift {
+			prefix += "S-"
+		}
+		return prefix + base, false, nil
+	}
+	return "", false, fmt.Errorf("unsupported key spec %q", spec)
+}
+
+func defaultSendTmuxKeys(ctx context.Context, p TmuxPane, keys []string) error {
+	cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for _, spec := range keys {
+		k, lit, err := herdrKeyToTmux(spec)
+		if err != nil {
+			return err
+		}
+		var args []string
+		if lit {
+			args = tmuxArgs(p.Socket, "send-keys", "-t", p.PaneID, "-l", "--", k)
+		} else {
+			args = tmuxArgs(p.Socket, "send-keys", "-t", p.PaneID, "--", k)
+		}
+		if out, err := exec.CommandContext(cCtx, "tmux", args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("tmux send-keys %q: %w: %s", spec, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+func defaultResizeTmuxPane(ctx context.Context, p TmuxPane, cols, rows uint16) error {
+	cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cStr, rStr := strconv.Itoa(int(cols)), strconv.Itoa(int(rows))
+	_ = exec.CommandContext(cCtx, "tmux", tmuxArgs(p.Socket, "resize-window", "-t", p.PaneID, "-x", cStr, "-y", rStr)...).Run()
+	return exec.CommandContext(cCtx, "tmux", tmuxArgs(p.Socket, "resize-pane", "-t", p.PaneID, "-x", cStr, "-y", rStr)...).Run()
+}
+
+func (b *ObserveBackend) execTmuxRPC(ctx context.Context, p TmuxPane, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	switch cmd.Method {
+	case "terminal.send":
+		var before string
+		if cmd.WaitTimeoutMs != nil {
+			before, _ = b.opts.CaptureTmux(ctx, p)
+		}
+		if err := b.opts.SendTmuxText(ctx, p, cmd.Text); err != nil {
+			return nil, rpcErr(502, "tmux_error", err.Error())
+		}
+		turn := b.tmuxTurn.Add(1)
+		if cmd.WaitTimeoutMs != nil && *cmd.WaitTimeoutMs > 0 {
+			waitMs := min(*cmd.WaitTimeoutMs, uint64(15000))
+			deadline := time.Now().Add(time.Duration(waitMs) * time.Millisecond)
+			t := time.NewTicker(150 * time.Millisecond)
+			defer t.Stop()
+			for time.Now().Before(deadline) {
+				select {
+				case <-ctx.Done():
+					return &proto.BridgeRpcResult{Method: cmd.Method, Status: ptrStr("working"), Turn: &turn, Started: ptrBool(true)}, nil
+				case <-t.C:
+					if cur, err := b.opts.CaptureTmux(ctx, p); err == nil && cur != before {
+						return &proto.BridgeRpcResult{Method: cmd.Method, Status: ptrStr("working"), Turn: &turn, Started: ptrBool(true)}, nil
+					}
+				}
+			}
+		}
+		return &proto.BridgeRpcResult{Method: cmd.Method, Status: ptrStr("working"), Turn: &turn, Started: ptrBool(true)}, nil
+	case "terminal.keys":
+		if len(cmd.Keys) == 0 {
+			return nil, rpcErr(400, "invalid_params", "terminal.keys requires at least one key")
+		}
+		for _, spec := range cmd.Keys {
+			if _, _, err := herdrKeyToTmux(spec); err != nil {
+				return nil, rpcErr(400, "invalid_params", err.Error())
+			}
+		}
+		if err := b.opts.SendTmuxKeys(ctx, p, cmd.Keys); err != nil {
+			return nil, rpcErr(502, "tmux_error", err.Error())
+		}
+		turn := b.tmuxTurn.Add(1)
+		return &proto.BridgeRpcResult{Method: cmd.Method, Status: ptrStr("idle"), Turn: &turn}, nil
+	case "terminal.interrupt":
+		if err := b.opts.SendTmuxKeys(ctx, p, []string{"ctrl+c"}); err != nil {
+			return nil, rpcErr(502, "tmux_error", err.Error())
+		}
+		return &proto.BridgeRpcResult{Method: cmd.Method, Outcome: "stopped", Key: ptrStr("ctrl+c")}, nil
+	case "terminal.wait":
+		ms := uint64(5000)
+		if cmd.TimeoutMs != nil {
+			ms = min(*cmd.TimeoutMs, uint64(120000))
+		}
+		check := func() (*proto.BridgeRpcResult, bool) {
+			cur, err := b.opts.CaptureTmux(ctx, p)
+			turn := b.tmuxTurn.Load()
+			if err != nil {
+				ended := true
+				return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: p.Local, Ended: &ended, Reason: "exit", Turn: &turn}, true
+			}
+			if cmd.OutputContains != nil && strings.Contains(stripANSI(cur), *cmd.OutputContains) {
+				ended := false
+				return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: p.Local, Ended: &ended, Reason: "output", Status: ptrStr("idle"), Turn: &turn}, true
+			}
+			return nil, false
+		}
+		if res, done := check(); done {
+			return res, nil
+		}
+		deadline := time.Now().Add(time.Duration(ms) * time.Millisecond)
+		t := time.NewTicker(150 * time.Millisecond)
+		defer t.Stop()
+		for time.Now().Before(deadline) {
+			select {
+			case <-ctx.Done():
+				ended, turn := false, b.tmuxTurn.Load()
+				return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: p.Local, Ended: &ended, Reason: "timeout", Status: ptrStr("idle"), Turn: &turn}, nil
+			case <-t.C:
+				if res, done := check(); done {
+					return res, nil
+				}
+			}
+		}
+		ended, turn := false, b.tmuxTurn.Load()
+		return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: p.Local, Ended: &ended, Reason: "timeout", Status: ptrStr("idle"), Turn: &turn}, nil
+	default:
+		return nil, rpcErr(400, "invalid_params", "unsupported bridge rpc method: "+cmd.Method)
+	}
 }
 
 func tmuxToSummary(p TmuxPane) proto.NodeTerminalSummary {
@@ -695,13 +965,13 @@ func tmuxToSummary(p TmuxPane) proto.NodeTerminalSummary {
 		Local: p.Local, Origin: proto.TerminalOrigin{Kind: "external"},
 		State: liveStateFromFields(p.PID > 0, int(p.PID), nil, nil, ""), Cwd: p.Cwd, Title: cmp.Or(p.Title, p.Session),
 		Argv:   slices.DeleteFunc([]string{p.Command}, func(s string) bool { return s == "" }),
-		Labels: map[string]string{carrierLabelKey: "tmux", controlLabelKey: "observe_only", tmuxSessionKey: p.Session},
+		Labels: map[string]string{carrierLabelKey: "tmux", tmuxSessionKey: p.Session},
 		Cols:   p.Cols, Rows: p.Rows, Agent: detectAgentName(p.Command, p.Title), AgentStatus: "unknown",
 	}
 }
 
 func (b *ObserveBackend) snapshotTmux(ctx context.Context, p TmuxPane) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
-	vt, err := b.opts.CaptureTmux(ctx, p.PaneID)
+	vt, err := b.opts.CaptureTmux(ctx, p)
 	if err != nil {
 		return nil, rpcErr(404, "not_found", "tmux capture failed: "+err.Error())
 	}
@@ -722,26 +992,38 @@ type tmuxAttachStream struct{ cancel context.CancelFunc }
 func (t *tmuxAttachStream) Credit(uint32) error { return nil }
 func (t *tmuxAttachStream) Close()              { t.cancel() }
 
-func (b *ObserveBackend) attachTmux(ctx context.Context, p TmuxPane, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
+func (b *ObserveBackend) attachTmux(ctx context.Context, p TmuxPane, cols, rows uint16, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
 	sCtx, cancel := context.WithCancel(ctx)
-	last, err := b.opts.CaptureTmux(sCtx, p.PaneID)
+	curCols, curRows := p.Cols, p.Rows
+	if p.Attached == 0 && cols >= 20 && rows >= 5 && (cols != p.Cols || rows != p.Rows) {
+		if err := b.opts.ResizeTmux(sCtx, p, cols, rows); err == nil {
+			curCols, curRows = cols, rows
+		}
+	}
+	last, err := b.opts.CaptureTmux(sCtx, p)
 	if err != nil {
 		cancel()
 		return nil, false, rpcErr(404, "not_found", "tmux attach failed: "+err.Error())
 	}
+	var resizePayload [4]byte
+	binary.LittleEndian.PutUint16(resizePayload[0:2], curCols)
+	binary.LittleEndian.PutUint16(resizePayload[2:4], curRows)
 	go func() {
 		defer cancel()
+		if !emit(proto.WireResize, resizePayload[:]) {
+			return
+		}
 		if !emit(proto.WireData, []byte(strings.ReplaceAll(last, "\n", "\r\n"))) {
 			return
 		}
-		t := time.NewTicker(time.Second)
+		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
 		for {
 			select {
 			case <-sCtx.Done():
 				return
 			case <-t.C:
-				cur, err := b.opts.CaptureTmux(sCtx, p.PaneID)
+				cur, err := b.opts.CaptureTmux(sCtx, p)
 				if err != nil {
 					emit(proto.WireClose, nil)
 					return
@@ -755,7 +1037,7 @@ func (b *ObserveBackend) attachTmux(ctx context.Context, p TmuxPane, emit func(b
 			}
 		}
 	}()
-	return &tmuxAttachStream{cancel: cancel}, false, nil
+	return &tmuxAttachStream{cancel: cancel}, true, nil
 }
 
 func defaultListHostProcesses(ctx context.Context) []HostProcess {
