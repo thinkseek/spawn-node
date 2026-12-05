@@ -9,8 +9,12 @@
 //     R it started with; nothing live is ever deleted or rewritten.
 //   - web_lock W: the lockfile is the content-addressed object sha256:W
 //     (from a controller pack already unpacked, or fetched from the
-//     gateway); `npm ci --ignore-scripts` runs in web-deps/.staging-*
-//     outside any sandbox (F16), and the result is renamed to web-deps/<W>.
+//     gateway). Its format is detected from the bytes: package-lock.json
+//     (npm) is parsed by PackageJSONFromLock and `npm ci --ignore-scripts`
+//     runs in web-deps/.staging-*; pnpm-lock.yaml v9 is parsed by
+//     PackageJSONFromPnpmLock and the configured pnpm install runs with
+//     the verified flags in DefaultPnpmWebInstall. Either way the result
+//     is renamed to web-deps/<W>.
 //   - toolchain: `rustup toolchain install <channel>` under the node's $HOME.
 //   - pg: fixed at setup; a node that lacks it cannot sync it.
 package nodesync
@@ -39,9 +43,16 @@ type Config struct {
 	Root    string // $HOME/.spawn-node
 	Store   *cas.Store
 	Fetcher *artifacts.Fetcher
-	// WebInstall is the argv run in the staging directory, which holds
+	// WebInstall is the argv run in the npm staging directory, which holds
 	// package.json and package-lock.json; it must create node_modules.
 	WebInstall []string
+	// PnpmWebInstall is the argv run in the pnpm staging directory, which
+	// holds pnpm-lock.yaml (written verbatim), the package.json derived
+	// from its root importer and an empty pnpm-workspace.yaml; it must
+	// create node_modules and node_modules/.pnpm/lock.yaml. When nil,
+	// DefaultPnpmWebInstall is used. WebInstall and the npm path are
+	// unchanged for package-lock.json locks.
+	PnpmWebInstall []string
 	// ToolchainInstall is the argv to which the channel is appended.
 	ToolchainInstall []string
 	// Static holds fixed at setup (pg, and toolchain when not synced).
@@ -128,6 +139,9 @@ func New(cfg Config) (*Syncer, error) {
 	}
 	if cfg.WebInstall == nil {
 		cfg.WebInstall = DefaultWebInstall
+	}
+	if cfg.PnpmWebInstall == nil {
+		cfg.PnpmWebInstall = DefaultPnpmWebInstall
 	}
 	if cfg.ToolchainInstall == nil {
 		cfg.ToolchainInstall = DefaultToolchainInstall
@@ -505,7 +519,7 @@ func (s *Syncer) syncWeb(ctx context.Context, w string) error {
 	if proto.SHA256Hex(lock) != w {
 		return errors.New("lockfile changed on disk")
 	}
-	pkg, err := PackageJSONFromLock(lock)
+	format, err := detectLockFormat(lock)
 	if err != nil {
 		return err
 	}
@@ -519,6 +533,34 @@ func (s *Syncer) syncWeb(ctx context.Context, w string) error {
 			cas.RemoveTree(staging)
 		}
 	}()
+	switch format {
+	case lockFormatNPM:
+		if err := s.installWebNPM(ctx, staging, lock, w); err != nil {
+			return err
+		}
+	case lockFormatPnpm:
+		if err := s.installWebPnpm(ctx, staging, lock, w); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("web_lock %s: unsupported lock format %d", w, format)
+	}
+	if err := s.install("web-deps", staging, w); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+// installWebNPM is the existing package-lock.json path: derive package.json
+// from the lock's packages[""] root, write both files, run the configured
+// npm install, and verify node_modules exists and the lockfile was not
+// rewritten. Its behavior is unchanged by the pnpm support.
+func (s *Syncer) installWebNPM(ctx context.Context, staging string, lock []byte, w string) error {
+	pkg, err := PackageJSONFromLock(lock)
+	if err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(staging, "package-lock.json"), lock, 0o644); err != nil {
 		return err
 	}
@@ -534,10 +576,56 @@ func (s *Syncer) syncWeb(ctx context.Context, w string) error {
 	if b, err := os.ReadFile(filepath.Join(staging, "package-lock.json")); err != nil || proto.SHA256Hex(b) != w {
 		return errors.New("web install rewrote package-lock.json")
 	}
-	if err := s.install("web-deps", staging, w); err != nil {
+	return nil
+}
+
+// installWebPnpm is the pnpm-lock.yaml v9 path: derive a deterministic
+// package.json from the lock's root importer, write the lock back
+// verbatim, and write an empty pnpm-workspace.yaml. The empty workspace
+// file is the marker at which pnpm stops walking upward for configuration,
+// so a parent .npmrc or pnpm-workspace.yaml can never influence the install.
+// It runs the configured pnpm argv and verifies node_modules, the virtual
+// store's lock copy and the untouched content-addressed lockfile.
+func (s *Syncer) installWebPnpm(ctx context.Context, staging string, lock []byte, w string) error {
+	pkg, err := PackageJSONFromPnpmLock(lock)
+	if err != nil {
 		return err
 	}
-	ok = true
+	if err := os.WriteFile(filepath.Join(staging, "pnpm-lock.yaml"), lock, 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(staging, "package.json"), pkg, 0o644); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(staging, "pnpm-workspace.yaml"), nil, 0o644); err != nil {
+		return err
+	}
+	if err := s.runCmd(ctx, staging, s.cfg.PnpmWebInstall); err != nil {
+		return err
+	}
+	if !isDir(filepath.Join(staging, "node_modules")) {
+		return errors.New("pnpm web install made no node_modules")
+	}
+	lockCopy := filepath.Join(staging, "node_modules", ".pnpm", "lock.yaml")
+	fi, err := os.Stat(lockCopy)
+	if err != nil || !fi.Mode().IsRegular() {
+		return errors.New("pnpm web install made no node_modules/.pnpm/lock.yaml")
+	}
+	if b, err := os.ReadFile(filepath.Join(staging, "pnpm-lock.yaml")); err != nil || proto.SHA256Hex(b) != w {
+		return errors.New("web install rewrote pnpm-lock.yaml")
+	}
+	// Parity with scripts/web-install.sh --strict=web: the virtual store's
+	// lock copy must be byte-identical to the installed pnpm-lock.yaml.
+	if b, err := os.ReadFile(lockCopy); err != nil || !bytes.Equal(b, lock) {
+		return errors.New("pnpm node_modules/.pnpm/lock.yaml is not the installed pnpm-lock.yaml")
+	}
+	// Never freeze a tree that shares inodes with the pnpm content store:
+	// a customized argv without copy import could hardlink store files, and
+	// cas.MakeReadOnly would then chmod shared store inodes. This runs
+	// before syncWeb calls s.install, so a rejection removes staging only.
+	if err := rejectHardlinks(filepath.Join(staging, "node_modules")); err != nil {
+		return err
+	}
 	return nil
 }
 

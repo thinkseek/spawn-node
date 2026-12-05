@@ -49,8 +49,12 @@ type Config struct {
 	Tier                string   `json:"tier"`
 	// Sandbox: "namespace" (default, Linux) or "direct-unsafe" (no
 	// isolation at all: tests and development only).
-	Sandbox          string            `json:"sandbox"`
-	WebInstall       []string          `json:"web_install"`
+	Sandbox    string   `json:"sandbox"`
+	WebInstall []string `json:"web_install"`
+	// PnpmWebInstall overrides the pnpm argv for pnpm-lock.yaml web locks;
+	// empty/nil selects nodesync.DefaultPnpmWebInstall. WebInstall stays
+	// the npm package-lock.json argv and is unchanged.
+	PnpmWebInstall   []string          `json:"pnpm_web_install,omitempty"`
 	ToolchainInstall []string          `json:"toolchain_install"`
 	Git              string            `json:"git"`
 	DrainTimeout     string            `json:"drain_timeout,omitempty"`
