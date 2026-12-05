@@ -626,8 +626,13 @@ func TestRedactArgvSplitSecretFlags(t *testing.T) {
 		},
 		{
 			name: "curl sensitive headers with and without spaces",
-			in:   []string{"curl", "-H", "Authorization: CustomOpaqueScheme xyz987", "-H", "X-Access-Token:raw123", "--header=X-Api-Key:raw456", "-HX-Auth-Token:raw789", "-H", "Accept: application/json", "X-Access-Token:opaqueVal99", "https://example.com/a", "host:8080"},
-			want: []string{"curl", "-H", "Authorization: " + agentobs.Redacted, "-H", "X-Access-Token:" + agentobs.Redacted, "--header=X-Api-Key:" + agentobs.Redacted, "-HX-Auth-Token:" + agentobs.Redacted, "-H", "Accept: application/json", "X-Access-Token:" + agentobs.Redacted, "https://example.com/a", "host:8080"},
+			in:   []string{"curl", "-H", "Authorization: CustomOpaqueScheme xyz987", "-H", "X-Access-Token:raw123", "--header=X-Api-Key:raw456", "-HX-Auth-Token:raw789", "-H", "Accept: application/json", "X-Access-Token:opaqueVal99", "https://example.com/a", "host:8080", "token://example.com/path"},
+			want: []string{"curl", "-H", "Authorization: " + agentobs.Redacted, "-H", "X-Access-Token:" + agentobs.Redacted, "--header=X-Api-Key:" + agentobs.Redacted, "-HX-Auth-Token:" + agentobs.Redacted, "-H", "Accept: application/json", "X-Access-Token:" + agentobs.Redacted, "https://example.com/a", "host:8080", "token://example.com/path"},
+		},
+		{
+			name: "explicit header slash-slash values and RFC 9110 tchar header names",
+			in:   []string{"curl", "-H", "X-Access-Token://opaqueSlash1", "--header=X-Access-Token://opaqueSlash2", "-HX-Access-Token://opaqueSlash3", "-H", "X!Access-Token:bangSecret", "X!Access-Token:bangStandalone"},
+			want: []string{"curl", "-H", "X-Access-Token:" + agentobs.Redacted, "--header=X-Access-Token:" + agentobs.Redacted, "-HX-Access-Token:" + agentobs.Redacted, "-H", "X!Access-Token:" + agentobs.Redacted, "X!Access-Token:" + agentobs.Redacted},
 		},
 	}
 	for _, tc := range cases {

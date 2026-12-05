@@ -500,7 +500,9 @@ func TestLiveSmokeUniversalDiscoveryAndTtyd(t *testing.T) {
 		socketDirCreated = ts.tmpDir
 	}
 
-	if err := stream.WriteInput([]byte("echo SPAWN_TTYD_SMOKE_OK\r")); err != nil {
+	// Send tmux prefix Ctrl-b % before echo to prove send-keys -H delivers raw
+	// bytes directly to the pinned pane while ttyd remains read-only (window stays 1 pane).
+	if err := stream.WriteInput([]byte("\x02%echo SPAWN_TTYD_SMOKE_OK\r")); err != nil {
 		_ = stream.Close()
 		t.Fatalf("WriteInput: %v", err)
 	}
@@ -523,6 +525,10 @@ func TestLiveSmokeUniversalDiscoveryAndTtyd(t *testing.T) {
 	_ = stream.Close()
 	if !foundMarker {
 		t.Fatalf("did not observe SPAWN_TTYD_SMOKE_OK in ttyd output: %q", seenOutput.String())
+	}
+	afterCtrlBPanes, err := listTmuxPanes(ctx, comp.tmuxBin, tmuxSock)
+	if err != nil || len(afterCtrlBPanes) != 1 {
+		t.Fatalf("expected Ctrl-b %% NOT to split tmux window (1 pane), err=%v len=%d", err, len(afterCtrlBPanes))
 	}
 	if socketDirCreated != "" {
 		if _, statErr := os.Stat(socketDirCreated); !os.IsNotExist(statErr) {
@@ -553,20 +559,24 @@ func TestLiveSmokeUniversalDiscoveryAndTtyd(t *testing.T) {
 		_ = st2.Close()
 		t.Fatal("expected WriteInput to fail closed immediately after tmux split-window")
 	}
-	splitClosed := make(chan error, 1)
+	splitClosed := make(chan bool, 1)
 	go func() {
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer drainCancel()
 		for {
 			_, fErr := st2.NextFrame(drainCtx)
 			if fErr != nil {
-				splitClosed <- fErr
+				splitClosed <- (drainCtx.Err() == nil)
 				return
 			}
 		}
 	}()
 	select {
-	case <-splitClosed:
+	case cleanEOF := <-splitClosed:
+		if !cleanEOF {
+			_ = st2.Close()
+			t.Fatal("ephemeral ttyd stream timed out waiting for split-window teardown")
+		}
 	case <-time.After(3500 * time.Millisecond):
 		_ = st2.Close()
 		t.Fatal("expected ephemeral ttyd stream to close immediately after tmux split-window")
@@ -579,8 +589,57 @@ func TestLiveSmokeUniversalDiscoveryAndTtyd(t *testing.T) {
 	}
 
 	_, _, multiErr := openTtydTmuxStream(ctx, comp.ttydBin, comp.tmuxBin, target, 80, 24)
-	if multiErr == nil || multiErr.Kind != "pane_not_isolated" {
-		t.Fatalf("expected openTtydTmuxStream on multi-pane window to fail with pane_not_isolated, got %+v", multiErr)
+	if multiErr == nil || multiErr.Status != 409 || multiErr.Kind != "pane_not_isolated" {
+		t.Fatalf("expected openTtydTmuxStream on multi-pane window to fail with 409 pane_not_isolated, got %+v", multiErr)
+	}
+
+	// Verify remain-on-exit dead pane is rejected with 404 not_found rather than passing preflight.
+	deadMeta, err := exec.Command(comp.tmuxBin, "-S", tmuxSock, "new-window", "-P", "-F", "#{session_id}\t#{window_id}\t#{pane_id}", "-t", target.SessionID, "/bin/sh").CombinedOutput()
+	if err != nil {
+		t.Fatalf("new-window for remain-on-exit test failed: %v (%s)", err, string(deadMeta))
+	}
+	deadCols := strings.SplitN(strings.TrimSpace(string(deadMeta)), "\t", 3)
+	if len(deadCols) != 3 {
+		t.Fatalf("unexpected dead window metadata: %q", string(deadMeta))
+	}
+	deadTarget := tmuxPaneTarget{Socket: tmuxSock, SessionID: deadCols[0], WindowID: deadCols[1], PaneID: deadCols[2]}
+	if err := exec.Command(comp.tmuxBin, "-S", tmuxSock, "set-option", "-w", "-t", deadTarget.WindowID, "remain-on-exit", "on").Run(); err != nil {
+		t.Fatalf("set remain-on-exit on failed: %v", err)
+	}
+	if err := exec.Command(comp.tmuxBin, "-S", tmuxSock, "send-keys", "-t", deadTarget.PaneID, "exit", "Enter").Run(); err != nil {
+		t.Fatalf("send exit to dead-pane candidate failed: %v", err)
+	}
+	deadReady := false
+	for i := 0; i < 40; i++ {
+		stOut, stErr := exec.Command(comp.tmuxBin, "-S", tmuxSock, "display-message", "-p", "-t", deadTarget.PaneID, "#{pane_dead}").Output()
+		if stErr == nil && strings.TrimSpace(string(stOut)) == "1" {
+			deadReady = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !deadReady {
+		t.Fatal("pane did not transition to pane_dead=1 under remain-on-exit")
+	}
+	if deadErr := verifySinglePaneTmuxTarget(ctx, comp.tmuxBin, deadTarget); deadErr == nil || deadErr.Status != 404 || deadErr.Kind != "not_found" {
+		t.Fatalf("expected 404 not_found on remain-on-exit dead pane, got %+v", deadErr)
+	}
+
+	// Verify sole pane migrated out of a vanishing session returns 409 pane_not_isolated (not 404).
+	moverMeta, err := exec.Command(comp.tmuxBin, "-S", tmuxSock, "new-session", "-d", "-P", "-F", "#{session_id}\t#{window_id}\t#{pane_id}", "-s", "mover", "/bin/sh").CombinedOutput()
+	if err != nil {
+		t.Fatalf("new-session mover failed: %v (%s)", err, string(moverMeta))
+	}
+	moverCols := strings.SplitN(strings.TrimSpace(string(moverMeta)), "\t", 3)
+	if len(moverCols) != 3 {
+		t.Fatalf("unexpected mover metadata: %q", string(moverMeta))
+	}
+	moverTarget := tmuxPaneTarget{Socket: tmuxSock, SessionID: moverCols[0], WindowID: moverCols[1], PaneID: moverCols[2]}
+	if err := exec.Command(comp.tmuxBin, "-S", tmuxSock, "join-pane", "-s", moverTarget.PaneID, "-t", target.WindowID).Run(); err != nil {
+		t.Fatalf("join-pane mover failed: %v", err)
+	}
+	if migErr := verifySinglePaneTmuxTarget(ctx, comp.tmuxBin, moverTarget); migErr == nil || migErr.Status != 409 || migErr.Kind != "pane_not_isolated" {
+		t.Fatalf("expected 409 pane_not_isolated when pane migrated out of vanished session, got %+v", migErr)
 	}
 }
 

@@ -44,30 +44,36 @@ func RedactString(s string) string {
 	return out
 }
 
-func isHTTPHeaderName(s string) bool {
-	if s == "" {
+func isHTTPTokenChar(c byte) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
+}
+
+func isHTTPHeaderName(s string, standalone bool) bool {
+	if s == "" || (standalone && s[0] == '-') {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if i == 0 && !isAlnum {
-			return false
-		}
-		if !isAlnum && c != '-' && c != '_' {
+		if !isHTTPTokenChar(s[i]) {
 			return false
 		}
 	}
 	return true
 }
 
-func redactHeaderArg(raw string) (string, bool) {
+func redactHeaderArg(raw string, standalone bool) (string, bool) {
 	colon := strings.IndexByte(raw, ':')
 	if colon <= 0 {
 		return "", false
 	}
 	hdrName := strings.TrimSpace(raw[:colon])
-	if !isHTTPHeaderName(hdrName) {
+	if !isHTTPHeaderName(hdrName, standalone) {
 		return "", false
 	}
 	lowerHdr := strings.ToLower(hdrName)
@@ -79,7 +85,7 @@ func redactHeaderArg(raw string) (string, bool) {
 		return "", false
 	}
 	valPart := raw[colon+1:]
-	if strings.HasPrefix(valPart, "//") {
+	if standalone && strings.HasPrefix(valPart, "//") {
 		return "", false
 	}
 	lead := ""
@@ -120,14 +126,14 @@ func RedactArgv(argv []string) []string {
 				red = "-p" + Redacted
 			}
 		} else if strings.HasPrefix(tok, "-H") && len(tok) > 2 {
-			if hdrRed, ok := redactHeaderArg(tok[2:]); ok {
+			if hdrRed, ok := redactHeaderArg(tok[2:], false); ok {
 				red = "-H" + hdrRed
 			}
 		} else if eq := strings.IndexByte(tok, '='); eq > 2 && strings.HasPrefix(tok, "--") {
 			flagName := strings.ToLower(tok[2:eq])
 			val := tok[eq+1:]
 			if flagName == "header" {
-				if hdrRed, ok := redactHeaderArg(val); ok {
+				if hdrRed, ok := redactHeaderArg(val, false); ok {
 					red = tok[:eq+1] + hdrRed
 				}
 			} else if flagName == "password" || flagName == "passwd" || secretName(strings.ReplaceAll(flagName, "-", "_")) {
@@ -135,7 +141,7 @@ func RedactArgv(argv []string) []string {
 					red = tok[:eq+1] + Redacted
 				}
 			}
-		} else if hdrRed, ok := redactHeaderArg(tok); ok {
+		} else if hdrRed, ok := redactHeaderArg(tok, true); ok {
 			red = hdrRed
 		}
 		out[i] = red
@@ -172,7 +178,7 @@ func RedactArgv(argv []string) []string {
 			}
 		case "-h", "--header":
 			if tok == "-H" || lowerTok == "--header" {
-				if hdrRed, ok := redactHeaderArg(next); ok {
+				if hdrRed, ok := redactHeaderArg(next, false); ok {
 					out[i+1] = hdrRed
 					i++
 				}
