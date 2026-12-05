@@ -450,12 +450,16 @@ func TestSyncerDerivedPlatformHolds(t *testing.T) {
 		Derived: derived,
 	})
 
-	// New clones Derived and drops empty values.
-	if v, ok := s.cfg.Derived["empty"]; ok || v != "" {
-		t.Fatalf("Derived clone kept an empty-value entry: %v", s.cfg.Derived)
+	// New snapshots Derived into the Syncer's own guarded map, drops empty
+	// values and detaches Config from the caller's map.
+	if s.cfg.Derived != nil {
+		t.Fatalf("New did not detach Config.Derived from the caller map: %v", s.cfg.Derived)
 	}
-	if s.cfg.Derived["os"] != "linux" || s.cfg.Derived["arch"] != "x86_64" || len(s.cfg.Derived) != 2 {
-		t.Fatalf("Derived clone = %v, want os=linux arch=x86_64", s.cfg.Derived)
+	if v, ok := s.derived["empty"]; ok || v != "" {
+		t.Fatalf("Derived snapshot kept an empty-value entry: %v", s.derived)
+	}
+	if s.derived["os"] != "linux" || s.derived["arch"] != "x86_64" || len(s.derived) != 2 {
+		t.Fatalf("Derived snapshot = %v, want os=linux arch=x86_64", s.derived)
 	}
 
 	for _, tc := range []struct {
@@ -521,7 +525,7 @@ func TestSyncerDerivedCloneImmuneToCallerMutation(t *testing.T) {
 	s := newEnvSyncer(t, root, Config{Derived: caller})
 
 	if !s.Has("os", "linux") || !s.Has("arch", "x86_64") {
-		t.Fatalf("initial derived holds not satisfied: %v", s.cfg.Derived)
+		t.Fatalf("initial derived holds not satisfied: %v", s.derived)
 	}
 
 	caller["os"] = "macos"
@@ -543,5 +547,84 @@ func TestSyncerDerivedCloneImmuneToCallerMutation(t *testing.T) {
 	}
 	if s.Has("new", "value") {
 		t.Error("caller-added key leaked into the cloned Derived")
+	}
+}
+
+// A non-nil but empty caller Derived map is snapshotted as nil and never
+// aliased: mutating that map after New has no effect. SetDerived then
+// replaces the snapshot (its argument is cloned too) and can clear it back
+// to nil/empty.
+func TestSyncerDerivedEmptyMapAliasingAndSetDerived(t *testing.T) {
+	root := t.TempDir()
+	caller := map[string]string{} // non-nil empty, as a caller may pass
+	s := newEnvSyncer(t, root, Config{Derived: caller})
+
+	if s.derived != nil {
+		t.Fatalf("empty Derived snapshot = %v, want nil", s.derived)
+	}
+	if s.cfg.Derived != nil {
+		t.Fatalf("Config.Derived still references the caller map: %v", s.cfg.Derived)
+	}
+	caller["os"] = "linux" // post-New mutation of the originally empty map
+	if s.Has("os", "linux") {
+		t.Fatal("mutating the caller's empty Derived map after New affected Has")
+	}
+
+	// SetDerived installs a fresh snapshot the gate checks use.
+	s.SetDerived(map[string]string{"os": "linux", "arch": "x86_64"})
+	if !s.Has("os", "linux") || !s.Has("arch", "x86_64") {
+		t.Fatalf("SetDerived did not install the holds: %v", s.derived)
+	}
+
+	// The map passed to SetDerived is cloned: later caller mutation is isolated.
+	live := map[string]string{"os": "linux"}
+	s.SetDerived(live)
+	live["os"] = "macos"
+	live["arch"] = "arm64"
+	delete(live, "os")
+	if !s.Has("os", "linux") {
+		t.Error("post-SetDerived mutation changed the cloned os hold")
+	}
+	if s.Has("os", "macos") || s.Has("arch", "aarch64") {
+		t.Error("post-SetDerived mutation leaked into Has")
+	}
+
+	// An all-empty argument clears the snapshot (cloneDerived returns nil).
+	s.SetDerived(map[string]string{"os": "", "arch": ""})
+	if s.derived != nil {
+		t.Fatalf("all-empty SetDerived did not clear the snapshot: %v", s.derived)
+	}
+	if s.Has("os", "linux") || s.Has("arch", "x86_64") {
+		t.Error("cleared Derived still satisfies platform holds")
+	}
+
+	// A nil argument also clears.
+	s.SetDerived(nil)
+	if s.derived != nil {
+		t.Fatalf("SetDerived(nil) left snapshot %v", s.derived)
+	}
+}
+
+// An explicit empty Static hold is present in Holds() and therefore wins by
+// key presence: it suppresses the Derived value for the same key, while a key
+// absent from Holds() still falls back to Derived. Both the derived value
+// and an empty requirement value are rejected for the explicit-empty key.
+func TestSyncerExplicitEmptyStaticSuppressesDerived(t *testing.T) {
+	root := t.TempDir()
+	s := newEnvSyncer(t, root, Config{
+		Static:  map[string]string{"os": ""},
+		Derived: map[string]string{"os": "linux", "arch": "x86_64"},
+	})
+	if v, ok := s.Holds()["os"]; !ok || v != "" {
+		t.Fatalf("Holds()[os] = %q present=%v, want present empty", v, ok)
+	}
+	if s.Has("os", "linux") {
+		t.Error("explicit empty Static os must suppress Derived os=linux")
+	}
+	if s.Has("os", "") {
+		t.Error(`Has("os", "") must be false for an empty requirement value`)
+	}
+	if !s.Has("arch", "x86_64") {
+		t.Error("Derived arch=x86_64 fallback must still apply when os is explicitly empty")
 	}
 }

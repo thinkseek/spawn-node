@@ -332,6 +332,14 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	n.gcPol = pol
 	n.policyMu.Unlock()
 	if st.eff != nil {
+		// The rebuilt spec carries the reloaded labels (a labels change is a
+		// spec key, so st.eff is set and base is st.eff here). Refresh the
+		// label-derived platform holds gate admission checks before the new
+		// spec/pools are published, so a label-only reload flips os/arch
+		// holds without a restart.
+		if n.Syncer != nil {
+			n.Syncer.SetDerived(base.DerivedPlatformHolds())
+		}
 		_ = n.Budget.SetTotal(tmpfsTotal) // cannot fail: CheckTmpfsBudget passed
 		n.Loop.SetSpecPoolsTmpfs(body, pools, tmpfsTotal)
 	}

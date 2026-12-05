@@ -49,10 +49,11 @@ type Config struct {
 	// Derived holds are platform facts computed from spec.Labels (for
 	// example "os" -> "linux"/"macos" and "arch" -> "x86_64"/"aarch64").
 	// They satisfy Has(key, value) for gate requirements when the key is
-	// not explicitly held in Static/Holds, but they are never included in
+	// absent from the explicit Holds, but they are never included in
 	// Holds(), so the wire spec.holds the node registers is unchanged. New
-	// copies the map (dropping empty values); the caller may mutate its own
-	// map afterwards without affecting the Syncer.
+	// snapshots the map through cloneDerived (a fresh map with empty entries
+	// dropped) and detaches Config from the caller's map; SetDerived
+	// replaces the snapshot on a config reload.
 	Derived map[string]string
 	// Env is the environment handed to the install commands. When nil,
 	// New inherits only a strict allowlist from the process environment:
@@ -81,6 +82,43 @@ var (
 type Syncer struct {
 	cfg Config
 	mu  sync.Mutex
+
+	// derivedMu guards derived, the snapshot of Config.Derived (platform
+	// holds computed from spec.Labels). It is a separate lock from mu
+	// because mu is held across slow Sync installs: Has and SetDerived
+	// must never block on a running sync.
+	derivedMu sync.RWMutex
+	derived   map[string]string
+}
+
+// cloneDerived returns a fresh map containing only the non-empty entries of
+// in (both key and value non-empty). It returns nil when in is nil/empty or
+// every entry has an empty value, so a non-nil empty caller map is never
+// retained or aliased by the Syncer.
+func cloneDerived(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		if key != "" && value != "" {
+			out[key] = value
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// SetDerived replaces the label-derived platform holds with a fresh clone
+// of derived; a nil or all-empty map clears them. It is safe to call from a
+// config reload while gates are running. Has reads the snapshot under
+// derivedMu and never takes the sync mutex.
+func (s *Syncer) SetDerived(derived map[string]string) {
+	s.derivedMu.Lock()
+	defer s.derivedMu.Unlock()
+	s.derived = cloneDerived(derived)
 }
 
 // New creates cargo-homes/, web-deps/ and toolchains/ under root.
@@ -97,18 +135,12 @@ func New(cfg Config) (*Syncer, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	// Snapshot Derived into a fresh map with empty values dropped, so a
-	// later mutation of the caller's map (or reuse of the same Config map)
-	// cannot race or change what Has reports.
-	if len(cfg.Derived) > 0 {
-		derived := make(map[string]string, len(cfg.Derived))
-		for key, value := range cfg.Derived {
-			if value != "" {
-				derived[key] = value
-			}
-		}
-		cfg.Derived = derived
-	}
+	// Snapshot Derived into the Syncer's own guarded map and detach the
+	// Config from the caller's map entirely: even a non-nil empty
+	// Derived map (map[string]string{}) must not be aliased or reachable
+	// through cfg after New returns.
+	derived := cloneDerived(cfg.Derived)
+	cfg.Derived = nil
 	if cfg.Env == nil {
 		cfg.Env = defaultEnv()
 	} else {
@@ -128,7 +160,7 @@ func New(cfg Config) (*Syncer, error) {
 			return nil, err
 		}
 	}
-	return &Syncer{cfg: cfg}, nil
+	return &Syncer{cfg: cfg, derived: derived}, nil
 }
 
 // envAllowlist is the complete set of host variables inherited by sync
@@ -199,12 +231,15 @@ func (s *Syncer) Has(key, value string) bool {
 	if value == "" {
 		return false
 	}
-	// Explicit holds (Static plus the live registry/web_lock/toolchain
-	// versions) win over label-derived platform holds.
-	if v, ok := s.Holds()[key]; ok && v != "" {
+	// An explicit hold (Static plus the live registry/web_lock/toolchain
+	// versions) wins by key presence: even an explicit empty value suppresses
+	// label-derived fallback, matching the gateway's effective_holds merge.
+	if v, ok := s.Holds()[key]; ok {
 		return v == value
 	}
-	return s.cfg.Derived[key] == value
+	s.derivedMu.RLock()
+	defer s.derivedMu.RUnlock()
+	return s.derived[key] == value
 }
 
 func isDir(p string) bool {
