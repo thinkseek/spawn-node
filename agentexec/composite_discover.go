@@ -182,10 +182,10 @@ func (d *CompositeDiscovery) ListTerminals(ctx context.Context) ([]proto.NodeTer
 			claimed[pid] = struct{}{}
 		}
 		appendSummary(tm, universalRoute{
-			kind:       routeKindTmux,
-			origin:     tm.Origin,
-			hasTtyd:    tm.ControlMode.Mode == "observe_with_ttyd",
-			tmux:       tgt,
+			kind:    routeKindTmux,
+			origin:  tm.Origin,
+			hasTtyd: tm.ControlMode.Mode == "observe_with_ttyd",
+			tmux:    tgt,
 		})
 	}
 
