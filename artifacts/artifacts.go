@@ -52,8 +52,73 @@ type Fetcher struct {
 	// refusal metrics change.
 	OnTelemetry func()
 
-	mu    sync.Mutex
-	stats transport.Counters
+	mu       sync.Mutex
+	stats    transport.Counters
+	inFlight map[cas.Digest]*digestSlot
+}
+
+type digestSlot struct {
+	sem  chan struct{} // cap 1; send acquires, recv releases
+	refs int
+}
+
+func (f *Fetcher) acquireDigest(ctx context.Context, d cas.Digest) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	if f.inFlight == nil {
+		f.inFlight = make(map[cas.Digest]*digestSlot)
+	}
+	s := f.inFlight[d]
+	if s == nil {
+		s = &digestSlot{sem: make(chan struct{}, 1)}
+		f.inFlight[d] = s
+	}
+	s.refs++
+	f.mu.Unlock()
+
+	dropRef := func() {
+		f.mu.Lock()
+		s.refs--
+		if s.refs == 0 && f.inFlight[d] == s {
+			delete(f.inFlight, d)
+		}
+		f.mu.Unlock()
+	}
+	select {
+	case s.sem <- struct{}{}:
+		return func() {
+			<-s.sem
+			dropRef()
+		}, nil
+	case <-ctx.Done():
+		dropRef()
+		return nil, ctx.Err()
+	}
+}
+
+func (f *Fetcher) cached(ns string, d cas.Digest, removeCorrupt bool) (FetchStats, bool, error) {
+	if !f.Store.Has(d) {
+		return FetchStats{}, false, nil
+	}
+	if err := f.Store.Verify(d); err == nil {
+		if err := f.Store.Touch(ns, d); err != nil {
+			return FetchStats{}, false, err
+		}
+		p := f.Store.Path(d)
+		var size int64
+		if fi, lerr := os.Lstat(p); lerr == nil && fi.Mode().IsRegular() {
+			size = fi.Size()
+		}
+		f.recordCASHit(size)
+		return FetchStats{Path: p, Bytes: size, CacheHit: true}, true, nil
+	}
+	if removeCorrupt {
+		f.logf("artifacts: stored %s does not verify; fetching again", d)
+		_ = os.Remove(f.Store.Path(d))
+	}
+	return FetchStats{}, false, nil
 }
 
 // Error codes a job reports as wrapper_error.
@@ -114,21 +179,20 @@ func (f *Fetcher) FetchWithStats(ctx context.Context, ns string, a proto.Artifac
 	if _, err := d.NewHash(); err != nil {
 		return FetchStats{}, &Error{CodeFetchFailed, a.Digest, err}
 	}
-	if f.Store.Has(d) {
-		if err := f.Store.Verify(d); err == nil {
-			if err := f.Store.Touch(ns, d); err != nil {
-				return FetchStats{}, err
-			}
-			p := f.Store.Path(d)
-			var size int64
-			if fi, lerr := os.Lstat(p); lerr == nil && fi.Mode().IsRegular() {
-				size = fi.Size()
-			}
-			f.recordCASHit(size)
-			return FetchStats{Path: p, Bytes: size, CacheHit: true}, nil
-		}
-		f.logf("artifacts: stored %s does not verify; fetching again", d)
-		_ = os.Remove(f.Store.Path(d))
+	if st, ok, err := f.cached(ns, d, false); err != nil {
+		return FetchStats{}, err
+	} else if ok {
+		return st, nil
+	}
+	release, err := f.acquireDigest(ctx, d)
+	if err != nil {
+		return FetchStats{}, &Error{CodeFetchFailed, a.Digest, err}
+	}
+	defer release()
+	if st, ok, err := f.cached(ns, d, true); err != nil {
+		return FetchStats{}, err
+	} else if ok {
+		return st, nil
 	}
 	attempts := f.Attempts
 	if attempts == 0 {

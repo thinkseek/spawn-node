@@ -225,3 +225,151 @@ func TestRegistryManifestSignedOnly(t *testing.T) {
 		t.Fatal("a manifest signed by another key was believed")
 	}
 }
+
+func TestFetchConcurrentSameDigestDeduplicates(t *testing.T) {
+	e := setup(t)
+	data := blob(64_000)
+	a := art(data)
+	e.gw.PutArtifact(a.Digest, data)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var onceStart, onceRelease sync.Once
+	releaseAll := func() { onceRelease.Do(func() { close(release) }) }
+	t.Cleanup(releaseAll)
+
+	e.gw.ServeArtifact = func(_ http.ResponseWriter, r *http.Request, digest string) bool {
+		if digest == a.Digest {
+			onceStart.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+		return false
+	}
+
+	const n = 8
+	stats := make([]artifacts.FetchStats, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		stats[0], errs[0] = e.fetcher.FetchWithStats(context.Background(), cas.NSArtifacts, a)
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial artifact fetch to block")
+	}
+
+	for i := 1; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			stats[idx], errs[idx] = e.fetcher.FetchWithStats(context.Background(), cas.NSArtifacts, a)
+		}(i)
+	}
+	time.Sleep(30 * time.Millisecond)
+	releaseAll()
+	wg.Wait()
+
+	var hits, misses int
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("caller %d failed: %v", i, errs[i])
+		}
+		got, rerr := os.ReadFile(stats[i].Path)
+		if rerr != nil || !bytes.Equal(got, data) {
+			t.Fatalf("caller %d stored bytes differ: err=%v len=%d", i, rerr, len(got))
+		}
+		if stats[i].CacheHit {
+			hits++
+		} else {
+			misses++
+		}
+	}
+	if misses != 1 || hits != n-1 {
+		t.Fatalf("misses=%d hits=%d, want 1 and %d", misses, hits, n-1)
+	}
+	if gets := e.gw.ArtifactGets(a.Digest); gets != 1 {
+		t.Fatalf("ArtifactGets = %d, want 1", gets)
+	}
+	if _, err := os.Stat(e.store.PartialPath(cas.MustDigest(a.Digest))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected partial file state: %v", err)
+	}
+}
+
+func TestFetchWaiterRespectsContextCancel(t *testing.T) {
+	e := setup(t)
+	data := blob(32_000)
+	a := art(data)
+	e.gw.PutArtifact(a.Digest, data)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var onceStart, onceRelease sync.Once
+	releaseAll := func() { onceRelease.Do(func() { close(release) }) }
+	t.Cleanup(releaseAll)
+
+	e.gw.ServeArtifact = func(_ http.ResponseWriter, r *http.Request, digest string) bool {
+		if digest == a.Digest {
+			onceStart.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		}
+		return false
+	}
+
+	done1 := make(chan error, 1)
+	var st1 artifacts.FetchStats
+	go func() {
+		var err error
+		st1, err = e.fetcher.FetchWithStats(context.Background(), cas.NSArtifacts, a)
+		done1 <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for leader fetch")
+	}
+
+	waitCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := e.fetcher.FetchWithStats(waitCtx, cas.NSArtifacts, a)
+		done2 <- err
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+
+	select {
+	case err2 := <-done2:
+		var ae *artifacts.Error
+		if !errors.As(err2, &ae) || ae.Code != artifacts.CodeFetchFailed || !errors.Is(err2, context.Canceled) {
+			t.Fatalf("waiter error = %v, want *artifacts.Error(%s) wrapping context.Canceled", err2, artifacts.CodeFetchFailed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled waiter did not unblock before leader completed")
+	}
+
+	releaseAll()
+	select {
+	case err1 := <-done1:
+		if err1 != nil || st1.CacheHit {
+			t.Fatalf("leader error=%v cacheHit=%v", err1, st1.CacheHit)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader did not finish")
+	}
+	if gets := e.gw.ArtifactGets(a.Digest); gets != 1 {
+		t.Fatalf("ArtifactGets = %d, want 1", gets)
+	}
+}

@@ -627,9 +627,13 @@ func Run(ctx context.Context, o Options) error {
 	}()
 	n.Submitter.Leases = n.Leases
 
+	fetchGW := o.Gateway.CloneTransport()
+	if fetchGW != nil && fetchGW.Client != nil {
+		defer fetchGW.Client.CloseIdleConnections()
+	}
 	fetcher := &artifacts.Fetcher{
 		Store:       store,
-		Gateway:     o.Gateway,
+		Gateway:     fetchGW,
 		Primary:     primary,
 		HTTPS:       o.HTTPS,
 		Logf:        logf,

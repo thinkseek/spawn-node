@@ -46,9 +46,9 @@ func (e *Executor) HoldBase(ctx context.Context, holder, repo, base string, urls
 				unpin()
 				var ae *artifacts.Error
 				if errors.As(err, &ae) {
-					return "", nil, fmt.Errorf("baseline_bundle: %s: %v", ae.Code, err)
+					return "", nil, fmt.Errorf("baseline_bundle: %s: %w", ae.Code, err)
 				}
-				return "", nil, fmt.Errorf("baseline_bundle: %v", err)
+				return "", nil, fmt.Errorf("baseline_bundle: %w", err)
 			}
 			if err := m.Unbundle(ctx, fs.Path); err != nil {
 				unpin()
@@ -66,6 +66,7 @@ func (e *Executor) HoldBase(ctx context.Context, holder, repo, base string, urls
 		unpin()
 		return "", nil, err
 	}
+	_, _ = m.MarkWarm(ctx, base)
 	return m.Dir, func() {
 		_ = m.Release(context.Background(), ref)
 		unpin()

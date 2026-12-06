@@ -259,13 +259,67 @@ func (e *Executor) Mirror(ctx context.Context, repo string) (*mirror.Mirror, err
 	return m, nil
 }
 
-// WarmBases is the default repository's warm_bases (for the beat).
+// WarmBases returns up to mirror.MaxWarm unique warm base commits across all
+// initialized repository mirrors, ordered by most recently updated warm list
+// first (ties broken deterministically by repo name).
 func (e *Executor) WarmBases() []string {
-	m, err := e.Mirror(context.Background(), DefaultRepo)
+	reposDir := filepath.Join(e.cfg.Root, "repos")
+	entries, err := os.ReadDir(reposDir)
 	if err != nil {
 		return nil
 	}
-	return m.WarmBases(context.Background())
+	type warmRepo struct {
+		name  string
+		mtime time.Time
+	}
+	var cands []warmRepo
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		name, ok := strings.CutSuffix(ent.Name(), ".git")
+		if !ok || name == "" {
+			continue
+		}
+		dir := filepath.Join(reposDir, ent.Name())
+		if _, err := os.Stat(filepath.Join(dir, "HEAD")); err != nil {
+			continue
+		}
+		fi, err := os.Stat(filepath.Join(dir, "spawn-warm-bases"))
+		if err != nil {
+			continue
+		}
+		cands = append(cands, warmRepo{name: name, mtime: fi.ModTime()})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if !cands[i].mtime.Equal(cands[j].mtime) {
+			return cands[i].mtime.After(cands[j].mtime)
+		}
+		return cands[i].name < cands[j].name
+	})
+	ctx := context.Background()
+	var out []string
+	seen := make(map[string]struct{}, mirror.MaxWarm)
+	for _, c := range cands {
+		m, err := e.Mirror(ctx, c.name)
+		if err != nil {
+			continue
+		}
+		for _, base := range m.WarmBases(ctx) {
+			if !mirror.ValidCommit(base) {
+				continue
+			}
+			if _, dup := seen[base]; dup {
+				continue
+			}
+			seen[base] = struct{}{}
+			out = append(out, base)
+			if len(out) >= mirror.MaxWarm {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 // InUse is the R and W of running jobs (GC keeps them).
