@@ -275,6 +275,10 @@ const (
 	segmentMinSize   = 8 << 20 // only segment fresh artifacts >= 8 MiB
 )
 
+var segBufPool = sync.Pool{
+	New: func() any { return new([64 << 10]byte) },
+}
+
 // download appends to the partial file, resuming with Range when part of
 // it is already there, until the server says it is complete.
 func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactURL) (int64, int, error) {
@@ -463,31 +467,37 @@ type segmentPlan struct {
 	start, end int64
 }
 
-// writeSegmented writes the already-open first chunk at offset 0, pre-sizes
-// part to total, and downloads the remaining chunks with up to
-// segmentWorkers concurrent Range requests, each written at its offset via
-// WriteAt. Every chunk read feeds the shared no-progress watchdog.
+// writeSegmented stages the already-open first chunk and the remaining
+// segments in part.seg, pre-sized to total so each WriteAt lands at its range
+// offset. A complete staging file is promoted to part atomically. On failure,
+// only a fully written contiguous prefix is promoted, never a sparse tail.
+// Every chunk read feeds the shared no-progress watchdog.
 func (f *Fetcher) writeSegmented(ctx context.Context, rawURL, part string, total int64, firstBody io.Reader, prog *transport.Progress) (int64, int, error) {
-	// Create (or open) the partial first, then pre-size it so WriteAt
-	// offsets are valid and Commit sees the final length; unfilled holes
-	// are impossible because every segment is written and length-checked.
-	out, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE, 0o600)
+	segPart := part + ".seg"
+	out, err := os.OpenFile(segPart, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return 0, http.StatusPartialContent, err
 	}
+	promoted := false
+	defer func() {
+		if !promoted {
+			_ = os.Remove(segPart)
+		}
+	}()
 	if err := out.Truncate(total); err != nil {
 		_ = out.Close()
 		return 0, http.StatusPartialContent, err
 	}
-	closeOut := func() { _ = out.Close() }
+	segCtx, segCancel := context.WithCancel(ctx)
+	defer segCancel()
 
 	firstN, err := copySegmentAt(out, 0, int64(segmentChunkSize), firstBody, prog)
 	if err != nil {
-		closeOut()
+		_ = out.Close()
 		return 0, http.StatusPartialContent, err
 	}
 	if firstN != int64(segmentChunkSize) {
-		closeOut()
+		_ = out.Close()
 		return 0, http.StatusPartialContent, fmt.Errorf("segment 0: wrote %d bytes, want %d", firstN, segmentChunkSize)
 	}
 
@@ -499,6 +509,8 @@ func (f *Fetcher) writeSegmented(ctx context.Context, rawURL, part string, total
 		}
 		plans = append(plans, segmentPlan{index: len(plans) + 1, start: start, end: end})
 	}
+	done := make([]bool, len(plans)+1)
+	done[0] = true
 
 	var (
 		wg       sync.WaitGroup
@@ -512,6 +524,7 @@ func (f *Fetcher) writeSegmented(ctx context.Context, rawURL, part string, total
 			firstErr = err
 		}
 		errMu.Unlock()
+		segCancel()
 	}
 	for _, p := range plans {
 		wg.Add(1)
@@ -519,13 +532,13 @@ func (f *Fetcher) writeSegmented(ctx context.Context, rawURL, part string, total
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
-			case <-ctx.Done():
-				setErr(ctx.Err())
+			case <-segCtx.Done():
+				setErr(segCtx.Err())
 				return
 			}
 			defer func() { <-sem }()
 			hdr := http.Header{"Range": []string{fmt.Sprintf("bytes=%d-%d", p.start, p.end)}}
-			resp, err := f.open(ctx, rawURL, hdr)
+			resp, err := f.open(segCtx, rawURL, hdr)
 			if err != nil {
 				setErr(fmt.Errorf("segment %d: %w", p.index, err))
 				return
@@ -549,19 +562,43 @@ func (f *Fetcher) writeSegmented(ctx context.Context, rawURL, part string, total
 			}
 			if n != want {
 				setErr(fmt.Errorf("segment %d: wrote %d of %d bytes", p.index, n, want))
+				return
 			}
+			done[p.index] = true
 		}(p)
 	}
 	wg.Wait()
-	if err := out.Close(); err != nil {
-		return 0, http.StatusPartialContent, err
-	}
+	closeErr := out.Close()
 	errMu.Lock()
-	defer errMu.Unlock()
-	if firstErr != nil {
-		return 0, http.StatusPartialContent, firstErr
+	errToReturn := firstErr
+	errMu.Unlock()
+	if closeErr == nil && errToReturn == nil {
+		if err := os.Rename(segPart, part); err != nil {
+			return 0, http.StatusPartialContent, err
+		}
+		promoted = true
+		return total, http.StatusPartialContent, nil
 	}
-	return total, http.StatusPartialContent, nil
+
+	var contiguousEnd int64
+	for i := 0; i < len(done) && done[i]; i++ {
+		if i == 0 {
+			contiguousEnd = segmentChunkSize
+		} else {
+			contiguousEnd = plans[i-1].end + 1
+		}
+	}
+	if closeErr == nil && contiguousEnd > 0 && contiguousEnd < total {
+		if err := os.Truncate(segPart, contiguousEnd); err == nil {
+			if err := os.Rename(segPart, part); err == nil {
+				promoted = true
+			}
+		}
+	}
+	if errToReturn == nil {
+		errToReturn = closeErr
+	}
+	return 0, http.StatusPartialContent, errToReturn
 }
 
 // sectionWriter is an io.Writer that appends at a fixed advancing offset
@@ -583,7 +620,9 @@ func (s *sectionWriter) Write(p []byte) (int, error) {
 func copySegmentAt(w io.WriterAt, off, want int64, r io.Reader, prog *transport.Progress) (int64, error) {
 	section := &sectionWriter{w: w, off: off}
 	limited := io.LimitReader(prog.Reader(r), want+1)
-	return io.CopyBuffer(section, limited, make([]byte, 64<<10))
+	bp := segBufPool.Get().(*[64 << 10]byte)
+	defer segBufPool.Put(bp)
+	return io.CopyBuffer(section, limited, bp[:])
 }
 
 // open sends the GET: relative targets go to the gateway with the

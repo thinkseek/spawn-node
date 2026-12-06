@@ -417,6 +417,62 @@ func TestLocalRefusals(t *testing.T) {
 	}
 }
 
+func TestL0BudgetUsesCeilingAndResolvedMount(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		capMB, costMB     int64
+		chargeMB, mountMB int64
+	}{
+		{name: "smaller grant accepted above ceiling", capMB: 49152, costMB: 40960, chargeMB: 40960, mountMB: 36864},
+		{name: "larger grant capped at ceiling", capMB: 49152, costMB: 53248, chargeMB: 53248, mountMB: 49152},
+		{name: "small node ceiling enforced", capMB: 16384, costMB: 53248, chargeMB: 53248, mountMB: 16384},
+		{name: "omitted cost uses cap plus headroom", capMB: 36864, chargeMB: 40960, mountMB: 36864},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.exec.SetLimits(tc.capMB, 0)
+			ctl := h.controller(fakeGate{SleepS: 30}, nil)
+			g := h.grant(1, ctl, 60, func(g *proto.Grant) {
+				if tc.costMB == 0 {
+					delete(g.Cost, "tmpfs_mb")
+				} else {
+					g.Cost["tmpfs_mb"] = tc.costMB
+				}
+			})
+			charge, mount := resolveL0Budget(g, tc.capMB)
+			if charge != tc.chargeMB || mount != tc.mountMB {
+				t.Fatalf("resolveL0Budget = (%d, %d), want (%d, %d)", charge, mount, tc.chargeMB, tc.mountMB)
+			}
+			if got := h.exec.Charge(g); got != tc.chargeMB {
+				t.Fatalf("Charge = %d, want %d", got, tc.chargeMB)
+			}
+			started, err := h.exec.Start(g, h.dir(g))
+			if err != nil {
+				t.Fatalf("valid grant refused: %v", err)
+			}
+			j := started.(*Job)
+			if j.charge != tc.chargeMB {
+				t.Errorf("job charge = %d, want %d", j.charge, tc.chargeMB)
+			}
+			backing, ok := j.backing.(Tmpfs)
+			if !ok || backing.SizeMB != tc.mountMB {
+				t.Errorf("job backing = %#v, want Tmpfs{SizeMB:%d}", j.backing, tc.mountMB)
+			}
+			if j.gateCapMB != tc.mountMB {
+				t.Errorf("job floor cap = %d, want resolved mount %d", j.gateCapMB, tc.mountMB)
+			}
+			if got := h.exec.cfg.Budget.Used(); got != tc.chargeMB {
+				t.Errorf("reserved = %d, want %d", got, tc.chargeMB)
+			}
+			j.Cancel("fenced")
+			h.wait(j)
+			if got := h.exec.cfg.Budget.Used(); got != 0 {
+				t.Fatalf("reservation not released: %d", got)
+			}
+		})
+	}
+}
+
 // F4: a free-space floor over the tmpfs cap would make every gate exit 5;
 // the node refuses to start it.
 func TestFloorOverCap(t *testing.T) {
@@ -439,11 +495,34 @@ func TestFloorOverCap(t *testing.T) {
 		over         bool
 	}{
 		{16, 16384, false}, {17, 16384, true}, {16, 16383, true}, {0, 0, false},
+		{36, 36864, false}, {37, 36864, true},
 		{1 << 54, 16384, true}, {1<<63 - 1, 1<<63 - 1, true}, {1<<53 - 1, 1<<63 - 1, false}, {1 << 53, 1<<63 - 1, true},
 	} {
 		if got := FloorOverCap(tc.floor, tc.capMB); got != tc.over {
 			t.Errorf("FloorOverCap(%d GiB, %d MiB) = %v, want %v", tc.floor, tc.capMB, got, tc.over)
 		}
+	}
+}
+
+func TestFloorOverCapUsesResolvedL0Mount(t *testing.T) {
+	h := newHarness(t)
+	h.exec.SetLimits(49152, 0)
+	ctl := h.controller(fakeGate{}, nil)
+	g := h.grant(1, ctl, 60, func(g *proto.Grant) {
+		g.Cost["tmpfs_mb"] = 40960
+		g.Env["SPAWN_GATE_MIN_FREE_GB"] = "37"
+	})
+	started, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatalf("grant below the node ceiling but with a valid resolved mount was refused: %v", err)
+	}
+	j := started.(*Job)
+	if j.gateCapMB != 36864 {
+		t.Fatalf("job floor cap = %d, want mounted tmpfs 36864", j.gateCapMB)
+	}
+	h.wait(j)
+	if meta, _ := h.read(g); !strings.Contains(meta, `"wrapper_error":"floor_over_cap"`) {
+		t.Fatalf("37 GiB floor did not use resolved 36 GiB mount: %s", meta)
 	}
 }
 
