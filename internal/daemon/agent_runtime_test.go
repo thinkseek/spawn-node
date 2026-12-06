@@ -65,9 +65,12 @@ func TestSweepJobDirs(t *testing.T) {
 	}
 }
 
-// The spec advertises agent-runtime "2" with agents, and agent-jail only
-// when the probe passed (never off Linux): a configured agent-jail is
-// dropped.
+// The spec advertises agent-runtime "2" with agents and context-pack "1"
+// (the r2 context-pack path), both only once an engine home exists;
+// agent-jail is advertised only when the probe passed (never off Linux):
+// a configured agent-jail is dropped. Without a valid home the
+// context-pack key is absent, so the gate's context-pack equals '1'
+// predicate (a missing key coalesces to the empty string) fails closed.
 func TestEffectiveSpecAgentRuntime(t *testing.T) {
 	base := &spec.Spec{V: 1, Name: "n", CellID: "c0",
 		CapacitiesTotal: spec.Ordered[int64]{{K: "gate_sandbox", V: 0}, {K: "agent_claude", V: 2}},
@@ -90,16 +93,17 @@ func TestEffectiveSpecAgentRuntime(t *testing.T) {
 		return m, n
 	}
 	m, n := eff(homed, "")
-	if m["agent-runtime"] != "2" || m["agent-jail"] != "" || n != 2 {
+	if m["agent-runtime"] != "2" || m["context-pack"] != agentexec.ContextPackVersion || m["agent-jail"] != "" || n != 2 {
 		t.Fatalf("no jail: %v %d", m, n)
 	}
-	if m, _ = eff(homed, "bwrap built-for-codex"); m["agent-jail"] != "bwrap built-for-codex" || m["agent-runtime"] != "2" {
+	if m, _ = eff(homed, "bwrap built-for-codex"); m["agent-jail"] != "bwrap built-for-codex" || m["agent-runtime"] != "2" || m["context-pack"] != "1" {
 		t.Fatalf("jail: %v", m)
 	}
 	// M4: no engine homes is runtime 1 only (its pools stay); with homes,
 	// an engine whose home is missing, relative or not a directory is no
-	// pool, and without one homed engine no runtime 2 is advertised.
-	if m, n = eff(&Config{}, "bwrap 0.11.0"); m["agent-runtime"] != "" || m["agent-jail"] != "" || n != 2 {
+	// pool, and without one homed engine no runtime 2 (nor context-pack)
+	// is advertised.
+	if m, n = eff(&Config{}, "bwrap 0.11.0"); m["agent-runtime"] != "" || m["context-pack"] != "" || m["agent-jail"] != "" || n != 2 {
 		t.Fatalf("no homes: %v %d", m, n)
 	}
 	file := filepath.Join(home, "file")
@@ -108,7 +112,7 @@ func TestEffectiveSpecAgentRuntime(t *testing.T) {
 	}
 	for _, h := range []string{filepath.Join(home, "missing"), "relative/home", file} {
 		c := &Config{AgentEngineHomes: map[string]string{"claude": h, "codex": home}}
-		if m, n = eff(c, "bwrap 0.11.0"); m["agent-runtime"] != "" || m["agent-jail"] != "" || n != 0 {
+		if m, n = eff(c, "bwrap 0.11.0"); m["agent-runtime"] != "" || m["context-pack"] != "" || m["agent-jail"] != "" || n != 0 {
 			t.Fatalf("home %q: %v agent_claude=%d", h, m, n)
 		}
 	}
