@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -158,6 +159,131 @@ func TestPartialRangeResume(t *testing.T) {
 	if r := e.gw.Ranges(); len(r) != 2 || r[1] != "bytes=10000-" {
 		t.Fatalf("ranges %v", r)
 	}
+}
+
+func requireNotExist(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s unexpectedly exists or cannot be checked: %v", path, err)
+	}
+}
+
+func TestDownloadSegmentedPartialFailurePreservesContiguousPrefixAndResumes(t *testing.T) {
+	e := setup(t)
+	e.fetcher.Attempts = 1
+	data := blob(9 << 20)
+	a := art(data)
+	e.gw.PutArtifact(a.Digest, data)
+
+	var failSegments atomic.Bool
+	failSegments.Store(true)
+	e.gw.ServeArtifact = func(w http.ResponseWriter, r *http.Request, digest string) bool {
+		if digest == a.Digest && failSegments.Load() && r.Header.Get("Range") != "bytes=0-4194303" {
+			http.Error(w, "segment unavailable", http.StatusServiceUnavailable)
+			return true
+		}
+		return false
+	}
+
+	_, err := e.fetcher.Fetch(context.Background(), cas.NSArtifacts, a)
+	var ae *artifacts.Error
+	if !errors.As(err, &ae) || ae.Code != artifacts.CodeFetchFailed {
+		t.Fatalf("first download error = %v, want *artifacts.Error(%s)", err, artifacts.CodeFetchFailed)
+	}
+	part := e.store.PartialPath(cas.MustDigest(a.Digest))
+	got, err := os.ReadFile(part)
+	if err != nil {
+		t.Fatalf("read contiguous partial prefix: %v", err)
+	}
+	if len(got) != 4<<20 || !bytes.Equal(got, data[:4<<20]) {
+		t.Fatalf("partial prefix length/content = %d bytes, want exact verified first %d bytes", len(got), 4<<20)
+	}
+	requireNotExist(t, part+".seg")
+
+	failSegments.Store(false)
+	p, err := e.fetcher.Fetch(context.Background(), cas.NSArtifacts, a)
+	if err != nil {
+		t.Fatalf("resume failed: %v", err)
+	}
+	got, err = os.ReadFile(p)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("resumed object failed SHA-256 content check: len=%d err=%v", len(got), err)
+	}
+	resumed := false
+	for _, r := range e.gw.Ranges() {
+		if r == "bytes=4194304-" {
+			resumed = true
+		}
+	}
+	if !resumed {
+		t.Fatalf("resume Range missing from %v; want bytes=4194304-", e.gw.Ranges())
+	}
+	requireNotExist(t, part+".seg")
+}
+
+func TestDownloadSegmentedChunk0FailureLeavesNoCorruptPart(t *testing.T) {
+	e := setup(t)
+	e.fetcher.Attempts = 1
+	data := blob(9 << 20)
+	a := art(data)
+	e.gw.PutArtifact(a.Digest, data)
+
+	var abortChunk0 atomic.Bool
+	abortChunk0.Store(true)
+	e.gw.ServeArtifact = func(w http.ResponseWriter, r *http.Request, digest string) bool {
+		if digest == a.Digest && abortChunk0.Load() && r.Header.Get("Range") == "bytes=0-4194303" {
+			w.Header().Set("Content-Range", "bytes 0-4194303/"+itoa(len(data)))
+			w.Header().Set("Content-Length", itoa(4<<20))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(data[:1<<20])
+			return true
+		}
+		return false
+	}
+
+	_, err := e.fetcher.Fetch(context.Background(), cas.NSArtifacts, a)
+	var ae *artifacts.Error
+	if !errors.As(err, &ae) || ae.Code != artifacts.CodeFetchFailed {
+		t.Fatalf("chunk 0 download error = %v, want *artifacts.Error(%s)", err, artifacts.CodeFetchFailed)
+	}
+	part := e.store.PartialPath(cas.MustDigest(a.Digest))
+	requireNotExist(t, part)
+	requireNotExist(t, part+".seg")
+
+	abortChunk0.Store(false)
+	p, err := e.fetcher.Fetch(context.Background(), cas.NSArtifacts, a)
+	if err != nil {
+		t.Fatalf("retry after chunk 0 failure: %v", err)
+	}
+	got, err := os.ReadFile(p)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("retried object differs: len=%d err=%v", len(got), err)
+	}
+}
+
+func TestDownloadSegmentedRepeatedCancelReportsFetchFailedNotDigestMismatch(t *testing.T) {
+	e := setup(t)
+	e.fetcher.Attempts = 2
+	e.fetcher.NoProgress = 40 * time.Millisecond
+	data := blob(9 << 20)
+	a := art(data)
+	e.gw.PutArtifact(a.Digest, data)
+
+	e.gw.ServeArtifact = func(_ http.ResponseWriter, r *http.Request, digest string) bool {
+		if digest == a.Digest && r.Header.Get("Range") != "bytes=0-4194303" {
+			<-r.Context().Done()
+			return true
+		}
+		return false
+	}
+
+	_, err := e.fetcher.Fetch(context.Background(), cas.NSArtifacts, a)
+	var ae *artifacts.Error
+	if !errors.As(err, &ae) || ae.Code != artifacts.CodeFetchFailed {
+		t.Fatalf("repeated cancellation error = %v, want *artifacts.Error(%s), never %s", err, artifacts.CodeFetchFailed, artifacts.CodeDigestMismatch)
+	}
+	part := e.store.PartialPath(cas.MustDigest(a.Digest))
+	requireNotExist(t, part+".seg")
 }
 
 // An absolute https:// URL (a presigned object-store URL) is fetched with

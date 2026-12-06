@@ -99,7 +99,7 @@ type Config struct {
 	Home       string
 	RustupHome string
 	GatePGBin  string // SPAWN_GATE_PG_BIN (N252: /data00/spawn-toolchain/bin, F18)
-	GateCapMB  int64  // the outer tmpfs of a gate (16 384)
+	GateCapMB  int64  // upper ceiling on a gate's outer tmpfs (16 384)
 	MinFreeGB  int64  // SPAWN_GATE_MIN_FREE_GB unless the grant sets it (8)
 
 	Env   result.Env // reported in the metadata
@@ -380,18 +380,27 @@ func (e *Executor) use(r, w string, delta int) {
 	}
 }
 
-// Charge is a grant's tmpfs charge in MB: cost.tmpfs_mb, or the gate's cap
-// plus 4 GiB of headroom when the grant names none.
+// Charge is a grant's scheduler tmpfs charge in MB: cost.tmpfs_mb, or the
+// gate's cap plus 4 GiB of headroom when the grant names none.
 func (e *Executor) Charge(g *proto.Grant) int64 {
 	capMB, _ := e.Limits()
-	return chargeOf(g, capMB)
+	chargeMB, _ := resolveL0Budget(g, capMB)
+	return chargeMB
 }
 
-func chargeOf(g *proto.Grant, capMB int64) int64 {
+// resolveL0Budget returns the scheduler budget charge (chargeMB) and actual
+// outer tmpfs mount size (mountMB) for an L0 gate. A grant's cost.tmpfs_mb
+// names both usable cap and HeadroomMB; the node's gate_cap_mb is strictly
+// an upper ceiling on mountMB, never a refusal floor.
+func resolveL0Budget(g *proto.Grant, capMB int64) (chargeMB, mountMB int64) {
 	if v, ok := g.Cost["tmpfs_mb"]; ok && v > 0 {
-		return v
+		usable := v - HeadroomMB
+		if usable <= 0 {
+			usable = v
+		}
+		return v, min(capMB, usable)
 	}
-	return capMB + HeadroomMB
+	return capMB + HeadroomMB, capMB
 }
 
 // SetLimits replaces gate_cap_mb and min_free_gb (0: the defaults) for
@@ -475,6 +484,7 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	}
 	var backing Backing
 	var charge int64
+	mountMB := capMB
 	if hasAsk && ask.Tier == tiers.L1 {
 		// Spilled to L1 (scratch_mb): a directory, no tmpfs.
 		if e.cfg.Tiers == nil {
@@ -486,12 +496,9 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		}
 		backing = Dir{Path: filepath.Join(lease.Root, "spawn-node", "gate", id)}
 	} else {
-		charge = chargeOf(g, capMB)
+		charge, mountMB = resolveL0Budget(g, capMB)
 		if charge > proto.MaxTmpfsBudgetMB { // its bytes (charge << 20) would not fit int64
 			return nil, fmt.Errorf("%w: tmpfs_mb %d over %d", heartbeat.ErrRefused, charge, int64(proto.MaxTmpfsBudgetMB))
-		}
-		if charge < capMB {
-			return nil, fmt.Errorf("%w: tmpfs_mb %d is below the gate's cap %d", heartbeat.ErrRefused, charge, capMB)
 		}
 		if e.cfg.Tiers != nil {
 			_, err = e.cfg.Tiers.Reserve(id, tiers.Ask{Tier: tiers.L0, MB: charge})
@@ -501,7 +508,7 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
 		}
-		backing = Tmpfs{SizeMB: capMB}
+		backing = Tmpfs{SizeMB: mountMB}
 	}
 	slot, ok := e.takeSlot()
 	if !ok {
@@ -514,7 +521,7 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	j := &Job{e: e, g: g, id: id, dir: resultDir, slot: slot, charge: charge, backing: backing, gateCapMB: capMB, minFreeGB: minFree,
+	j := &Job{e: e, g: g, id: id, dir: resultDir, slot: slot, charge: charge, backing: backing, gateCapMB: mountMB, minFreeGB: minFree,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), started: e.cfg.Now(), code: -1}
 	if e.cfg.Watchdog != nil {
 		// Under the tier rules from its reservation on: a gate still
@@ -544,8 +551,8 @@ type Job struct {
 	slot    string
 	charge  int64
 	backing Backing
-	// gateCapMB and minFreeGB are the executor's limits when the grant
-	// was accepted.
+	// gateCapMB is the resolved L0 mount size (the configured cap for L1);
+	// minFreeGB is the executor's limit when the grant was accepted.
 	gateCapMB int64
 	minFreeGB int64
 	ctx       context.Context
