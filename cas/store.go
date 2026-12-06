@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -48,7 +47,57 @@ var DefaultQuotas = map[string]int64{
 	NSBaseCache: 50 << 30,
 }
 
-var nameRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._:-]{0,127}$`)
+var ioBufPool = sync.Pool{
+	New: func() any { return new([64 << 10]byte) },
+}
+
+func isValidName(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	c := s[0]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c = s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func checkDigestAlgo(d Digest) error {
+	switch d.Algo {
+	case SHA256:
+		return nil
+	case BLAKE3:
+		return ErrAlgoUnavailable
+	}
+	return fmt.Errorf("cas: algorithm %q", d.Algo)
+}
+
+func isCleanAbsUnix(p string) bool {
+	if filepath.Separator != '/' || len(p) < 2 || p[0] != '/' || p[len(p)-1] == '/' {
+		return false
+	}
+	for i := 1; i < len(p); {
+		slash := strings.IndexByte(p[i:], '/')
+		var seg string
+		if slash < 0 {
+			seg = p[i:]
+			i = len(p)
+		} else {
+			seg = p[i : i+slash]
+			i += slash + 1
+		}
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
 
 // Store is one spawn-cas root.
 type Store struct {
@@ -101,6 +150,39 @@ func ensurePlainDir(path string, perm os.FileMode) error {
 }
 
 func verifyNoSymlinkUnderRoot(root, target string) error {
+	if isCleanAbsUnix(root) && isCleanAbsUnix(target) && (target == root || (len(target) > len(root) && target[len(root)] == '/' && strings.HasPrefix(target, root))) {
+		rfi, err := os.Lstat(root)
+		if err != nil {
+			return err
+		}
+		if rfi.Mode()&os.ModeSymlink != 0 || !rfi.IsDir() {
+			return fmt.Errorf("%w: %s", ErrNotPlain, root)
+		}
+		if target == root {
+			return nil
+		}
+		for pos := len(root) + 1; pos < len(target); {
+			slash := strings.IndexByte(target[pos:], '/')
+			end := len(target)
+			if slash >= 0 {
+				end = pos + slash
+			}
+			cur := target[:end]
+			fi, err := os.Lstat(cur)
+			if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: %s", ErrNotPlain, cur)
+			}
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if slash < 0 {
+				break
+			}
+			pos = end + 1
+		}
+		return nil
+	}
+
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return err
@@ -126,8 +208,11 @@ func verifyNoSymlinkUnderRoot(root, target string) error {
 	if rel == "." {
 		return nil
 	}
+	sep := string(filepath.Separator)
 	cur := absRoot
-	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+	for rest := rel; rest != ""; {
+		var seg string
+		seg, rest, _ = strings.Cut(rest, sep)
 		if seg == "" || seg == "." {
 			continue
 		}
@@ -197,10 +282,16 @@ func Open(root string) (*Store, error) {
 
 // Path is where the object d lives (whether or not it exists).
 func (s *Store) Path(d Digest) string {
+	if isCleanAbsUnix(s.Root) && isValidDigestLayout(d) && strings.IndexByte(d.Hex, '/') < 0 && strings.IndexByte(d.Hex, '.') < 0 {
+		return s.Root + "/objects/" + d.Algo + "/" + d.Hex[:2] + "/" + d.Hex
+	}
 	return filepath.Join(s.Root, "objects", d.Algo, d.Hex[:2], d.Hex)
 }
 
 func (s *Store) accessPath(ns string, d Digest) string {
+	if isCleanAbsUnix(s.Root) && isValidName(ns) && isValidDigestLayout(d) && strings.IndexByte(d.Hex, '/') < 0 && strings.IndexByte(d.Hex, '.') < 0 {
+		return s.Root + "/access/" + ns + "/" + d.Algo + "/" + d.Hex
+	}
 	return filepath.Join(s.Root, "access", ns, d.Algo, d.Hex)
 }
 
@@ -260,11 +351,23 @@ func verifyReader(r io.Reader, d Digest) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	n, err := io.CopyBuffer(h, r, make([]byte, 64<<10))
+	bp := ioBufPool.Get().(*[64 << 10]byte)
+	n, err := io.CopyBuffer(h, r, bp[:])
+	ioBufPool.Put(bp)
 	if err != nil {
 		return n, err
 	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != d.Hex {
+	var sumBuf [64]byte
+	sum := h.Sum(sumBuf[:0])
+	if len(sum)*2 <= 128 {
+		var hexBuf [128]byte
+		hexN := hex.Encode(hexBuf[:], sum)
+		if string(hexBuf[:hexN]) != d.Hex {
+			return n, &MismatchError{Want: d, Got: string(hexBuf[:hexN])}
+		}
+		return n, nil
+	}
+	if got := hex.EncodeToString(sum); got != d.Hex {
 		return n, &MismatchError{Want: d, Got: got}
 	}
 	return n, nil
@@ -273,7 +376,7 @@ func verifyReader(r io.Reader, d Digest) (int64, error) {
 // Touch records a use of d in namespace ns (the LRU clock is the store's,
 // not atime), refusing symlinks under access/.
 func (s *Store) Touch(ns string, d Digest) error {
-	if !nameRE.MatchString(ns) {
+	if !isValidName(ns) {
 		return fmt.Errorf("cas: namespace %q", ns)
 	}
 	if !isValidDigestLayout(d) {
@@ -307,6 +410,9 @@ func (s *Store) TempFile(pattern string) (*os.File, error) {
 }
 
 func (s *Store) verifyTmpPath(tmpPath string) error {
+	if isCleanAbsUnix(s.Root) && isCleanAbsUnix(tmpPath) && len(tmpPath) > len(s.Root)+5 && strings.HasPrefix(tmpPath, s.Root) && tmpPath[len(s.Root):len(s.Root)+5] == "/tmp/" {
+		return verifyNoSymlinkUnderRoot(s.Root, tmpPath)
+	}
 	tmpRoot := filepath.Join(s.Root, "tmp")
 	absTmpRoot, err := filepath.Abs(tmpRoot)
 	if err != nil {
@@ -337,7 +443,7 @@ func (s *Store) Commit(ns, tmpPath string, want Digest) (string, error) {
 // CommitWithStats verifies tmpPath against want with O_NOFOLLOW, deduplicates
 // if already stored validly on disk, and records access in ns.
 func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, error) {
-	if !nameRE.MatchString(ns) {
+	if !isValidName(ns) {
 		return PutResult{}, fmt.Errorf("cas: namespace %q", ns)
 	}
 	if !isValidDigestLayout(want) {
@@ -431,25 +537,30 @@ func (s *Store) Put(ns string, r io.Reader, want Digest) (string, error) {
 
 // PutWithStats stores r under want and reports byte count and deduplication hit.
 func (s *Store) PutWithStats(ns string, r io.Reader, want Digest) (PutResult, error) {
-	if _, err := want.NewHash(); err != nil {
+	if err := checkDigestAlgo(want); err != nil {
 		return PutResult{}, err
 	}
-	if !nameRE.MatchString(ns) {
+	if !isValidName(ns) {
 		return PutResult{}, fmt.Errorf("cas: namespace %q", ns)
 	}
-	if s.Has(want) {
-		if fi, err := os.Lstat(s.Path(want)); err == nil && fi.Mode().IsRegular() {
-			if err := s.Touch(ns, want); err != nil {
-				return PutResult{}, err
+	if isValidDigestLayout(want) {
+		p := s.Path(want)
+		if verifyNoSymlinkUnderRoot(s.Root, p) == nil {
+			if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() {
+				if err := s.Touch(ns, want); err != nil {
+					return PutResult{}, err
+				}
+				return PutResult{Path: p, Digest: want, Size: fi.Size(), Deduped: true}, nil
 			}
-			return PutResult{Path: s.Path(want), Digest: want, Size: fi.Size(), Deduped: true}, nil
 		}
 	}
 	f, err := s.TempFile("put-*")
 	if err != nil {
 		return PutResult{}, err
 	}
-	_, werr := io.CopyBuffer(f, r, make([]byte, 64<<10))
+	bp := ioBufPool.Get().(*[64 << 10]byte)
+	_, werr := io.CopyBuffer(f, r, bp[:])
+	ioBufPool.Put(bp)
 	cerr := f.Close()
 	if werr != nil || cerr != nil {
 		_ = os.Remove(f.Name())
@@ -473,7 +584,7 @@ func (s *Store) PutBytesWithStats(ns string, b []byte) (PutResult, error) {
 // Pin writes pins/<owner>/<name>: one digest per line (tmp + rename). It
 // never interleaves with a GC pass (see pinMu).
 func (s *Store) Pin(owner, name string, ds []Digest) error {
-	if !nameRE.MatchString(owner) || !nameRE.MatchString(name) {
+	if !isValidName(owner) || !isValidName(name) {
 		return fmt.Errorf("cas: pin %q/%q: bad name", owner, name)
 	}
 	s.pinMu.Lock()
