@@ -877,6 +877,7 @@ func Run(ctx context.Context, o Options) error {
 		OnFault:              n.MarkTelemetryDirty,
 		LaunchesPath:         filepath.Join(st.Dir, agentexec.LaunchesFile),
 		HandoverPath:         filepath.Join(st.Dir, hotreload.ManifestFile),
+		HandoverGrants:       n.Leases.SignedGrants,
 		SnapshotMaterializer: snapMaterializer,
 		CheckpointPusher:     checkpointPusher,
 		OnFinished: func(proto.JobEpoch) {
@@ -887,10 +888,29 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	// The PR-C2 handover manifest (written by the previous boot's
+	// SIGUSR2 path) names sessions whose leases the lease table's Open
+	// dropped as "running in a previous process" (it only auto-recovers
+	// completed hand-backs). Those epochs are still live in detached
+	// spawn-hc panes and must survive this startup: the reconciliation
+	// predicate treats the manifest's epochs as held so ReconcileDetached
+	// never kills them before Adopt re-attaches their observation.
+	handoverEpochs := map[proto.JobEpoch]bool{}
+	handoverPath := filepath.Join(st.Dir, hotreload.ManifestFile)
+	if hm, herr := hotreload.ReadManifest(handoverPath); herr == nil {
+		for _, s := range hm.Sessions {
+			handoverEpochs[s.Key()] = true
+		}
+	} else if !errors.Is(herr, os.ErrNotExist) {
+		return fmt.Errorf("startup: read hot-reload handover manifest: %w", herr)
+	}
 	// Agents a previous run left behind are settled (or held, tainted)
 	// before the first sweep and the first beat: their directories and
 	// capacity are never handed out while they may run.
 	if err := n.AgentExecutor.ReconcileDetached(ctx, func(je proto.JobEpoch) bool {
+		if handoverEpochs[je] {
+			return true // PR-C2 handover session: Adopt re-attaches it
+		}
 		running, _ := n.Leases.Snapshot()
 		return slices.ContainsFunc(running, func(h leases.Held) bool { return h.JobEpoch == je })
 	}); err != nil {
@@ -900,17 +920,27 @@ func Run(ctx context.Context, o Options) error {
 		return fmt.Errorf("startup: reconcile agents left by the last run: %w", err)
 	}
 	// PR-C2 Executor.Adopt: reconnect the live detached spawn-hc sessions
-	// whose leases the persisted lease table still holds (the SIGUSR2
-	// handover / restart case), restoring cursor continuity and reporting
-	// Adopted on the next beat. This never kills or respawns a turn.
+	// whose leases the persisted lease table still holds, plus the
+	// manifest handover epochs, restoring cursor continuity and starting
+	// the real observation/checkpoint loops, and reporting Adopted on the
+	// next beat. This never kills or respawns a turn.
 	runningLeases, _ := n.Leases.Snapshot()
-	heldLeases := make(map[proto.JobEpoch]bool, len(runningLeases))
+	heldLeases := make(map[proto.JobEpoch]bool, len(runningLeases)+len(handoverEpochs))
 	for _, h := range runningLeases {
 		heldLeases[h.JobEpoch] = true
 	}
-	if _, err := n.AgentExecutor.AdoptDetached(ctx, heldLeases); err != nil {
+	for je := range handoverEpochs {
+		heldLeases[je] = true
+	}
+	adoptRep, err := n.AgentExecutor.Adopt(ctx, heldLeases)
+	if err != nil {
 		return fmt.Errorf("startup: adopt detached agents: %w", err)
 	}
+	// Re-register the handover leases in this boot's lease table from the
+	// signed grants persisted in the manifest, so the re-attached Jobs'
+	// completion publishes through the normal submitter and the first
+	// beat keeps the same lease epochs (transparent hot reload).
+	n.reregisterAdoptedLeases(adoptRep)
 	// The engine homes never inside a retained former L1 root's job
 	// directories either (homeConflict reads the tiers' L1 roots now).
 	if err := homeConflict(c); err != nil {

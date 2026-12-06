@@ -80,8 +80,8 @@ type Launch struct {
 	// set, agent-wrap checks the home is still it before the engine runs.
 	HomeDev, HomeIno uint64
 	Self             string   // the spawn-node binary (agent-wrap)
-	Mirror           string   // the bare mirror the workspace is cloned from
-	Base             string   // the commit the workspace starts at
+	Mirror           string   // the bare mirror the workspace is cloned from ("" in snapshot mode)
+	Base             string   // the commit the workspace starts at ("" in snapshot-only mode)
 	Git              string   // agent-wrap's git ("": git on PATH)
 	Engine           []string // the engine's argv
 	Extra            []string // paths bound read-write besides (absolute)
@@ -91,6 +91,10 @@ type Launch struct {
 	// ContextPackFile(Dir) ("": none): ContextDir is bound read-only and
 	// agent-wrap unpacks the pack into the workspace.
 	ContextDigest string
+	// SnapshotDir is the materialized snapshot_digest workspace the engine
+	// runs in (PR-C2 resume): agent-wrap uses it directly as its cwd and
+	// skips the mirror clone; the jail binds it read-write.
+	SnapshotDir string
 	// Env is the whole environment inside the jail: bwrap clears what it
 	// inherited (spawn-hc's own environment) and sets these, sorted;
 	// TMPDIR is always the scratch's.
@@ -110,7 +114,18 @@ func OutDir(dir string) string { return filepath.Join(dir, "out") }
 // WrapArgv is agent-wrap's command line for l (without the jail).
 func WrapArgv(l Launch) []string {
 	scratch := l.Scratch()
-	a := []string{l.Self, "agent-wrap", "--dir", scratch, "--out", OutDir(l.Dir), "--mirror", l.Mirror, "--base", l.Base}
+	a := []string{l.Self, "agent-wrap", "--dir", scratch, "--out", OutDir(l.Dir)}
+	if l.SnapshotDir != "" {
+		// Snapshot resume: the materialized tree is the workspace; the
+		// mirror/base clone flags are omitted (base is carried only when
+		// the grant names the original repo, as the hand-back identity).
+		a = append(a, "--snapshot-dir", l.SnapshotDir)
+		if l.Base != "" {
+			a = append(a, "--base", l.Base)
+		}
+	} else {
+		a = append(a, "--mirror", l.Mirror, "--base", l.Base)
+	}
 	if l.HomeDev != 0 || l.HomeIno != 0 {
 		a = append(a, "--home", l.Home, "--home-dev", strconv.FormatUint(l.HomeDev, 10), "--home-ino", strconv.FormatUint(l.HomeIno, 10))
 	}
@@ -200,7 +215,10 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	if err := checkEmptyDir(j.EmptyDir); err != nil {
 		return nil, err
 	}
-	for _, p := range append([]string{l.Dir, l.Home, l.Self, l.Mirror}, l.Extra...) {
+	for _, p := range append([]string{l.Dir, l.Home, l.Self, l.Mirror, l.SnapshotDir}, l.Extra...) {
+		if p == "" {
+			continue // Mirror is empty in snapshot-resume mode
+		}
 		if !filepath.IsAbs(p) {
 			return nil, fmt.Errorf("agent jail: %q is not absolute", p)
 		}
@@ -234,6 +252,9 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 		return nil, fmt.Errorf("agent jail: %w", err)
 	}
 	for _, need := range append([]string{l.Self, l.Mirror}, l.Visible...) {
+		if need == "" {
+			continue // no mirror in snapshot mode
+		}
 		real, err := filepath.EvalSymlinks(need)
 		if err != nil {
 			real = need
@@ -250,6 +271,11 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	scratch := l.Scratch()
 	out := OutDir(l.Dir)
 	binds := append([]string{scratch, out, l.Home}, l.Extra...)
+	if l.SnapshotDir != "" {
+		// The materialized checkpoint workspace is the engine's cwd and
+		// must be read-write inside the jail.
+		binds = append(binds, l.SnapshotDir)
+	}
 	if l.Ask.Tier == tiers.L1 {
 		binds = append(binds, "/tmp")
 	}
@@ -298,6 +324,9 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 		a = append(a, "--bind", scratch, scratch, "--bind", filepath.Join(scratch, "tmp"), "/tmp")
 	}
 	a = append(a, "--bind", out, out, "--bind", l.Home, l.Home)
+	if l.SnapshotDir != "" {
+		a = append(a, "--bind", l.SnapshotDir, l.SnapshotDir)
+	}
 	for _, p := range l.Extra {
 		a = append(a, "--bind", p, p)
 	}

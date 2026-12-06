@@ -34,15 +34,18 @@ func (m cassyncSnapshotMaterializer) MaterializeSnapshot(ctx context.Context, le
 }
 
 // cassyncCheckpointPusher adapts cassync.CaptureAndPushDelta to
-// agentexec.CheckpointPusher at a job boundary. The identity keys are
-// deterministic per job/epoch/boundary so a retry is idempotent.
+// agentexec.CheckpointPusher at real turn boundaries. TurnSeq is the job's
+// monotonic per-job sequence (continued across handover from the
+// manifest) and sourceEventID is the observed usage event that completed
+// the turn; the idempotency key is deterministic per job/epoch/turn so a
+// retried boundary is idempotent.
 type cassyncCheckpointPusher struct{ c *cassync.Client }
 
-func (p cassyncCheckpointPusher) PushCheckpoint(ctx context.Context, jobID string, leaseEpoch uint64, workDir string) (string, error) {
-	key := fmt.Sprintf("spawn-checkpoint:%s:%d:job-boundary", jobID, leaseEpoch)
+func (p cassyncCheckpointPusher) PushCheckpoint(ctx context.Context, jobID string, leaseEpoch uint64, workDir string, turnSeq uint64, sourceEventID string) (string, error) {
+	key := fmt.Sprintf("spawn-checkpoint:%s:%d:turn-%d", jobID, leaseEpoch, turnSeq)
 	d, err := p.c.CaptureAndPushDelta(ctx, jobID, leaseEpoch, workDir, nil, cassync.CheckpointMeta{
-		TurnSeq:        1,
-		SourceEventID:  key,
+		TurnSeq:        turnSeq,
+		SourceEventID:  sourceEventID,
 		IdempotencyKey: key,
 	})
 	if err != nil {
@@ -78,6 +81,51 @@ func newHotReloadAdapters(o Options, n *Node, primary ed25519.PublicKey, logf fu
 		return nil, nil
 	}
 	return cassyncSnapshotMaterializer{c: c}, cassyncCheckpointPusher{c: c}
+}
+
+// adoptedLeaseTTL is the lease TTL used when re-registering a handover
+// lease at startup; the first signed beat's ack renews it with the
+// control plane's current LeaseTTLS (heartbeat default is 90s).
+const adoptedLeaseTTL = 90 * time.Second
+
+// reregisterAdoptedLeases re-adds, to this boot's lease table, every
+// adopted session whose manifest carried the original signed grant. The
+// lease table's Open dropped the running entries (it only auto-recovers
+// completed hand-backs); without re-registration the re-attached Job's
+// completion could not publish through the submitter and the first beat
+// would not list the epoch. Add wires the Job's Done to the lease watcher
+// exactly as a fresh grant does. A missing grant (crash-discovered pane)
+// or an already-held epoch is logged and skipped.
+func (n *Node) reregisterAdoptedLeases(rep *hotreload.Report) {
+	if rep == nil || n.Leases == nil || n.AgentExecutor == nil {
+		return
+	}
+	all := make([]hotreload.AdoptedSession, 0, rep.AdoptedCount())
+	all = append(all, rep.Adopted...)
+	all = append(all, rep.Discovered...)
+	for _, a := range all {
+		if a.Grant == "" || a.GrantSig == "" {
+			continue
+		}
+		sg := proto.SignedGrant{Grant: a.Grant, Sig: a.GrantSig}
+		g, err := proto.DecodeSignedGrant(sg)
+		if err != nil {
+			n.logf("hot-reload: re-register %s@%d: decode grant: %v", a.JobID, a.LeaseEpoch, err)
+			continue
+		}
+		job := n.AgentExecutor.AdoptedJob(a.Key())
+		if job == nil {
+			n.logf("hot-reload: re-register %s@%d: no attached live job", a.JobID, a.LeaseEpoch)
+			continue
+		}
+		if err := n.Leases.Add(g, sg, n.bootID, job, time.Now(), adoptedLeaseTTL); err != nil {
+			// Already held (e.g. the lease survived Open via recovery) is
+			// benign; anything else is logged but adoption still runs.
+			n.logf("hot-reload: re-register lease %s@%d: %v", a.JobID, a.LeaseEpoch, err)
+		} else {
+			n.logf("hot-reload: re-registered adopted lease %s@%d in boot %s", a.JobID, a.LeaseEpoch, n.bootID)
+		}
+	}
 }
 
 // handoverLoop services SIGUSR2 handover requests: persist the detached

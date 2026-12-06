@@ -153,8 +153,13 @@ type Config struct {
 	LaunchesPath string
 	// HandoverPath is the PR-C2 hot-reload manifest
 	// (<state>/hot-reload-handover.json) written before a SIGUSR2/graceful
-	// handover and read by AdoptDetached at the next startup.
+	// handover and read by Adopt at the next startup.
 	HandoverPath string
+	// HandoverGrants returns the signed grants the lease table currently
+	// holds, keyed by lease epoch, so PrepareHandover can persist them in
+	// the manifest and the restarted process can re-register the leases
+	// after Adopt (transparent hot reload). Nil: manifests omit grants.
+	HandoverGrants func() map[proto.JobEpoch]proto.SignedGrant
 	// SnapshotMaterializer pulls and materializes a grant's
 	// snapshot_digest workspace checkpoint before the engine starts
 	// (spawn-node#32; wired to cassync by the daemon). Nil: a grant naming
@@ -412,11 +417,13 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	}
 	// An unattended (oneshot) grant runs only in a workspace, jailed:
 	// never in runtime 1, whatever the jail's state (a failed rebuild
-	// leaves none).
-	if in.PromptMode == "oneshot" && (in.Workspace == nil || e.Jail() == nil) {
-		return nil, refuse("%s: an unattended (oneshot) grant needs a workspace and the agent jail", proto.UnreadyExecutorMissing)
+	// leaves none). A snapshot_digest grant restores its workspace via
+	// cassync and is runtime 2 even without a git workspace spec.
+	if in.PromptMode == "oneshot" &&
+		((in.Workspace == nil && in.SnapshotDigest == "") || e.Jail() == nil) {
+		return nil, refuse("%s: an unattended (oneshot) grant needs a workspace/snapshot and the agent jail", proto.UnreadyExecutorMissing)
 	}
-	if in.Workspace != nil {
+	if in.Workspace != nil || in.SnapshotDigest != "" {
 		client, sock, err := e.herdrEndpoint()
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
@@ -565,7 +572,23 @@ type Job struct {
 	// lastSnapshotDigest is the D6 workspace snapshot the boundary
 	// checkpoint last pushed for this job (PR-C2 resume).
 	lastSnapshotDigest string
-	logBuf             boundedTailBuffer
+	// adopted marks a Job re-attached by Executor.Adopt at startup (the
+	// surviving detached pane is supervised by runAdopted, never re-launched).
+	adopted bool
+
+	// Turn-boundary checkpoint state (PR-C2 finding #4): cpSeq is the
+	// monotonic per-job TurnSeq assigned to the next real turn boundary
+	// (seeded from the handover manifest on adoption); the serial worker
+	// pushes each queued boundary in order through CheckpointPusher.
+	cpMu          sync.Mutex
+	cpSeq         uint64
+	cpLastEventID string
+	cpAtMs        int64
+	cpOnce        sync.Once
+	cpCh          chan cpBoundary
+	cpWG          sync.WaitGroup
+
+	logBuf boundedTailBuffer
 }
 
 // Done closes once the job finishes, flushes events, and writes its result metadata.

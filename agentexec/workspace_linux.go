@@ -25,6 +25,18 @@ type workspace struct {
 	fdPath string
 }
 
+// pinDir holds an arbitrary workspace directory p without requiring a
+// .git: the snapshot-resume Wrap path runs the engine in the
+// cassync-materialized tree (CAS capture excludes .git) and only reads
+// .spawn/report.md from the held descriptor.
+func pinDir(p string) (*workspace, error) {
+	d, err := pinLast(p)
+	if err != nil {
+		return nil, err
+	}
+	return &workspace{dir: d}, nil
+}
+
 // pinWorkspace holds dir/ws (pinLast) and its .git (a directory, never a
 // symlink nor a .git file: openDirAt; validateGitDir), and reads its
 // config as checked out.

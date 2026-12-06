@@ -81,10 +81,18 @@ type WrapOptions struct {
 	// plain tar, read-only) and its digest ("sha256:<hex>"); both or
 	// neither.
 	Context, ContextDigest string
-	Engine                 []string // the engine's argv
-	Stdin                  io.Reader
-	Stdout                 io.Writer
-	Stderr                 io.Writer
+	// SnapshotDir, when set, is the materialized snapshot_digest workspace
+	// the engine runs in directly (PR-C2 crash-safe resume): Wrap skips the
+	// git clone/checkout and the git bundle hand-back (cassync
+	// checkpoints are the persistence), runs the engine with cmd.Dir equal
+	// to SnapshotDir, unpacks the context pack into it when given, and
+	// writes a minimal handoff.json carrying the engine outcome. The
+	// normal git workspace path uses Dir/ws and leaves this empty.
+	SnapshotDir string
+	Engine      []string // the engine's argv
+	Stdin       io.Reader
+	Stdout      io.Writer
+	Stderr      io.Writer
 }
 
 // ParseWrapArgs reads `agent-wrap --dir D --out O --mirror M --base B
@@ -104,6 +112,7 @@ func ParseWrapArgs(args []string) (WrapOptions, error) {
 	fs.Uint64Var(&o.HomeIno, "home-ino", 0, "")
 	fs.StringVar(&o.Context, "context", "", "")
 	fs.StringVar(&o.ContextDigest, "context-digest", "", "")
+	fs.StringVar(&o.SnapshotDir, "snapshot-dir", "", "")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -114,13 +123,32 @@ func ParseWrapArgs(args []string) (WrapOptions, error) {
 		return o, errors.New("agent-wrap: --context (absolute) goes with --context-digest sha256:<64 hex>")
 	}
 	o.Engine = fs.Args()
-	for _, p := range []string{o.Dir, o.Out, o.Mirror} {
+	for _, p := range []string{o.Dir, o.Out} {
 		if !filepath.IsAbs(p) {
-			return o, fmt.Errorf("agent-wrap: --dir, --out and --mirror must be absolute")
+			return o, fmt.Errorf("agent-wrap: --dir and --out must be absolute")
 		}
 	}
-	if !proto.IsLowerHex(o.Base, 40) {
-		return o, errors.New("agent-wrap: --base must be a 40-hex commit")
+	if o.SnapshotDir != "" {
+		// Snapshot resume: the materialized tree is the workspace, so the
+		// mirror/base checkout is skipped. --snapshot-dir is absolute; a
+		// base is optional (the hand-back identity when the grant names
+		// the original repo).
+		if !filepath.IsAbs(o.SnapshotDir) {
+			return o, errors.New("agent-wrap: --snapshot-dir must be absolute")
+		}
+		if o.Mirror != "" && !filepath.IsAbs(o.Mirror) {
+			return o, errors.New("agent-wrap: --mirror must be absolute")
+		}
+		if o.Base != "" && !proto.IsLowerHex(o.Base, 40) {
+			return o, errors.New("agent-wrap: --base must be a 40-hex commit or empty in snapshot mode")
+		}
+	} else {
+		if !filepath.IsAbs(o.Mirror) {
+			return o, fmt.Errorf("agent-wrap: --mirror must be absolute")
+		}
+		if !proto.IsLowerHex(o.Base, 40) {
+			return o, errors.New("agent-wrap: --base must be a 40-hex commit")
+		}
 	}
 	if len(o.Engine) == 0 {
 		return o, errors.New("agent-wrap: no engine after --")
@@ -193,6 +221,9 @@ func Wrap(o WrapOptions) int {
 	if err := os.MkdirAll(filepath.Join(o.Dir, "tmp"), 0o700); err != nil {
 		return fail("%v", err)
 	}
+	if o.SnapshotDir != "" {
+		return o.wrapSnapshot(fail)
+	}
 	ws := o.Workspace()
 	if _, err := o.git(ctx, o.Dir, "clone", "--quiet", "--shared", "--no-checkout", o.Mirror, ws); err != nil {
 		return fail("%v", err)
@@ -231,6 +262,83 @@ func Wrap(o WrapOptions) int {
 		return 128 + *sig // the process status; handoff.json keeps the signal
 	}
 	return *exit
+}
+
+// wrapSnapshot runs the engine directly in the materialized snapshot
+// workspace (--snapshot-dir): no git clone/checkout and no git bundle
+// hand-back (the cassync turn checkpoints persist the tree). The context
+// pack is unpacked into the snapshot tree when the grant carried one, and
+// a minimal handoff.json records the engine outcome for the executor's
+// result path. The engine's working directory IS the snapshot directory —
+// the wiring PR-C2 finding #3 requires.
+func (o WrapOptions) wrapSnapshot(fail func(string, ...any) int) int {
+	ws := o.SnapshotDir
+	fi, err := os.Stat(ws)
+	if err != nil || !fi.IsDir() {
+		return fail("snapshot-dir %s is not a directory: %v", ws, err)
+	}
+	if o.Context != "" {
+		if err := unpackContext(ws, o.Context, o.ContextDigest); err != nil {
+			return fail("context pack: %v", err)
+		}
+	}
+	// Hold the snapshot directory itself (no .git is captured by CAS):
+	// the report is read from this very descriptor while the engine runs.
+	held, err := pinDir(ws)
+	if err != nil {
+		return fail("snapshot workspace: %v", err)
+	}
+	defer held.Close()
+	exit, sig, err := runEngine(o, ws)
+	if err != nil {
+		// The engine never ran (or was never waited for): no hand-back.
+		return fail("%v", err)
+	}
+	if err := quiesceChildren(); err != nil {
+		return fail("%v", err)
+	}
+	if err := o.snapshotHandBack(exit, sig, held); err != nil {
+		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: snapshot hand back: %v\n", err)
+		return WrapFailedExit
+	}
+	if sig != nil {
+		return 128 + *sig // the process status; handoff.json keeps the signal
+	}
+	return *exit
+}
+
+// snapshotHandBack writes O/report (when the engine left .spawn/report.md)
+// and O/handoff.json for a snapshot-mode run. With a workspace base the
+// handoff names Base=Head=base and an empty bundle (the checkpoint tree is
+// the resume state); without a base Head is empty, which the executor
+// reader treats as "no git agent_return" rather than a validation failure.
+func (o WrapOptions) snapshotHandBack(exit, sig *int, held *workspace) error {
+	report, err := held.report()
+	if err != nil {
+		return err
+	}
+	if err := saveReport(report, filepath.Join(o.Out, ReportFile)); err != nil {
+		return err
+	}
+	h := Handoff{
+		Base:         o.Base,
+		Head:         o.Base,
+		BundleSHA256: proto.EmptySHA256Hex,
+		EngineExit:   exit,
+		EngineSignal: sig,
+	}
+	if o.Base == "" {
+		h.Head = ""
+	}
+	b, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(o.Out, HandoffFile+".part")
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(o.Out, HandoffFile))
 }
 
 // runEngine runs the engine in this process group with the PTY as its

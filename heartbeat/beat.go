@@ -70,7 +70,6 @@ func (l *Loop) hotReloadReport() *proto.HotReloadState {
 	}
 	return l.cfg.HotReloadReport()
 }
-}
 
 // BeatFits reports whether the next beat would fit the 4 KiB budget if
 // it named specBody, advertised pools and reported unready (the readiness

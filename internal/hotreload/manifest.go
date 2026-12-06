@@ -72,9 +72,51 @@ type Session struct {
 	CursorTerminal string `json:"cursor_terminal,omitempty"`
 	CursorOffset   int64  `json:"cursor_offset,omitempty"`
 	// SnapshotDigest is the workspace checkpoint the session last pushed
-	// (spawn-tree-v1 sha256), used for cross-host resume.
+	// (spawn-tree-v1 sha256), used for cross-host resume and as the
+	// restored Job's lastSnapshotDigest.
 	SnapshotDigest string `json:"snapshot_digest,omitempty"`
 	WorkDir        string `json:"work_dir,omitempty"`
+
+	// Genuine resume state the adopting process needs to re-attach the
+	// observation loop and continue the turn-checkpoint sequence.
+	// Engine is the agent engine id ("claude", "codex") for event building.
+	Engine string `json:"engine,omitempty"`
+	// ConfigDir is the Claude config/tail directory the surviving engine's
+	// transcript lives under (the r2 configDir/tailDir).
+	ConfigDir string `json:"config_dir,omitempty"`
+	// JobDir is the runtime-2 job directory (<agentRoot>/<job>.<epoch>);
+	// its <tier>/ws is the engine workspace and out/ holds the hand-back.
+	JobDir string `json:"job_dir,omitempty"`
+	// SnapshotDir is the materialized snapshot_digest workspace the engine
+	// actually ran in for a snapshot-resume grant ("": the git checkout
+	// under <JobDir>/<tier>/ws).
+	SnapshotDir string `json:"snapshot_dir,omitempty"`
+	// ResultDir is the lease result directory the adopted Job writes meta/log
+	// into (leases.Manager.ResultDir).
+	ResultDir string `json:"result_dir,omitempty"`
+	// Tier and ScratchMB reconstruct the runtime-2 tier ask for cleanup and
+	// checkpoint path resolution.
+	Tier      string `json:"tier,omitempty"`
+	ScratchMB int64  `json:"scratch_mb,omitempty"`
+	// Charges are the reserved capacity costs (e.g. agent_claude:1) the
+	// adopting executor re-accounts so new grants never over-admit.
+	Charges map[string]int64 `json:"charges,omitempty"`
+	// GrantInputs is the canonical JSON of the original
+	// proto.AgentGrantInputs, so the adopted Job builds identical usage
+	// events and result metadata.
+	GrantInputs string `json:"grant_inputs,omitempty"`
+	// Grant/GrantSig are the base64url signed grant the lease table held,
+	// letting the new process re-register the same lease epoch with the
+	// lease manager after adoption (transparent hot reload).
+	Grant    string `json:"grant,omitempty"`
+	GrantSig string `json:"grant_sig,omitempty"`
+
+	// Checkpoint state at handover: the monotonic per-job TurnSeq the next
+	// turn checkpoint must continue from, the source event id of the last
+	// checkpointed turn and when it was pushed.
+	CheckpointTurnSeq     uint64 `json:"checkpoint_turn_seq,omitempty"`
+	LastCheckpointEventID string `json:"last_checkpoint_event_id,omitempty"`
+	CheckpointAtMs        int64  `json:"checkpoint_at_ms,omitempty"`
 }
 
 // Key returns the lease epoch identity.
@@ -299,6 +341,15 @@ func Plan(m *Manifest, panes []LivePane, held map[proto.JobEpoch]bool, cursors m
 			scope = ScopeHC // a pane reached through spawn-hc is the detached resident path
 		}
 		s.CgroupScope = scope
+		// The cursor/usage key is the node-local terminal name the launch
+		// labelled (spawn_terminal), not necessarily the spawn-hc address.
+		if s.CursorTerminal == "" {
+			if t := strings.TrimSpace(p.Labels["spawn_terminal"]); t != "" {
+				s.CursorTerminal = t
+			} else {
+				s.CursorTerminal = p.Address
+			}
+		}
 		_, hasCursor := cursorFor(p.Address, s.CursorTerminal)
 		a := AdoptedSession{Session: s, PaneAddress: p.Address, CursorResumed: hasCursor}
 		if scope == ScopeHC {
@@ -354,7 +405,6 @@ func Plan(m *Manifest, panes []LivePane, held map[proto.JobEpoch]bool, cursors m
 			s := Session{
 				JobID: je.JobID, LeaseEpoch: je.LeaseEpoch, Launch: launch,
 				HerdrAddr: p.Address, CgroupScope: ScopeHC,
-				CursorTerminal: p.Address,
 			}
 			adopt(s, p, true)
 		}
