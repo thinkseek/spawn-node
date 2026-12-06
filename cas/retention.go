@@ -61,7 +61,7 @@ func ReadVersions(dir string) []string {
 	var out []string
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		if v := strings.TrimSpace(sc.Text()); v != "" && nameRE.MatchString(v) {
+		if v := strings.TrimSpace(sc.Text()); v != "" && isValidName(v) {
 			out = append(out, v)
 		}
 	}

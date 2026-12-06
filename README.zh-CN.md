@@ -34,6 +34,7 @@ E2E peers     ──TCP────▶ spawn-node coord (127.0.0.1:8792, ciphert
 | `coord` | `spawn-e2e-v2` 加密信封的盲中继（`--listen`，默认 `127.0.0.1:8792`）；从不解密，从不接触数据库 |
 | `status`、`doctor` | 只读节点诊断：输出 `buildinfo` 版本与 SHA、Go 运行时信息、零 DB 环境边界检查、命名空间 / `bwrap` 能力探测、`d6-cas-v1` 存储状态、存储（内存、磁盘、根盘放置建议、就绪下限），以及可选 `--config <file>` M2 门禁就绪度检查（`--root`、`--cas`、`--config`、`--json`；`doctor --strict` 在不健康时退出码 `1`）；严禁读取或打印凭据 |
 | `cas <subcommand>` | 只读 `d6-cas-v1` CAS 工具（`inspect`、`verify [--digest <sha256:...> \| --all]`、`project-oid --tree <sha256:...>`、`materialize --tree <sha256:...> --dest <empty-dir>`）；支持 `--cas`、`--root`、`--json`；严格以只读方式打开 CAS |
+| `selftest` | 离线回环确定性自检核心 Network Agent Runtime 不变量（CAS singleflight 去重、批量下载与心跳传输隔离、`*artifacts.Error` 错误包装保留、多仓库 `warm_bases`）；支持 `--json`、`--timeout <dur>`；全通过退出 `0`，失败退出 `1` |
 | `version`、`help` | `version` 输出 `spawn-node <版本> <构建 SHA>`；`help` 输出用法 |
 
 另有 `sandbox-init`：守护进程在任务命名空间内重新执行的内部辅助命令，不要直接调用。

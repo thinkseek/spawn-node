@@ -34,6 +34,7 @@ Only the Rust core (`spawn serve --ipc`) connects to PostgreSQL. Every Go role r
 | `coord` | Blind relay for `spawn-e2e-v2` encrypted envelopes (`--listen`, default `127.0.0.1:8792`); never decrypts, never touches a database |
 | `status`, `doctor` | Read-only node diagnostics reporting `buildinfo` version/SHA, Go runtime info, zero-DB env audit, namespace/`bwrap` probe, `d6-cas-v1` state, storage (memory, disks, root-disk advisory, readiness floors), and optional `--config <file>` M2 gate readiness (`--root`, `--cas`, `--config`, `--json`; `doctor --strict` exits `1` when unhealthy); never reads or prints credentials |
 | `cas <subcommand>` | Read-only `d6-cas-v1` CAS tooling (`inspect`, `verify [--digest <sha256:...> \| --all]`, `project-oid --tree <sha256:...>`, `materialize --tree <sha256:...> --dest <empty-dir>`); flags `--cas`, `--root`, `--json`; opens CAS strictly read-only |
+| `selftest` | Deterministic offline loopback verification of core Network Agent Runtime invariants (CAS singleflight dedup, bulk/heartbeat transport isolation, `*artifacts.Error` wrapping fidelity, multi-repo `warm_bases`); flags `--json`, `--timeout <dur>`; exits `0` when all pass or `1` on failure |
 | `version`, `help` | `version` prints `spawn-node <version> <build SHA>`; `help` prints usage |
 
 `sandbox-init` also exists: an internal helper the daemon re-executes inside the job namespace. Do not call it directly.
