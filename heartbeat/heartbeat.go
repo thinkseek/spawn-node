@@ -95,6 +95,13 @@ type Config struct {
 	// OnNeedSync receives a signed answer's non-empty need_sync (called
 	// from the loop; it must not block).
 	OnNeedSync func(need map[string]string)
+	// OnRelease receives a signed 200 answer's optional `release` offer
+	// (nil when the answer carries none), after applyAck and before OnAck.
+	// It must not block; the node upgrade manager enqueues the offer.
+	OnRelease func(release *proto.Release)
+	// UpgradeReport fills the beat's optional `upgrade` progress block
+	// (nil omits it). Called while building every beat; must not block.
+	UpgradeReport func() *proto.Upgrade
 	// WarmBases fills the beat's warm_bases (at most four).
 	WarmBases func() []string
 	// OnAck is called after every signed 200 to a beat (it must not
@@ -1012,6 +1019,12 @@ func (l *Loop) beat(ctx context.Context, edge string) outcome {
 	l.mu.Unlock()
 	if len(ack.NeedSync) > 0 && l.cfg.OnNeedSync != nil && !l.isDraining() {
 		l.cfg.OnNeedSync(ack.NeedSync)
+	}
+	// The release offer is handed to the daemon's upgrade manager after
+	// the answer is applied, exactly like need_sync; the manager decides
+	// whether to act and never blocks the loop.
+	if l.cfg.OnRelease != nil {
+		l.cfg.OnRelease(ack.Release)
 	}
 	if l.cfg.OnAck != nil {
 		l.cfg.OnAck()

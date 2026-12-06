@@ -761,6 +761,11 @@ func (h *NodeGWHandler) handleBeat(w http.ResponseWriter, r *http.Request, env p
 		AckedResults []proto.JobEpoch  `json:"acked_results"`
 		Grants       []json.RawMessage `json:"grants"`
 		Drain        bool              `json:"drain"`
+		// Release is the fleet auto-upgrade offer the core ledger attached
+		// to this beat answer (spawn-node#26 / spawn PR #464). The Go front
+		// reconstructs the signed Ack, so it must copy the field explicitly;
+		// a malformed offer is dropped rather than forwarded.
+		Release *proto.Release `json:"release,omitempty"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(rawResp))
 	dec.UseNumber()
@@ -809,6 +814,12 @@ func (h *NodeGWHandler) handleBeat(w http.ResponseWriter, r *http.Request, env p
 	if acked == nil {
 		acked = []proto.JobEpoch{}
 	}
+	// The core already validates the offer; re-check here because this front
+	// re-signs the reconstructed Ack and must not forward a malformed block.
+	release := ipcAns.Release
+	if release != nil && proto.ValidateRelease(release) != nil {
+		release = nil
+	}
 	ack := proto.Ack{
 		V:            1,
 		ServerTimeMs: nowMs,
@@ -821,6 +832,7 @@ func (h *NodeGWHandler) handleBeat(w http.ResponseWriter, r *http.Request, env p
 		AckedResults: acked,
 		Grants:       signedGrants,
 		Drain:        ipcAns.Drain,
+		Release:      release,
 	}
 	outBytes, err := marshalCompactNoEscape(ack)
 	if err != nil {
