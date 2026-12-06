@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +23,7 @@ import (
 	"github.com/thinkseek/spawn-node/enroll"
 	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/fakegw"
+	"github.com/thinkseek/spawn-node/internal/testrepo"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -475,4 +478,124 @@ func TestAgentPartialEngineDegradationZeroesOnlyFailingPool(t *testing.T) {
 	if _, hasAgy := sp.Versions["agy"]; hasAgy {
 		t.Fatalf("did not expect failing engine agy in versions: %+v", sp.Versions)
 	}
+}
+
+func TestAgentLoopbackTransportIsolationAndWarmBases(t *testing.T) {
+	claudeBin := makePortableEngineScript(t, "claude")
+	enrolledSpec := []byte(`{"v":1,"name":"mac24","cell_id":"c0","labels":["darwin","arm64"],"resources_total":{"cores":12,"mem_mb":65536,"disk_mb":500000},"capacities_total":{"gate_sandbox":2,"agent_claude":2},"tmpfs_budget_mb":4096}`)
+	cfg := &Config{
+		Sandbox:      "namespace",
+		AgentEngines: map[string]string{"claude": claudeBin},
+	}
+	n := newCustomAgentNode(t, enrolledSpec, cfg)
+
+	// Force a 1-connection HTTP/1.1 transport on n.g before starting the daemon.
+	// Fetcher gets a cloned transport with its own 1-connection pool so holding an
+	// artifact GET open cannot starve heartbeat POSTs on n.g.
+	tr := n.g.Client.Transport.(*http.Transport).Clone()
+	tr.MaxConnsPerHost = 1
+	tr.ForceAttemptHTTP2 = false
+	n.g.Client = &http.Client{Transport: tr}
+
+	repo, err := testrepo.Make(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bb, err := repo.Baseline(filepath.Join(t.TempDir(), "base.bundle"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dig := cas.SHA256Of(bb).String()
+	n.gw.PutArtifact(dig, bb)
+	artURL := proto.ArtifactURL{Role: "baseline_bundle", Digest: dig, Size: int64(len(bb)), URL: "/node/v1/artifacts/" + dig}
+
+	artStarted := make(chan struct{})
+	artRelease := make(chan struct{})
+	var onceStart, onceRelease sync.Once
+	releaseArt := func() { onceRelease.Do(func() { close(artRelease) }) }
+	t.Cleanup(releaseArt)
+
+	n.gw.ServeArtifact = func(_ http.ResponseWriter, r *http.Request, digest string) bool {
+		if digest == dig {
+			onceStart.Do(func() { close(artStarted) })
+			select {
+			case <-artRelease:
+			case <-r.Context().Done():
+			}
+		}
+		return false
+	}
+	n.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
+		n.mu.Lock()
+		n.beats = append(n.beats, hb)
+		n.mu.Unlock()
+		return n.gw.Ack(proto.Ack{NextBeatMs: 30, LeaseTTLS: 90})
+	}
+
+	d := startAgentNode(n, func(o *Options) {
+		o.SandboxSupported = func() bool { return false }
+		o.ProbeHerdr = func(_ context.Context, _ string) agentexec.HerdrProbeResult {
+			return agentexec.HerdrProbeResult{OK: true, Socket: filepath.Join(n.root, "hc.sock"), Generation: 1, Version: "herdr-0.9.0"}
+		}
+		o.ProbeEngine = func(_ context.Context, engine, bin string) agentexec.EngineProbeResult {
+			return agentexec.EngineProbeResult{Engine: engine, OK: true, Binary: bin, Version: "claude 1.2.3"}
+		}
+	})
+
+	if d.Fetcher.Gateway == n.g || d.Fetcher.Gateway.Client == n.g.Client || d.Fetcher.Gateway.Client.Transport == n.g.Client.Transport {
+		t.Fatal("expected Fetcher gateway, client, and transport to be isolated from heartbeat gateway")
+	}
+
+	type holdRes struct {
+		rel func()
+		err error
+	}
+	holdCh := make(chan holdRes, 1)
+	go func() {
+		_, rel, err := d.Executor.HoldBase(context.Background(), "agent-net-1", "spawn-b7fb2686353ed291", repo.Base, []proto.ArtifactURL{artURL})
+		holdCh <- holdRes{rel: rel, err: err}
+	}()
+
+	select {
+	case <-artStarted:
+	case res := <-holdCh:
+		t.Fatalf("HoldBase finished before blocked artifact served: err=%v", res.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for artifact fetch to block")
+	}
+
+	n.mu.Lock()
+	beatsBefore := len(n.beats)
+	n.mu.Unlock()
+
+	eventually(t, 5*time.Second, "heartbeats stay healthy during blocked artifact fetch", func() bool {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		return len(n.beats) >= beatsBefore+3
+	})
+
+	releaseArt()
+	var res holdRes
+	select {
+	case res = <-holdCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HoldBase did not finish after artifact unblocked")
+	}
+	if res.err != nil {
+		t.Fatalf("HoldBase failed: %v", res.err)
+	}
+	defer res.rel()
+
+	eventually(t, 5*time.Second, "warm_bases advertised in subsequent heartbeat", func() bool {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if len(n.beats) == 0 {
+			return false
+		}
+		last := n.beats[len(n.beats)-1]
+		if !slices.Contains(last.WarmBases, repo.Base) {
+			return false
+		}
+		return proto.ValidateHeartbeat(last) == nil
+	})
 }

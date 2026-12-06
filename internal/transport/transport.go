@@ -36,6 +36,32 @@ func (g *Gateway) TLSConfig() *tls.Config {
 	return nil
 }
 
+// CloneTransport returns a Gateway for the same base URL with its own
+// *http.Client and cloned *http.Transport so bulk artifact downloads do not
+// contend with control-plane heartbeats on a shared connection pool.
+func (g *Gateway) CloneTransport() *Gateway {
+	if g == nil {
+		return nil
+	}
+	var c http.Client
+	if g.Client != nil {
+		c = *g.Client
+	}
+	switch tr := c.Transport.(type) {
+	case *http.Transport:
+		if tr != nil {
+			c.Transport = tr.Clone()
+		} else {
+			c.Transport = DefaultTransport()
+		}
+	case nil:
+		c.Transport = DefaultTransport()
+	default:
+		// Preserve non-*http.Transport custom RoundTrippers as-is.
+	}
+	return &Gateway{base: g.base, Client: &c}
+}
+
 // ParseGateway accepts https://host[:port][/prefix]. Plain http is
 // accepted only for a loopback host (tests and a local gateway).
 func ParseGateway(raw string, client *http.Client) (*Gateway, error) {

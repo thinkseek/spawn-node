@@ -244,3 +244,67 @@ func TestContentEncodingGzipNotMutated(t *testing.T) {
 		})
 	}
 }
+
+func TestCloneTransportIsolatesPoolAndPreservesConfig(t *testing.T) {
+	if (*Gateway)(nil).CloneTransport() != nil {
+		t.Fatal("nil Gateway.CloneTransport should return nil")
+	}
+
+	gDefault, err := ParseGateway("https://spawn-gw.example/pfx", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cDefault := gDefault.CloneTransport()
+	if cDefault == gDefault || cDefault.Client == gDefault.Client || cDefault.Client.Transport == gDefault.Client.Transport {
+		t.Fatal("CloneTransport did not create isolated Gateway, Client, and Transport")
+	}
+	uOrig, _ := gDefault.URL("/node/v1/heartbeat")
+	uClone, _ := cDefault.URL("/node/v1/heartbeat")
+	if uOrig != uClone {
+		t.Fatalf("URL mismatch: %q vs %q", uOrig, uClone)
+	}
+	if tr, ok := cDefault.Client.Transport.(*http.Transport); !ok || !tr.DisableCompression || tr.IdleConnTimeout != 180*time.Second {
+		t.Fatalf("unexpected cloned transport config: %+v", cDefault.Client.Transport)
+	}
+
+	gNilTr, err := ParseGateway("https://spawn-gw.example", &http.Client{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cNilTr := gNilTr.CloneTransport()
+	if tr, ok := cNilTr.Client.Transport.(*http.Transport); !ok || tr == nil || !tr.DisableCompression || tr.IdleConnTimeout != 180*time.Second {
+		t.Fatalf("expected DefaultTransport fallback on nil Transport, got %+v", cNilTr.Client.Transport)
+	}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	baseClient := srv.Client()
+	baseClient.Timeout = 7 * time.Second
+	baseClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	gTLS, err := ParseGateway(srv.URL, baseClient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cTLS := gTLS.CloneTransport()
+	if cTLS.Client.Timeout != 7*time.Second || cTLS.Client.CheckRedirect == nil {
+		t.Fatalf("expected Timeout and CheckRedirect preserved on cloned Client: %+v", cTLS.Client)
+	}
+	origTr := gTLS.Client.Transport.(*http.Transport)
+	cloneTr := cTLS.Client.Transport.(*http.Transport)
+	if cloneTr == origTr || cloneTr.TLSClientConfig == origTr.TLSClientConfig {
+		t.Fatal("expected distinct Transport and cloned TLSClientConfig")
+	}
+	priv, nodeID, bootID := testSigner(t)
+	req, err := proto.NewSignedRequest(priv, "POST", "/node/v1/heartbeat", nodeID, bootID, 1, uint64(time.Now().UnixMilli()), []byte(`{"v":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := cTLS.Do(context.Background(), req, 5*time.Second, 1024)
+	if err != nil || res.Status != http.StatusOK {
+		t.Fatalf("cloned TLS Gateway.Do failed: res=%v err=%v", res, err)
+	}
+}
