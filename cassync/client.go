@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/thinkseek/spawn-node/internal/cas"
@@ -65,6 +68,44 @@ type Config struct {
 	// Raw objects are authenticated by their D6 content addresses.
 	Primary        ed25519.PublicKey
 	RequestTimeout time.Duration
+	// Concurrency bounds the single-object fallback worker pool (and the
+	// per-stage batch fan-out is fixed at proto.CASBatchParallelRequests).
+	// Zero means "read SPAWN_NODE_CAS_CONCURRENCY, then default 16"; the
+	// resolved value is clamped to 1..=64.
+	Concurrency int
+}
+
+// DefaultConcurrency is the fallback worker-pool size when the environment
+// and Config do not override it.
+const DefaultConcurrency = 16
+
+// MaxConcurrency is the hard clamp for SPAWN_NODE_CAS_CONCURRENCY.
+const MaxConcurrency = 64
+
+// resolveConcurrency applies Config -> SPAWN_NODE_CAS_CONCURRENCY ->
+// DefaultConcurrency and clamps the result to 1..=MaxConcurrency. An
+// explicitly set but out-of-range env value is clamped (0 -> 1, >64 -> 64);
+// an unset or unparseable env falls back to the default 16.
+func resolveConcurrency(cfg int) int {
+	n := cfg
+	if n <= 0 {
+		if s := strings.TrimSpace(os.Getenv("SPAWN_NODE_CAS_CONCURRENCY")); s != "" {
+			if parsed, err := strconv.Atoi(s); err == nil {
+				n = parsed
+			} else {
+				n = DefaultConcurrency
+			}
+		} else {
+			n = DefaultConcurrency
+		}
+	}
+	if n < 1 {
+		n = 1
+	}
+	if n > MaxConcurrency {
+		n = MaxConcurrency
+	}
+	return n
 }
 
 type Client struct {
@@ -73,6 +114,12 @@ type Client struct {
 	signer  Signer
 	primary ed25519.PublicKey
 	timeout time.Duration
+	// concurrency is the bounded single-object fallback pool size.
+	concurrency int
+	// batchUnsupported is latched when a SCB1 batch verb answers 400/404
+	// (an older gateway without the batch routes). Once set, all sync
+	// traffic uses the concurrent single-object worker pool.
+	batchUnsupported atomic.Bool
 }
 
 func New(cfg Config) (*Client, error) {
@@ -89,7 +136,31 @@ func New(cfg Config) (*Client, error) {
 	httpClient := *gw.Client
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	gw.Client = &httpClient
-	return &Client{cfg.Store, gw, cfg.Signer, slices.Clone(cfg.Primary), cfg.RequestTimeout}, nil
+	return &Client{
+		store:       cfg.Store,
+		gateway:     gw,
+		signer:      cfg.Signer,
+		primary:     slices.Clone(cfg.Primary),
+		timeout:     cfg.RequestTimeout,
+		concurrency: resolveConcurrency(cfg.Concurrency),
+	}, nil
+}
+
+// BatchUnsupported reports whether the client has latched the gateway as
+// lacking the SCB1 batch routes (400/404 on a batch verb). It is exposed
+// for tests and diagnostics.
+func (c *Client) BatchUnsupported() bool { return c.batchUnsupported.Load() }
+
+// noteBatchHTTPError latches the batch-fallback flag when a batch verb
+// failed with 400/404. It returns true when the error should trigger the
+// clean single-object fallback.
+func (c *Client) noteBatchHTTPError(err error) bool {
+	var he *HTTPError
+	if errors.As(err, &he) && (he.StatusCode == http.StatusBadRequest || he.StatusCode == http.StatusNotFound) {
+		c.batchUnsupported.Store(true)
+		return true
+	}
+	return false
 }
 
 func (c *Client) do(ctx context.Context, method, target string, body []byte, limit int, signedResponse bool) ([]byte, error) {

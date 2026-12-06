@@ -75,21 +75,38 @@ func (c *Client) CaptureAndPushDelta(ctx context.Context, jobID string, leaseEpo
 	plan.add(snapshot, proto.CASSnapshot)
 	lease := proto.JobEpoch{JobID: jobID, LeaseEpoch: leaseEpoch}
 
+	// Probe presence for the whole ordered plan in the existing bounded
+	// have batches. The probes are independent of upload ordering.
+	missing := make(map[cas.Digest]bool)
 	for batch := range slices.Chunk(plan.ordered(), proto.MaxCASHaveDigests) {
 		ids := make([]cas.Digest, 0, len(batch))
 		for _, obj := range batch {
 			ids = append(ids, obj.id)
 		}
-		missing, err := c.missing(ctx, lease, ids)
+		part, err := c.missing(ctx, lease, ids)
 		if err != nil {
 			return snapshot, err
 		}
-		for _, obj := range batch {
+		for id, isMissing := range part {
+			missing[id] = isMissing
+		}
+	}
+	// Upload in strict dependency waves. Each stage is fully drained via
+	// SCB1 batches (up to four parallel requests per wave) or the bounded
+	// single-object worker pool before the next stage starts:
+	//   Chunk/Blob objects  ->  ChunkIndex objects  ->  Tree objects
+	//   ->  Snapshot/Commit objects.
+	// Tree order inside the tree stage is capture post-order (children
+	// first), which the framed batch preserves per group.
+	for _, stage := range plan.stages() {
+		var todo []uploadObject
+		for _, obj := range stage {
 			if missing[obj.id] {
-				if err := c.put(ctx, lease, obj); err != nil {
-					return snapshot, fmt.Errorf("cassync: push %s: %w", obj.id, err)
-				}
+				todo = append(todo, obj)
 			}
+		}
+		if err := c.putObjects(ctx, lease, todo); err != nil {
+			return snapshot, err
 		}
 	}
 	body, err := json.Marshal(req)
@@ -119,10 +136,17 @@ type uploadObject struct {
 }
 
 type uploadPlan struct {
-	seen     map[cas.Digest]bool
-	chunks   []uploadObject
-	indexes  []uploadObject
-	metadata []uploadObject
+	seen map[cas.Digest]bool
+	// chunks holds ordinary file blobs and FastCDC chunks (the node's
+	// CASChunk kind covers both, per the proto kind doc comment).
+	chunks []uploadObject
+	// indexes holds spawn-chunks-v1 index records keyed by FileID.
+	indexes []uploadObject
+	// trees holds directory/tree objects in capture post-order (child
+	// trees are added before their parents).
+	trees []uploadObject
+	// snapshots holds the checkpoint snapshot(s); exactly one per push.
+	snapshots []uploadObject
 }
 
 func (p *uploadPlan) add(id cas.Digest, kind proto.CASObjectKind) {
@@ -136,27 +160,28 @@ func (p *uploadPlan) add(id cas.Digest, kind proto.CASObjectKind) {
 		p.chunks = append(p.chunks, obj)
 	case proto.CASChunkIndex:
 		p.indexes = append(p.indexes, obj)
-	default:
-		p.metadata = append(p.metadata, obj)
+	case proto.CASTree:
+		p.trees = append(p.trees, obj)
+	case proto.CASSnapshot:
+		p.snapshots = append(p.snapshots, obj)
 	}
 }
 
+// ordered returns every planned object in probe order: dependency groups
+// concatenated (chunks, indexes, trees, snapshots). The /cas/have probes
+// chunk this sequence at MaxCASHaveDigests.
 func (p *uploadPlan) ordered() []uploadObject {
-	return slices.Concat(p.chunks, p.indexes, p.metadata)
+	return slices.Concat(p.chunks, p.indexes, p.trees, p.snapshots)
+}
+
+// stages returns the strict upload waves in dependency order. Each wave is
+// drained before the next begins.
+func (p *uploadPlan) stages() [][]uploadObject {
+	return [][]uploadObject{p.chunks, p.indexes, p.trees, p.snapshots}
 }
 
 func (c *Client) put(ctx context.Context, lease proto.JobEpoch, obj uploadObject) error {
-	var raw []byte
-	var err error
-	if obj.kind == proto.CASChunkIndex {
-		idx, readErr := c.store.ReadChunkIndex(obj.id)
-		if readErr != nil {
-			return readErr
-		}
-		raw, err = idx.Encode()
-	} else {
-		raw, err = c.store.Read(obj.id)
-	}
+	raw, err := c.objectRaw(obj)
 	if err != nil {
 		return err
 	}

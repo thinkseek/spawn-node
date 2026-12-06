@@ -260,6 +260,15 @@ func CapFor(method, target string) (int, bool) {
 		return MaxAgentEventsBody, true
 	case method == "POST" && path == CASHavePath:
 		return MaxCASHaveBody, true
+	case method == "POST" && path == CASBatchGetPath && query == "":
+		// The SCB1 batch-get request is the signed strict-JSON lease/digest
+		// envelope; its response is the framed SCB1 body (read with
+		// MaxCASBatchBody by the client).
+		return MaxCASBatchGetBody, true
+	case method == "PUT" && path == CASBatchPutPath && validCASBatchPutQuery(query):
+		// The SCB1 batch-put body is binary framing, so signedBodyOf skips
+		// ValidateJSON for PUT; the cap is the full framed body.
+		return MaxCASBatchBody, true
 	case method == "POST" && isCheckpointPath(path):
 		return MaxCheckpointBody, true
 	case method == "POST" && strings.HasPrefix(path, "/node/v1/jobs/") && strings.HasSuffix(path, "/result"):

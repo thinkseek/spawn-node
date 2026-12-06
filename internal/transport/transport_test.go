@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -43,8 +44,47 @@ func TestParseGatewayDefaultTransport(t *testing.T) {
 	if tr.IdleConnTimeout != 180*time.Second {
 		t.Errorf("default Transport.IdleConnTimeout = %v, want 180s", tr.IdleConnTimeout)
 	}
+	if tr.MaxIdleConns != 64 {
+		t.Errorf("MaxIdleConns = %d, want 64", tr.MaxIdleConns)
+	}
+	if tr.MaxIdleConnsPerHost != 32 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 32", tr.MaxIdleConnsPerHost)
+	}
+	if tr.MaxConnsPerHost != 32 {
+		t.Errorf("MaxConnsPerHost = %d, want 32", tr.MaxConnsPerHost)
+	}
+	if !tr.ForceAttemptHTTP2 {
+		t.Error("ForceAttemptHTTP2 = false, want true")
+	}
+	if tr.ReadBufferSize != 256<<10 {
+		t.Errorf("ReadBufferSize = %d, want %d", tr.ReadBufferSize, 256<<10)
+	}
+	if tr.WriteBufferSize != 256<<10 {
+		t.Errorf("WriteBufferSize = %d, want %d", tr.WriteBufferSize, 256<<10)
+	}
+	if tr.Proxy == nil {
+		t.Error("default Transport.Proxy is nil, want http.ProxyFromEnvironment")
+	}
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok && tr == dt {
 		t.Error("default Transport aliased http.DefaultTransport instead of cloning it")
+	}
+}
+
+func TestDefaultTransportIsIndependentAndTuned(t *testing.T) {
+	a := DefaultTransport()
+	b := DefaultTransport()
+	if a == b {
+		t.Fatal("DefaultTransport returned a shared singleton")
+	}
+	if a.MaxConnsPerHost != 32 || b.MaxConnsPerHost != 32 {
+		t.Fatal("tuning not applied")
+	}
+	// The proxy resolver must honor the environment for a non-loopback URL.
+	// The inherited test environment may point at a local relay; either way
+	// the resolver is the stdlib one and returns a URL or nil without error.
+	u, _ := url.Parse("https://gateway.example/node/v1/terminal-bridge")
+	if _, err := a.Proxy(&http.Request{URL: u}); err != nil {
+		t.Fatalf("ProxyFromEnvironment: %v", err)
 	}
 }
 
