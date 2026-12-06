@@ -200,6 +200,17 @@ func (f *Fetcher) FetchWithStats(ctx context.Context, ns string, a proto.Artifac
 	return FetchStats{}, &Error{code, a.Digest, last}
 }
 
+// Segmented parallel download constants for fresh large artifacts
+// (perf/network-100x Track 2A). The first probe requests exactly the first
+// 4 MiB; a 206 answer enables concurrent 4 MiB segment fetches (up to four
+// workers), while a 200 answer falls back to finishing that same stream
+// sequentially without discarding the already-received prefix.
+const (
+	segmentChunkSize = 4 << 20 // 4 MiB per Range segment
+	segmentWorkers   = 4       // concurrent remaining-segment downloads
+	segmentMinSize   = 8 << 20 // only segment fresh artifacts >= 8 MiB
+)
+
 // download appends to the partial file, resuming with Range when part of
 // it is already there, until the server says it is complete.
 func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactURL) (int64, int, error) {
@@ -219,6 +230,14 @@ func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactUR
 	defer cancel()
 	prog := transport.NewProgress(cancel, f.NoProgress)
 	defer prog.Stop()
+
+	// Fresh large artifact with no local prefix: probe the first 4 MiB and
+	// either fan out segmented Range downloads or ride the 200 stream.
+	// A pre-existing partial (have > 0) keeps the single-stream resume path.
+	if a.Size >= segmentMinSize && have == 0 {
+		return f.downloadSegmented(ctx, a.URL, part, a.Size, prog)
+	}
+
 	extra := http.Header{}
 	if have > 0 {
 		extra.Set("Range", "bytes="+strconv.FormatInt(have, 10)+"-")
@@ -268,16 +287,239 @@ func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactUR
 	return have + n, resp.StatusCode, nil
 }
 
-func contentRangeStart(v string) (int64, error) {
+// contentRange is a parsed "bytes start-end/total" header. total is -1 when
+// the server uses the unresolved "*" form.
+type contentRange struct {
+	start, end, total int64
+}
+
+func parseContentRange(v string) (contentRange, error) {
+	var cr contentRange
+	cr.total = -1
 	rest, ok := strings.CutPrefix(v, "bytes ")
 	if !ok {
-		return 0, errors.New("no bytes unit")
+		return cr, errors.New("no bytes unit")
 	}
-	start, _, ok := strings.Cut(rest, "-")
+	rangePart, totalPart, ok := strings.Cut(rest, "/")
 	if !ok {
-		return 0, errors.New("no range")
+		return cr, errors.New("missing /total")
 	}
-	return strconv.ParseInt(start, 10, 64)
+	startS, endS, ok := strings.Cut(rangePart, "-")
+	if !ok {
+		return cr, errors.New("no range")
+	}
+	var err error
+	if cr.start, err = strconv.ParseInt(startS, 10, 64); err != nil {
+		return cr, fmt.Errorf("bad start: %w", err)
+	}
+	if cr.end, err = strconv.ParseInt(endS, 10, 64); err != nil {
+		return cr, fmt.Errorf("bad end: %w", err)
+	}
+	if totalPart != "*" {
+		if cr.total, err = strconv.ParseInt(totalPart, 10, 64); err != nil {
+			return cr, fmt.Errorf("bad total: %w", err)
+		}
+	}
+	return cr, nil
+}
+
+func contentRangeStart(v string) (int64, error) {
+	cr, err := parseContentRange(v)
+	if err != nil {
+		return 0, err
+	}
+	return cr.start, nil
+}
+
+// downloadSegmented issues the initial bytes=0-4194303 probe and dispatches
+// the 206/200 branches. It returns the number of bytes written and the
+// final HTTP status.
+func (f *Fetcher) downloadSegmented(ctx context.Context, rawURL, part string, size int64, prog *transport.Progress) (int64, int, error) {
+	firstEnd := int64(segmentChunkSize - 1)
+	probe := http.Header{"Range": []string{fmt.Sprintf("bytes=0-%d", firstEnd)}}
+	resp, err := f.open(ctx, rawURL, probe)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		// The server ignored the Range probe and streams the whole object
+		// from byte zero. The open stream already contains chunk 0 as its
+		// prefix; write it sequentially (truncating any stale file) without
+		// a second request or discarding the prefix.
+		return f.writeWholeStream(part, size, resp.Body, prog, http.StatusOK)
+	case http.StatusPartialContent:
+		cr, err := parseContentRange(resp.Header.Get("Content-Range"))
+		if err != nil || cr.start != 0 || cr.end != firstEnd {
+			return 0, resp.StatusCode, fmt.Errorf("segmented: first Content-Range %q is not bytes 0-%d",
+				resp.Header.Get("Content-Range"), firstEnd)
+		}
+		total := size
+		if cr.total > 0 {
+			if cr.total != size {
+				return 0, resp.StatusCode, fmt.Errorf("segmented: Content-Range total %d disagrees with artifact size %d", cr.total, size)
+			}
+		}
+		return f.writeSegmented(ctx, rawURL, part, total, resp.Body, prog)
+	default:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return 0, resp.StatusCode, fmt.Errorf("segmented probe: status %d", resp.StatusCode)
+	}
+}
+
+// writeWholeStream copies a complete response body into part with the
+// progress watchdog and enforces the expected size.
+func (f *Fetcher) writeWholeStream(part string, size int64, body io.Reader, prog *transport.Progress, status int) (int64, int, error) {
+	out, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, status, err
+	}
+	limit := int64(1 << 62)
+	if size > 0 {
+		limit = size + 1 // one more byte proves "too long"
+	}
+	n, werr := io.CopyBuffer(out, io.LimitReader(prog.Reader(body), limit), make([]byte, 64<<10))
+	cerr := out.Close()
+	if werr != nil || cerr != nil {
+		return 0, status, errors.Join(werr, cerr)
+	}
+	if size > 0 && n != size {
+		if n > size {
+			_ = os.Remove(part)
+		}
+		return 0, status, fmt.Errorf("got %d of %d bytes", n, size)
+	}
+	return n, status, nil
+}
+
+// segmentPlan is one remaining 4 MiB range after the initial chunk 0.
+type segmentPlan struct {
+	index      int
+	start, end int64
+}
+
+// writeSegmented writes the already-open first chunk at offset 0, pre-sizes
+// part to total, and downloads the remaining chunks with up to
+// segmentWorkers concurrent Range requests, each written at its offset via
+// WriteAt. Every chunk read feeds the shared no-progress watchdog.
+func (f *Fetcher) writeSegmented(ctx context.Context, rawURL, part string, total int64, firstBody io.Reader, prog *transport.Progress) (int64, int, error) {
+	// Create (or open) the partial first, then pre-size it so WriteAt
+	// offsets are valid and Commit sees the final length; unfilled holes
+	// are impossible because every segment is written and length-checked.
+	out, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return 0, http.StatusPartialContent, err
+	}
+	if err := out.Truncate(total); err != nil {
+		_ = out.Close()
+		return 0, http.StatusPartialContent, err
+	}
+	closeOut := func() { _ = out.Close() }
+
+	firstN, err := copySegmentAt(out, 0, int64(segmentChunkSize), firstBody, prog)
+	if err != nil {
+		closeOut()
+		return 0, http.StatusPartialContent, err
+	}
+	if firstN != int64(segmentChunkSize) {
+		closeOut()
+		return 0, http.StatusPartialContent, fmt.Errorf("segment 0: wrote %d bytes, want %d", firstN, segmentChunkSize)
+	}
+
+	var plans []segmentPlan
+	for start := int64(segmentChunkSize); start < total; start += segmentChunkSize {
+		end := start + segmentChunkSize - 1
+		if end >= total {
+			end = total - 1
+		}
+		plans = append(plans, segmentPlan{index: len(plans) + 1, start: start, end: end})
+	}
+
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		firstErr error
+		sem      = make(chan struct{}, segmentWorkers)
+	)
+	setErr := func(err error) {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+	}
+	for _, p := range plans {
+		wg.Add(1)
+		go func(p segmentPlan) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				setErr(ctx.Err())
+				return
+			}
+			defer func() { <-sem }()
+			hdr := http.Header{"Range": []string{fmt.Sprintf("bytes=%d-%d", p.start, p.end)}}
+			resp, err := f.open(ctx, rawURL, hdr)
+			if err != nil {
+				setErr(fmt.Errorf("segment %d: %w", p.index, err))
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusPartialContent {
+				setErr(fmt.Errorf("segment %d: expected 206, got %d", p.index, resp.StatusCode))
+				return
+			}
+			cr, err := parseContentRange(resp.Header.Get("Content-Range"))
+			if err != nil || cr.start != p.start || cr.end != p.end {
+				setErr(fmt.Errorf("segment %d: Content-Range %q does not match bytes=%d-%d",
+					p.index, resp.Header.Get("Content-Range"), p.start, p.end))
+				return
+			}
+			want := p.end - p.start + 1
+			n, err := copySegmentAt(out, p.start, want, resp.Body, prog)
+			if err != nil {
+				setErr(fmt.Errorf("segment %d: %w", p.index, err))
+				return
+			}
+			if n != want {
+				setErr(fmt.Errorf("segment %d: wrote %d of %d bytes", p.index, n, want))
+			}
+		}(p)
+	}
+	wg.Wait()
+	if err := out.Close(); err != nil {
+		return 0, http.StatusPartialContent, err
+	}
+	errMu.Lock()
+	defer errMu.Unlock()
+	if firstErr != nil {
+		return 0, http.StatusPartialContent, firstErr
+	}
+	return total, http.StatusPartialContent, nil
+}
+
+// sectionWriter is an io.Writer that appends at a fixed advancing offset
+// via WriterAt (used to place parallel Range segments into one pre-sized
+// partial file).
+type sectionWriter struct {
+	w   io.WriterAt
+	off int64
+}
+
+func (s *sectionWriter) Write(p []byte) (int, error) {
+	n, err := s.w.WriteAt(p, s.off)
+	s.off += int64(n)
+	return n, err
+}
+
+// copySegmentAt copies at most want+1 bytes from r into w at offset off via
+// WriteAt, wrapping r with the shared progress watchdog.
+func copySegmentAt(w io.WriterAt, off, want int64, r io.Reader, prog *transport.Progress) (int64, error) {
+	section := &sectionWriter{w: w, off: off}
+	limited := io.LimitReader(prog.Reader(r), want+1)
+	return io.CopyBuffer(section, limited, make([]byte, 64<<10))
 }
 
 // open sends the GET: relative targets go to the gateway with the

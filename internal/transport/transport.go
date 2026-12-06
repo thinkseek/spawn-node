@@ -63,17 +63,39 @@ func ParseGateway(raw string, client *http.Client) (*Gateway, error) {
 		return nil, errors.New("gateway URL: prefix must be plain")
 	}
 	if client == nil {
-		var tr *http.Transport
-		if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
-			tr = dt.Clone()
-		} else {
-			tr = &http.Transport{}
-		}
-		tr.DisableCompression = true
-		tr.IdleConnTimeout = 180 * time.Second
-		client = &http.Client{Transport: tr}
+		client = &http.Client{Transport: DefaultTransport()}
 	}
 	return &Gateway{base: *u, Client: client}, nil
+}
+
+// DefaultTransport builds the node's tuned outbound HTTP transport for the
+// 100x-network track: large connection pools so parallel CAS batch and
+// segmented artifact requests do not queue on a few idle conns, HTTP/2
+// forced even when a custom TLS config is present, enlarged socket buffers
+// for high-BDP links, and the environment proxy resolver
+// (HTTP_PROXY/HTTPS_PROXY/NO_PROXY via http.ProxyFromEnvironment).
+// DisableCompression stays on: CAS and artifact payloads are already
+// compressed/encoded content and the wire contract pins Accept-Encoding:
+// identity.
+func DefaultTransport() *http.Transport {
+	var tr *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok && dt != nil {
+		// Clone preserves the stdlib dialer (happy-eyeballs, keep-alives)
+		// and the default HTTP/2 configuration.
+		tr = dt.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = http.ProxyFromEnvironment
+	tr.MaxIdleConns = 64
+	tr.MaxIdleConnsPerHost = 32
+	tr.MaxConnsPerHost = 32
+	tr.ForceAttemptHTTP2 = true
+	tr.ReadBufferSize = 256 << 10
+	tr.WriteBufferSize = 256 << 10
+	tr.IdleConnTimeout = 180 * time.Second
+	tr.DisableCompression = true
+	return tr
 }
 
 // Result is one answer as received: status, headers and at most

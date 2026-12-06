@@ -15,7 +15,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -51,16 +50,22 @@ func dialBridgeWS(ctx context.Context, gw *transport.Gateway, signer Signer, pri
 	if err != nil {
 		return nil, err
 	}
-	host := u.Host
-	if !strings.Contains(host, ":") {
-		host += map[bool]string{true: ":443", false: ":80"}[u.Scheme == "https"]
-	}
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(dialCtx, "tcp", host)
+	// Route the raw WebSocket dial through the same proxy resolver as the
+	// signed HTTP client: the tuned default transport uses
+	// http.ProxyFromEnvironment (HTTP_PROXY/HTTPS_PROXY/NO_PROXY), and a
+	// caller-supplied transport may carry its own Proxy func. The previous
+	// net.Dialer("tcp", host) bypassed proxies entirely.
+	proxyFor := http.ProxyFromEnvironment
+	if tr, ok := gw.Client.Transport.(*http.Transport); ok && tr.Proxy != nil {
+		proxyFor = tr.Proxy
+	}
+	tunnel, err := transport.DialTunnel(dialCtx, u, proxyFor)
 	if err != nil {
 		return nil, err
 	}
+	conn := tunnel.Conn
 	if u.Scheme == "https" {
 		tlsCfg := gw.TLSConfig()
 		if tlsCfg == nil {
@@ -88,9 +93,15 @@ func dialBridgeWS(ctx context.Context, gw *transport.Gateway, signer Signer, pri
 		_ = conn.Close()
 		return nil, err
 	}
+	// Through a plain-HTTP proxy the request target must be absolute-form;
+	// after a CONNECT tunnel (https) or on a direct dial it stays origin-form.
+	requestTarget := u.RequestURI()
+	if tunnel.Proxy != nil && u.Scheme == "http" {
+		requestTarget = u.String()
+	}
 	var reqBuf bytes.Buffer
 	fmt.Fprintf(&reqBuf, "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: %s\r\n",
-		u.RequestURI(), u.Host, secKey, proto.BridgeWSSubprotocol)
+		requestTarget, u.Host, secKey, proto.BridgeWSSubprotocol)
 	_ = signedReq.Headers().Write(&reqBuf)
 	reqBuf.WriteString("\r\n")
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))

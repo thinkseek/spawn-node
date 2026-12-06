@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/transport"
@@ -27,33 +28,68 @@ var testLease = proto.JobEpoch{JobID: "job-cas-0001", LeaseEpoch: 7}
 type testSigner struct {
 	key  ed25519.PrivateKey
 	boot string
-	seq  uint64
+
+	mu  sync.Mutex
+	seq uint64
 }
 
 func (s *testSigner) NewRequest(method, target string, body []byte) (*proto.SignedRequest, error) {
+	s.mu.Lock()
 	s.seq++
-	return proto.NewSignedRequest(s.key, method, target, proto.KeyID(s.key.Public().(ed25519.PublicKey)), s.boot, s.seq, 1234, body)
+	seq := s.seq
+	s.mu.Unlock()
+	return proto.NewSignedRequest(s.key, method, target, proto.KeyID(s.key.Public().(ed25519.PublicKey)), s.boot, seq, 1234, body)
 }
 
 type hubStats struct {
 	probes, gets, puts, getBytes, putBytes int
 	batchSizes                             []int
 	checkpoints                            []proto.CheckpointRequest
+	// SCB1 batch route accounting (objects counted per entry so the
+	// existing gets/puts/bytes assertions stay route-agnostic).
+	batchGetRequests, batchPutRequests int
+	batchGetSizes, batchPutSizes       []int
+	batchGetObjects, batchPutObjects   int
+	batchGetBytes, batchPutBytes       int
 }
 
 type testHub struct {
-	mu               sync.Mutex
-	store            *cas.Store
-	server           *httptest.Server
-	primary          ed25519.PrivateKey
-	nodes            map[string]ed25519.PublicKey
-	lastSeq          map[string]uint64
+	mu      sync.Mutex
+	store   *cas.Store
+	server  *httptest.Server
+	primary ed25519.PrivateKey
+	nodes   map[string]ed25519.PublicKey
+	lastSeq map[string]uint64
+	// seenSeq is the replay cache per node boot: concurrent SCB1 batches
+	// and the fallback pool sign consecutive sequences whose requests may
+	// arrive out of order, so the fake rejects an exact repeated seq
+	// (replay) instead of requiring strict arrival order.
+	seenSeq          map[string]map[uint64]struct{}
 	stats            hubStats
 	replace          map[cas.Digest][]byte
 	tamperHave       bool
 	failPut          bool
 	badPutAck        bool
 	badCheckpointAck bool
+	// batchEnabled serves the SCB1 routes; when false the batch routes
+	// answer 400 "unexpected" so clients exercise the fallback pool.
+	batchEnabled bool
+	// batchRTT delays every batch request by this much (RTT simulation).
+	batchRTT time.Duration
+	// singleRTT delays every single-object GET/PUT by this much (the
+	// serial baseline of the 200-object benchmark).
+	singleRTT time.Duration
+	// batchGetStatus, when nonzero, makes batch-get answer that status
+	// (used for the 404/400 fallback test).
+	batchGetStatus int
+	// batchPutStatus, when nonzero, makes batch-put answer that status.
+	batchPutStatus int
+	// truncateOnce maps a digest text to the number of batch-get rounds
+	// that must answer status=2 (truncated_retry) before serving it.
+	truncateOnce map[string]int
+	// truncateAlways makes every batch-get entry truncated_retry (the
+	// zero-progress infinite-loop guard test).
+	truncateAlways bool
 }
 
 func newTestHub(t *testing.T) *testHub {
@@ -64,7 +100,11 @@ func newTestHub(t *testing.T) *testHub {
 	}
 	h := &testHub{
 		store: openTestStore(t), primary: primary, nodes: map[string]ed25519.PublicKey{},
-		lastSeq: map[string]uint64{}, replace: map[cas.Digest][]byte{},
+		lastSeq: map[string]uint64{}, seenSeq: map[string]map[uint64]struct{}{},
+		replace: map[cas.Digest][]byte{},
+		// The shared hub speaks SCB1 by default so the broad parity suite
+		// exercises batch pull/push; dedicated fallback tests flip this off.
+		batchEnabled: true,
 	}
 	h.server = httptest.NewServer(h)
 	t.Cleanup(h.server.Close)
@@ -111,18 +151,36 @@ func (h *testHub) takeStats() hubStats {
 func (h *testHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	raw, err := io.ReadAll(io.LimitReader(r.Body, cas.ChunkMax+1))
+	// Batch-put bodies can be several MiB (client groups up to 8 MiB of
+	// payload); read the full framed cap so signature verification sees the
+	// complete body. Single-object bodies stay at most ChunkMax.
+	raw, err := io.ReadAll(io.LimitReader(r.Body, proto.MaxCASBatchBody+1))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	key := h.nodes[r.Header.Get(proto.HeaderNodeID)]
 	env, err := proto.CheckRequest(&proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header, Body: raw}, key)
-	if err != nil || env.Seq <= h.lastSeq[env.NodeID] {
-		http.Error(w, "invalid signature or sequence", http.StatusUnauthorized)
+	if err != nil {
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
 		return
 	}
-	h.lastSeq[env.NodeID] = env.Seq
+	// Replay protection for the fake: reject a sequence number already
+	// seen for this node, while tolerating out-of-order arrival of
+	// consecutive seqs from concurrent batch/pool requests.
+	seen := h.seenSeq[env.NodeID]
+	if seen == nil {
+		seen = map[uint64]struct{}{}
+		h.seenSeq[env.NodeID] = seen
+	}
+	if _, dup := seen[env.Seq]; dup {
+		http.Error(w, "replayed sequence", http.StatusUnauthorized)
+		return
+	}
+	seen[env.Seq] = struct{}{}
+	if env.Seq > h.lastSeq[env.NodeID] {
+		h.lastSeq[env.NodeID] = env.Seq
+	}
 
 	err = h.handle(w, r, env, raw)
 	if err != nil {
@@ -132,6 +190,10 @@ func (h *testHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *testHub) handle(w http.ResponseWriter, r *http.Request, env proto.Envelope, raw []byte) error {
 	switch {
+	case r.Method == http.MethodPost && r.URL.Path == proto.CASBatchGetPath:
+		return h.handleBatchGet(w, r, env, raw)
+	case r.Method == http.MethodPut && r.URL.Path == proto.CASBatchPutPath:
+		return h.handleBatchPut(w, r, env, raw)
 	case r.Method == http.MethodPost && r.URL.Path == proto.CASHavePath:
 		var req proto.CASHaveRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
@@ -204,6 +266,9 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request, env proto.Envel
 		return h.reply(w, env, ack, false)
 
 	case strings.HasPrefix(r.URL.Path, proto.CASObjectsPath):
+		if h.singleRTT > 0 {
+			time.Sleep(h.singleRTT)
+		}
 		if r.URL.Query().Get("job_id") != testLease.JobID || r.URL.Query().Get("lease_epoch") != fmt.Sprint(testLease.LeaseEpoch) {
 			return errors.New("fenced CAS object")
 		}
@@ -976,6 +1041,9 @@ func TestPushRejectsMismatchedPutAck(t *testing.T) {
 	hub.badPutAck = true
 	hub.mu.Unlock()
 	node := hub.client(t, openTestStore(t))
+	// This test targets the single-object PUT ack echo contract; force the
+	// fallback pool so the batch route is not used.
+	node.batchUnsupported.Store(true)
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "file"), []byte("hello"), 0o644)
 	_, err := node.CaptureAndPushDelta(t.Context(), testLease.JobID, testLease.LeaseEpoch, dir, nil, turn(1))

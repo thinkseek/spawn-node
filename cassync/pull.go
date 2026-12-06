@@ -15,9 +15,10 @@ func (c *Client) PullSnapshot(ctx context.Context, lease proto.JobEpoch, snapsho
 	if _, err := proto.CASObjectTarget(snapshot.String(), lease, ""); err != nil {
 		return err
 	}
-	if err := c.pullObjects(ctx, lease, []cas.Digest{snapshot}, c.store.Has, func(id cas.Digest) error {
-		return c.pullMetadata(ctx, lease, id, proto.CASSnapshot)
-	}); err != nil {
+	if err := c.pullObjects(ctx, lease, []cas.Digest{snapshot}, c.store.Has, nil,
+		func(id cas.Digest, raw []byte) error {
+			return c.storeMetadata(id, raw, proto.CASSnapshot)
+		}); err != nil {
 		return err
 	}
 	snap, err := c.store.ReadSnapshot(snapshot)
@@ -28,9 +29,10 @@ func (c *Client) PullSnapshot(ctx context.Context, lease proto.JobEpoch, snapsho
 	seenTrees := map[cas.Digest]bool{snap.Tree: true}
 	var blobs objectSizes
 	for level := []cas.Digest{snap.Tree}; len(level) != 0; {
-		if err := c.pullObjects(ctx, lease, level, c.store.Has, func(id cas.Digest) error {
-			return c.pullMetadata(ctx, lease, id, proto.CASTree)
-		}); err != nil {
+		if err := c.pullObjects(ctx, lease, level, c.store.Has, nil,
+			func(id cas.Digest, raw []byte) error {
+				return c.storeMetadata(id, raw, proto.CASTree)
+			}); err != nil {
 			return err
 		}
 		var next []cas.Digest
@@ -85,7 +87,14 @@ func (c *Client) PullSnapshot(ctx context.Context, lease proto.JobEpoch, snapsho
 	return nil
 }
 
-func (c *Client) pullObjects(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest, has func(cas.Digest) bool, fetch func(cas.Digest) error) error {
+// pullObjects fetches absent objects for one logical level. It first asks
+// /cas/have in bounded chunks (preserving the existing probe batching), then
+// downloads the confirmed-present objects through SCB1 batch-get or the
+// concurrent single-object pool and hands each verified-by-class raw payload
+// to handle in request order.
+func (c *Client) pullObjects(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest,
+	has func(cas.Digest) bool, sizes map[cas.Digest]uint64,
+	handle func(id cas.Digest, raw []byte) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -105,8 +114,16 @@ func (c *Client) pullObjects(ctx context.Context, lease proto.JobEpoch, ids []ca
 				return fmt.Errorf("cassync: hub is missing %s", id)
 			}
 		}
+		raws, err := c.getObjects(ctx, lease, batch, sizes)
+		if err != nil {
+			return err
+		}
 		for _, id := range batch {
-			if err := fetch(id); err != nil {
+			raw, ok := raws[id]
+			if !ok {
+				return fmt.Errorf("cassync: fetch returned no object for %s", id)
+			}
+			if err := handle(id, raw); err != nil {
 				return fmt.Errorf("cassync: pull %s: %w", id, err)
 			}
 		}
@@ -114,37 +131,35 @@ func (c *Client) pullObjects(ctx context.Context, lease proto.JobEpoch, ids []ca
 	return nil
 }
 
-func (c *Client) pullMetadata(ctx context.Context, lease proto.JobEpoch, id cas.Digest, kind proto.CASObjectKind) error {
-	raw, err := c.get(ctx, lease, id, cas.ChunkMax)
-	if err != nil {
-		return err
-	}
+// storeMetadata verifies a tree/snapshot payload's content hash and decodes
+// it before publishing it in the tree namespace.
+func (c *Client) storeMetadata(id cas.Digest, raw []byte, kind proto.CASObjectKind) error {
 	if err := checkDigest(id, raw); err != nil {
 		return err
 	}
 	switch kind {
 	case proto.CASSnapshot:
-		_, err = cas.DecodeSnapshot(raw)
+		if _, err := cas.DecodeSnapshot(raw); err != nil {
+			return err
+		}
 	case proto.CASTree:
-		_, err = cas.DecodeTree(raw)
+		if _, err := cas.DecodeTree(raw); err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return err
-	}
-	_, err = c.store.PutBytes(cas.NSTree, raw)
+	_, err := c.store.PutBytes(cas.NSTree, raw)
 	return err
 }
 
 func (c *Client) pullIndexes(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest, sizes map[cas.Digest]uint64) error {
 	fetched := make(map[cas.Digest][]byte)
-	if err := c.pullObjects(ctx, lease, ids, c.store.HasChunkIndex, func(id cas.Digest) error {
-		raw, err := c.get(ctx, lease, id, cas.ChunkMax)
-		if err != nil {
-			return err
-		}
-		fetched[id] = raw
-		return nil
-	}); err != nil {
+	if err := c.pullObjects(ctx, lease, ids, c.store.HasChunkIndex, nil,
+		func(id cas.Digest, raw []byte) error {
+			// Chunk-index wire digests are the named FileID, not the hash
+			// of the encoded index; structural validation happens below.
+			fetched[id] = raw
+			return nil
+		}); err != nil {
 		return err
 	}
 
@@ -187,21 +202,18 @@ func (c *Client) pullIndexes(ctx context.Context, lease proto.JobEpoch, ids []ca
 }
 
 func (c *Client) pullChunks(ctx context.Context, lease proto.JobEpoch, chunks objectSizes) error {
-	return c.pullObjects(ctx, lease, chunks.ids, c.store.Has, func(id cas.Digest) error {
-		size := chunks.sizes[id]
-		raw, err := c.get(ctx, lease, id, int(size))
-		if err != nil {
+	return c.pullObjects(ctx, lease, chunks.ids, c.store.Has, chunks.sizes,
+		func(id cas.Digest, raw []byte) error {
+			size := chunks.sizes[id]
+			if err := checkSize(id, size, uint64(len(raw))); err != nil {
+				return err
+			}
+			if err := checkDigest(id, raw); err != nil {
+				return err
+			}
+			_, err := c.store.PutBytes(cas.NSBlob, raw)
 			return err
-		}
-		if err := checkSize(id, size, uint64(len(raw))); err != nil {
-			return err
-		}
-		if err := checkDigest(id, raw); err != nil {
-			return err
-		}
-		_, err = c.store.PutBytes(cas.NSBlob, raw)
-		return err
-	})
+		})
 }
 
 func (c *Client) verifyLocalBlob(id cas.Digest, size uint64) error {

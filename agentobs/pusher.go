@@ -19,8 +19,12 @@ const (
 	MaxBatchEvents = proto.MaxAgentEventsBatch
 	// MaxBatchBytes caps marshaled request body bytes comfortably below 256 KiB.
 	MaxBatchBytes = 220 * 1024
-	// DefaultFlushInterval sets the background batching tick.
-	DefaultFlushInterval = time.Second
+	// DefaultFlushInterval sets the background batching tick. Raised from
+	// 1 s to 2 s on the perf/network-100x track: agent-events batches are
+	// already size-bounded (MaxBatchBytes) and FlushThrough still flushes
+	// immediately on demand, so the longer tick halves steady-state
+	// request count without adding observable latency to tracked events.
+	DefaultFlushInterval = 2 * time.Second
 	// DefaultRequestTimeout bounds a single POST /node/v1/agent-events call.
 	DefaultRequestTimeout = 10 * time.Second
 	// DefaultMaxQueuePerTerminal caps queued events per terminal before dropping oldest.
