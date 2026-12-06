@@ -62,6 +62,16 @@ func (l *Loop) upgradeReport() *proto.Upgrade {
 	return l.cfg.UpgradeReport()
 }
 
+// hotReloadReport returns the optional PR-C2 handover/adoption block, or
+// nil when no reporter is wired.
+func (l *Loop) hotReloadReport() *proto.HotReloadState {
+	if l.cfg.HotReloadReport == nil {
+		return nil
+	}
+	return l.cfg.HotReloadReport()
+}
+}
+
 // BeatFits reports whether the next beat would fit the 4 KiB budget if
 // it named specBody, advertised pools and reported unready (the readiness
 // verdict the caller expects, e.g. under new floors), built and trimmed
@@ -330,7 +340,8 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 		Load1Milli: in.load1Milli,
 		BuildSHA:   l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
 		UnreadyReasons: in.unready, Memory: st.Memory, Disks: st.Disks, RootDiskMisuse: st.RootDiskMisuse,
-		Power: in.power, WarmBases: in.warmBases, Upgrade: l.upgradeReport(),
+		Power: in.power, WarmBases: in.warmBases,
+		Upgrade: l.upgradeReport(), HotReload: l.hotReloadReport(),
 	}
 	for _, h := range in.running {
 		el := int64(h.Elapsed / time.Second)

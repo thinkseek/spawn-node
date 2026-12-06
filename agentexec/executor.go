@@ -21,6 +21,7 @@ import (
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/artifacts"
 	"github.com/thinkseek/spawn-node/heartbeat"
+	"github.com/thinkseek/spawn-node/internal/hotreload"
 	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
@@ -150,6 +151,18 @@ type Config struct {
 	// whose exit is not confirmed (<state>/LaunchesFile), for a restart to
 	// reconcile them (ReconcileDetached).
 	LaunchesPath string
+	// HandoverPath is the PR-C2 hot-reload manifest
+	// (<state>/hot-reload-handover.json) written before a SIGUSR2/graceful
+	// handover and read by AdoptDetached at the next startup.
+	HandoverPath string
+	// SnapshotMaterializer pulls and materializes a grant's
+	// snapshot_digest workspace checkpoint before the engine starts
+	// (spawn-node#32; wired to cassync by the daemon). Nil: a grant naming
+	// a snapshot is refused.
+	SnapshotMaterializer SnapshotMaterializer
+	// CheckpointPusher captures and pushes a workspace delta at a job /
+	// turn boundary (cassync.CaptureAndPushDelta). Nil: no checkpoint push.
+	CheckpointPusher CheckpointPusher
 	// OnFault is told when a job's exit could not be confirmed and its
 	// charges are withheld until restart (Faults lists them).
 	OnFault    func()
@@ -180,6 +193,15 @@ type Executor struct {
 
 	launchMu sync.Mutex                      // serializes LaunchesFile writes
 	launches map[proto.JobEpoch]launchRecord // what LaunchesFile holds (launchMu)
+
+	// PR-C2 hot-reload adoption state (adoptMu): the report and sessions
+	// AdoptDetached produced at this boot, the monotonic handover sequence
+	// and the handing-over phase the heartbeat reports.
+	adoptMu     sync.Mutex
+	adoption    *hotreload.Report
+	adopted     map[proto.JobEpoch]hotreload.AdoptedSession
+	handoverSeq int64
+	handingOver bool
 }
 
 // New constructs a new Agent Executor.
@@ -540,7 +562,10 @@ type Job struct {
 	latestKey     string
 	transcriptOff int64
 	nativeSessID  string
-	logBuf        boundedTailBuffer
+	// lastSnapshotDigest is the D6 workspace snapshot the boundary
+	// checkpoint last pushed for this job (PR-C2 resume).
+	lastSnapshotDigest string
+	logBuf             boundedTailBuffer
 }
 
 // Done closes once the job finishes, flushes events, and writes its result metadata.

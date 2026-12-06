@@ -84,6 +84,13 @@ type AgentGrantInputs struct {
 	// node unpacks under the workspace's .spawn/context before the engine
 	// starts (Grant.ContextPack). Empty: no context pack.
 	ContextDigest string `json:"context_digest,omitempty"`
+	// SnapshotDigest names a crash-safe workspace checkpoint tree
+	// (spawn-tree-v1 "sha256:<64 hex>", spawn-node#32 / control-plane
+	// recovery spawn#392-393). When present the node pulls and materializes
+	// the snapshot into the job workspace via cassync before starting the
+	// engine, so a same-host restart or cross-host failover resumes from the
+	// checkpoint rather than an empty checkout. Empty: no snapshot.
+	SnapshotDigest string `json:"snapshot_digest,omitempty"`
 }
 
 // AgentWorkspace is a runtime-2 agent's workspace: a repository the node
@@ -266,6 +273,9 @@ func ParseAgentGrantInputs(raw json.RawMessage) (AgentGrantInputs, error) {
 		if in.Workspace == nil {
 			return AgentGrantInputs{}, errors.New("agent inputs: context_digest needs a workspace")
 		}
+	}
+	if in.SnapshotDigest != "" && !ValidSnapshotDigest(in.SnapshotDigest) {
+		return AgentGrantInputs{}, fmt.Errorf("agent inputs: snapshot_digest %q is not sha256:<64 lowercase hex>", in.SnapshotDigest)
 	}
 	return in, nil
 }

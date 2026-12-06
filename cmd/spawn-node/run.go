@@ -134,6 +134,7 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 
 	drainCh := make(chan struct{})
 	reloadCh := make(chan struct{}, 1)
+	handoverCh := make(chan struct{}, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -146,6 +147,18 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	// A no_beat rollback inside the daemon ends the process with code 1 so
 	// systemd Restart=always boots the restored previous binary.
 	upg.SetOnExit(func(int) { cancel() })
+	// handoverFired is set by the daemon's PR-C2 handover loop after it
+	// has persisted the detached lease manifest and asked the run context
+	// to cancel; cmdRun then exits 0 so systemd Restart=always boots the
+	// new image, whose Executor.Adopt reconnects the live hc-* sessions.
+	var handoverMu sync.Mutex
+	handoverFired := false
+	markHandover := func() {
+		handoverMu.Lock()
+		handoverFired = true
+		handoverMu.Unlock()
+		cancel()
+	}
 
 	sigCh, stopSig := runSignalSource()
 	defer stopSig()
@@ -169,6 +182,19 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 						logger.Printf("received %s: reloading configuration", sig)
 					default:
 						logger.Printf("received %s: a reload is already pending", sig)
+					}
+					continue
+				}
+				if isHandoverSignal(sig) {
+					// PR-C2: the daemon persists the detached lease
+					// manifest and exits promptly; the restarted image
+					// adopts the live hc-* sessions. Do not enter the
+					// drain path (agent turns stay alive in spawn-hc).
+					select {
+					case handoverCh <- struct{}{}:
+						logger.Printf("received %s: preparing hot-reload handover", sig)
+					default:
+						logger.Printf("received %s: a handover is already pending", sig)
 					}
 					continue
 				}
@@ -204,11 +230,23 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 		ConfigPath:   configPath,
 		Reload:       reloadCh,
 		Upgrade:      upg,
+		Handover:     handoverCh,
+		OnHandover:   markHandover,
 	}
 	if runHook != nil {
 		runHook(&opt)
 	}
 	err = daemon.Run(ctx, opt)
+	handoverMu.Lock()
+	handedOver := handoverFired
+	handoverMu.Unlock()
+	if handedOver {
+		// The PR-C2 manifest is persisted and the run context cancelled;
+		// exit 0 so systemd Restart=always starts the new image, which
+		// runs Executor.Adopt and reports the adopted sessions.
+		logger.Print("hot-reload handover complete; exiting for restart adoption")
+		return exitOK
+	}
 	// Auto-upgrade trial outcome at process exit: a trial build that exits
 	// non-zero before its first signed beat is rolled back (crash_loop);
 	// the no_beat watchdog already performed its rollback and requested

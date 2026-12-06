@@ -126,6 +126,15 @@ worker 会跟随控制面在签名心跳应答中下发的舰队发布（`releas
 试验与回滚位于 [`internal/upgrade`](./internal/upgrade/)：`spawn-node run` 的最开头在 `spawn-node.trial` 指名当前运行构建时把 `starts` 加一；第 4 次启动回滚（`crash_loop`）；试验构建 120 秒内没有签名 200 则回滚（`no_beat`）；首次签名 beat 之前的任何非零退出也回滚，而退出码 76（stale boot）与 78（revoked）按 `RestartPreventExitStatus` 原样保留。手工安装永远优先：trial 指名的构建与实际运行的不同即删除 trial。良好试验的第一个签名 200 会删除 trial。回滚标记（`{"seq","rolled_back","reason"}`）会保留，并在每条 beat 的 `upgrade` 块中上报，使控制面的按 seq 熔断与本节点的 offer 过滤都不再重试该发布；关闭的原因词为 `fetch_failed`、`verify_failed`、`crash_loop`、`no_beat`。跟随期间 beat 携带 `upgrade: {"seq","state":"upgrading","build_sha"}`。
 
 仅在 systemd 下（设置了 `$INVOCATION_ID`）才启用跟随，因为替换依赖 `Restart=always` 把新镜像拉起来；若某节点不得跟随发布，可在 `~/.config/spawn/node.env` 中设置 `SPAWN_NODE_AUTO_UPGRADE=off`（同样接受 `0`、`false`、`no`、`disabled`），或用 `=on`（`1`/`true`/`yes`/`enabled`）为手工运行的守护进程强制开启。舰队级 kill switch 是 owner 命令 `spawn node release off`，此后应答不再携带 `release`。发布构建由 tag 盖戳 `buildinfo.Version`：`scripts/build-release.sh --tag v0.1.7`（或 `RELEASE_TAG`，否则取最新 git tag）传入 `-X ...buildinfo.Version=0.1.7`，使 `spawn-node version` 与 beat 的 `node_version` 在提交 SHA 之外报告发布版本。
+## 热重载与分离 agent 租约接管（PR-C2）
+
+`spawn-node#32` PR-C2 让活跃 agent 回合在 worker 交接期间保持存活。agent 面板运行在常驻 `spawn-hc` 自己的长生命周期 `hc-*` cgroup unit 中，因此能在 worker 进程退出后存活；新进程在启动时重新连接它们，而不是杀掉并重启回合。
+
+- **交接（`SIGUSR2`，`HandingOver`）**：`kill -USR2 $MAINPID`（或原地热重载路径）让守护进程把带版本的清单持久化到 `state/hot-reload-handover.json`（`internal/hotreload`）：每个存活/已接管会话一条描述符——作业 id、租约 epoch、launch nonce、herdr 地址/pid/start id、cgroup 作用域（`hc`/`node`）、引擎原生 resume 会话 id、agentobs 游标终端/偏移与最近快照摘要。随后 beat 携带 `hot_reload: {"phase":"handing_over","handover_seq":N,"adopted":K,…}`，命令以 0 退出；`Restart=always` 启动新镜像。
+- **接管（`Executor.Adopt`）**：启动时 `agentexec.Executor.AdoptDetached` 读取清单、列出 spawn-hc 带标签的存活面板并加载持久化的 `agent_obs_cursors.json`，然后由 `hotreload.Plan` 对“租约表仍持有且面板存活”的每个会话完成重连（含游标续接），也会发现清单遗漏的存活带标签面板（写清单前崩溃的情形）。已接管会话记录在案并以 `hot_reload: {"phase":"adopted","adopted":K,"sessions":[…≤16…]}` 上报。全程不杀、不重启任何回合；面板已结束的会话交给既有 `ReconcileDetached` 结算。成功规划后清单被消费；面板列举失败则保留到下次启动。`hot_reload` beat 块为可选且严格校验；核心与 Go 前端容忍该未知键并原样转发 beat。
+- **崩溃安全恢复 / 检查点**：agent grant 接受 `inputs.snapshot_digest`（`sha256:<64hex>`）；引擎启动前执行器调用注入的 `SnapshotMaterializer` 接缝，守护进程将其接到 `cassync`（从节点 D6 CAS `PullSnapshot` + `Materialize`），把快照解包到作业的 `snapshot/` 目录。`prompt_mode:"resume"` 配合 `resume_native_session_id` 在同机重启时已通过 Claude 的 `--resume <id>` 继续同一原生会话。运行时 2 的作业边界（`r2Done`，清理工作区之前）`CheckpointPusher` 接缝调用 `cassync.CaptureAndPushDelta` 推送静止的 `<job>/ws` 树（尽力而为、有超时、记日志）；交接清单携带最近快照摘要以支持跨主机故障转移（`thinkseek/spawn#392-393`）。
+
+SIGUSR2 流程有 `cmd/spawn-node` 端到端测试（向测试进程发真实信号并断言清单），清单/规划器、agentexec 接管/交接/接缝与 heartbeat 线块均有单元测试。
 
 ## 环境变量
 

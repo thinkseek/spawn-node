@@ -143,6 +143,9 @@ type r2 struct {
 	herdrSock  string // the spawn-hc socket this job's terminal runs under ("": injected)
 	tailer     *agentobs.SessionTailer
 	usageSent  bool
+	// snapshotDir is the materialized snapshot_digest workspace staged
+	// under the job directory for crash-safe resume ("": no snapshot).
+	snapshotDir string
 	// pending are usage lines read but not queued yet (the terminal's
 	// queue full of usage, perhaps another job's): queued first, in order.
 	pending []agentobs.UsageLine
@@ -288,6 +291,20 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 			undo()
 			return nil, err
 		}
+	}
+	// Crash-safe resume / cross-host failover (spawn-node#32): a grant
+	// naming snapshot_digest restores the checkpoint workspace via cassync
+	// before the engine (and its wrap) starts. The snapshot is staged under
+	// the job directory as `snapshot/`; the recovery/wrap path consumes it
+	// as the workspace source alongside the mirror checkout.
+	if in.SnapshotDigest != "" {
+		snapDir := filepath.Join(st.dir, "snapshot")
+		if err := e.MaterializeSnapshot(context.Background(), g, in, snapDir); err != nil {
+			undo()
+			_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
+			return nil, refuse("materialize snapshot %s: %v", in.SnapshotDigest, err)
+		}
+		st.snapshotDir = snapDir
 	}
 	if claudeEngine(in.Engine) {
 		st.configDir, st.setConfig = ClaudeConfigDir(home)
@@ -713,6 +730,9 @@ func (j *Job) r2Done() {
 	if st == nil {
 		return
 	}
+	// Turn/job-boundary checkpoint while the workspace is still quiesced
+	// and before scratch/context cleanup and tier release. Best-effort.
+	j.pushBoundaryCheckpoint()
 	id := j.g.JobID + "." + strconv.FormatUint(j.g.LeaseEpoch, 10)
 	if j.e.cfg.Watchdog != nil {
 		j.e.cfg.Watchdog.Unwatch(id)

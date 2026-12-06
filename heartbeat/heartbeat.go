@@ -102,6 +102,10 @@ type Config struct {
 	// UpgradeReport fills the beat's optional `upgrade` progress block
 	// (nil omits it). Called while building every beat; must not block.
 	UpgradeReport func() *proto.Upgrade
+	// HotReloadReport fills the beat's optional `hot_reload` block with
+	// PR-C2 handover/adoption state (nil omits it). Called while building
+	// every beat; must not block.
+	HotReloadReport func() *proto.HotReloadState
 	// WarmBases fills the beat's warm_bases (at most four).
 	WarmBases func() []string
 	// OnAck is called after every signed 200 to a beat (it must not

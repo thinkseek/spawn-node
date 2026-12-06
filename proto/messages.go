@@ -193,6 +193,9 @@ type Heartbeat struct {
 	// fleet release (spawn-node#26, thinkseek/spawn PR #464); nil omits it
 	// so steady beats stay byte-identical to older builds.
 	Upgrade *Upgrade `json:"upgrade,omitempty"`
+	// HotReload reports PR-C2 handover/adoption state (spawn-node#32);
+	// nil omits it so steady beats stay byte-identical to older builds.
+	HotReload *HotReloadState `json:"hot_reload,omitempty"`
 }
 
 // Marshal encodes the beat compactly, without HTML escaping, with empty
