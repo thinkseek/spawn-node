@@ -30,6 +30,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/internal/hostload"
 	"github.com/thinkseek/spawn-node/internal/hostmem"
+	"github.com/thinkseek/spawn-node/internal/hotreload"
 	"github.com/thinkseek/spawn-node/internal/nodegc"
 	"github.com/thinkseek/spawn-node/internal/readiness"
 	"github.com/thinkseek/spawn-node/internal/safedir"
@@ -97,6 +98,12 @@ type Options struct {
 	// (its top-of-run trial Bootstrap already ran). Nil in tests that do not
 	// exercise upgrades; the heartbeat hooks and worker are then inert.
 	Upgrade *upgrade.Manager
+	// Handover fires on SIGUSR2 (Hot Reload PR-C2): the daemon persists
+	// the detached lease manifest and invokes OnHandover so the command
+	// cancels the run and exits for systemd to restart the new image,
+	// which adopts the live hc-* sessions.
+	Handover   <-chan struct{}
+	OnHandover func()
 }
 
 // Node is the assembled daemon (exposed for tests).
@@ -121,6 +128,10 @@ type Node struct {
 	base           *spec.Spec
 	results        string
 	stateDir       string
+	// nodeID and bootID identify this process's enrollment and boot for
+	// the PR-C2 handover manifest (set in Run).
+	nodeID string
+	bootID string
 	// l1IDs is each known L1 root's id (RootIDFile; "": not known yet),
 	// under l1Mu; l1Gen counts its changes, l1SavedGen the last one
 	// L1RootsFile was saved at (a failed save leaves them apart: saved
@@ -411,6 +422,8 @@ func Run(ctx context.Context, o Options) error {
 
 	n = &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir,
 		cfg: c, enrolled: enrolled, tier: tierOf(base, c), logf: logf, homePins: bootPins}
+	n.nodeID = identity.NodeID(key)
+	n.bootID = bootID
 	// The L1 roots known last, read (strictly) before anything touches an
 	// L1 root or the leases open; each configured root checked to be its
 	// own disk (its persisted id there) before anything is made on it.
@@ -785,6 +798,12 @@ func Run(ctx context.Context, o Options) error {
 			}
 			return n.AgentExecutor.Withheld(running)
 		},
+		HotReloadReport: func() *proto.HotReloadState {
+			if n.AgentExecutor == nil {
+				return nil
+			}
+			return n.AgentExecutor.HotReloadState()
+		},
 	})
 	if err != nil {
 		return err
@@ -830,32 +849,37 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	snapMaterializer, checkpointPusher := newHotReloadAdapters(o, n, primary, logf)
 	n.AgentExecutor, err = agentexec.New(agentexec.Config{
-		WorkRoot:       agentWorkRoot,
-		ForbiddenRoots: []string{st.Dir, filepath.Join(o.Root, "cas")},
-		Host:           strings.SplitN(host, ".", 2)[0],
-		Node:           effSpec.Name,
-		Tier:           tierOf(effSpec, c),
-		BootID:         bootID,
-		Capacities:     agentCaps,
-		Engines:        engines,
-		Path:           c.GatePath,
-		Home:           home,
-		PollInterval:   o.AgentEventPollInterval,
-		HerdrSocket:    c.HerdrSocket,
-		Herdr:          o.HerdrClient,
-		Pusher:         n.AgentPusher,
-		Cursors:        n.AgentCursors,
-		Jail:           jail,
-		EngineHomes:    canon,
-		HomePins:       bootPins,
-		Tiers:          n.Tiers,
-		Mirrors:        n.Executor,
-		Artifacts:      n.Executor,
-		Watchdog:       n.Watchdog,
-		Logf:           logf,
-		OnFault:        n.MarkTelemetryDirty,
-		LaunchesPath:   filepath.Join(st.Dir, agentexec.LaunchesFile),
+		WorkRoot:             agentWorkRoot,
+		ForbiddenRoots:       []string{st.Dir, filepath.Join(o.Root, "cas")},
+		Host:                 strings.SplitN(host, ".", 2)[0],
+		Node:                 effSpec.Name,
+		Tier:                 tierOf(effSpec, c),
+		BootID:               bootID,
+		Capacities:           agentCaps,
+		Engines:              engines,
+		Path:                 c.GatePath,
+		Home:                 home,
+		PollInterval:         o.AgentEventPollInterval,
+		HerdrSocket:          c.HerdrSocket,
+		Herdr:                o.HerdrClient,
+		Pusher:               n.AgentPusher,
+		Cursors:              n.AgentCursors,
+		Jail:                 jail,
+		EngineHomes:          canon,
+		HomePins:             bootPins,
+		Tiers:                n.Tiers,
+		Mirrors:              n.Executor,
+		Artifacts:            n.Executor,
+		Watchdog:             n.Watchdog,
+		Logf:                 logf,
+		OnFault:              n.MarkTelemetryDirty,
+		LaunchesPath:         filepath.Join(st.Dir, agentexec.LaunchesFile),
+		HandoverPath:         filepath.Join(st.Dir, hotreload.ManifestFile),
+		HandoverGrants:       n.Leases.SignedGrants,
+		SnapshotMaterializer: snapMaterializer,
+		CheckpointPusher:     checkpointPusher,
 		OnFinished: func(proto.JobEpoch) {
 			n.MarkTelemetryDirty()
 			n.Submitter.Notify()
@@ -864,10 +888,29 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	// The PR-C2 handover manifest (written by the previous boot's
+	// SIGUSR2 path) names sessions whose leases the lease table's Open
+	// dropped as "running in a previous process" (it only auto-recovers
+	// completed hand-backs). Those epochs are still live in detached
+	// spawn-hc panes and must survive this startup: the reconciliation
+	// predicate treats the manifest's epochs as held so ReconcileDetached
+	// never kills them before Adopt re-attaches their observation.
+	handoverEpochs := map[proto.JobEpoch]bool{}
+	handoverPath := filepath.Join(st.Dir, hotreload.ManifestFile)
+	if hm, herr := hotreload.ReadManifest(handoverPath); herr == nil {
+		for _, s := range hm.Sessions {
+			handoverEpochs[s.Key()] = true
+		}
+	} else if !errors.Is(herr, os.ErrNotExist) {
+		return fmt.Errorf("startup: read hot-reload handover manifest: %w", herr)
+	}
 	// Agents a previous run left behind are settled (or held, tainted)
 	// before the first sweep and the first beat: their directories and
 	// capacity are never handed out while they may run.
 	if err := n.AgentExecutor.ReconcileDetached(ctx, func(je proto.JobEpoch) bool {
+		if handoverEpochs[je] {
+			return true // PR-C2 handover session: Adopt re-attaches it
+		}
 		running, _ := n.Leases.Snapshot()
 		return slices.ContainsFunc(running, func(h leases.Held) bool { return h.JobEpoch == je })
 	}); err != nil {
@@ -876,6 +919,28 @@ func Run(ctx context.Context, o Options) error {
 		// job admitted.
 		return fmt.Errorf("startup: reconcile agents left by the last run: %w", err)
 	}
+	// PR-C2 Executor.Adopt: reconnect the live detached spawn-hc sessions
+	// whose leases the persisted lease table still holds, plus the
+	// manifest handover epochs, restoring cursor continuity and starting
+	// the real observation/checkpoint loops, and reporting Adopted on the
+	// next beat. This never kills or respawns a turn.
+	runningLeases, _ := n.Leases.Snapshot()
+	heldLeases := make(map[proto.JobEpoch]bool, len(runningLeases)+len(handoverEpochs))
+	for _, h := range runningLeases {
+		heldLeases[h.JobEpoch] = true
+	}
+	for je := range handoverEpochs {
+		heldLeases[je] = true
+	}
+	adoptRep, err := n.AgentExecutor.Adopt(ctx, heldLeases)
+	if err != nil {
+		return fmt.Errorf("startup: adopt detached agents: %w", err)
+	}
+	// Re-register the handover leases in this boot's lease table from the
+	// signed grants persisted in the manifest, so the re-attached Jobs'
+	// completion publishes through the normal submitter and the first
+	// beat keeps the same lease epochs (transparent hot reload).
+	n.reregisterAdoptedLeases(adoptRep)
 	// The engine homes never inside a retained former L1 root's job
 	// directories either (homeConflict reads the tiers' L1 roots now).
 	if err := homeConflict(c); err != nil {
@@ -914,8 +979,9 @@ func Run(ctx context.Context, o Options) error {
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(7)
+	wg.Add(8)
 	go func() { defer wg.Done(); n.reloadLoop(bg, o.Reload, o.ConfigPath) }()
+	go func() { defer wg.Done(); n.handoverLoop(bg, o.Handover, o.OnHandover) }()
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
 	go func() { defer wg.Done(); n.AgentPusher.Run(bg) }()
 	go func() { defer wg.Done(); n.TerminalBridge.Run(bg) }()

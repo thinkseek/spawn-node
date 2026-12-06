@@ -77,6 +77,29 @@ func (t *SessionTailer) Path() string {
 	return filepath.Join(t.configDir, "projects", t.project, t.session+".jsonl")
 }
 
+// SeekOffset positions the tailer at byte offset n for a resumed
+// observation (PR-C2 adoption from a persisted CursorOffset). The next
+// Poll still applies the shrink/replacement identity check, so an offset
+// past a shorter/rotated transcript, or an absent/unseekable file, falls
+// back cleanly to reading from the start; the seen-key dedup keeps lines
+// re-read after a conservative offset from counting twice. SeekOffset must
+// be called before the tailer's first Poll (the adoption path constructs a
+// fresh tailer); Offset is the polling goroutine's own position.
+func (t *SessionTailer) SeekOffset(n int64) {
+	if n < 0 {
+		n = 0
+	}
+	t.offset = n
+	t.skipping = false
+	// Drop the last fstat identity so the first Poll re-establishes it;
+	// the size comparison still resets when the file is shorter than n.
+	t.last = nil
+}
+
+// Offset reports the byte position the next Poll reads from. It is read by
+// the same goroutine that drives Poll (the job's observation loop).
+func (t *SessionTailer) Offset() int64 { return t.offset }
+
 // openConfigDir opens configDir: its parent as it resolves (the node's),
 // then configDir itself as a step (no symlink, a directory).
 func (t *SessionTailer) openConfigDir() (*os.File, error) {

@@ -382,6 +382,24 @@ func (m *Manager) Holds(je proto.JobEpoch) bool {
 	return ok
 }
 
+// SignedGrants returns the reconstructable signed grant of every running
+// lease, keyed by epoch. The PR-C2 handover manifest persists these so the
+// restarted process's Executor.Adopt can re-register the same lease
+// epochs after re-attaching the detached sessions.
+func (m *Manager) SignedGrants() map[proto.JobEpoch]proto.SignedGrant {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[proto.JobEpoch]proto.SignedGrant, len(m.leases))
+	for _, l := range m.leases {
+		if l.State == Running && l.Grant != "" {
+			out[proto.JobEpoch{JobID: l.JobID, LeaseEpoch: l.LeaseEpoch}] = proto.SignedGrant{
+				Grant: l.Grant, Sig: l.GrantSig,
+			}
+		}
+	}
+	return out
+}
+
 // Add records a granted lease whose job has been started. beatSent is the
 // send time of the beat whose answer carried the grant.
 func (m *Manager) Add(g *proto.Grant, signed proto.SignedGrant, bootID string, job Job, beatSent time.Time, ttl time.Duration) error {

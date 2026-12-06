@@ -390,6 +390,9 @@ func ValidateHeartbeat(hb Heartbeat) error {
 	if err := ValidateUpgrade(hb.Upgrade); err != nil {
 		return fmt.Errorf("heartbeat: %w", err)
 	}
+	if err := ValidateHotReload(hb.HotReload); err != nil {
+		return fmt.Errorf("heartbeat: %w", err)
+	}
 	if err := ValidateUnready(hb.State, hb.UnreadyReasons); err != nil {
 		return err
 	}

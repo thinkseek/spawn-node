@@ -143,9 +143,15 @@ type r2 struct {
 	herdrSock  string // the spawn-hc socket this job's terminal runs under ("": injected)
 	tailer     *agentobs.SessionTailer
 	usageSent  bool
+	// snapshotDir is the materialized snapshot_digest workspace staged
+	// under the job directory for crash-safe resume ("": no snapshot).
+	snapshotDir string
 	// pending are usage lines read but not queued yet (the terminal's
 	// queue full of usage, perhaps another job's): queued first, in order.
 	pending []agentobs.UsageLine
+	// lastCursorOff is the transcript offset last persisted to the
+	// CursorStore by the observation loop (the polling goroutine only).
+	lastCursorOff int64
 	// lastUsageID is the pusher's id of the last usage event queued: the
 	// result waits for the gateway to settle up to it (awaitUsageAck).
 	lastUsageID uint64
@@ -289,6 +295,20 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 			return nil, err
 		}
 	}
+	// Crash-safe resume / cross-host failover (spawn-node#32): a grant
+	// naming snapshot_digest restores the checkpoint workspace via cassync
+	// before the engine (and its wrap) starts. The snapshot is staged under
+	// the job directory as `snapshot/`; the recovery/wrap path consumes it
+	// as the workspace source alongside the mirror checkout.
+	if in.SnapshotDigest != "" {
+		snapDir := filepath.Join(st.dir, "snapshot")
+		if err := e.MaterializeSnapshot(context.Background(), g, in, snapDir); err != nil {
+			undo()
+			_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
+			return nil, refuse("materialize snapshot %s: %v", in.SnapshotDigest, err)
+		}
+		st.snapshotDir = snapDir
+	}
 	if claudeEngine(in.Engine) {
 		st.configDir, st.setConfig = ClaudeConfigDir(home)
 		st.tailDir = st.configDir
@@ -386,24 +406,41 @@ func (j *Job) r2EngineArgv() []string {
 // r2Argv holds the base in the mirror, stages the context pack when the
 // grant has one (stageContext), and returns what spawn-hc starts:
 // agent-wrap around the engine, inside the jail where the node has one.
+// A snapshot_digest grant runs the engine directly in the materialized
+// st.snapshotDir (the checkpoint tree is the workspace); no mirror clone
+// or git checkout is performed in that mode.
 func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 	st, in := j.r2, j.in
-	if j.e.cfg.Mirrors == nil {
+	snapshotMode := st.snapshotDir != ""
+	if !snapshotMode && j.e.cfg.Mirrors == nil {
 		return nil, errors.New("no mirror on this node")
 	}
-	if st.pin.Pinned() {
+	if st.pin.Pinned() && st.home != "" {
 		// Right before the launch: the home bound (and agent-wrap,
 		// inside, checks it again) is still the directory staged.
 		if err := st.pin.Check(st.home); err != nil {
 			return nil, err
 		}
 	}
-	mirror, release, err := j.e.cfg.Mirrors.HoldBase(j.ctx, "agent-"+j.g.JobID+"."+strconv.FormatUint(j.g.LeaseEpoch, 10),
-		in.Workspace.Repo, in.Workspace.Base, j.g.ArtifactURLs)
-	if err != nil {
-		return nil, err
+	var mirror, base string
+	if snapshotMode {
+		// The materialized checkpoint tree is the engine's working
+		// directory; the original workspace base, when the grant names
+		// one, is carried only as the hand-back identity.
+		if in.Workspace != nil {
+			base = in.Workspace.Base
+		}
+	} else {
+		var release func()
+		var err error
+		mirror, release, err = j.e.cfg.Mirrors.HoldBase(j.ctx, "agent-"+j.g.JobID+"."+strconv.FormatUint(j.g.LeaseEpoch, 10),
+			in.Workspace.Repo, in.Workspace.Base, j.g.ArtifactURLs)
+		if err != nil {
+			return nil, err
+		}
+		st.release = release
+		base = in.Workspace.Base
 	}
-	st.release = release
 	contextDigest, err := j.stageContext()
 	if err != nil {
 		return nil, err
@@ -415,7 +452,7 @@ func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 		}
 	}
 	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, HomeDev: st.pin.Dev, HomeIno: st.pin.Ino, Self: self, Mirror: mirror,
-		Base: in.Workspace.Base, Engine: j.r2EngineArgv(), Env: env, ContextDigest: contextDigest}
+		Base: base, Engine: j.r2EngineArgv(), Env: env, ContextDigest: contextDigest, SnapshotDir: st.snapshotDir}
 	if st.jail == nil {
 		return WrapArgv(l), nil
 	}
@@ -498,6 +535,10 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 		j.latestKey = ev.SourceEventID
 		j.mu.Unlock()
 		st.usageSent = true
+		// A queued model_usage line is a real completed model turn: fire
+		// the serial turn-boundary checkpoint with the monotonic TurnSeq
+		// and this event's id (not only at job end, never hardcoded seq).
+		j.noteTurnBoundary(ev.SourceEventID)
 	}
 	st.pending = nil
 	return complete, err
@@ -548,7 +589,11 @@ const MaxHandoffBytes = 4 << 10
 // handed nothing back. Every file is agent-controlled: read through
 // readOut/openOut only (no symlink, no FIFO, bounded before reading).
 func (j *Job) agentReturn() (*result.AgentReturn, *int, error) {
-	ret, _, sig, err := handBack(j.r2.dir, j.dir, j.in.Workspace.Base)
+	base := ""
+	if j.in.Workspace != nil {
+		base = j.in.Workspace.Base
+	}
+	ret, _, sig, err := handBack(j.r2.dir, j.dir, base)
 	return ret, sig, err
 }
 
@@ -571,6 +616,13 @@ func handBack(jobDir, resultDir, base string) (*result.AgentReturn, *int, *int, 
 	}
 	if (h.EngineExit == nil) == (h.EngineSignal == nil) {
 		return nil, nil, nil, errors.New("handoff.json names neither, or both, an engine exit status and signal")
+	}
+	// A snapshot-resume wrap (--snapshot-dir) writes a minimal handoff
+	// with an empty Head when the grant names no workspace base: the
+	// cassync turn checkpoints are the persistence and there is no git
+	// bundle/agent_return. The engine outcome still stands.
+	if h.Head == "" {
+		return nil, h.EngineExit, h.EngineSignal, nil
 	}
 	// out/ is agent-writable: only what the result's wire allows (an exit
 	// status 0..255, a signal 1..128).
@@ -713,6 +765,11 @@ func (j *Job) r2Done() {
 	if st == nil {
 		return
 	}
+	// Close the turn-checkpoint worker (draining every real turn boundary
+	// pushed during the run) and push one final quiesced boundary with a
+	// continuing TurnSeq while the workspace is still present and before
+	// scratch/context cleanup and tier release. Best-effort.
+	j.pushFinalCheckpoint()
 	id := j.g.JobID + "." + strconv.FormatUint(j.g.LeaseEpoch, 10)
 	if j.e.cfg.Watchdog != nil {
 		j.e.cfg.Watchdog.Unwatch(id)

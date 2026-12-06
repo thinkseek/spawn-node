@@ -21,6 +21,7 @@ import (
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/artifacts"
 	"github.com/thinkseek/spawn-node/heartbeat"
+	"github.com/thinkseek/spawn-node/internal/hotreload"
 	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
@@ -150,6 +151,23 @@ type Config struct {
 	// whose exit is not confirmed (<state>/LaunchesFile), for a restart to
 	// reconcile them (ReconcileDetached).
 	LaunchesPath string
+	// HandoverPath is the PR-C2 hot-reload manifest
+	// (<state>/hot-reload-handover.json) written before a SIGUSR2/graceful
+	// handover and read by Adopt at the next startup.
+	HandoverPath string
+	// HandoverGrants returns the signed grants the lease table currently
+	// holds, keyed by lease epoch, so PrepareHandover can persist them in
+	// the manifest and the restarted process can re-register the leases
+	// after Adopt (transparent hot reload). Nil: manifests omit grants.
+	HandoverGrants func() map[proto.JobEpoch]proto.SignedGrant
+	// SnapshotMaterializer pulls and materializes a grant's
+	// snapshot_digest workspace checkpoint before the engine starts
+	// (spawn-node#32; wired to cassync by the daemon). Nil: a grant naming
+	// a snapshot is refused.
+	SnapshotMaterializer SnapshotMaterializer
+	// CheckpointPusher captures and pushes a workspace delta at a job /
+	// turn boundary (cassync.CaptureAndPushDelta). Nil: no checkpoint push.
+	CheckpointPusher CheckpointPusher
 	// OnFault is told when a job's exit could not be confirmed and its
 	// charges are withheld until restart (Faults lists them).
 	OnFault    func()
@@ -180,6 +198,15 @@ type Executor struct {
 
 	launchMu sync.Mutex                      // serializes LaunchesFile writes
 	launches map[proto.JobEpoch]launchRecord // what LaunchesFile holds (launchMu)
+
+	// PR-C2 hot-reload adoption state (adoptMu): the report and sessions
+	// AdoptDetached produced at this boot, the monotonic handover sequence
+	// and the handing-over phase the heartbeat reports.
+	adoptMu     sync.Mutex
+	adoption    *hotreload.Report
+	adopted     map[proto.JobEpoch]hotreload.AdoptedSession
+	handoverSeq int64
+	handingOver bool
 }
 
 // New constructs a new Agent Executor.
@@ -390,11 +417,13 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	}
 	// An unattended (oneshot) grant runs only in a workspace, jailed:
 	// never in runtime 1, whatever the jail's state (a failed rebuild
-	// leaves none).
-	if in.PromptMode == "oneshot" && (in.Workspace == nil || e.Jail() == nil) {
-		return nil, refuse("%s: an unattended (oneshot) grant needs a workspace and the agent jail", proto.UnreadyExecutorMissing)
+	// leaves none). A snapshot_digest grant restores its workspace via
+	// cassync and is runtime 2 even without a git workspace spec.
+	if in.PromptMode == "oneshot" &&
+		((in.Workspace == nil && in.SnapshotDigest == "") || e.Jail() == nil) {
+		return nil, refuse("%s: an unattended (oneshot) grant needs a workspace/snapshot and the agent jail", proto.UnreadyExecutorMissing)
 	}
-	if in.Workspace != nil {
+	if in.Workspace != nil || in.SnapshotDigest != "" {
 		client, sock, err := e.herdrEndpoint()
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
@@ -540,7 +569,26 @@ type Job struct {
 	latestKey     string
 	transcriptOff int64
 	nativeSessID  string
-	logBuf        boundedTailBuffer
+	// lastSnapshotDigest is the D6 workspace snapshot the boundary
+	// checkpoint last pushed for this job (PR-C2 resume).
+	lastSnapshotDigest string
+	// adopted marks a Job re-attached by Executor.Adopt at startup (the
+	// surviving detached pane is supervised by runAdopted, never re-launched).
+	adopted bool
+
+	// Turn-boundary checkpoint state (PR-C2 finding #4): cpSeq is the
+	// monotonic per-job TurnSeq assigned to the next real turn boundary
+	// (seeded from the handover manifest on adoption); the serial worker
+	// pushes each queued boundary in order through CheckpointPusher.
+	cpMu          sync.Mutex
+	cpSeq         uint64
+	cpLastEventID string
+	cpAtMs        int64
+	cpOnce        sync.Once
+	cpCh          chan cpBoundary
+	cpWG          sync.WaitGroup
+
+	logBuf boundedTailBuffer
 }
 
 // Done closes once the job finishes, flushes events, and writes its result metadata.

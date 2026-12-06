@@ -21,3 +21,7 @@ func isDrainOnlySignal(os.Signal) bool {
 func isReloadSignal(os.Signal) bool {
 	return false
 }
+
+func isHandoverSignal(os.Signal) bool {
+	return false
+}

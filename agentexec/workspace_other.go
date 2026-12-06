@@ -30,6 +30,29 @@ type workspace struct {
 	cleanConfig []byte
 }
 
+// pinDir holds an arbitrary workspace directory p without requiring a
+// .git (the snapshot-resume Wrap path), opening it as an os.Root so
+// report() reads .spawn/report.md below the held directory.
+func pinDir(p string) (*workspace, error) {
+	d, err := pinLast(p)
+	if err != nil {
+		return nil, err
+	}
+	w := &workspace{dir: d}
+	pp, err := w.path()
+	if err == nil {
+		w.root, err = os.OpenRoot(pp)
+	}
+	if err == nil {
+		err = w.same(w.root.Stat("."))
+	}
+	if err != nil {
+		w.Close()
+		return nil, err
+	}
+	return w, nil
+}
+
 // pinWorkspace holds dir/ws (pinLast), opens it as an os.Root where the
 // held directory is, refused unless that is the same directory, holds its
 // .git (a directory, never a symlink nor a .git file: openDirNoFollow;

@@ -39,7 +39,13 @@ ExecReload=/bin/kill -HUP $MAINPID
 # SIGTERM to the daemon only: it drains its own gates, and agents living in
 # spawn-hc's own units are never mass-killed on stop or upgrade. Whatever is
 # left in this cgroup after the daemon exits gets SIGKILL. Never
-# control-group. (C2 adds SIGUSR2: hand leases over to a new image in place.)
+# control-group. SIGUSR2 is Hot Reload PR-C2 (spawn-node#32): the daemon
+# persists the detached lease manifest at state/hot-reload-handover.json
+# (the live hc-* sessions and their agentobs cursors), reports
+# hot_reload.phase=handing_over and exits 0; Restart=always boots the new
+# image, whose Executor.Adopt reconnects the live spawn-hc panes and
+# cursors without killing active turns and reports hot_reload.phase=adopted.
+# Send `kill -USR2 $MAINPID` for an in-place handover.
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=360

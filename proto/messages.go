@@ -193,6 +193,9 @@ type Heartbeat struct {
 	// fleet release (spawn-node#26, thinkseek/spawn PR #464); nil omits it
 	// so steady beats stay byte-identical to older builds.
 	Upgrade *Upgrade `json:"upgrade,omitempty"`
+	// HotReload reports PR-C2 handover/adoption state (spawn-node#32);
+	// nil omits it so steady beats stay byte-identical to older builds.
+	HotReload *HotReloadState `json:"hot_reload,omitempty"`
 }
 
 // Marshal encodes the beat compactly, without HTML escaping, with empty
@@ -378,6 +381,32 @@ var jobIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{7,63}$`)
 
 // ValidJobID reports whether id is a job id of spawn_remote_jobs.
 func ValidJobID(id string) bool { return jobIDRE.MatchString(id) }
+
+// DecodeSignedGrant decodes and parses a persisted signed grant without
+// verifying its signature or expiry. It is used by the PR-C2 handover
+// adoption path: the manifest is mode-0600 in the node state directory and
+// the previous boot's lease table already verified the grant when it was
+// accepted; the new process re-registers the same lease epoch.
+func DecodeSignedGrant(sg SignedGrant) (*Grant, error) {
+	raw, err := DecodeB64U(sg.Grant)
+	if err != nil {
+		return nil, fmt.Errorf("grant: %w", err)
+	}
+	if len(raw) > MaxGrantBytes {
+		return nil, fmt.Errorf("grant: over %d KiB", MaxGrantBytes/1024)
+	}
+	if err := ValidateJSON(raw); err != nil {
+		return nil, fmt.Errorf("grant: %w", err)
+	}
+	var g Grant
+	if err := json.Unmarshal(raw, &g); err != nil {
+		return nil, fmt.Errorf("grant: %w", err)
+	}
+	if g.V != 1 {
+		return nil, fmt.Errorf("grant: version %d", g.V)
+	}
+	return &g, nil
+}
 
 // VerifyGrant decodes, verifies and parses one signed grant: the primary's
 // signature over the exact bytes first, then the JSON rules, then the
