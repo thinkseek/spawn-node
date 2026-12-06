@@ -48,6 +48,19 @@ type Artifacts interface {
 	FetchArtifact(ctx context.Context, holder string, a proto.ArtifactURL) (path string, release func(), err error)
 }
 
+// ContextPackCapability is the spec versions key the node advertises for
+// the context-pack grant path. The fleet gate (thinkseek/spawn
+// schema.sql) dispatches a remote agent job carrying
+// inputs.context_digest only when the node's spec versions map carries
+// context-pack equal to "1": its predicate coalesces a missing key to
+// the empty string and compares that to '1'. ContextPackVersion is the
+// sole implemented version: the digest-verified pack staged at
+// ContextPackFile and unpacked by agent-wrap (see the file comment).
+const (
+	ContextPackCapability = "context-pack"
+	ContextPackVersion    = "1"
+)
+
 // MaxContextFiles bounds a context pack's entries (proto.MaxContextPackBytes
 // its bytes, so its files' bytes too: a plain tar).
 const MaxContextFiles = 10_000

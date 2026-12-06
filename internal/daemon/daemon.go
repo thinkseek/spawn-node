@@ -1105,7 +1105,9 @@ func prepareEffectiveSpec(
 		// AR-5C: this node runs agent runtime 2 (workspace grants), jailed
 		// where the probe passed, once an engine has a home that exists.
 		// With agent_engine_homes set, an engine without one is no pool
-		// (runtime 2 would refuse its every grant).
+		// (runtime 2 would refuse its every grant). The same homed
+		// condition is what makes the r2 context-pack path available, so
+		// context-pack "1" is advertised with agent-runtime "2".
 		if len(c.AgentEngineHomes) > 0 {
 			homed := false
 			for _, eng := range slices.Sorted(maps.Keys(engineSet)) {
@@ -1122,6 +1124,7 @@ func prepareEffectiveSpec(
 			}
 			if homed {
 				setVer(agentexec.AgentRuntime, agentexec.AgentRuntimeVersion)
+				setVer(agentexec.ContextPackCapability, agentexec.ContextPackVersion)
 				setVer(agentexec.AgentJailVersion, jailVersion)
 			}
 		}
