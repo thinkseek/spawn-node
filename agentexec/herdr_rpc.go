@@ -499,8 +499,10 @@ func (c *HerdrClient) RemoveTerminal(ctx context.Context, addr string) error {
 }
 
 // DiscoverHerdrSockets locates candidate live non-symlink herdr-core UDS endpoints
-// across SPAWN_HERDR_SOCKET/HERDR_SOCKET, $XDG_RUNTIME_DIR/herdr-core,
+// across HC_SOCKET/SPAWN_HERDR_SOCKET/HERDR_SOCKET, $XDG_RUNTIME_DIR/herdr-core,
 // /run/user/<uid>/herdr-core, and $TMPDIR/herdr-core (Darwin fallback).
+// Directory scans only consider *.sock files and skip internal holder sockets
+// (*.holder.*.sock) and temporary bind sockets (*.tmp.sock).
 func DiscoverHerdrSockets(environ []string) []string {
 	envMap := make(map[string]string, len(environ))
 	for _, entry := range environ {
@@ -510,7 +512,7 @@ func DiscoverHerdrSockets(environ []string) []string {
 	}
 	var dirs []string
 	var explicit []string
-	for _, k := range []string{"SPAWN_HERDR_SOCKET", "HERDR_SOCKET"} {
+	for _, k := range []string{"HC_SOCKET", "SPAWN_HERDR_SOCKET", "HERDR_SOCKET"} {
 		if v := strings.TrimSpace(envMap[k]); v != "" {
 			explicit = append(explicit, v)
 		}
@@ -550,9 +552,16 @@ func DiscoverHerdrSockets(environ []string) []string {
 		}
 		var names []string
 		for _, e := range entries {
-			if strings.HasSuffix(e.Name(), ".sock") && !strings.HasSuffix(e.Name(), ".tmp.sock") {
-				names = append(names, e.Name())
+			name := e.Name()
+			if !strings.HasSuffix(name, ".sock") {
+				continue
 			}
+			// Internal holder sockets and in-flight temp binds are not
+			// herdr-core RPC endpoints.
+			if strings.Contains(name, ".holder.") || strings.HasSuffix(name, ".tmp.sock") {
+				continue
+			}
+			names = append(names, name)
 		}
 		sort.Strings(names)
 		for _, name := range names {

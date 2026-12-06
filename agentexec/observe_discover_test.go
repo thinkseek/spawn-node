@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -231,6 +232,221 @@ func TestHerdrKeyToTmux(t *testing.T) {
 		}
 		if !tc.wantErr && (got != tc.want || lit != tc.wantLit) {
 			t.Fatalf("herdrKeyToTmux(%q) = (%q, %v), want (%q, %v)", tc.spec, got, lit, tc.want, tc.wantLit)
+		}
+	}
+}
+
+func TestMatchAgentNameStrictBoundaries(t *testing.T) {
+	positive := map[string]string{
+		"claude":                                "claude",
+		"Claude":                                "claude",
+		"/usr/local/bin/claude":                 "claude",
+		"/home/tiger/.local/bin/claude":         "claude",
+		"claude-code":                           "claude",
+		"claude --dangerously-skip-permissions": "claude",
+		"codex":                                 "codex",
+		"/usr/bin/codex":                        "codex",
+		"codex-cli":                             "codex",
+		"gemini":                                "gemini",
+		"/opt/gemini/gemini":                    "gemini",
+		"gemini-cli":                            "gemini",
+		"opencode":                              "opencode",
+		"/usr/local/bin/opencode":               "opencode",
+		"aider":                                 "aider",
+		"/usr/bin/aider":                        "aider",
+		"cline":                                 "cline",
+		"/usr/local/bin/cline":                  "cline",
+		"goose":                                 "goose",
+		"/usr/local/bin/goose":                  "goose",
+		"/opt/goose/bin/goose":                  "goose",
+		"cursor-agent":                          "cursor-agent",
+		"/usr/local/bin/cursor-agent":           "cursor-agent",
+		"cursor-agent --model x":                "cursor-agent",
+		"agy":                                   "agy",
+		"/usr/local/bin/agy":                    "agy",
+		"agy acp":                               "agy",
+		"antigravity":                           "antigravity",
+		"/Applications/Antigravity.app/Contents/MacOS/antigravity": "antigravity",
+		"title: goose is running":                                  "goose",
+	}
+	for in, want := range positive {
+		if got := matchAgentName(in); got != want {
+			t.Errorf("matchAgentName(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	negative := []string{
+		// The production false positive: goose is a substring of "mongoose".
+		"/etc/sysop/mongoosev3-agent/mongoosev3-agent",
+		"mongoosev3-agent",
+		"mongoosev3agent",
+		"xgoose",
+		"goosey",
+		"mygooseapp",
+		"goose123",
+		"agycli",
+		"agy1",
+		"claudex",
+		"claude2",
+		"cursoragent",
+		"codexx",
+		"geminicli", // "gemini-cli" matches via the hyphen boundary; the alnum suffix here must not
+	}
+	for _, in := range negative {
+		if got := matchAgentName(in); got != "" {
+			t.Errorf("matchAgentName(%q) = %q, want no runtime name (strict boundary)", in, got)
+		}
+	}
+}
+
+func TestIsActionableHostProcess(t *testing.T) {
+	cases := []struct {
+		name string
+		p    HostProcess
+		want bool
+	}{
+		{"interactive claude", HostProcess{PID: 1, Comm: "claude", Argv: []string{"claude"}}, true},
+		{"interactive claude path", HostProcess{Comm: "claude", Argv: []string{"/home/tiger/.local/bin/claude"}}, true},
+		{"interactive goose path", HostProcess{Comm: "goose", Argv: []string{"/usr/local/bin/goose"}}, true},
+		{"interactive agy", HostProcess{Comm: "agy", Argv: []string{"agy"}}, true},
+		{"interactive agy with model flag", HostProcess{Comm: "agy", Argv: []string{"agy", "--model", "gemini"}}, true},
+		{"interactive codex", HostProcess{Comm: "codex", Argv: []string{"codex"}}, true},
+		{"interactive gemini", HostProcess{Comm: "gemini", Argv: []string{"/usr/bin/gemini"}}, true},
+		{"claude with token flag stays actionable", HostProcess{Comm: "claude", Argv: redactArgv([]string{"claude", "--token", "secret123"})}, true},
+		{"unrelated node server", HostProcess{Comm: "node", Argv: []string{"node", "server.js"}}, true},
+		{"empty argv stays actionable", HostProcess{Comm: "?"}, true},
+
+		{"sysop /etc path", HostProcess{Comm: "mongoosev3-agen", Argv: []string{"/etc/sysop/mongoosev3-agent/mongoosev3-agent"}}, false},
+		{"sysop /usr/libexec path", HostProcess{Comm: "sysop-helper", Argv: []string{"/usr/libexec/sysop-agent-helper"}}, false},
+		{"sysop /sbin path", HostProcess{Comm: "svc", Argv: []string{"/sbin/sysop-service"}}, false},
+		{"sysop /usr/sbin path", HostProcess{Comm: "svc", Argv: []string{"/usr/sbin/sysop-service"}}, false},
+		{"agy acp space form", HostProcess{Comm: "agy", Argv: []string{"agy", "acp", "--gemini-dir", "/tmp/gemini"}}, false},
+		{"agy acp with path exe", HostProcess{Comm: "agy", Argv: []string{"/usr/local/bin/agy", "acp"}}, false},
+		{"claude stream-json both flags space form", HostProcess{Comm: "claude", Argv: []string{"claude", "--output-format", "stream-json", "--input-format", "stream-json"}}, false},
+		{"claude input stream-json equals form", HostProcess{Comm: "claude", Argv: []string{"claude", "--input-format=stream-json"}}, false},
+		{"claude output stream-json equals form path exe", HostProcess{Comm: "claude", Argv: []string{"/usr/local/bin/claude", "--output-format=stream-json"}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isActionableHostProcess(tc.p); got != tc.want {
+				t.Fatalf("isActionableHostProcess(%+v) = %v, want %v", tc.p, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestObserveDiscoveryFiltersUnactionableHostProcesses drives the full List
+// path with injected listers: sysop executables, headless agy ACP adapters
+// and stream-json claude RPC subprocesses must not become proc-* carriers,
+// while interactive agents plus all herdr and tmux carriers remain.
+func TestObserveDiscoveryFiltersUnactionableHostProcesses(t *testing.T) {
+	sock := startFakeHerdrSocket(t)
+	be := NewObserveBackendWithOptions(ObserveOptions{
+		DiscoverHerdr: func() []string { return []string{sock} },
+		ListTmux: func(context.Context) []TmuxPane {
+			return []TmuxPane{{Local: "tmux-p7", PaneID: "%7", Session: "dev:0.0", SessionName: "dev", PID: 800, Cwd: "/repo", Cols: 100, Rows: 30, Command: "claude", Title: "claude"}}
+		},
+		ListProcesses: func(context.Context) []HostProcess {
+			return []HostProcess{
+				// Unactionable: must be filtered even though Agent was
+				// classified (the old substring matcher tagged the sysop
+				// mongoose binary as goose).
+				{PID: 601, PPID: 1, Comm: "mongoosev3-agen", Agent: "goose", Argv: []string{"/etc/sysop/mongoosev3-agent/mongoosev3-agent"}},
+				{PID: 602, PPID: 1, Comm: "sysop-helper", Agent: "claude", Argv: []string{"/usr/libexec/sysop-agent-helper"}},
+				{PID: 603, PPID: 1, Comm: "agy", Agent: "agy", Argv: []string{"agy", "acp", "--gemini-dir", "/tmp/gemini"}},
+				{PID: 604, PPID: 1, Comm: "claude", Agent: "claude", Argv: []string{"claude", "--output-format", "stream-json", "--input-format", "stream-json"}},
+				{PID: 605, PPID: 1, Comm: "claude", Agent: "claude", Argv: []string{"/usr/local/bin/claude", "--input-format=stream-json"}},
+				// Actionable interactive agents: all must survive.
+				{PID: 701, PPID: 1, RSSKB: 1024, Comm: "claude", Agent: "claude", Cwd: "/work", Argv: []string{"claude"}},
+				{PID: 702, PPID: 1, RSSKB: 2048, Comm: "goose", Agent: "goose", Cwd: "/work", Argv: []string{"/usr/local/bin/goose"}},
+				{PID: 703, PPID: 1, RSSKB: 512, Comm: "agy", Agent: "agy", Cwd: "/work", Argv: []string{"agy"}},
+				{PID: 704, PPID: 1, RSSKB: 768, Comm: "codex", Agent: "codex", Cwd: "/work", Argv: []string{"codex"}},
+				{PID: 705, PPID: 1, RSSKB: 768, Comm: "gemini", Agent: "gemini", Cwd: "/work", Argv: []string{"/usr/bin/gemini"}},
+			}
+		},
+	})
+
+	list, err := be.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	locals := map[string]bool{}
+	for _, s := range list {
+		locals[s.Local] = true
+	}
+	for _, want := range []string{"m1", "e1", "tmux-p7", "proc-701", "proc-702", "proc-703", "proc-704", "proc-705"} {
+		if !locals[want] {
+			t.Errorf("List missing expected carrier %q; got %v", want, locals)
+		}
+	}
+	for _, banned := range []string{"proc-601", "proc-602", "proc-603", "proc-604", "proc-605"} {
+		if locals[banned] {
+			t.Errorf("List must not surface unactionable carrier %q; got %v", banned, locals)
+		}
+	}
+
+	// A filtered process is also not resolvable through the proc snapshot lookup.
+	if _, rpcE := be.Snapshot(context.Background(), "proc-601", proto.BridgeScopeAll); rpcE == nil || rpcE.Status != 404 {
+		t.Fatalf("Snapshot(proc-601 filtered) = %+v, want 404 not_found", rpcE)
+	}
+	// The surviving interactive proc still snapshots.
+	if snap, rpcE := be.Snapshot(context.Background(), "proc-702", proto.BridgeScopeAll); rpcE != nil || snap == nil || snap.Agent == nil || *snap.Agent != "goose" {
+		t.Fatalf("Snapshot(proc-702) = (%+v, %+v), want goose snapshot", snap, rpcE)
+	}
+}
+
+func TestDiscoverHerdrSocketsHCSocketAndInternalSockets(t *testing.T) {
+	// HC_SOCKET is honored as an explicit endpoint, like the spawn-specific
+	// socket env vars.
+	hcSock := startFakeHerdrSocket(t)
+	if got := DiscoverHerdrSockets([]string{"HC_SOCKET=" + hcSock}); !slices.Contains(got, hcSock) {
+		t.Fatalf("DiscoverHerdrSockets(HC_SOCKET) = %v, want to contain %q", got, hcSock)
+	}
+
+	// Directory scans keep real *.sock endpoints but skip internal holder
+	// sockets (*.holder.*.sock) and temporary binds (*.tmp.sock).
+	tmp, err := os.MkdirTemp("/tmp", "sp-hcdisc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+	hDir := filepath.Join(tmp, "xdg", "herdr-core")
+	if err := os.MkdirAll(hDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(hDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	listenNamedSock := func(name string) string {
+		t.Helper()
+		p := filepath.Join(hDir, name)
+		ln, err := net.Listen("unix", p)
+		if err != nil {
+			t.Fatalf("listen unix %s: %v", name, err)
+		}
+		if err := os.Chmod(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		return p
+	}
+	liveSock := listenNamedSock("core-live.sock")
+	holderSock := listenNamedSock("core-abc.holder.sock")
+	tmpSock := listenNamedSock("core-def.tmp.sock")
+	// A non-socket file with a .sock name fails the socket-type check and is
+	// ignored just like any other non-endpoint entry.
+	regularFile := filepath.Join(hDir, "notasock.sock")
+	if err := os.WriteFile(regularFile, []byte("not a socket"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := DiscoverHerdrSockets([]string{"XDG_RUNTIME_DIR=" + filepath.Join(tmp, "xdg")})
+	if !slices.Contains(got, liveSock) {
+		t.Fatalf("DiscoverHerdrSockets(dir) = %v, want live socket %q", got, liveSock)
+	}
+	for _, skipped := range []string{holderSock, tmpSock, regularFile} {
+		if slices.Contains(got, skipped) {
+			t.Fatalf("DiscoverHerdrSockets(dir) included skipped socket %q in %v", skipped, got)
 		}
 	}
 }

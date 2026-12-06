@@ -183,6 +183,9 @@ func (b *ObserveBackend) List(ctx context.Context) ([]proto.NodeTerminalSummary,
 			ppid[p.PID] = p.PPID
 		}
 		for _, p := range procs {
+			if !isActionableHostProcess(p) {
+				continue
+			}
 			if p.Agent != "" && !hasOwnedAncestor(p.PID, ownerPIDs, ppid) {
 				addUnique(procToSummary(p, fmt.Sprintf("proc-%d", p.PID)))
 			}
@@ -214,7 +217,7 @@ func (b *ObserveBackend) Snapshot(ctx context.Context, local string, scope proto
 			}
 		} else if strings.HasPrefix(local, "proc-") {
 			for _, p := range b.opts.ListProcesses(ctx) {
-				if p.Agent != "" && fmt.Sprintf("proc-%d", p.PID) == local {
+				if isActionableHostProcess(p) && p.Agent != "" && fmt.Sprintf("proc-%d", p.PID) == local {
 					if scope == proto.BridgeScopeSpawnManagedOnly {
 						return nil, rpcErr(403, "forbidden_external", "viewer cannot inspect external host process "+local)
 					}
@@ -1247,6 +1250,81 @@ func defaultListHostProcesses(ctx context.Context) []HostProcess {
 	return procs
 }
 
+// isActionableHostProcess reports whether a bare host process is a
+// user-facing interactive agent that deserves a proc-* discovery entry.
+// Host infrastructure and headless RPC/ACP subprocesses are filtered out:
+// they have no interactive screen or PTY the viewer can act on. Applied at
+// the ListProcesses consumption boundary, so both the real `ps` lister and
+// injected mock listers receive the same filtering. herdr terminals and tmux
+// panes never pass through this helper and are unaffected.
+func isActionableHostProcess(p HostProcess) bool {
+	exe := ""
+	if len(p.Argv) > 0 {
+		exe = p.Argv[0]
+	}
+	// System-ops executables (the /etc/sysop agent fleet, distro service
+	// helpers under /usr/libexec, and the privileged sbin trees) are host
+	// plumbing, not external agent terminals.
+	switch {
+	case strings.HasPrefix(exe, "/etc/sysop/"),
+		strings.HasPrefix(exe, "/usr/libexec/"),
+		strings.HasPrefix(exe, "/sbin/"),
+		strings.HasPrefix(exe, "/usr/sbin/"):
+		return false
+	}
+	// Headless ACP adapter: `agy acp [--gemini-dir ...]` speaks the Agent
+	// Client Protocol over stdio instead of presenting an interactive TUI.
+	if isAgyHostProcess(p) && hasExactArg(p.Argv, "acp") {
+		return false
+	}
+	// Headless pipe-RPC Claude Code subprocesses driven with stream-json on
+	// stdin/stdout (`--input-format stream-json`, `--output-format=...`).
+	if isClaudeHostProcess(p) && hasStreamJSONFormatFlag(p.Argv) {
+		return false
+	}
+	return true
+}
+
+func isAgyHostProcess(p HostProcess) bool {
+	if matchAgentName(p.Comm) == "agy" {
+		return true
+	}
+	return len(p.Argv) > 0 && matchAgentName(filepath.Base(p.Argv[0])) == "agy"
+}
+
+func isClaudeHostProcess(p HostProcess) bool {
+	if matchAgentName(p.Comm) == "claude" {
+		return true
+	}
+	return len(p.Argv) > 0 && matchAgentName(filepath.Base(p.Argv[0])) == "claude"
+}
+
+func hasExactArg(argv []string, want string) bool {
+	for _, a := range argv {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+// hasStreamJSONFormatFlag reports whether argv selects stream-json for
+// --input-format or --output-format, accepting both `--flag stream-json`
+// and `--flag=stream-json` spellings.
+func hasStreamJSONFormatFlag(argv []string) bool {
+	for i, a := range argv {
+		switch a {
+		case "--input-format=stream-json", "--output-format=stream-json":
+			return true
+		case "--input-format", "--output-format":
+			if i+1 < len(argv) && argv[i+1] == "stream-json" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func procToSummary(p HostProcess, local string) proto.NodeTerminalSummary {
 	agent := p.Agent
 	return proto.NodeTerminalSummary{
@@ -1375,14 +1453,46 @@ func detectAgentName(hints ...string) *string {
 	return nil
 }
 
+// matchAgentName returns the runtime name whose token occurs in s with strict
+// ASCII word boundaries: the byte immediately before the match (when the
+// match does not start at 0) and the byte immediately after it (when the
+// match does not end at len(s)) must not be an ASCII alphanumeric. The
+// hints are lower-cased first, so the boundary class is [a-z0-9]. This keeps
+// a real `goose` binary (exact name, path segment, or hyphen-adjacent form
+// such as `goose-cli`) matching while rejecting `goose` embedded inside
+// `mongoosev3-agent` (preceded by `n`).
 func matchAgentName(s string) string {
 	lower := strings.ToLower(s)
 	for _, name := range agentRuntimeNames {
-		if strings.Contains(lower, name) {
+		if containsBoundedToken(lower, name) {
 			return name
 		}
 	}
 	return ""
+}
+
+// containsBoundedToken reports whether token occurs in s at least once with
+// non-alphanumeric (or absent) bytes on both sides. Both arguments are
+// expected to be lower-cased ASCII for the agent runtime names.
+func containsBoundedToken(s, token string) bool {
+	for off := 0; ; {
+		i := strings.Index(s[off:], token)
+		if i < 0 {
+			return false
+		}
+		start := off + i
+		end := start + len(token)
+		beforeOK := start == 0 || !isASCIIAlnumByte(s[start-1])
+		afterOK := end == len(s) || !isASCIIAlnumByte(s[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		off = start + 1
+	}
+}
+
+func isASCIIAlnumByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
 func sanitizeLocal(s string) string {
