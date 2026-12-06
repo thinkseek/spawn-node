@@ -34,6 +34,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/readiness"
 	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/internal/transport"
+	"github.com/thinkseek/spawn-node/internal/upgrade"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/power"
 	"github.com/thinkseek/spawn-node/proto"
@@ -92,6 +93,10 @@ type Options struct {
 	// configuration); each receive on Reload (SIGHUP) reloads it.
 	ConfigPath string
 	Reload     <-chan struct{}
+	// Upgrade is the node auto-upgrade manager created by the run command
+	// (its top-of-run trial Bootstrap already ran). Nil in tests that do not
+	// exercise upgrades; the heartbeat hooks and worker are then inert.
+	Upgrade *upgrade.Manager
 }
 
 // Node is the assembled daemon (exposed for tests).
@@ -750,6 +755,23 @@ func Run(ctx context.Context, o Options) error {
 		OnAck: func() {
 			n.Submitter.Notify()
 			n.AgentPusher.Notify()
+			if o.Upgrade != nil {
+				o.Upgrade.OnSignedBeat()
+			}
+		},
+		OnRelease: func(r *proto.Release) {
+			// Only a running (not already draining) loop follows a new offer;
+			// the upgrade manager itself is single-flight and fail-closed.
+			if o.Upgrade == nil || n.Loop == nil || n.Loop.State() != heartbeat.WorkerRunning {
+				return
+			}
+			o.Upgrade.OnOffer(r)
+		},
+		UpgradeReport: func() *proto.Upgrade {
+			if o.Upgrade == nil {
+				return nil
+			}
+			return o.Upgrade.Report()
 		},
 		OnTelemetry: n.MarkTelemetryDirty,
 		Power:       powerProbe, PowerPollInterval: o.PowerPollInterval,
@@ -770,6 +792,17 @@ func Run(ctx context.Context, o Options) error {
 	fetcher.Signer = n.Loop
 	n.Submitter.Signer = n.Loop
 	n.Submitter.Edge = n.Loop.Notify
+	if o.Upgrade != nil {
+		// The release asset is a content-addressed blob on the same signed
+		// artifact route every job input uses; the Fetcher verifies SHA-256.
+		o.Upgrade.SetFetcher(func(ctx context.Context, digest string) (string, error) {
+			return fetcher.Fetch(ctx, "node-upgrade", proto.ArtifactURL{
+				Digest: digest,
+				URL:    "/node/v1/artifacts/" + digest,
+			})
+		})
+		go o.Upgrade.Run(bg)
+	}
 	// Rebind Pusher Signer safely before starting AgentPusher goroutine.
 	n.AgentPusher, err = agentobs.NewPusher(agentobs.PusherConfig{
 		Gateway:     o.Gateway,

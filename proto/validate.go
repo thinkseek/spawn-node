@@ -387,6 +387,9 @@ func ValidateHeartbeat(hb Heartbeat) error {
 	if !ValidNodeVersion(hb.NodeVersion) {
 		return fmt.Errorf("heartbeat: node_version must be printable ASCII of at most %d bytes", MaxNodeVersionLen)
 	}
+	if err := ValidateUpgrade(hb.Upgrade); err != nil {
+		return fmt.Errorf("heartbeat: %w", err)
+	}
 	if err := ValidateUnready(hb.State, hb.UnreadyReasons); err != nil {
 		return err
 	}

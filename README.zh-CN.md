@@ -119,6 +119,14 @@ CGO_ENABLED=0 go build -trimpath \
 
 带 agent 的节点启动时会记一行 `herdr cgroup:`，说明 herdr-core 是否运行在 `spawn-node.service` 的 cgroup 之外。若在之外（例如在临时的 `hc-*` 用户 unit 里），停止或升级节点不会杀掉其 agent。这一行仅供参考：需 Linux 与 cgroup v2，通过 socket 的 `SO_PEERCRED` 读取。
 
+## 节点自动升级
+
+worker 会跟随控制面在签名心跳应答中下发的舰队发布（`release` 对象；控制面一半见 `thinkseek/spawn` PR [#464](https://github.com/thinkseek/spawn/pull/464)，节点设计见 issue [#26](https://github.com/thinkseek/spawn-node/issues/26)）。节点无需 GitHub 凭据、也无需 ssh：它通过与作业输入相同的签名路由 `/node/v1/artifacts/sha256:<hex>`，经 `artifacts.Fetcher` 拉取本平台二进制，按 offer 摘要校验 SHA-256，以 10 秒上限运行 `.spawn-node.new version`（必须打印 `spawn-node <version> <release.build_sha>`），随后在运行中二进制旁完成原子替换——先写 `spawn-node.trial`，把 `spawn-node` 硬链接为 `spawn-node.prev`，再把 `.spawn-node.new` 重命名覆盖 `spawn-node`，最后 fsync 目录。守护进程随即进入与 SIGTERM/SIGUSR1 相同的优雅排空并以 0 退出；`Restart=always` 启动新镜像。`spawn-hc` 自有 unit 中的 agent 不受影响（`KillMode=mixed`）。
+
+试验与回滚位于 [`internal/upgrade`](./internal/upgrade/)：`spawn-node run` 的最开头在 `spawn-node.trial` 指名当前运行构建时把 `starts` 加一；第 4 次启动回滚（`crash_loop`）；试验构建 120 秒内没有签名 200 则回滚（`no_beat`）；首次签名 beat 之前的任何非零退出也回滚，而退出码 76（stale boot）与 78（revoked）按 `RestartPreventExitStatus` 原样保留。手工安装永远优先：trial 指名的构建与实际运行的不同即删除 trial。良好试验的第一个签名 200 会删除 trial。回滚标记（`{"seq","rolled_back","reason"}`）会保留，并在每条 beat 的 `upgrade` 块中上报，使控制面的按 seq 熔断与本节点的 offer 过滤都不再重试该发布；关闭的原因词为 `fetch_failed`、`verify_failed`、`crash_loop`、`no_beat`。跟随期间 beat 携带 `upgrade: {"seq","state":"upgrading","build_sha"}`。
+
+仅在 systemd 下（设置了 `$INVOCATION_ID`）才启用跟随，因为替换依赖 `Restart=always` 把新镜像拉起来；若某节点不得跟随发布，可在 `~/.config/spawn/node.env` 中设置 `SPAWN_NODE_AUTO_UPGRADE=off`（同样接受 `0`、`false`、`no`、`disabled`），或用 `=on`（`1`/`true`/`yes`/`enabled`）为手工运行的守护进程强制开启。舰队级 kill switch 是 owner 命令 `spawn node release off`，此后应答不再携带 `release`。发布构建由 tag 盖戳 `buildinfo.Version`：`scripts/build-release.sh --tag v0.1.7`（或 `RELEASE_TAG`，否则取最新 git tag）传入 `-X ...buildinfo.Version=0.1.7`，使 `spawn-node version` 与 beat 的 `node_version` 在提交 SHA 之外报告发布版本。
+
 ## 环境变量
 
 [`deploy/systemd/`](./deploy/systemd/) 中的用户 unit 接线了下面这些面向运维的变量；也可以在可选的 `~/.config/spawn/node.env` 与 `node-{edge,gw,out}.env` 文件中设置同名变量（unit 注释称其为可选的非密覆盖）。它们全部是非密配置：凭据经 `LoadCredential` 或凭据文件投递，绝不经过这些变量。时长与 flag 的解析顺序为：显式 CLI flag → 环境变量 → `node.json` / 内建默认值。
@@ -131,6 +139,7 @@ CGO_ENABLED=0 go build -trimpath \
 | `SPAWN_NODE_ROOT` | `%h/.spawn-node`（`spawn-node.service`） | Worker 状态根目录（身份、租约、spec）；`run --root`；代码默认 `$HOME/.spawn-node`。 |
 | `SPAWN_NODE_CONFIG` | `%h/.config/spawn/node.json`（`spawn-node.service`） | 可选 JSON 节点配置文件路径；`run --config`；SIGHUP 在两次心跳之间将其作为一个事务重新读取。 |
 | `SPAWN_NODE_DRAIN_TIMEOUT` | `5m`（unit 与内建默认） | SIGTERM/SIGUSR1 时 gate 的排空预算；`run --drain-timeout`；`TimeoutStopSec=360` 必须至少为该值加 60 秒。 |
+| `SPAWN_NODE_AUTO_UPGRADE` | 未设置（仅在 `$INVOCATION_ID` 存在即 systemd 下跟随） | [#26](https://github.com/thinkseek/spawn-node/issues/26) 的节点跟随发布开关：`off`/`0`/`false`/`no`/`disabled` 关闭；`on`/`1`/`true`/`yes`/`enabled` 为手工运行强制开启。由 `run` 经 `internal/upgrade.AutoEnabled` 消费。 |
 | `SPAWN_NODE_SHUTDOWN_TIMEOUT` | `30s`（内建默认） | `front` 与 `coord` 中 HTTP/UDS 连接排空的宽限；`--shutdown-timeout`。 |
 | `SPAWN_NODE_GATEWAY_KEY_FILE` | `%h/.config/spawn/node-gateway.pk8`（`spawn-node-gw.service`） | `front --serve node` 的主 Ed25519 PKCS#8 密钥（权限 `0600`，缺失时首次启动生成）；`--node-key-file`；node 角色必填。 |
 | `SPAWN_NODE_GATEWAY_CELLS` | `c0`（`spawn-node-gw.service`；代码默认 `c0`） | 节点网关服务的逗号分隔 cell ID 列表；`--cells`；与 enroll 的 `--cell` 不同。 |

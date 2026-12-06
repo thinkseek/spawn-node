@@ -2,11 +2,15 @@
 // commit it was built at (stamped with -ldflags, else read from the Go
 // toolchain's VCS stamp) and the daemon's version string.
 //
-// Release builds stamp the commit:
+// Release builds stamp both the commit and the version tag:
 //
 //	CGO_ENABLED=0 go build -trimpath \
-//	  -ldflags "-s -w -X github.com/thinkseek/spawn-node/internal/buildinfo.BuildSHA=$(git rev-parse HEAD)" \
+//	  -ldflags "-s -w \
+//	    -X github.com/thinkseek/spawn-node/internal/buildinfo.BuildSHA=$(git rev-parse HEAD) \
+//	    -X github.com/thinkseek/spawn-node/internal/buildinfo.Version=0.1.5" \
 //	  ./cmd/spawn-node
+//
+// scripts/build-release.sh does this from --tag (or the latest git tag).
 package buildinfo
 
 import (
@@ -16,8 +20,11 @@ import (
 	"github.com/thinkseek/spawn-node/proto"
 )
 
-// Version is the daemon's version string.
-const Version = "0.1.0"
+// Version is the daemon's version string (the tag body without a leading
+// "v", e.g. "0.1.5"). It is a variable so release builds stamp it with
+// -X; unstamped test/dev builds keep the fallback "0.1.0". It must stay a
+// valid proto.NodeVersion (printable ASCII, at most 64 bytes).
+var Version = "0.1.0"
 
 // BuildSHA is set at link time with
 // -X github.com/thinkseek/spawn-node/internal/buildinfo.BuildSHA=<commit>.

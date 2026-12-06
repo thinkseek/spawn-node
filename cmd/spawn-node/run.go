@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"sync"
 
 	"github.com/thinkseek/spawn-node/identity"
+	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	"github.com/thinkseek/spawn-node/internal/daemon"
 	"github.com/thinkseek/spawn-node/internal/transport"
+	"github.com/thinkseek/spawn-node/internal/upgrade"
 	"github.com/thinkseek/spawn-node/sandbox"
 )
 
@@ -57,6 +60,20 @@ var runHook func(*daemon.Options)
 var runSignalSource = defaultRunSignalSource
 
 func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
+	// Auto-upgrade trial bookkeeping runs before flag parsing (spawn-node#26
+	// §4): increment the trial start counter and perform the 4th-start
+	// crash_loop rollback before any other code of this invocation. With no
+	// trial file this is a cheap no-op and leaves the daemon untouched.
+	upgLog := log.New(stderr, "spawn-node: ", log.LstdFlags|log.Lmsgprefix)
+	upg := upgrade.New(upgrade.Config{
+		CurrentSHA: buildinfo.SHA(),
+		Enabled:    upgrade.AutoEnabled(os.Getenv, os.Getenv("INVOCATION_ID")),
+		Logf:       upgLog.Printf,
+	})
+	if code := upg.Bootstrap(); code != 0 {
+		return code
+	}
+
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {} // -h/--help prints runUsage below; a bad flag says why
@@ -120,6 +137,16 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// triggerDrain closes drainCh exactly once, shared by the signal
+	// handler and the auto-upgrade manager's post-swap graceful handover,
+	// so a signal racing an upgrade drain can never close a closed channel.
+	var drainOnce sync.Once
+	triggerDrain := func() { drainOnce.Do(func() { close(drainCh) }) }
+	upg.SetDrain(triggerDrain)
+	// A no_beat rollback inside the daemon ends the process with code 1 so
+	// systemd Restart=always boots the restored previous binary.
+	upg.SetOnExit(func(int) { cancel() })
+
 	sigCh, stopSig := runSignalSource()
 	defer stopSig()
 	runDone := make(chan struct{})
@@ -148,7 +175,7 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 				if !draining {
 					draining = true
 					logger.Printf("received %s: entering graceful drain (timeout %s)", sig, drainTimeout)
-					close(drainCh)
+					triggerDrain()
 					continue
 				}
 				if isDrainOnlySignal(sig) {
@@ -176,11 +203,29 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 		Logf:         logger.Printf,
 		ConfigPath:   configPath,
 		Reload:       reloadCh,
+		Upgrade:      upg,
 	}
 	if runHook != nil {
 		runHook(&opt)
 	}
 	err = daemon.Run(ctx, opt)
+	// Auto-upgrade trial outcome at process exit: a trial build that exits
+	// non-zero before its first signed beat is rolled back (crash_loop);
+	// the no_beat watchdog already performed its rollback and requested
+	// code 1. Exit codes 76/78 pass through untouched so systemd's
+	// RestartPreventExitStatus keeps them non-restarting.
+	exitCode := 0
+	if err != nil {
+		if ec, ok := daemon.ExitCode(err); ok {
+			exitCode = ec
+		} else {
+			exitCode = exitFailure
+		}
+	}
+	if rc, handled := upg.AfterRun(exitCode); handled {
+		logger.Printf("auto-upgrade: trial rollback settled; exiting %d", rc)
+		return rc
+	}
 	if code, ok := daemon.ExitCode(err); ok {
 		logger.Print(err)
 		return code

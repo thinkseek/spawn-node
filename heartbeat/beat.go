@@ -53,6 +53,15 @@ func (l *Loop) BuildBeat(edge string) (body []byte, ok bool, err error) {
 	return l.encodeBeat(edge, specBody, pools, tmpfsTotal, in)
 }
 
+// upgradeReport returns the optional auto-upgrade progress block, or nil
+// when no reporter is wired (older callers/tests).
+func (l *Loop) upgradeReport() *proto.Upgrade {
+	if l.cfg.UpgradeReport == nil {
+		return nil
+	}
+	return l.cfg.UpgradeReport()
+}
+
 // BeatFits reports whether the next beat would fit the 4 KiB budget if
 // it named specBody, advertised pools and reported unready (the readiness
 // verdict the caller expects, e.g. under new floors), built and trimmed
@@ -321,7 +330,7 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 		Load1Milli: in.load1Milli,
 		BuildSHA:   l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
 		UnreadyReasons: in.unready, Memory: st.Memory, Disks: st.Disks, RootDiskMisuse: st.RootDiskMisuse,
-		Power: in.power, WarmBases: in.warmBases,
+		Power: in.power, WarmBases: in.warmBases, Upgrade: l.upgradeReport(),
 	}
 	for _, h := range in.running {
 		el := int64(h.Elapsed / time.Second)

@@ -189,6 +189,10 @@ type Heartbeat struct {
 	// when a beat nears 4 KiB after the leases' phase and elapsed_s.
 	Disks          []Disk          `json:"disks,omitempty"`
 	RootDiskMisuse *RootDiskMisuse `json:"root_disk_misuse,omitempty"`
+	// Upgrade reports this daemon's auto-upgrade progress on the active
+	// fleet release (spawn-node#26, thinkseek/spawn PR #464); nil omits it
+	// so steady beats stay byte-identical to older builds.
+	Upgrade *Upgrade `json:"upgrade,omitempty"`
 }
 
 // Marshal encodes the beat compactly, without HTML escaping, with empty
@@ -248,6 +252,10 @@ type Ack struct {
 	AckedResults []JobEpoch        `json:"acked_results"`
 	Grants       []SignedGrant     `json:"grants"`
 	Drain        bool              `json:"drain"`
+	// Release is the optional fleet-release offer (spawn-node#26 /
+	// thinkseek/spawn PR #464); nil means no offer. Unknown keys are
+	// ignored by older nodes, and omitempty keeps old answers byte-identical.
+	Release *Release `json:"release,omitempty"`
 }
 
 // ArtifactURL is one input a grant names.

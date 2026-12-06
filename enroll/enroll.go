@@ -30,8 +30,10 @@ import (
 	"github.com/thinkseek/spawn-node/proto"
 )
 
-// Version is the daemon's version string (see buildinfo.Version).
-const Version = buildinfo.Version
+// Version is the daemon's version string (see buildinfo.Version). It is a
+// var alias so a release build's -X stamp reaches `spawn-node version` and
+// the enrollment spec's versions map.
+var Version = buildinfo.Version
 
 // SpecFile is the spec sent at enrollment, kept in the state directory so
 // the daemon's beats name the same spec_sha256.
