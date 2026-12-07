@@ -1,11 +1,15 @@
 // Package untar extracts the deterministic ustar packs the primary makes
-// (controller packs, registry packs, context packs) without trusting
-// their paths: no absolute name, no ".." segment, no link that leaves the
-// root, no device, FIFO or sparse file, and a cap on the total size.
+// (controller packs, registry packs, context packs) transparently handling
+// gzip-compressed tar streams (.tar.gz) as well as plain tar streams,
+// without trusting their paths: no absolute name, no ".." segment, no link
+// that leaves the root, no device, FIFO or sparse file, and a cap on the
+// total size.
 package untar
 
 import (
 	"archive/tar"
+	"bufio"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +18,10 @@ import (
 	"path/filepath"
 	"strings"
 )
+
+// maxGzipTrailing bounds unread tar EOF padding drained inside a gzip stream
+// so gzip trailer verification reaches EOF without risking unbounded reads.
+const maxGzipTrailing = 1 << 20
 
 // Options bound one extraction.
 type Options struct {
@@ -24,8 +32,8 @@ type Options struct {
 	NoSymlinks bool
 }
 
-// Extract writes the tar stream r under dst, which must exist and be empty
-// or hold only directories the stream also names.
+// Extract writes the tar (or gzip-compressed tar) stream r under dst, which
+// must exist and be empty or hold only directories the stream also names.
 func Extract(r io.Reader, dst string, opt Options) error {
 	if opt.MaxBytes == 0 {
 		opt.MaxBytes = 4 << 30
@@ -33,12 +41,47 @@ func Extract(r io.Reader, dst string, opt Options) error {
 	if opt.MaxFiles == 0 {
 		opt.MaxFiles = 1_000_000
 	}
-	tr := tar.NewReader(r)
+	br := bufio.NewReaderSize(r, 64<<10)
+	var src io.Reader = br
+	var gr *gzip.Reader
+	magic, err := br.Peek(2)
+	if err == nil && len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gr, err = gzip.NewReader(br)
+		if err != nil {
+			return fmt.Errorf("untar: %w", err)
+		}
+		defer func() {
+			if gr != nil {
+				_ = gr.Close()
+			}
+		}()
+		src = gr
+	} else if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("untar: %w", err)
+	}
+	tr := tar.NewReader(src)
 	var total int64
 	buf := make([]byte, 64<<10)
 	for n := 0; ; n++ {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
+			if gr != nil {
+				// tar.Reader stops at the first zero block, so drain any
+				// remaining tar EOF block(s) to hit gzip EOF and verify
+				// the gzip trailer CRC32/ISIZE before closing.
+				trailing, derr := io.CopyBuffer(io.Discard, io.LimitReader(gr, maxGzipTrailing+1), buf)
+				cerr := gr.Close()
+				gr = nil
+				if derr != nil {
+					return fmt.Errorf("untar: %w", derr)
+				}
+				if trailing > maxGzipTrailing {
+					return errors.New("untar: trailing gzip data over cap")
+				}
+				if cerr != nil {
+					return fmt.Errorf("untar: %w", cerr)
+				}
+			}
 			return nil
 		}
 		if err != nil {

@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/x509"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -497,5 +500,304 @@ func TestFetchWaiterRespectsContextCancel(t *testing.T) {
 	}
 	if gets := e.gw.ArtifactGets(a.Digest); gets != 1 {
 		t.Fatalf("ArtifactGets = %d, want 1", gets)
+	}
+}
+
+func TestRegistryManifestPackURL(t *testing.T) {
+	r := strings.Repeat("ab", 32)
+	d := "sha256:" + strings.Repeat("cd", 32)
+	other := "sha256:" + strings.Repeat("ef", 32)
+
+	t.Run("accepts_valid", func(t *testing.T) {
+		valid := []struct {
+			name    string
+			packURL string
+		}{
+			{name: "omitted", packURL: ""},
+			{name: "relative_digest", packURL: "/node/v1/artifacts/" + d},
+			{name: "https_presigned", packURL: "https://r2.example.invalid/bucket/pack.tar.gz?X-Amz-Signature=deadbeef"},
+		}
+		for _, tc := range valid {
+			t.Run(tc.name, func(t *testing.T) {
+				e := setup(t)
+				pack := map[string]any{"digest": d, "size": 10}
+				if tc.packURL != "" {
+					pack["url"] = tc.packURL
+				}
+				e.gw.Manifest = map[string]any{"registry": r, "pack": pack}
+				m, err := e.fetcher.RegistryManifest(context.Background())
+				if err != nil {
+					t.Fatalf("RegistryManifest(%q): unexpected err %v", tc.packURL, err)
+				}
+				if m.Pack.URL != tc.packURL {
+					t.Fatalf("Pack.URL = %q, want %q", m.Pack.URL, tc.packURL)
+				}
+			})
+		}
+	})
+
+	t.Run("rejects_invalid", func(t *testing.T) {
+		invalid := []struct {
+			name    string
+			packURL string
+		}{
+			{name: "plain_http", packURL: "http://example.invalid/pack.tar.gz"},
+			{name: "userinfo_user_pass", packURL: "https://user:pass@example.invalid/pack.tar.gz"},
+			{name: "userinfo_user_only", packURL: "https://user@example.invalid/pack.tar.gz"},
+			{name: "empty_host", packURL: "https:///pack.tar.gz"},
+			{name: "port_only_host", packURL: "https://:443/pack.tar.gz"},
+			{name: "relative_digest_mismatch", packURL: "/node/v1/artifacts/" + other},
+			{name: "relative_query", packURL: "/node/v1/artifacts/" + d + "?sig=1"},
+			{name: "relative_wrong_prefix", packURL: "/other/path/" + d},
+			{name: "scheme_relative", packURL: "//example.invalid/pack.tar.gz"},
+			{name: "ftp_scheme", packURL: "ftp://example.invalid/pack.tar.gz"},
+			{name: "bare_relative", packURL: "artifacts/" + d},
+		}
+		for _, tc := range invalid {
+			t.Run(tc.name, func(t *testing.T) {
+				e := setup(t)
+				e.gw.Manifest = map[string]any{
+					"registry": r,
+					"pack":     map[string]any{"digest": d, "size": 10, "url": tc.packURL},
+				}
+				if m, err := e.fetcher.RegistryManifest(context.Background()); err == nil {
+					t.Fatalf("RegistryManifest(%q): accepted %+v", tc.packURL, m)
+				}
+			})
+		}
+	})
+}
+
+func TestDefaultHTTPSClientPooled(t *testing.T) {
+	f1 := &artifacts.Fetcher{}
+	f2 := &artifacts.Fetcher{}
+	c1 := artifacts.HTTPSClientForTest(f1)
+	c2 := artifacts.HTTPSClientForTest(f2)
+	if c1 == nil || c1 != c2 {
+		t.Fatalf("default HTTPS client not shared across Fetchers: %p vs %p", c1, c2)
+	}
+	if c1.CheckRedirect == nil {
+		t.Fatal("default HTTPS client missing CheckRedirect")
+	}
+	tr, ok := c1.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("default HTTPS transport = %T, want *http.Transport", c1.Transport)
+	}
+	wantTr := transport.DefaultTransport()
+	if tr.MaxIdleConns != wantTr.MaxIdleConns ||
+		tr.MaxIdleConnsPerHost != wantTr.MaxIdleConnsPerHost ||
+		tr.MaxConnsPerHost != wantTr.MaxConnsPerHost ||
+		tr.ForceAttemptHTTP2 != wantTr.ForceAttemptHTTP2 ||
+		tr.DisableCompression != wantTr.DisableCompression {
+		t.Fatalf("default HTTPS transport settings (%+v) differ from transport.DefaultTransport (%+v)", tr, wantTr)
+	}
+
+	custom := &http.Client{Timeout: 5 * time.Second}
+	fCustom := &artifacts.Fetcher{HTTPS: custom}
+	if got := artifacts.HTTPSClientForTest(fCustom); got != custom {
+		t.Fatalf("custom Fetcher.HTTPS not preserved: %p != %p", got, custom)
+	}
+
+	// Verify that the pooled transport/client configuration actually reuses a
+	// single TCP/TLS connection across sequential fetches.
+	e := setup(t)
+	obj1 := blob(4096)
+	obj2 := blob(5000)
+	d1 := cas.SHA256Of(obj1).String()
+	d2 := cas.SHA256Of(obj2).String()
+
+	var newConns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/obj1":
+			_, _ = w.Write(obj1)
+		case "/obj2":
+			_, _ = w.Write(obj2)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	pooledTr := transport.DefaultTransport()
+	pooledTr.TLSClientConfig = srv.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	pooledTr.TLSClientConfig.RootCAs = pool
+	e.fetcher.HTTPS = artifacts.NewDefaultHTTPSClientForTest(pooledTr)
+
+	if _, err := e.fetcher.Fetch(context.Background(), cas.NSArtifacts, proto.ArtifactURL{
+		Role: "x", Digest: d1, Size: int64(len(obj1)), URL: srv.URL + "/obj1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.fetcher.Fetch(context.Background(), cas.NSArtifacts, proto.ArtifactURL{
+		Role: "x", Digest: d2, Size: int64(len(obj2)), URL: srv.URL + "/obj2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("opened %d TLS connections across 2 sequential fetches, want 1 pooled connection", got)
+	}
+}
+
+func TestOpenHTTPSStripsHeadersAndRedirects(t *testing.T) {
+	e := setup(t)
+	payload := []byte("presigned-payload")
+
+	var targetHeaders []http.Header
+	var mu sync.Mutex
+	srv2 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		targetHeaders = append(targetHeaders, r.Header.Clone())
+		mu.Unlock()
+		_, _ = w.Write(payload)
+	}))
+	defer srv2.Close()
+
+	var srv1Headers []http.Header
+	var srv1 *httptest.Server
+	srv1 = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		srv1Headers = append(srv1Headers, r.Header.Clone())
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/direct":
+			_, _ = w.Write(payload)
+		case "/same-host-redir":
+			http.Redirect(w, r, srv1.URL+"/direct", http.StatusFound)
+		case "/cross-host-redir":
+			http.Redirect(w, r, srv2.URL+"/final", http.StatusFound)
+		case "/downgrade":
+			http.Redirect(w, r, "http://example.invalid/bad", http.StatusFound)
+		case "/loop":
+			http.Redirect(w, r, srv1.URL+"/loop", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv1.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv1.Certificate())
+	pool.AddCert(srv2.Certificate())
+	tr := transport.DefaultTransport()
+	tr.TLSClientConfig = srv1.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	tr.TLSClientConfig.RootCAs = pool
+	client := artifacts.NewDefaultHTTPSClientForTest(tr)
+	e.fetcher.HTTPS = client
+
+	assertNoSensitiveHeaders := func(t *testing.T, label string, h http.Header) {
+		t.Helper()
+		for k := range h {
+			lk := strings.ToLower(k)
+			if lk == "authorization" || lk == "proxy-authorization" ||
+				strings.HasPrefix(lk, "x-spawn-") || strings.HasPrefix(lk, "spawn-") {
+				t.Errorf("%s leaked header %q: %v", label, k, h[k])
+			}
+		}
+	}
+
+	// 1. Direct Fetcher.open strips Authorization and X-Spawn-*/Spawn-* while keeping Range.
+	extra := http.Header{
+		"Range":         {"bytes=0-16"},
+		"Authorization": {"Bearer secret-token"},
+		"X-Spawn-Test":  {"gw-secret"},
+		"Spawn-Node-Id": {"node123"},
+	}
+	resp, err := artifacts.OpenForTest(e.fetcher, context.Background(), srv1.URL+"/direct", extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	// 2. Cross-host redirect via Fetcher.open never leaks forbidden headers.
+	resp, err = artifacts.OpenForTest(e.fetcher, context.Background(), srv1.URL+"/cross-host-redir", extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	mu.Lock()
+	if len(srv1Headers) != 2 || len(targetHeaders) != 1 {
+		mu.Unlock()
+		t.Fatalf("unexpected header counts: srv1=%d srv2=%d", len(srv1Headers), len(targetHeaders))
+	}
+	for i, h := range srv1Headers {
+		assertNoSensitiveHeaders(t, "srv1", h)
+		if h.Get("Range") != "bytes=0-16" {
+			t.Errorf("srv1[%d] missing Range header: %v", i, h)
+		}
+	}
+	assertNoSensitiveHeaders(t, "srv2", targetHeaders[0])
+	if targetHeaders[0].Get("Range") != "bytes=0-16" {
+		t.Errorf("srv2 missing Range header: %v", targetHeaders[0])
+	}
+	srv1Headers = nil
+	targetHeaders = nil
+	mu.Unlock()
+
+	// 3. Direct client CheckRedirect strips Authorization & X-Spawn-* on host change,
+	// and strips X-Spawn-* even on same-host redirect.
+	req, err := http.NewRequest("GET", srv1.URL+"/cross-host-redir", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer top-secret")
+	req.Header.Set("X-Spawn-Node-Secret", "secret")
+	req.Header.Set("Spawn-Node-Id", "node123")
+	resp, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	reqSame, err := http.NewRequest("GET", srv1.URL+"/same-host-redir", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqSame.Header.Set("X-Spawn-Internal", "secret")
+	reqSame.Header.Set("Spawn-Node-Sig", "sig")
+	resp, err = client.Do(reqSame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	mu.Lock()
+	if len(targetHeaders) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 redirect hit on srv2, got %d", len(targetHeaders))
+	}
+	assertNoSensitiveHeaders(t, "direct-cross-host-redirect", targetHeaders[0])
+	if len(srv1Headers) != 3 {
+		mu.Unlock()
+		t.Fatalf("expected 3 hits on srv1 (cross-host initial + same-host initial + same-host target), got %d", len(srv1Headers))
+	}
+	assertNoSensitiveHeaders(t, "same-host-redirect-target", srv1Headers[2])
+	mu.Unlock()
+
+	// 4. Redirect to plain http:// is refused.
+	if resp, err := artifacts.OpenForTest(e.fetcher, context.Background(), srv1.URL+"/downgrade", nil); err == nil {
+		resp.Body.Close()
+		t.Fatal("https->http redirect accepted")
+	}
+
+	// 5. Redirect loop stops after 10 redirects.
+	if resp, err := artifacts.OpenForTest(e.fetcher, context.Background(), srv1.URL+"/loop", nil); err == nil {
+		resp.Body.Close()
+		t.Fatal("redirect loop accepted")
+	} else if !strings.Contains(err.Error(), "stopped after 10 redirects") {
+		t.Fatalf("redirect loop err = %v, want stopped after 10 redirects", err)
 	}
 }
