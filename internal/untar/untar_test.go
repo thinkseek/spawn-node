@@ -3,10 +3,13 @@ package untar
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,12 +22,12 @@ type entry struct {
 	mode       int64
 }
 
-func pack(t *testing.T, es []entry) *bytes.Reader {
+func packBytes(t *testing.T, format tar.Format, es []entry) []byte {
 	t.Helper()
 	var b bytes.Buffer
 	w := tar.NewWriter(&b)
 	for _, e := range es {
-		h := &tar.Header{Name: e.name, Linkname: e.link, Typeflag: e.typ, Mode: e.mode, Size: int64(len(e.body)), Format: tar.FormatUSTAR}
+		h := &tar.Header{Name: e.name, Linkname: e.link, Typeflag: e.typ, Mode: e.mode, Size: int64(len(e.body)), Format: format}
 		if h.Mode == 0 {
 			h.Mode = 0o644
 		}
@@ -34,10 +37,32 @@ func pack(t *testing.T, es []entry) *bytes.Reader {
 		if err := w.WriteHeader(h); err != nil {
 			t.Fatal(err)
 		}
-		w.Write([]byte(e.body))
+		if _, err := w.Write([]byte(e.body)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	w.Close()
-	return bytes.NewReader(b.Bytes())
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func pack(t *testing.T, es []entry) *bytes.Reader {
+	t.Helper()
+	return bytes.NewReader(packBytes(t, tar.FormatUSTAR, es))
+}
+
+func gzipBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	gw := gzip.NewWriter(&b)
+	if _, err := gw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
 }
 
 func TestExtract(t *testing.T) {
@@ -178,5 +203,173 @@ func TestExtractRefusesSparse(t *testing.T) {
 	old := append(rawBlock("s", 'S', 0), make([]byte, 1024)...)
 	if err := Extract(bytes.NewReader(old), t.TempDir(), Options{}); err == nil {
 		t.Fatal("old GNU sparse accepted")
+	}
+}
+
+func treeSnapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	snap := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		mode := fi.Mode()
+		switch {
+		case mode&os.ModeSymlink != 0:
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			snap[rel] = fmt.Sprintf("symlink:%s:%s", mode.Perm(), target)
+		case fi.IsDir():
+			snap[rel] = fmt.Sprintf("dir:%s", mode.Perm())
+		default:
+			body, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			snap[rel] = fmt.Sprintf("file:%s:%x", mode.Perm(), body)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snap
+}
+
+func TestExtractGzipParityUSTARAndPAX(t *testing.T) {
+	longName := "crates/" + strings.Repeat("segment/", 15) + "Cargo.toml"
+	cases := []struct {
+		name    string
+		format  tar.Format
+		entries []entry
+	}{
+		{
+			name:   "ustar",
+			format: tar.FormatUSTAR,
+			entries: []entry{
+				{name: "scripts/", typ: tar.TypeDir},
+				{name: "scripts/rsi/gate.sh", typ: tar.TypeReg, body: "#!/bin/sh\nexit 0\n", mode: 0o755},
+				{name: "web/package-lock.json", typ: tar.TypeReg, body: `{"lockfileVersion":3}`, mode: 0o644},
+				{name: "scripts/link", typ: tar.TypeSymlink, link: "rsi/gate.sh"},
+			},
+		},
+		{
+			name:   "pax",
+			format: tar.FormatPAX,
+			entries: []entry{
+				{name: "registry/", typ: tar.TypeDir},
+				{name: "registry/bin/tool", typ: tar.TypeReg, body: "binary-payload", mode: 0o755},
+				{name: longName, typ: tar.TypeReg, body: "[package]\nname = \"demo\"\n", mode: 0o644},
+				{name: "registry/bin/alias", typ: tar.TypeSymlink, link: "tool"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := packBytes(t, tc.format, tc.entries)
+			gz := gzipBytes(t, raw)
+
+			plainDst := t.TempDir()
+			if err := Extract(bytes.NewReader(raw), plainDst, Options{}); err != nil {
+				t.Fatalf("plain extract failed: %v", err)
+			}
+			gzDst := t.TempDir()
+			if err := Extract(bytes.NewReader(gz), gzDst, Options{}); err != nil {
+				t.Fatalf("gzip extract failed: %v", err)
+			}
+			gotPlain := treeSnapshot(t, plainDst)
+			gotGzip := treeSnapshot(t, gzDst)
+			if !reflect.DeepEqual(gotGzip, gotPlain) {
+				t.Fatalf("extracted trees differ:\ngzip:  %v\nplain: %v", gotGzip, gotPlain)
+			}
+		})
+	}
+}
+
+func TestExtractGzipTruncatedAndCorrupt(t *testing.T) {
+	raw := packBytes(t, tar.FormatUSTAR, []entry{
+		{name: "dir/", typ: tar.TypeDir},
+		{name: "dir/file.txt", typ: tar.TypeReg, body: strings.Repeat("hello-spawn-node-", 64), mode: 0o644},
+	})
+	gz := gzipBytes(t, raw)
+
+	badCRC := append([]byte(nil), gz...)
+	badCRC[len(badCRC)-6] ^= 0x01
+
+	badBody := append([]byte(nil), gz...)
+	badBody[len(badBody)/2] ^= 0xff
+
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "magic_only", data: []byte{0x1f, 0x8b}},
+		{name: "truncated_mid_stream", data: gz[:len(gz)/2]},
+		{name: "truncated_trailer", data: gz[:len(gz)-4]},
+		{name: "corrupt_crc_trailer", data: badCRC},
+		{name: "corrupt_deflate_body", data: badBody},
+		{name: "single_byte_0x1f", data: []byte{0x1f}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := Extract(bytes.NewReader(tc.data), t.TempDir(), Options{}); err == nil {
+				t.Fatalf("%s: expected error, got nil", tc.name)
+			}
+		})
+	}
+	if err := Extract(bytes.NewReader(nil), t.TempDir(), Options{}); err != nil {
+		t.Fatalf("empty stream: %v", err)
+	}
+}
+
+func TestExtractGzipZipBomb(t *testing.T) {
+	bigZero := strings.Repeat("\x00", 4<<20)
+	bomb := gzipBytes(t, packBytes(t, tar.FormatUSTAR, []entry{
+		{name: "bomb.bin", typ: tar.TypeReg, body: bigZero, mode: 0o644},
+	}))
+	dst := t.TempDir()
+	err := Extract(bytes.NewReader(bomb), dst, Options{MaxBytes: 1 << 20})
+	if err == nil || !strings.Contains(err.Error(), "size cap") {
+		t.Fatalf("single-file zip bomb: err = %v, want size cap", err)
+	}
+	if _, serr := os.Lstat(filepath.Join(dst, "bomb.bin")); !os.IsNotExist(serr) {
+		t.Fatalf("zip bomb file created despite cap refusal: %v", serr)
+	}
+
+	multi := gzipBytes(t, packBytes(t, tar.FormatUSTAR, []entry{
+		{name: "a.bin", typ: tar.TypeReg, body: strings.Repeat("a", 600<<10)},
+		{name: "b.bin", typ: tar.TypeReg, body: strings.Repeat("b", 600<<10)},
+	}))
+	if err := Extract(bytes.NewReader(multi), t.TempDir(), Options{MaxBytes: 1 << 20}); err == nil || !strings.Contains(err.Error(), "size cap") {
+		t.Fatalf("multi-file zip bomb: err = %v, want size cap", err)
+	}
+
+	tooMany := gzipBytes(t, packBytes(t, tar.FormatUSTAR, []entry{
+		{name: "1", typ: tar.TypeReg, body: "a"},
+		{name: "2", typ: tar.TypeReg, body: "b"},
+		{name: "3", typ: tar.TypeReg, body: "c"},
+	}))
+	if err := Extract(bytes.NewReader(tooMany), t.TempDir(), Options{MaxFiles: 2}); err == nil || !strings.Contains(err.Error(), "too many entries") {
+		t.Fatalf("MaxFiles in gzip: err = %v, want too many entries", err)
+	}
+
+	raw := packBytes(t, tar.FormatUSTAR, []entry{{name: "ok", typ: tar.TypeReg, body: "ok"}})
+	trailingBomb := gzipBytes(t, append(raw, make([]byte, (1<<20)+1024)...))
+	if err := Extract(bytes.NewReader(trailingBomb), t.TempDir(), Options{}); err == nil || !strings.Contains(err.Error(), "trailing gzip data") {
+		t.Fatalf("trailing gzip bomb: err = %v, want trailing gzip data cap error", err)
 	}
 }

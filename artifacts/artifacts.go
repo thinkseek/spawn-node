@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -38,7 +39,8 @@ type Fetcher struct {
 	Gateway *transport.Gateway
 	Signer  Signer
 	Primary ed25519.PublicKey // verifies the registry manifest's signed answer
-	// HTTPS is the client of absolute URLs (default: a plain http.Client).
+	// HTTPS is the client of absolute URLs (default: a lazily initialized
+	// shared pooled *http.Client backed by transport.DefaultTransport).
 	HTTPS *http.Client
 	// NoProgress abandons a download that moved no byte for this long
 	// (default 30 s).
@@ -625,6 +627,96 @@ func copySegmentAt(w io.WriterAt, off, want int64, r io.Reader, prog *transport.
 	return io.CopyBuffer(section, limited, bp[:])
 }
 
+var (
+	defaultHTTPSOnce   sync.Once
+	defaultHTTPSClient *http.Client
+)
+
+func sharedHTTPSClient() *http.Client {
+	defaultHTTPSOnce.Do(func() {
+		defaultHTTPSClient = newDefaultHTTPSClient(transport.DefaultTransport())
+	})
+	return defaultHTTPSClient
+}
+
+func newDefaultHTTPSClient(rt http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport:     rt,
+		CheckRedirect: httpsCheckRedirect,
+	}
+}
+
+func (f *Fetcher) httpsClient() *http.Client {
+	if f.HTTPS != nil {
+		return f.HTTPS
+	}
+	return sharedHTTPSClient()
+}
+
+func isForbiddenExternalHeader(k string) bool {
+	lk := strings.ToLower(k)
+	return lk == "authorization" ||
+		lk == "proxy-authorization" ||
+		strings.HasPrefix(lk, "x-spawn-") ||
+		strings.HasPrefix(lk, "spawn-")
+}
+
+func stripSpawnHeaders(h http.Header) {
+	for k := range h {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-spawn-") || strings.HasPrefix(lk, "spawn-") {
+			delete(h, k)
+		}
+	}
+}
+
+func stripSensitiveRedirectHeaders(h http.Header) {
+	for k := range h {
+		lk := strings.ToLower(k)
+		if lk == "authorization" || lk == "proxy-authorization" ||
+			lk == "cookie" || lk == "cookie2" ||
+			strings.HasPrefix(lk, "x-spawn-") || strings.HasPrefix(lk, "spawn-") {
+			delete(h, k)
+		}
+	}
+}
+
+func canonicalHTTPSHost(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" && strings.EqualFold(u.Scheme, "https") {
+		port = "443"
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func sameHTTPSHost(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return canonicalHTTPSHost(a) == canonicalHTTPSHost(b)
+}
+
+func httpsCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL == nil || req.URL.Scheme != "https" || req.URL.Host == "" || req.URL.Hostname() == "" || req.URL.User != nil {
+		return fmt.Errorf("artifact redirect %q: want https://", req.URL)
+	}
+	for _, prev := range via {
+		if !sameHTTPSHost(prev.URL, req.URL) {
+			stripSensitiveRedirectHeaders(req.Header)
+			break
+		}
+	}
+	stripSpawnHeaders(req.Header)
+	return nil
+}
+
 // open sends the GET: relative targets go to the gateway with the
 // envelope; absolute https:// URLs go out with no envelope header at all.
 func (f *Fetcher) open(ctx context.Context, raw string, extra http.Header) (*http.Response, error) {
@@ -639,7 +731,7 @@ func (f *Fetcher) open(ctx context.Context, raw string, extra http.Header) (*htt
 		return f.Gateway.Open(ctx, req, extra)
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" || u.User != nil {
 		return nil, fmt.Errorf("artifact URL %q: want /node/v1/artifacts/… or https://", raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
@@ -647,13 +739,12 @@ func (f *Fetcher) open(ctx context.Context, raw string, extra http.Header) (*htt
 		return nil, err
 	}
 	for k, v := range extra {
-		req.Header[k] = v
+		if isForbiddenExternalHeader(k) {
+			continue
+		}
+		req.Header[k] = append([]string(nil), v...)
 	}
-	c := f.HTTPS
-	if c == nil {
-		c = &http.Client{}
-	}
-	return c.Do(req)
+	return f.httpsClient().Do(req)
 }
 
 // Manifest is the answer of GET /node/v1/registry-manifest.
@@ -662,7 +753,19 @@ type Manifest struct {
 	Pack     struct {
 		Digest string `json:"digest"`
 		Size   int64  `json:"size"`
+		URL    string `json:"url,omitempty"`
 	} `json:"pack"`
+}
+
+func validatePackURL(raw, digest string) error {
+	if raw == "/node/v1/artifacts/"+digest {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("pack.url %q: want /node/v1/artifacts/%s or https://", raw, digest)
+	}
+	return nil
 }
 
 // RegistryManifest asks the gateway which registry it serves now. The
@@ -697,6 +800,11 @@ func (f *Fetcher) RegistryManifest(ctx context.Context) (*Manifest, error) {
 	}
 	if _, err := cas.ParseDigest(m.Pack.Digest); err != nil {
 		return nil, fmt.Errorf("registry-manifest: %w", err)
+	}
+	if m.Pack.URL != "" {
+		if err := validatePackURL(m.Pack.URL, m.Pack.Digest); err != nil {
+			return nil, fmt.Errorf("registry-manifest: %w", err)
+		}
 	}
 	return &m, nil
 }

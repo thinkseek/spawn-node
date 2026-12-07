@@ -422,8 +422,12 @@ func (s *Syncer) syncRegistry(ctx context.Context, r string) error {
 		if m.Registry != r {
 			return fmt.Errorf("the gateway serves registry %s, not %s (the primary moved; retry later)", m.Registry, r)
 		}
+		packURL := m.Pack.URL
+		if packURL == "" {
+			packURL = "/node/v1/artifacts/" + m.Pack.Digest
+		}
 		pack, err := s.cfg.Fetcher.Fetch(ctx, cas.NSArtifacts, proto.ArtifactURL{
-			Role: "registry_pack", Digest: m.Pack.Digest, Size: m.Pack.Size, URL: "/node/v1/artifacts/" + m.Pack.Digest})
+			Role: "registry_pack", Digest: m.Pack.Digest, Size: m.Pack.Size, URL: packURL})
 		if err != nil {
 			return err
 		}

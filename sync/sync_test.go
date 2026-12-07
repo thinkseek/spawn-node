@@ -1,12 +1,16 @@
 package nodesync
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +19,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/internal/testrepo"
 	"github.com/thinkseek/spawn-node/internal/transport"
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 func setup(t *testing.T) (*Syncer, *fakegw.Gateway, string) {
@@ -75,5 +80,124 @@ func TestPackageJSONFromLock(t *testing.T) {
 	b, err := PackageJSONFromLock([]byte(`{"name":"w","lockfileVersion":3,"packages":{"":{"name":"w","version":"1.0.0","dependencies":{"a":"1"},"devDependencies":{"b":"2"}}}}`))
 	if err != nil || !strings.Contains(string(b), `"devDependencies"`) || !strings.Contains(string(b), `"a": "1"`) {
 		t.Fatalf("%s %v", b, err)
+	}
+}
+
+func gzipPackBytes(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestSyncRegistryPresignedGzipPack(t *testing.T) {
+	s, gw, _ := setup(t)
+
+	src := t.TempDir()
+	files := map[string]testrepo.File{
+		"registry/cache/idx/serde-1.0.0.crate": {Body: strings.Repeat("c", 4096)},
+		"git/db/repo/HEAD":                     {Body: "ref: refs/heads/main\n"},
+		"bin/helper":                           {Body: "#!/bin/sh\necho ok\n", Exec: true},
+	}
+	for p, f := range files {
+		full := filepath.Join(src, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(f.Body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := proto.TreeSHA256V1(src, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gzPack := gzipPackBytes(t, testrepo.Pack(files))
+	d := cas.SHA256Of(gzPack).String()
+
+	var mu sync.Mutex
+	var gotHeaders []http.Header
+	packSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		gotHeaders = append(gotHeaders, req.Header.Clone())
+		mu.Unlock()
+		if req.URL.Path != "/presigned/registry.tar.gz" || req.URL.Query().Get("sig") != "abc" {
+			http.NotFound(w, req)
+			return
+		}
+		_, _ = w.Write(gzPack)
+	}))
+	defer packSrv.Close()
+	s.cfg.Fetcher.HTTPS = packSrv.Client()
+
+	gw.Manifest = map[string]any{
+		"registry": r,
+		"pack": map[string]any{
+			"digest": d,
+			"size":   len(gzPack),
+			"url":    packSrv.URL + "/presigned/registry.tar.gz?sig=abc",
+		},
+	}
+
+	changed, err := s.Sync(context.Background(), map[string]string{"registry": r})
+	if err != nil || !changed {
+		t.Fatalf("Sync(registry) changed=%v err=%v", changed, err)
+	}
+	if !s.Has("registry", r) || s.Holds()["registry"] != r {
+		t.Fatalf("registry hold not active: Has=%v Holds=%v", s.Has("registry", r), s.Holds())
+	}
+	if gw.ArtifactGets(d) != 0 {
+		t.Fatalf("gateway artifact endpoint hit %d times, want 0 when pack.url is set", gw.ArtifactGets(d))
+	}
+	if v := gw.Violations(); len(v) != 0 {
+		t.Fatalf("gateway violations: %v", v)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotHeaders) != 1 {
+		t.Fatalf("packSrv received %d requests, want 1", len(gotHeaders))
+	}
+	for k := range gotHeaders[0] {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-spawn-") || strings.HasPrefix(lk, "spawn-") || lk == "authorization" {
+			t.Errorf("pack.url server received forbidden header %q: %v", k, gotHeaders[0][k])
+		}
+	}
+
+	gotTree, err := proto.TreeSHA256V1(s.RegistryDir(r), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotTree != r {
+		t.Fatalf("installed TreeSHA256V1 = %s, want %s", gotTree, r)
+	}
+
+	// Fallback when pack.url is omitted: still fetches via gateway and unpacks gzip.
+	s2, gw2, _ := setup(t)
+	gw2.PutArtifact(d, gzPack)
+	gw2.Manifest = map[string]any{
+		"registry": r,
+		"pack": map[string]any{
+			"digest": d,
+			"size":   len(gzPack),
+		},
+	}
+	changed2, err := s2.Sync(context.Background(), map[string]string{"registry": r})
+	if err != nil || !changed2 {
+		t.Fatalf("fallback Sync(registry) changed=%v err=%v", changed2, err)
+	}
+	if gw2.ArtifactGets(d) != 1 {
+		t.Fatalf("fallback gateway ArtifactGets = %d, want 1", gw2.ArtifactGets(d))
+	}
+	gotTree2, err := proto.TreeSHA256V1(s2.RegistryDir(r), true)
+	if err != nil || gotTree2 != r {
+		t.Fatalf("fallback TreeSHA256V1 = %s (err=%v), want %s", gotTree2, err, r)
 	}
 }
