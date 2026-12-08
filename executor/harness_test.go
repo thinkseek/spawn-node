@@ -33,13 +33,28 @@ const (
 )
 
 type probe struct {
-	mu    sync.Mutex
-	shmem int64
+	mu       sync.Mutex
+	shmem    int64
+	slotUsed int64
+	slotSize int64
 }
 
-func (p *probe) Shmem() (int64, error)                  { p.mu.Lock(); defer p.mu.Unlock(); return p.shmem, nil }
-func (p *probe) Slot(int, string) (int64, int64, error) { return 0, 1, nil }
-func (p *probe) set(v int64)                            { p.mu.Lock(); p.shmem = v; p.mu.Unlock() }
+func (p *probe) Shmem() (int64, error) { p.mu.Lock(); defer p.mu.Unlock(); return p.shmem, nil }
+func (p *probe) Slot(int, string) (int64, int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	size := p.slotSize
+	if size <= 0 {
+		size = 1
+	}
+	return p.slotUsed, size, nil
+}
+func (p *probe) set(v int64) { p.mu.Lock(); p.shmem = v; p.mu.Unlock() }
+func (p *probe) setSlot(used, size int64) {
+	p.mu.Lock()
+	p.slotUsed, p.slotSize = used, size
+	p.mu.Unlock()
+}
 
 type harness struct {
 	t        *testing.T

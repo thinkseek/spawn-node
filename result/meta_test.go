@@ -1,6 +1,7 @@
 package result
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,31 +40,35 @@ func TestMetaValidate(t *testing.T) {
 		"no job_id":        {ok(func(m *Meta) { m.JobID = "" }), false},
 		"job_id not an id": {ok(func(m *Meta) { m.JobID = "a/b" }), false},
 		// Review round 14 (P2-1): upstream's is_job_id.
-		"job_id A":             {ok(func(m *Meta) { m.JobID = "A" }), true},
-		"job_id _job1234":      {ok(func(m *Meta) { m.JobID = "_job1234" }), true},
-		"job_id .":             {ok(func(m *Meta) { m.JobID = "." }), false},
-		"job_id ..":            {ok(func(m *Meta) { m.JobID = ".." }), false},
-		"job_id 128":           {ok(func(m *Meta) { m.JobID = strings.Repeat("j", 128) }), true},
-		"job_id 129":           {ok(func(m *Meta) { m.JobID = strings.Repeat("j", 129) }), false},
-		"job_id with space":    {ok(func(m *Meta) { m.JobID = "a b" }), false},
-		"job_id non-ASCII":     {ok(func(m *Meta) { m.JobID = "jé" }), false},
-		"verdict at 64 KiB":    {ok(func(m *Meta) { v := strings.Repeat("v", MaxVerdict); m.VerdictRaw = &v }), true},
-		"verdict over 64 KiB":  {ok(func(m *Meta) { v := strings.Repeat("v", MaxVerdict+1); m.VerdictRaw = &v }), false},
-		"negative seconds":     {ok(func(m *Meta) { m.Seconds = -1 }), false},
-		"negative stdout":      {ok(func(m *Meta) { m.StdoutBytes = -1 }), false},
-		"negative log":         {ok(func(m *Meta) { m.LogBytes, m.StdoutBytes = -1, -1 }), false},
-		"log over the limit":   {ok(func(m *Meta) { m.LogBytes = proto.MaxResultLog + 1 }), false},
-		"stdout over log":      {ok(func(m *Meta) { m.StdoutBytes = 6 }), false},
-		"digest not hex":       {ok(func(m *Meta) { m.LogSHA256 = strings.Repeat("D", 64) }), false},
-		"digest short":         {ok(func(m *Meta) { m.LogSHA256 = "abc" }), false},
-		"exit -1":              {ok(func(m *Meta) { m.ExitCode = n(-1) }), false},
-		"exit 256":             {ok(func(m *Meta) { m.ExitCode = n(256) }), false},
-		"signal 0":             {ok(func(m *Meta) { m.ExitCode, m.Signal = nil, n(0) }), false},
-		"signal 129":           {ok(func(m *Meta) { m.ExitCode, m.Signal = nil, n(129) }), false},
-		"exit and signal":      {ok(func(m *Meta) { m.Signal = n(9) }), false},
-		"timed_out and fenced": {ok(func(m *Meta) { m.ExitCode, m.TimedOut, m.SelfFenced = nil, true, true }), false},
-		"no outcome":           {ok(func(m *Meta) { m.ExitCode = nil }), false},
-		"invalid return":       {ok(func(m *Meta) { m.AgentReturn = &AgentReturn{Base: "x"} }), false},
+		"job_id A":               {ok(func(m *Meta) { m.JobID = "A" }), true},
+		"job_id _job1234":        {ok(func(m *Meta) { m.JobID = "_job1234" }), true},
+		"job_id .":               {ok(func(m *Meta) { m.JobID = "." }), false},
+		"job_id ..":              {ok(func(m *Meta) { m.JobID = ".." }), false},
+		"job_id 128":             {ok(func(m *Meta) { m.JobID = strings.Repeat("j", 128) }), true},
+		"job_id 129":             {ok(func(m *Meta) { m.JobID = strings.Repeat("j", 129) }), false},
+		"job_id with space":      {ok(func(m *Meta) { m.JobID = "a b" }), false},
+		"job_id non-ASCII":       {ok(func(m *Meta) { m.JobID = "jé" }), false},
+		"verdict at 64 KiB":      {ok(func(m *Meta) { v := strings.Repeat("v", MaxVerdict); m.VerdictRaw = &v }), true},
+		"verdict over 64 KiB":    {ok(func(m *Meta) { v := strings.Repeat("v", MaxVerdict+1); m.VerdictRaw = &v }), false},
+		"negative seconds":       {ok(func(m *Meta) { m.Seconds = -1 }), false},
+		"negative stdout":        {ok(func(m *Meta) { m.StdoutBytes = -1 }), false},
+		"negative log":           {ok(func(m *Meta) { m.LogBytes, m.StdoutBytes = -1, -1 }), false},
+		"log over the limit":     {ok(func(m *Meta) { m.LogBytes = proto.MaxResultLog + 1 }), false},
+		"stdout over log":        {ok(func(m *Meta) { m.StdoutBytes = 6 }), false},
+		"digest not hex":         {ok(func(m *Meta) { m.LogSHA256 = strings.Repeat("D", 64) }), false},
+		"digest short":           {ok(func(m *Meta) { m.LogSHA256 = "abc" }), false},
+		"exit -1":                {ok(func(m *Meta) { m.ExitCode = n(-1) }), false},
+		"exit 256":               {ok(func(m *Meta) { m.ExitCode = n(256) }), false},
+		"signal 0":               {ok(func(m *Meta) { m.ExitCode, m.Signal = nil, n(0) }), false},
+		"signal 129":             {ok(func(m *Meta) { m.ExitCode, m.Signal = nil, n(129) }), false},
+		"exit and signal":        {ok(func(m *Meta) { m.Signal = n(9) }), false},
+		"timed_out and fenced":   {ok(func(m *Meta) { m.ExitCode, m.TimedOut, m.SelfFenced = nil, true, true }), false},
+		"no outcome":             {ok(func(m *Meta) { m.ExitCode = nil }), false},
+		"invalid return":         {ok(func(m *Meta) { m.AgentReturn = &AgentReturn{Base: "x"} }), false},
+		"tmpfs_peak_mb 0":        {ok(func(m *Meta) { m.TmpfsPeakMB = 0 }), true},
+		"tmpfs_peak_mb max":      {ok(func(m *Meta) { m.TmpfsPeakMB = proto.MaxTmpfsBudgetMB }), true},
+		"tmpfs_peak_mb negative": {ok(func(m *Meta) { m.TmpfsPeakMB = -1 }), false},
+		"tmpfs_peak_mb over max": {ok(func(m *Meta) { m.TmpfsPeakMB = proto.MaxTmpfsBudgetMB + 1 }), false},
 	} {
 		if err := tc.m.Validate(); (err == nil) != tc.want {
 			t.Errorf("%s: Validate %v, want valid %v", name, err, tc.want)
@@ -115,5 +120,26 @@ func TestMarshalDropsVerdictOverMetaLimit(t *testing.T) {
 	m.VerdictRaw = fits
 	if line, err := m.Marshal(); err != nil || !strings.Contains(string(line), `"verdict_raw":"\u0001`) {
 		t.Fatalf("a verdict that fits: %v %.200s", err, line)
+	}
+}
+
+func TestMetaTmpfsPeakRoundTrip(t *testing.T) {
+	zero := 0
+	m := Meta{V: 1, JobID: "gate-0123456789", ExitCode: &zero, LogBytes: 1, LogSHA256: strings.Repeat("d", 64)}
+	raw, err := m.Marshal()
+	if err != nil || strings.Contains(string(raw), "tmpfs_peak_mb") {
+		t.Fatalf("zero tmpfs_peak_mb: %s (%v)", raw, err)
+	}
+	m.TmpfsPeakMB = 513
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = m.Marshal()
+	if err != nil || !strings.Contains(string(raw), `"tmpfs_peak_mb":513`) {
+		t.Fatalf("marshal tmpfs_peak_mb: %s (%v)", raw, err)
+	}
+	var got Meta
+	if err := json.Unmarshal(raw, &got); err != nil || got.TmpfsPeakMB != 513 || got.Validate() != nil {
+		t.Fatalf("round-trip got %+v (%v)", got, err)
 	}
 }

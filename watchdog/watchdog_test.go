@@ -33,12 +33,18 @@ func TestBudget(t *testing.T) {
 }
 
 type fakeProbe struct {
-	mu    sync.Mutex
-	shmem int64
-	used  int64
+	mu       sync.Mutex
+	shmem    int64
+	used     int64
+	slotSize int64
 }
 
 func (f *fakeProbe) set(v int64) { f.mu.Lock(); f.shmem = v; f.mu.Unlock() }
+func (f *fakeProbe) setSlot(used, size int64) {
+	f.mu.Lock()
+	f.used, f.slotSize = used, size
+	f.mu.Unlock()
+}
 func (f *fakeProbe) Shmem() (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -47,7 +53,11 @@ func (f *fakeProbe) Shmem() (int64, error) {
 func (f *fakeProbe) Slot(int, string) (int64, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.used, 100, nil
+	size := f.slotSize
+	if size <= 0 {
+		size = 100
+	}
+	return f.used, size, nil
 }
 
 const gib = int64(1) << 30
@@ -286,5 +296,37 @@ func TestNewBudgetHeldWithinBound(t *testing.T) {
 	}
 	if NewBudget(-5).Total() != 0 {
 		t.Fatal("a negative total was kept")
+	}
+}
+
+func TestPeakUsedMB(t *testing.T) {
+	p := &fakeProbe{shmem: 1 * gib}
+	w := New(p)
+	w.Baseline()
+	if got := w.PeakUsedMB("missing"); got != 0 {
+		t.Fatalf("missing peak = %d, want 0", got)
+	}
+	w.Add(Job{ID: "j", ChargeBytes: 20 * gib})
+	if got := w.PeakUsedMB("j"); got != 0 {
+		t.Fatalf("initial peak = %d, want 0", got)
+	}
+	for _, tc := range []struct {
+		used, wantMB int64
+	}{
+		{1, 1},
+		{1 << 20, 1},
+		{1<<20 + 1, 2},
+		{512<<20 + 1, 513},
+		{128 << 20, 513},
+	} {
+		p.setSlot(tc.used, 16*gib)
+		w.Tick()
+		if got := w.PeakUsedMB("j"); got != tc.wantMB {
+			t.Fatalf("used=%d: PeakUsedMB=%d, want %d", tc.used, got, tc.wantMB)
+		}
+	}
+	w.Remove("j")
+	if got := w.PeakUsedMB("j"); got != 0 {
+		t.Fatalf("after remove peak = %d, want 0", got)
 	}
 }

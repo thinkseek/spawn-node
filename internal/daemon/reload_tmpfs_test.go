@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/enroll"
+	"github.com/thinkseek/spawn-node/executor"
 	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/proto"
@@ -397,4 +398,27 @@ func TestReloadTmpfsBudgetExplicitZero(t *testing.T) {
 	n.waitBeat("a beat with the enrolled budget", func(hb proto.Heartbeat) bool {
 		return hb.TmpfsBudgetMB == proto.FreeTotal{Free: enrolledTmpfsMB, Total: enrolledTmpfsMB}
 	})
+}
+
+func TestReloadGateCapAutoAndTmpfsBudget(t *testing.T) {
+	_, d, path := reloadNode(t, baseConfig)
+	if capMB, _ := d.Executor.Limits(); capMB != executor.AutoGateCapMB(enrolledTmpfsMB) {
+		t.Fatalf("boot auto cap = %d, want %d", capMB, executor.AutoGateCapMB(enrolledTmpfsMB))
+	}
+	for _, tc := range []struct {
+		body    string
+		wantCap int64
+	}{
+		{`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"gate_cap_mb":32768}`, 32768},
+		{`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"gate_cap_mb":0}`, 61440},
+		{`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"tmpfs_budget_mb":131072}`, 126976},
+	} {
+		writeConfig(t, path, tc.body)
+		if res := d.Reload(context.Background(), path); res.Event != EventReloaded {
+			t.Fatalf("%s: %+v", tc.body, res)
+		}
+		if capMB, _ := d.Executor.Limits(); capMB != tc.wantCap {
+			t.Fatalf("%s: Limits cap = %d, want %d", tc.body, capMB, tc.wantCap)
+		}
+	}
 }

@@ -96,6 +96,7 @@ type gateReadinessReport struct {
 	TmpfsBudgetMB       int64                `json:"tmpfs_budget_mb"`
 	TmpfsBudgetSource   string               `json:"tmpfs_budget_source"` // config, enrolled or unset
 	GateCapMB           int64                `json:"gate_cap_mb"`
+	GateCapSource       string               `json:"gate_cap_source"` // config or auto
 	MinFreeGB           int64                `json:"min_free_gb"`
 	F4BudgetOK          bool                 `json:"f4_budget_ok"`
 	Enrolled            enrolledFilesReport  `json:"enrolled"`
@@ -311,15 +312,17 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	if pgBin == "" {
 		pgBin = executor.DefaultGatePGBin
 	}
+	tmpfsBudgetMB, tmpfsSource, gateOffered, _ := resolveTmpfsBudget(cfg, stateDir) // an unreadable spec: tmpfsBudgetIssue
 	gateCapMB := cfg.GateCapMB
+	gateCapSource := "config"
 	if gateCapMB == 0 {
-		gateCapMB = executor.DefaultGateCapMB
+		gateCapMB = executor.AutoGateCapMB(tmpfsBudgetMB)
+		gateCapSource = "auto"
 	}
 	minFreeGB := cfg.MinFreeGB
 	if minFreeGB == 0 {
 		minFreeGB = executor.DefaultMinFreeGB
 	}
-	tmpfsBudgetMB, tmpfsSource, gateOffered, _ := resolveTmpfsBudget(cfg, stateDir) // an unreadable spec: tmpfsBudgetIssue
 
 	rep := &gateReadinessReport{
 		ConfigPath:          cfgPath,
@@ -332,6 +335,7 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 		TmpfsBudgetMB:       tmpfsBudgetMB,
 		TmpfsBudgetSource:   tmpfsSource,
 		GateCapMB:           gateCapMB,
+		GateCapSource:       gateCapSource,
 		MinFreeGB:           minFreeGB,
 		Enrolled: enrolledFilesReport{
 			StateDirExists:     stateExists,

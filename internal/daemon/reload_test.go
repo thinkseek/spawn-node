@@ -17,6 +17,7 @@ import (
 
 	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/cas"
+	"github.com/thinkseek/spawn-node/executor"
 	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/internal/readiness"
 	"github.com/thinkseek/spawn-node/proto"
@@ -184,7 +185,7 @@ func TestReloadRefusesImmutableAtomically(t *testing.T) {
 			if d.Config() != before {
 				t.Fatal("configuration swapped despite refusal")
 			}
-			if capMB, minFree := d.Executor.Limits(); capMB != 16384 || minFree != 8 {
+			if capMB, minFree := d.Executor.Limits(); capMB != executor.AutoGateCapMB(enrolledTmpfsMB) || minFree != 8 {
 				t.Fatalf("gate limits changed to %d / %d", capMB, minFree)
 			}
 			lines := n.configLines()

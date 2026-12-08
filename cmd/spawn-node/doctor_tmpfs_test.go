@@ -250,3 +250,33 @@ func TestDoctorWithoutConfigFlagsZeroBudgetWithGate(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctorGateCapSourceAndAutoCap(t *testing.T) {
+	for _, tc := range []struct {
+		name, enrolled string
+		gateCapMB      int64
+		wantCap        int64
+		wantSource     string
+	}{
+		{"960G auto", "983040", 0, 978944, "auto"},
+		{"128G auto", "131072", 0, 126976, "auto"},
+		{"unset auto", "", 0, 16384, "auto"},
+		{"explicit config", "983040", 32768, 32768, "config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			if tc.enrolled != "" {
+				body := `{"v":1,"name":"n","cell_id":"c0","labels":["linux"],"resources_total":{"cores":1,"mem_mb":1,"disk_mb":1},"capacities_total":{"gate_sandbox":2},"tmpfs_budget_mb":` + tc.enrolled + `}`
+				if err := os.WriteFile(filepath.Join(stateDir, enroll.SpecFile), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := &daemon.Config{GateCapMB: tc.gateCapMB, Capacities: spec.Ordered[int64]{{K: "gate_sandbox", V: 2}}}
+			rep := evaluateGateReadiness("", cfg, t.TempDir(), stateDir, true, false, bwrapReport{})
+			if rep.GateCapMB != tc.wantCap || rep.GateCapSource != tc.wantSource || !rep.F4BudgetOK {
+				t.Fatalf("got cap=%d src=%q f4=%v, want cap=%d src=%q f4=true (issues=%v)",
+					rep.GateCapMB, rep.GateCapSource, rep.F4BudgetOK, tc.wantCap, tc.wantSource, rep.Issues)
+			}
+		})
+	}
+}

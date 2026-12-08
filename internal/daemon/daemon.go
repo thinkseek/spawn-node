@@ -662,7 +662,7 @@ func Run(ctx context.Context, o Options) error {
 		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, EnsureL1JobDirs: n.ensureConfiguredJobDirs, Watchdog: n.Watchdog, Git: c.Git,
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen, HerdrSocket: c.HerdrSocket,
 		Path: c.GatePath, Home: home, RustupHome: rustupHome, GatePGBin: c.GatePGBin,
-		GateCapMB: c.GateCapMB, MinFreeGB: c.MinFreeGB,
+		GateCapMB: c.GateCapMB, TmpfsBudgetMB: base.TmpfsBudgetMB, MinFreeGB: c.MinFreeGB,
 		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
 		Logf:                   logf,
 		IncludeTelemetryInMeta: true,

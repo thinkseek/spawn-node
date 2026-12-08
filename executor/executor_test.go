@@ -14,12 +14,16 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/thinkseek/spawn-node/heartbeat"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/testrepo"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/sandbox"
+	"github.com/thinkseek/spawn-node/tiers"
+	"github.com/thinkseek/spawn-node/watchdog"
 )
 
 // The gate gets the argv of section 9.2 and a cleared environment: the
@@ -979,4 +983,115 @@ func TestGateKeepCargoAndPGPrefix(t *testing.T) {
 	k = gateKeep(mplan, home, filepath.Join(base, "engines"), "", "", filepath.Join(home, ".ssh", "bin")+":"+pg, filepath.Join(forbid, "git"), roots)
 	has(k, pg)
 	lacks(k, filepath.Join(home, ".ssh", "bin"), filepath.Join(base, "engines"), filepath.Join(forbid, "git"))
+}
+
+func TestAutoGateCapMB(t *testing.T) {
+	for _, tc := range []struct{ budget, want int64 }{
+		{983040, 978944},
+		{131072, 126976},
+		{65536, 61440},
+		{12288, 8192},
+		{12287, DefaultGateCapMB},
+		{4096, DefaultGateCapMB},
+		{0, DefaultGateCapMB},
+		{-1, DefaultGateCapMB},
+	} {
+		if got := AutoGateCapMB(tc.budget); got != tc.want {
+			t.Errorf("AutoGateCapMB(%d) = %d, want %d", tc.budget, got, tc.want)
+		}
+	}
+}
+
+func TestDynamicGrantMountSizingAndAutoCap(t *testing.T) {
+	h := newHarness(t)
+	if err := h.exec.cfg.Budget.SetTotal(983040); err != nil {
+		t.Fatal(err)
+	}
+	h.exec.SetTmpfsBudget(983040)
+	h.exec.SetLimits(0, 0)
+	if capMB, _ := h.exec.Limits(); capMB != 978944 {
+		t.Fatalf("960 GiB auto cap = %d, want 978944", capMB)
+	}
+	ctl := h.controller(fakeGate{SleepS: 30}, nil)
+	for _, tc := range []struct {
+		name             string
+		explicitCap      int64
+		costMB, wantSize int64
+	}{
+		{"small 24G on 960G auto", 0, 24576, 20480},
+		{"large 128G on 960G auto", 0, 131072, 126976},
+		{"explicit cap clamps mount", 32768, 131072, 32768},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.exec.SetLimits(tc.explicitCap, 0)
+			g := h.grant(1, ctl, 60, func(g *proto.Grant) { g.Cost["tmpfs_mb"] = tc.costMB })
+			started, err := h.exec.Start(g, h.dir(g))
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			j := started.(*Job)
+			if b, ok := j.backing.(Tmpfs); !ok || b.SizeMB != tc.wantSize || j.gateCapMB != tc.wantSize {
+				t.Errorf("backing=%#v gateCap=%d, want %d", j.backing, j.gateCapMB, tc.wantSize)
+			}
+			j.Cancel("fenced")
+			h.wait(j)
+		})
+	}
+	h.exec.SetLimits(0, 0)
+	under := h.grant(2, ctl, 60, func(g *proto.Grant) { g.Cost["tmpfs_mb"] = 6144 })
+	if _, err := h.exec.Start(under, h.dir(under)); !errors.Is(err, heartbeat.ErrRefused) {
+		t.Fatalf("6 GiB grant below 8 GiB floor = %v, want ErrRefused", err)
+	}
+	h128 := newHarness(t)
+	b128 := watchdog.NewBudget(131072)
+	h128.exec.cfg.Budget = b128
+	h128.exec.cfg.Tiers = tiers.New(tiers.Config{L0: b128, NoRAMBound: true})
+	h128.exec.SetTmpfsBudget(131072)
+	h128.exec.SetLimits(0, 0)
+	over := h128.grant(3, h128.controller(fakeGate{}, nil), 60, func(g *proto.Grant) { g.Cost["tmpfs_mb"] = 163840 })
+	if _, err := h128.exec.Start(over, h128.dir(over)); !errors.Is(err, heartbeat.ErrRefused) || !errors.Is(err, tiers.ErrNoRoom) {
+		t.Fatalf("160 GiB grant on 128 GiB node = %v, want ErrRefused + ErrNoRoom", err)
+	}
+}
+
+func TestJobReportsTmpfsPeakMB(t *testing.T) {
+	h := newHarness(t)
+	release := filepath.Join(t.TempDir(), "release")
+	ctl := h.controller(fakeGate{}, map[string]testrepo.File{
+		"scripts/rsi/gate.sh": {Body: "#!/bin/sh\nwhile [ ! -f '" + release + "' ]; do sleep 0.02; done\nexit 0\n", Exec: true},
+	})
+	h.probe.setSlot(512<<20+1, 16<<30)
+	g := h.grant(1, ctl, 60, nil)
+	started, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := started.(*Job)
+	deadline := time.Now().Add(10 * time.Second)
+	for h.wd.PeakUsedMB(j.id) != 513 {
+		if time.Now().After(deadline) {
+			j.Cancel("fenced")
+			h.wait(j)
+			t.Fatalf("PeakUsedMB never reached 513 (pgid=%d)", j.Pgid())
+		}
+		h.wd.Tick()
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.probe.setSlot(128<<20, 16<<30)
+	h.wd.Tick()
+	if got := h.wd.PeakUsedMB(j.id); got != 513 {
+		t.Fatalf("PeakUsedMB dropped to %d", got)
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j)
+	raw, _ := h.read(g)
+	var m result.Meta
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatalf("unmarshal meta: %v\n%s", err, raw)
+	}
+	if m.TmpfsPeakMB != 513 || m.Validate() != nil {
+		t.Fatalf("meta.TmpfsPeakMB = %d, validate = %v\n%s", m.TmpfsPeakMB, m.Validate(), raw)
+	}
 }
