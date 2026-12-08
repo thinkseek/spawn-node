@@ -95,12 +95,13 @@ type Config struct {
 	HerdrSocket string
 
 	// The gate's environment (the node sets these itself; a grant may not).
-	Path       string
-	Home       string
-	RustupHome string
-	GatePGBin  string // SPAWN_GATE_PG_BIN (N252: /data00/spawn-toolchain/bin, F18)
-	GateCapMB  int64  // upper ceiling on a gate's outer tmpfs (16 384)
-	MinFreeGB  int64  // SPAWN_GATE_MIN_FREE_GB unless the grant sets it (8)
+	Path          string
+	Home          string
+	RustupHome    string
+	GatePGBin     string // SPAWN_GATE_PG_BIN (N252: /data00/spawn-toolchain/bin, F18)
+	GateCapMB     int64  // upper ceiling on a gate's outer tmpfs (0: auto-derived from TmpfsBudgetMB)
+	TmpfsBudgetMB int64  // node tmpfs_budget_mb used when GateCapMB == 0 (auto)
+	MinFreeGB     int64  // SPAWN_GATE_MIN_FREE_GB unless the grant sets it (8)
 
 	Env   result.Env // reported in the metadata
 	Grace time.Duration
@@ -134,9 +135,10 @@ type Executor struct {
 	inUseW  map[string]int
 	tel     ExecutorTelemetry
 	// The gate's limits (config reload): new grants snapshot them at Start.
-	gateCapMB int64
-	minFreeGB int64
-	gateSlots int64 // gate_sandbox total (SetGateSlots)
+	explicitGateCapMB int64 // 0: auto-derived from tmpfsBudgetMB
+	tmpfsBudgetMB     int64
+	minFreeGB         int64
+	gateSlots         int64 // gate_sandbox total (SetGateSlots)
 
 	// beforeRelease (tests) runs just before a job's budget and slot
 	// return.
@@ -163,9 +165,6 @@ func New(cfg Config) (*Executor, error) {
 			return nil, fmt.Errorf("executor: forbid_readable_paths: %q is not absolute", p)
 		}
 	}
-	if cfg.GateCapMB == 0 {
-		cfg.GateCapMB = DefaultGateCapMB
-	}
 	if cfg.MinFreeGB == 0 {
 		cfg.MinFreeGB = DefaultMinFreeGB
 	}
@@ -191,7 +190,8 @@ func New(cfg Config) (*Executor, error) {
 		return nil, err
 	}
 	return &Executor{cfg: cfg, slots: map[string]bool{}, mirrors: map[string]*mirror.Mirror{},
-		inUseR: map[string]int{}, inUseW: map[string]int{}, gateCapMB: cfg.GateCapMB, minFreeGB: cfg.MinFreeGB}, nil
+		inUseR: map[string]int{}, inUseW: map[string]int{},
+		explicitGateCapMB: max(cfg.GateCapMB, 0), tmpfsBudgetMB: max(cfg.TmpfsBudgetMB, 0), minFreeGB: cfg.MinFreeGB}, nil
 }
 
 // What a gate needs on its node besides git. In the gate's PATH: sh, which
@@ -388,6 +388,20 @@ func (e *Executor) Charge(g *proto.Grant) int64 {
 	return chargeMB
 }
 
+// AutoGateCapMB derives the effective gate tmpfs ceiling from tmpfs_budget_mb
+// when gate_cap_mb is 0 (auto): returns tmpfsBudgetMB - HeadroomMB whenever
+// the budget can hold HeadroomMB plus at least DefaultMinFreeGB (12 GiB total,
+// including budgets above DefaultGateCapMB + HeadroomMB), else DefaultGateCapMB.
+func AutoGateCapMB(tmpfsBudgetMB int64) int64 {
+	if tmpfsBudgetMB > DefaultGateCapMB+HeadroomMB {
+		return tmpfsBudgetMB - HeadroomMB
+	}
+	if tmpfsBudgetMB > HeadroomMB && tmpfsBudgetMB-HeadroomMB >= DefaultMinFreeGB*1024 {
+		return tmpfsBudgetMB - HeadroomMB
+	}
+	return DefaultGateCapMB
+}
+
 // resolveL0Budget returns the scheduler budget charge (chargeMB) and actual
 // outer tmpfs mount size (mountMB) for an L0 gate. A grant's cost.tmpfs_mb
 // names both usable cap and HeadroomMB; the node's gate_cap_mb is strictly
@@ -400,21 +414,29 @@ func resolveL0Budget(g *proto.Grant, capMB int64) (chargeMB, mountMB int64) {
 		}
 		return v, min(capMB, usable)
 	}
+	if capMB > proto.MaxTmpfsBudgetMB-HeadroomMB {
+		return proto.MaxTmpfsBudgetMB + 1, capMB
+	}
 	return capMB + HeadroomMB, capMB
 }
 
-// SetLimits replaces gate_cap_mb and min_free_gb (0: the defaults) for
-// grants started from now on; running gates keep the limits they began
-// with.
+// SetLimits replaces gate_cap_mb (0: auto-derived from tmpfs_budget_mb) and
+// min_free_gb (0: the default) for grants started from now on; running gates
+// keep the limits they began with.
 func (e *Executor) SetLimits(gateCapMB, minFreeGB int64) {
-	if gateCapMB == 0 {
-		gateCapMB = DefaultGateCapMB
-	}
 	if minFreeGB == 0 {
 		minFreeGB = DefaultMinFreeGB
 	}
 	e.mu.Lock()
-	e.gateCapMB, e.minFreeGB = gateCapMB, minFreeGB
+	e.explicitGateCapMB, e.minFreeGB = max(gateCapMB, 0), minFreeGB
+	e.mu.Unlock()
+}
+
+// SetTmpfsBudget updates the node's tmpfs_budget_mb used to derive the gate
+// cap when gate_cap_mb is 0 (auto).
+func (e *Executor) SetTmpfsBudget(mb int64) {
+	e.mu.Lock()
+	e.tmpfsBudgetMB = max(mb, 0)
 	e.mu.Unlock()
 }
 
@@ -463,11 +485,14 @@ func FloorOverCap(floorGB, capMB int64) bool {
 	return floorGB > capMB/1024
 }
 
-// Limits are the gate_cap_mb and min_free_gb new grants get.
+// Limits are the effective gate_cap_mb and min_free_gb new grants get.
 func (e *Executor) Limits() (gateCapMB, minFreeGB int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.gateCapMB, e.minFreeGB
+	if e.explicitGateCapMB > 0 {
+		return e.explicitGateCapMB, e.minFreeGB
+	}
+	return AutoGateCapMB(e.tmpfsBudgetMB), e.minFreeGB
 }
 
 // Start accepts a grant: the budget and a slot are reserved now (or the
@@ -492,7 +517,7 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		}
 		lease, err := e.cfg.Tiers.Reserve(id, ask)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+			return nil, fmt.Errorf("%w: %w", heartbeat.ErrRefused, err)
 		}
 		backing = Dir{Path: filepath.Join(lease.Root, "spawn-node", "gate", id)}
 	} else {
@@ -500,13 +525,19 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		if charge > proto.MaxTmpfsBudgetMB { // its bytes (charge << 20) would not fit int64
 			return nil, fmt.Errorf("%w: tmpfs_mb %d over %d", heartbeat.ErrRefused, charge, int64(proto.MaxTmpfsBudgetMB))
 		}
+		if mountMB <= 0 {
+			return nil, fmt.Errorf("%w: tmpfs mount %d MB must be positive", heartbeat.ErrRefused, mountMB)
+		}
+		if _, hasGrantFloor := g.Env["SPAWN_GATE_MIN_FREE_GB"]; !hasGrantFloor && FloorOverCap(minFree, mountMB) {
+			return nil, fmt.Errorf("%w: tmpfs mount %d MB below min_free_gb %d GiB", heartbeat.ErrRefused, mountMB, minFree)
+		}
 		if e.cfg.Tiers != nil {
 			_, err = e.cfg.Tiers.Reserve(id, tiers.Ask{Tier: tiers.L0, MB: charge})
 		} else {
 			err = e.cfg.Budget.Reserve(id, charge)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+			return nil, fmt.Errorf("%w: %w", heartbeat.ErrRefused, err)
 		}
 		backing = Tmpfs{SizeMB: mountMB}
 	}
@@ -1251,10 +1282,15 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 	// before the budget and the slot return.
 	j.killGroup()
 	fill := 0
+	var peakMB int64
 	if e.cfg.Watchdog != nil {
 		fill = e.cfg.Watchdog.Fill(j.id)
+		peakMB = e.cfg.Watchdog.PeakUsedMB(j.id)
 		e.cfg.Watchdog.Remove(j.id)
 		e.cfg.Watchdog.Unwatch(j.id)
+	}
+	if _, isL0 := j.backing.(Tmpfs); isL0 && peakMB > 0 {
+		meta.TmpfsPeakMB = peakMB
 	}
 	j.setPhase("collecting")
 	o := proc.Outcome()

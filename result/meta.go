@@ -132,6 +132,7 @@ type Meta struct {
 	Env          *Env          `json:"env,omitempty"`
 	WrapperError string        `json:"wrapper_error,omitempty"`
 	Telemetry    *Telemetry    `json:"telemetry,omitempty"`
+	TmpfsPeakMB  int64         `json:"tmpfs_peak_mb,omitempty"`
 	AgentHandoff *AgentHandoff `json:"agent_handoff,omitempty"`
 	AgentReturn  *AgentReturn  `json:"agent_return,omitempty"`
 }
@@ -170,6 +171,8 @@ func (m Meta) Validate() error {
 		return errors.New("meta: both timed_out and self_fenced")
 	case !m.SelfFenced && m.WrapperError == "" && !m.TimedOut && m.Signal == nil && m.ExitCode == nil:
 		return errors.New("meta: no outcome")
+	case m.TmpfsPeakMB < 0 || m.TmpfsPeakMB > proto.MaxTmpfsBudgetMB:
+		return errors.New("meta: tmpfs_peak_mb out of bounds")
 	}
 	if m.AgentReturn != nil {
 		return m.AgentReturn.Validate()

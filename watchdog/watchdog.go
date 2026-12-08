@@ -167,11 +167,12 @@ type Job struct {
 
 type entry struct {
 	Job
-	added  time.Time
-	seq    uint64
-	killed bool
-	full   bool
-	fill   int // the most of its slot seen used, in percent
+	added    time.Time
+	seq      uint64
+	killed   bool
+	full     bool
+	fill     int   // the most of its slot seen used, in percent
+	peakUsed int64 // the most of its slot seen used, in bytes
 }
 
 type exited struct {
@@ -260,6 +261,21 @@ func (w *Watchdog) Fill(id string) int {
 	return 0
 }
 
+// PeakUsedMB is the most of id's slot seen used, rounded up to MiB
+// (0: never measured or 0 bytes used).
+func (w *Watchdog) PeakUsedMB(id string) int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if e, ok := w.jobs[id]; ok && e.peakUsed > 0 {
+		const mib = int64(1) << 20
+		if e.peakUsed > math.MaxInt64-(mib-1) {
+			return math.MaxInt64 >> 20
+		}
+		return (e.peakUsed + mib - 1) >> 20
+	}
+	return 0
+}
+
 // Remove stops watching a job whose namespace is gone; its charge still
 // counts for the grace window.
 func (w *Watchdog) Remove(id string) {
@@ -336,6 +352,7 @@ func (w *Watchdog) shmemTick() string {
 			pct := int(min(used*100/size, 100))
 			w.mu.Lock()
 			e.fill = max(e.fill, pct)
+			e.peakUsed = max(e.peakUsed, used)
 			w.mu.Unlock()
 			full := used*100 > size*95
 			if full && !e.full {

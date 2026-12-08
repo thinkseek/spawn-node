@@ -103,7 +103,13 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 	defer n.reloadMu.Unlock()
 	next, unknown, err := readConfig(path)
 	if err == nil {
-		err = next.CheckGateFloor()
+		var effBudget int64
+		if next.TmpfsBudgetMB != nil {
+			effBudget = *next.TmpfsBudgetMB
+		} else if s, serr := spec.Parse(n.enrolled); serr == nil {
+			effBudget = s.TmpfsBudgetMB
+		}
+		err = next.CheckGateFloorFor(effBudget)
 	}
 	if err != nil {
 		return n.reloadFailed(safeReloadError(err))
@@ -323,6 +329,7 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 		n.Router.SetAgent(n.AgentExecutor)
 	}
 	n.Executor.SetLimits(next.GateCapMB, next.MinFreeGB)
+	n.Executor.SetTmpfsBudget(tmpfsTotal)
 	n.Readiness.SetFloors(next.Floors(), workDirs)
 	n.policyMu.Lock()
 	pol := gcPolicy{quotas: next.Quotas(n.baseQuotas), floors: next.Floors(), workDirs: n.gcPol.workDirs}

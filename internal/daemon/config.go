@@ -266,15 +266,31 @@ func sortedKeys(m map[string]bool) []string {
 	return slices.Compact(out)
 }
 
+// EffectiveGateCapMB returns c.GateCapMB when positive, or auto-derives it
+// from tmpfsBudgetMB when 0.
+func (c *Config) EffectiveGateCapMB(tmpfsBudgetMB int64) int64 {
+	if c.GateCapMB > 0 {
+		return c.GateCapMB
+	}
+	return executor.AutoGateCapMB(tmpfsBudgetMB)
+}
+
 // CheckGateFloor reports a min_free_gb (the gate's default free-space
 // floor) over gate_cap_mb, both with their defaults: every grant without
 // its own floor would fail. A reload refuses such a pair before anything
 // is applied; boot leaves it to doctor and the per-grant check.
 func (c *Config) CheckGateFloor() error {
-	capMB, floorGB := c.GateCapMB, c.MinFreeGB
-	if capMB == 0 {
-		capMB = executor.DefaultGateCapMB
+	var budget int64
+	if c.TmpfsBudgetMB != nil {
+		budget = *c.TmpfsBudgetMB
 	}
+	return c.CheckGateFloorFor(budget)
+}
+
+// CheckGateFloorFor checks min_free_gb against EffectiveGateCapMB(tmpfsBudgetMB).
+func (c *Config) CheckGateFloorFor(tmpfsBudgetMB int64) error {
+	capMB := c.EffectiveGateCapMB(tmpfsBudgetMB)
+	floorGB := c.MinFreeGB
 	if floorGB == 0 {
 		floorGB = executor.DefaultMinFreeGB
 	}

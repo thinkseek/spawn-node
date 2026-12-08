@@ -15,6 +15,7 @@ import (
 
 	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/cas"
+	"github.com/thinkseek/spawn-node/executor"
 	"github.com/thinkseek/spawn-node/internal/readiness"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -71,7 +72,7 @@ func TestReloadWaitsForInFlightBeat(t *testing.T) {
 		t.Fatalf("reload applied mid-beat: %+v", res)
 	default:
 	}
-	if capMB, _ := d.Executor.Limits(); capMB != 16384 || d.ReloadStats().Reloaded != 0 ||
+	if capMB, _ := d.Executor.Limits(); capMB != executor.AutoGateCapMB(enrolledTmpfsMB) || d.ReloadStats().Reloaded != 0 ||
 		d.Readiness.Floors().Work != readiness.DefaultWorkFloor {
 		t.Fatalf("grant policy or floors changed under an in-flight beat: cap %d, stats %+v", capMB, d.ReloadStats())
 	}
@@ -111,16 +112,18 @@ func TestReloadWaitsForInFlightBeat(t *testing.T) {
 // included, fails the reload before anything is applied.
 func TestReloadGateFloorOverCapFails(t *testing.T) {
 	_, d, path := reloadNode(t, baseConfig)
+	wantAuto := executor.AutoGateCapMB(enrolledTmpfsMB)
 	for _, body := range []string{
 		`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"gate_cap_mb":4096,"work_min_free_gb":20}`, // default 8 GiB floor
-		`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"min_free_gb":17}`,                         // default 16 GiB cap
+		`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"min_free_gb":61}`,                         // over auto 60 GiB cap
+		`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"tmpfs_budget_mb":0,"min_free_gb":17}`,     // over 16 GiB fallback cap
 		`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"gate_cap_mb":20480,"min_free_gb":21}`,
 	} {
 		writeConfig(t, path, body)
 		if res := d.Reload(context.Background(), path); res.Event != EventReloadFailed || res.Reason != "invalid min_free_gb" {
 			t.Fatalf("%s: %+v", body, res)
 		}
-		if capMB, floor := d.Executor.Limits(); capMB != 16384 || floor != 8 || d.Readiness.Floors().Work != readiness.DefaultWorkFloor {
+		if capMB, floor := d.Executor.Limits(); capMB != wantAuto || floor != 8 || d.Readiness.Floors().Work != readiness.DefaultWorkFloor {
 			t.Fatalf("%s: applied %d / %d", body, capMB, floor)
 		}
 	}
