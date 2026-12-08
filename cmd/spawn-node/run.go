@@ -37,8 +37,8 @@ const runUsage = `
       SIGTERM forces immediate shutdown.
       SIGHUP (systemctl reload) re-reads --config as one transaction applied
       between two beats. labels, resources_total, capacities_total, versions,
-      agent_engines, gate_cap_mb, min_free_gb, the readiness floors and
-      gc_quotas apply in place (config.reloaded). A change to any other key,
+      agent_engines, gate_cap_mb, min_free_gb, the readiness floors,
+      gc_quotas and peer_mirrors apply in place (config.reloaded). A change to any other key,
       or an unknown top-level key, refuses the whole reload
       (config.reload_refused). A file that is not exactly one JSON object, a
       wrong type or out-of-range value, an unknown field inside a typed

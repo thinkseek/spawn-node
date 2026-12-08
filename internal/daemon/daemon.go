@@ -640,6 +640,7 @@ func Run(ctx context.Context, o Options) error {
 		Sleep:       o.FetchSleep,
 		OnTelemetry: n.MarkTelemetryDirty,
 	}
+	fetcher.SetPeerMirrors(c.PeerMirrors)
 	n.Fetcher = fetcher
 	// One effective RUSTUP_HOME for both the toolchain sync and the gate
 	// executor, so the channel nodesync installs is the home the jobs use.

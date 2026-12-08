@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thinkseek/spawn-node/artifacts"
 	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/executor"
 	"github.com/thinkseek/spawn-node/heartbeat"
@@ -67,6 +68,9 @@ type Config struct {
 	// GCQuotas override the store's per-namespace byte quotas
 	// (cas.DefaultQuotas: artifacts, base-cache); reloadable.
 	GCQuotas map[string]int64 `json:"gc_quotas,omitempty"`
+	// PeerMirrors are optional HTTP(S) mirror base URLs tried in order on CAS
+	// cache miss before falling back to the primary URL. Reloadable.
+	PeerMirrors []string `json:"peer_mirrors,omitempty"`
 
 	// Storage tiers (AR-5C §1). L0 is RAM: its cap is tmpfs_budget_mb.
 	// L1 is l1_roots, NVMe data mounts in preference order, holding job
@@ -350,6 +354,22 @@ func (c *Config) validate() error {
 		if q <= 0 || q > maxQuotaBytes {
 			return invalidField("gc_quotas", "gc_quotas[%q] %d must be 1 to %d bytes", ns, q, int64(maxQuotaBytes))
 		}
+	}
+	if len(c.PeerMirrors) > artifacts.MaxPeerMirrors {
+		return invalidField("peer_mirrors", "peer_mirrors has %d entries, max %d", len(c.PeerMirrors), artifacts.MaxPeerMirrors)
+	}
+	if len(c.PeerMirrors) == 0 {
+		c.PeerMirrors = nil
+	} else {
+		norm := make([]string, len(c.PeerMirrors))
+		for i, raw := range c.PeerMirrors {
+			u, err := artifacts.NormalizePeerMirror(raw)
+			if err != nil {
+				return invalidField("peer_mirrors", "peer_mirrors[%d]: %v", i, err)
+			}
+			norm[i] = u
+		}
+		c.PeerMirrors = norm
 	}
 	return nil
 }
