@@ -180,6 +180,10 @@ func RunInit() int {
 	if err := plan.Validate(); err != nil {
 		return fail(ErrSandbox, "%v", err)
 	}
+	// 0. Below the daemon in the OOM order before anything is charged.
+	if err := raiseOOMScoreAdj("/proc/self/oom_score_adj", GateOOMScoreAdj); err != nil {
+		return fail(ErrSandbox, "oom_score_adj: %v", err)
+	}
 	// Survive a SIGTERM to the group long enough to report; a handled
 	// signal is reset to its default in the gate at exec.
 	sigs := make(chan os.Signal, 4)
