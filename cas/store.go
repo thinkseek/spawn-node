@@ -47,6 +47,13 @@ var DefaultQuotas = map[string]int64{
 	NSBaseCache: 50 << 30,
 }
 
+// NonGateDefaultQuotas are the per-namespace byte quotas when a node offers
+// zero gate_sandbox capacity (e.g., local control/agent-only hosts).
+var NonGateDefaultQuotas = map[string]int64{
+	NSArtifacts: 256 << 20,
+	NSBaseCache: 0,
+}
+
 var ioBufPool = sync.Pool{
 	New: func() any { return new([64 << 10]byte) },
 }

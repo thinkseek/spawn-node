@@ -333,7 +333,7 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	n.Executor.SetTmpfsBudget(tmpfsTotal)
 	n.Readiness.SetFloors(next.Floors(), workDirs)
 	n.policyMu.Lock()
-	pol := gcPolicy{quotas: next.Quotas(n.baseQuotas), floors: next.Floors(), workDirs: n.gcPol.workDirs}
+	pol := gcPolicy{quotas: next.Quotas(n.effectiveBaseQuotas(gateCap > 0)), floors: next.Floors(), workDirs: n.gcPol.workDirs}
 	if workDirs != nil {
 		pol.workDirs = slices.Clone(workDirs)
 	}

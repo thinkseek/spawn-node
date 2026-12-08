@@ -194,6 +194,41 @@ func TestGCVersionsKeepsCurrentAndPrevious(t *testing.T) {
 	}
 }
 
+func TestGCVersionsKeepZeroAndOne(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(func() { cas.RemoveTree(dir) })
+	for _, v := range []string{"r1", "r2", "r3"} {
+		os.MkdirAll(filepath.Join(dir, v, "registry"), 0o755)
+		os.WriteFile(filepath.Join(dir, v, "registry", "f"), []byte(v), 0o644)
+		if err := cas.MakeReadOnly(filepath.Join(dir, v)); err != nil {
+			t.Fatal(err)
+		}
+		if err := cas.PushVersion(dir, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removed := cas.GCVersionsKeep(dir, map[string]bool{"r1": true}, time.Now(), 1)
+	if strings.Join(removed, ",") != "r2" {
+		t.Fatalf("keep=1 removed %v, want [r2]", removed)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "r3")); err != nil {
+		t.Fatalf("newest r3 missing after keep=1: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "r1")); err != nil {
+		t.Fatalf("inUse r1 missing after keep=1: %v", err)
+	}
+
+	removedZero := cas.GCVersionsKeep(dir, nil, time.Now(), 0)
+	if len(removedZero) != 2 {
+		t.Fatalf("keep=0 removed %v, want 2 remaining dirs", removedZero)
+	}
+	for _, v := range []string{"r1", "r2", "r3"} {
+		if _, err := os.Stat(filepath.Join(dir, v)); !os.IsNotExist(err) {
+			t.Fatalf("%s still exists after keep=0", v)
+		}
+	}
+}
+
 func TestOpenLayoutMatchesD6CASInspect(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "cas")
 	if _, err := cas.Open(root); err != nil {

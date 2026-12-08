@@ -335,10 +335,20 @@ type InUse struct{ Registry, Web map[string]bool }
 
 // GC keeps the current and previous R and W, and those in use.
 func (s *Syncer) GC(inUse InUse) []string {
+	return s.GCWithKeep(inUse, 2)
+}
+
+// GCWithKeep retains the newest keep versions (plus those in use) in
+// cargo-homes and web-deps, and prunes stale toolchains stamp directories
+// when keep <= 0.
+func (s *Syncer) GCWithKeep(inUse InUse, keep int) []string {
 	var out []string
 	t := s.cfg.Store.Now()
-	out = append(out, cas.GCVersions(filepath.Join(s.cfg.Root, "cargo-homes"), inUse.Registry, t)...)
-	out = append(out, cas.GCVersions(filepath.Join(s.cfg.Root, "web-deps"), inUse.Web, t)...)
+	out = append(out, cas.GCVersionsKeep(filepath.Join(s.cfg.Root, "cargo-homes"), inUse.Registry, t, keep)...)
+	out = append(out, cas.GCVersionsKeep(filepath.Join(s.cfg.Root, "web-deps"), inUse.Web, t, keep)...)
+	if keep <= 0 {
+		out = append(out, cas.GCVersionsKeep(filepath.Join(s.cfg.Root, "toolchains"), nil, t, 0)...)
+	}
 	return out
 }
 
