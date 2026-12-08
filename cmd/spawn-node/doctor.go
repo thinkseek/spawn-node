@@ -36,8 +36,8 @@ func init() {
       readiness floors), and optional M2 gate config readiness.
   spawn-node doctor [--root <dir>] [--cas <dir>] [--config <file>] [--json] [--strict]
       Read-only diagnostics including bwrap probe, zero-DB check, CAS layout,
-      storage readiness, and M2 gate readiness checks; exits 1 under --strict
-      when unhealthy.
+      storage readiness, M2 gate readiness checks, and the advisory Linux OOM
+      order (oom_protection); exits 1 under --strict when unhealthy.
 `)
 }
 
@@ -131,7 +131,10 @@ type diagnosticReport struct {
 	// enrolled spec) is out of range, so the daemon would refuse to start,
 	// gate or no gate.
 	TmpfsBudgetIssue string `json:"tmpfs_budget_issue,omitempty"`
-	Healthy          bool   `json:"healthy"`
+	// OomProtection (doctor only) is advisory: it never makes the node
+	// unhealthy.
+	OomProtection *OomProtectionVerdict `json:"oom_protection,omitempty"`
+	Healthy       bool                  `json:"healthy"`
 }
 
 // Probe hooks overridden in unit tests for deterministic platform/agent scenarios.
@@ -280,6 +283,10 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		AgentReadiness:   agentReadiness,
 		Healthy:          healthy,
 		TmpfsBudgetIssue: tmpfsIssue,
+	}
+	if mode == "doctor" {
+		v := evaluateOomProtection(ctx)
+		rep.OomProtection = &v
 	}
 
 	if *asJSON {
@@ -714,6 +721,22 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 		if len(t.AgentFaults) > 0 {
 			fmt.Fprintf(w, "agent_faults: %s\n", strings.Join(t.AgentFaults, "; "))
 		}
+	}
+	if v := rep.OomProtection; v != nil {
+		fmt.Fprintf(w, "oom_protection: %s", v.Status)
+		if v.DaemonScore != nil {
+			fmt.Fprintf(w, " daemon_score=%d", *v.DaemonScore)
+		}
+		if v.HCScore != nil {
+			fmt.Fprintf(w, " hc_score=%d", *v.HCScore)
+		}
+		if v.ChildFloorScore != nil {
+			fmt.Fprintf(w, " child_floor_score=%d", *v.ChildFloorScore)
+		}
+		if v.Reason != "" {
+			fmt.Fprintf(w, " reason=%q", v.Reason)
+		}
+		fmt.Fprintln(w)
 	}
 	if rep.GateReadiness != nil {
 		gr := rep.GateReadiness

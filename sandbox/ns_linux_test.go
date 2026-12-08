@@ -129,6 +129,7 @@ func TestNamespaceSandbox(t *testing.T) {
 		`cat "$STATE/node.key" 2>/dev/null && echo LEAK-state`,
 		`chmod 755 "$SECRET" 2>/dev/null && echo LEAK-chmod`,
 		`grep -E '^(CapEff|CapPrm|CapBnd|CapAmb|NoNewPrivs)' /proc/self/status`,
+		`echo "oom_score_adj: $(cat /proc/self/oom_score_adj)"`,
 		`[ "$(readlink /proc/self/ns/ipc)" = "$HOSTIPC" ] && echo LEAK-ipc-namespace`,
 		`ls -A /dev/shm 2>/dev/null | grep -q . && echo LEAK-dev-shm`,
 		`( : > /dev/shm/x ) 2>/dev/null && echo LEAK-dev-shm-writable`,
@@ -167,7 +168,7 @@ func TestNamespaceSandbox(t *testing.T) {
 	if !strings.Contains(s, "size_kb: 65536") {
 		t.Errorf("slot tmpfs not sized 64 MiB")
 	}
-	for _, want := range []string{"CapEff:\t0000000000000000", "CapBnd:\t0000000000000000", "NoNewPrivs:\t1"} {
+	for _, want := range []string{"CapEff:\t0000000000000000", "CapBnd:\t0000000000000000", "NoNewPrivs:\t1", "oom_score_adj: " + strconv.Itoa(GateOOMScoreAdj)} {
 		if !strings.Contains(s, want) {
 			t.Errorf("job status lacks %q", want)
 		}
