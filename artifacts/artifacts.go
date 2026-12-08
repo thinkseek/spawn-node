@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,14 @@ type Fetcher struct {
 	// HTTPS is the client of absolute URLs (default: a lazily initialized
 	// shared pooled *http.Client backed by transport.DefaultTransport).
 	HTTPS *http.Client
+	// PeerMirrors are optional HTTP(S) mirror base URLs tried in order on CAS
+	// cache miss before falling back to the primary URL. Update live with
+	// SetPeerMirrors.
+	PeerMirrors []string
+	// PeerHTTP is the client for peer mirror requests (default: a lazily
+	// initialized shared pooled *http.Client with fast 2s dial / 5s header
+	// timeouts and no proxy).
+	PeerHTTP *http.Client
 	// NoProgress abandons a download that moved no byte for this long
 	// (default 30 s).
 	NoProgress time.Duration
@@ -195,6 +204,12 @@ func (f *Fetcher) FetchWithStats(ctx context.Context, ns string, a proto.Artifac
 		return FetchStats{}, err
 	} else if ok {
 		return st, nil
+	}
+	if st, ok := f.fetchFromPeerMirrors(ctx, ns, d, a); ok {
+		return st, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return FetchStats{}, &Error{CodeFetchFailed, a.Digest, err}
 	}
 	attempts := f.Attempts
 	if attempts == 0 {
@@ -405,9 +420,15 @@ func contentRangeStart(v string) (int64, error) {
 // the 206/200 branches. It returns the number of bytes written and the
 // final HTTP status.
 func (f *Fetcher) downloadSegmented(ctx context.Context, rawURL, part string, size int64, prog *transport.Progress) (int64, int, error) {
+	return f.downloadSegmentedWith(ctx, f.open, rawURL, part, size, prog, true)
+}
+
+type openFunc func(ctx context.Context, raw string, extra http.Header) (*http.Response, error)
+
+func (f *Fetcher) downloadSegmentedWith(ctx context.Context, openFn openFunc, rawURL, part string, size int64, prog *transport.Progress, preservePrefix bool) (int64, int, error) {
 	firstEnd := int64(segmentChunkSize - 1)
 	probe := http.Header{"Range": []string{fmt.Sprintf("bytes=0-%d", firstEnd)}}
-	resp, err := f.open(ctx, rawURL, probe)
+	resp, err := openFn(ctx, rawURL, probe)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -418,7 +439,11 @@ func (f *Fetcher) downloadSegmented(ctx context.Context, rawURL, part string, si
 		// from byte zero. The open stream already contains chunk 0 as its
 		// prefix; write it sequentially (truncating any stale file) without
 		// a second request or discarding the prefix.
-		return f.writeWholeStream(part, size, resp.Body, prog, http.StatusOK)
+		n, status, err := f.writeWholeStream(part, size, resp.Body, prog, http.StatusOK)
+		if err != nil && !preservePrefix {
+			_ = os.Remove(part)
+		}
+		return n, status, err
 	case http.StatusPartialContent:
 		cr, err := parseContentRange(resp.Header.Get("Content-Range"))
 		if err != nil || cr.start != 0 || cr.end != firstEnd {
@@ -431,7 +456,7 @@ func (f *Fetcher) downloadSegmented(ctx context.Context, rawURL, part string, si
 				return 0, resp.StatusCode, fmt.Errorf("segmented: Content-Range total %d disagrees with artifact size %d", cr.total, size)
 			}
 		}
-		return f.writeSegmented(ctx, rawURL, part, total, resp.Body, prog)
+		return f.writeSegmentedWith(ctx, openFn, rawURL, part, total, resp.Body, prog, preservePrefix)
 	default:
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return 0, resp.StatusCode, fmt.Errorf("segmented probe: status %d", resp.StatusCode)
@@ -449,7 +474,9 @@ func (f *Fetcher) writeWholeStream(part string, size int64, body io.Reader, prog
 	if size > 0 {
 		limit = size + 1 // one more byte proves "too long"
 	}
-	n, werr := io.CopyBuffer(out, io.LimitReader(prog.Reader(body), limit), make([]byte, 64<<10))
+	bp := segBufPool.Get().(*[64 << 10]byte)
+	n, werr := io.CopyBuffer(out, io.LimitReader(prog.Reader(body), limit), bp[:])
+	segBufPool.Put(bp)
 	cerr := out.Close()
 	if werr != nil || cerr != nil {
 		return 0, status, errors.Join(werr, cerr)
@@ -472,9 +499,10 @@ type segmentPlan struct {
 // writeSegmented stages the already-open first chunk and the remaining
 // segments in part.seg, pre-sized to total so each WriteAt lands at its range
 // offset. A complete staging file is promoted to part atomically. On failure,
-// only a fully written contiguous prefix is promoted, never a sparse tail.
-// Every chunk read feeds the shared no-progress watchdog.
-func (f *Fetcher) writeSegmented(ctx context.Context, rawURL, part string, total int64, firstBody io.Reader, prog *transport.Progress) (int64, int, error) {
+// when preservePrefix is true, only a fully written contiguous prefix is
+// promoted, never a sparse tail. Every chunk read feeds the shared no-progress
+// watchdog.
+func (f *Fetcher) writeSegmentedWith(ctx context.Context, openFn openFunc, rawURL, part string, total int64, firstBody io.Reader, prog *transport.Progress, preservePrefix bool) (int64, int, error) {
 	segPart := part + ".seg"
 	out, err := os.OpenFile(segPart, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
@@ -540,7 +568,7 @@ func (f *Fetcher) writeSegmented(ctx context.Context, rawURL, part string, total
 			}
 			defer func() { <-sem }()
 			hdr := http.Header{"Range": []string{fmt.Sprintf("bytes=%d-%d", p.start, p.end)}}
-			resp, err := f.open(segCtx, rawURL, hdr)
+			resp, err := openFn(segCtx, rawURL, hdr)
 			if err != nil {
 				setErr(fmt.Errorf("segment %d: %w", p.index, err))
 				return
@@ -582,18 +610,20 @@ func (f *Fetcher) writeSegmented(ctx context.Context, rawURL, part string, total
 		return total, http.StatusPartialContent, nil
 	}
 
-	var contiguousEnd int64
-	for i := 0; i < len(done) && done[i]; i++ {
-		if i == 0 {
-			contiguousEnd = segmentChunkSize
-		} else {
-			contiguousEnd = plans[i-1].end + 1
+	if preservePrefix {
+		var contiguousEnd int64
+		for i := 0; i < len(done) && done[i]; i++ {
+			if i == 0 {
+				contiguousEnd = segmentChunkSize
+			} else {
+				contiguousEnd = plans[i-1].end + 1
+			}
 		}
-	}
-	if closeErr == nil && contiguousEnd > 0 && contiguousEnd < total {
-		if err := os.Truncate(segPart, contiguousEnd); err == nil {
-			if err := os.Rename(segPart, part); err == nil {
-				promoted = true
+		if closeErr == nil && contiguousEnd > 0 && contiguousEnd < total {
+			if err := os.Truncate(segPart, contiguousEnd); err == nil {
+				if err := os.Rename(segPart, part); err == nil {
+					promoted = true
+				}
 			}
 		}
 	}
@@ -657,8 +687,273 @@ func isForbiddenExternalHeader(k string) bool {
 	lk := strings.ToLower(k)
 	return lk == "authorization" ||
 		lk == "proxy-authorization" ||
+		lk == "cookie" ||
+		lk == "cookie2" ||
 		strings.HasPrefix(lk, "x-spawn-") ||
 		strings.HasPrefix(lk, "spawn-")
+}
+
+// MaxPeerMirrors caps the number of configured peer mirror base URLs.
+const MaxPeerMirrors = 8
+
+const (
+	peerDialTimeout           = 2 * time.Second
+	peerResponseHeaderTimeout = 5 * time.Second
+)
+
+// NormalizePeerMirror validates and normalizes one peer mirror base URL
+// (http:// or https://, non-empty host, no userinfo/query/fragment/dot-segments,
+// and no trailing slash).
+func NormalizePeerMirror(raw string) (string, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return "", errors.New("peer mirror URL must not be empty or have surrounding whitespace")
+	}
+	if strings.ContainsAny(raw, "?#") {
+		return "", errors.New("peer mirror URL must not have a query or fragment")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid peer mirror URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", errors.New("peer mirror URL must use http:// or https://")
+	}
+	if u.Opaque != "" || u.Host == "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return "", errors.New("peer mirror URL must have a non-empty host")
+	}
+	if port := u.Port(); port != "" {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return "", fmt.Errorf("peer mirror URL has invalid port %q", port)
+		}
+	}
+	if u.User != nil {
+		return "", errors.New("peer mirror URL must not contain userinfo")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", errors.New("peer mirror URL must not have a query or fragment")
+	}
+	if strings.ContainsAny(u.Path, "%?#") || (u.RawPath != "" && u.RawPath != u.Path) {
+		return "", errors.New("peer mirror URL path must be plain")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return "", errors.New("peer mirror URL path must not contain dot segments")
+		}
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	return u.String(), nil
+}
+
+func peerMirrorArtifactURL(mirror string, d cas.Digest) (string, error) {
+	norm, err := NormalizePeerMirror(mirror)
+	if err != nil {
+		return "", err
+	}
+	if d.Algo != cas.SHA256 || !proto.IsLowerHex(d.Hex, 64) {
+		return "", fmt.Errorf("peer mirror digest %q invalid", d)
+	}
+	return fmt.Sprintf("%s/artifacts/%s/%s/%s", norm, d.Algo, d.Hex[:2], d.Hex), nil
+}
+
+// SetPeerMirrors validates, normalizes, and replaces the ordered list of peer
+// mirror base URLs used on CAS cache misses. Safe for concurrent use with
+// Fetch and FetchWithStats.
+func (f *Fetcher) SetPeerMirrors(mirrors []string) {
+	var norm []string
+	for i, raw := range mirrors {
+		if len(norm) >= MaxPeerMirrors {
+			f.logf("artifacts: ignoring peer mirror[%d]: limit %d reached", i, MaxPeerMirrors)
+			break
+		}
+		u, err := NormalizePeerMirror(raw)
+		if err != nil {
+			f.logf("artifacts: ignoring invalid peer mirror[%d]: %v", i, err)
+			continue
+		}
+		norm = append(norm, u)
+	}
+	f.mu.Lock()
+	f.PeerMirrors = norm
+	f.mu.Unlock()
+}
+
+// GetPeerMirrors returns a snapshot copy of the configured peer mirror base URLs.
+func (f *Fetcher) GetPeerMirrors() []string {
+	return f.peerMirrors()
+}
+
+func (f *Fetcher) peerMirrors() []string {
+	f.mu.Lock()
+	mirrors := slices.Clone(f.PeerMirrors)
+	f.mu.Unlock()
+	return mirrors
+}
+
+var (
+	defaultPeerOnce   sync.Once
+	defaultPeerClient *http.Client
+)
+
+func sharedPeerClient() *http.Client {
+	defaultPeerOnce.Do(func() {
+		defaultPeerClient = newDefaultPeerClient(nil)
+	})
+	return defaultPeerClient
+}
+
+func newDefaultPeerClient(rt http.RoundTripper) *http.Client {
+	if rt == nil {
+		tr := transport.DefaultTransport()
+		tr.Proxy = nil
+		tr.DialContext = (&net.Dialer{
+			Timeout:   peerDialTimeout,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+		tr.TLSHandshakeTimeout = peerDialTimeout
+		tr.ResponseHeaderTimeout = peerResponseHeaderTimeout
+		rt = tr
+	}
+	return &http.Client{
+		Transport:     rt,
+		CheckRedirect: peerCheckRedirect,
+	}
+}
+
+func (f *Fetcher) peerClient() *http.Client {
+	if f.PeerHTTP != nil {
+		return f.PeerHTTP
+	}
+	return sharedPeerClient()
+}
+
+func peerCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL == nil || req.URL.Host == "" || req.URL.Hostname() == "" || req.URL.User != nil {
+		return fmt.Errorf("peer mirror redirect %q: want http:// or https://", req.URL)
+	}
+	if len(via) > 0 && via[0].URL != nil && via[0].URL.Scheme == "https" {
+		if err := httpsCheckRedirect(req, via); err != nil {
+			return err
+		}
+		stripSensitiveRedirectHeaders(req.Header)
+		return nil
+	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return fmt.Errorf("peer mirror redirect %q: want http:// or https://", req.URL)
+	}
+	stripSensitiveRedirectHeaders(req.Header)
+	return nil
+}
+
+func (f *Fetcher) openPeer(ctx context.Context, raw string, extra http.Header) (*http.Response, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" ||
+		u.Host == "" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, fmt.Errorf("peer mirror URL %q: want http:// or https://", raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range extra {
+		if isForbiddenExternalHeader(k) {
+			continue
+		}
+		req.Header[k] = append([]string(nil), v...)
+	}
+	stripSensitiveRedirectHeaders(req.Header)
+	return f.peerClient().Do(req)
+}
+
+func (f *Fetcher) downloadPeer(ctx context.Context, mirrorURL, part string, size int64) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	prog := transport.NewProgress(cancel, f.NoProgress)
+	defer prog.Stop()
+
+	if size >= segmentMinSize {
+		_, _, err := f.downloadSegmentedWith(ctx, f.openPeer, mirrorURL, part, size, prog, false)
+		return err
+	}
+	resp, err := f.openPeer(ctx, mirrorURL, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	var expectedSize int64
+	switch resp.StatusCode {
+	case http.StatusOK:
+		expectedSize = size
+	case http.StatusPartialContent:
+		cr, err := parseContentRange(resp.Header.Get("Content-Range"))
+		if err != nil || cr.start != 0 {
+			return fmt.Errorf("peer 206 with Content-Range %q", resp.Header.Get("Content-Range"))
+		}
+		switch {
+		case cr.total > 0:
+			if (size > 0 && cr.total != size) || cr.end != cr.total-1 {
+				return fmt.Errorf("peer 206 Content-Range %q disagrees with size %d", resp.Header.Get("Content-Range"), size)
+			}
+			expectedSize = cr.total
+		case size > 0 && cr.end == size-1:
+			expectedSize = size
+		default:
+			return fmt.Errorf("peer 206 Content-Range %q incomplete for size %d", resp.Header.Get("Content-Range"), size)
+		}
+	default:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("status %d", resp.StatusCode)
+	}
+
+	if _, _, err := f.writeWholeStream(part, expectedSize, resp.Body, prog, resp.StatusCode); err != nil {
+		_ = os.Remove(part)
+		return err
+	}
+	return nil
+}
+
+func (f *Fetcher) fetchFromPeerMirrors(ctx context.Context, ns string, d cas.Digest, a proto.ArtifactURL) (FetchStats, bool) {
+	mirrors := f.peerMirrors()
+	if len(mirrors) == 0 {
+		return FetchStats{}, false
+	}
+	part := f.Store.PartialPath(d)
+	for _, mirror := range mirrors {
+		if ctx.Err() != nil {
+			return FetchStats{}, false
+		}
+		mirrorURL, err := peerMirrorArtifactURL(mirror, d)
+		if err != nil {
+			f.logf("artifacts: invalid peer mirror for %s: %v", d, err)
+			continue
+		}
+		if err := f.downloadPeer(ctx, mirrorURL, part, a.Size); err != nil {
+			f.logf("artifacts: peer mirror %s for %s failed: %v; falling back", mirror, d, err)
+			continue
+		}
+		res, err := f.Store.CommitWithStats(ns, part, d)
+		if err != nil {
+			_ = os.Remove(part)
+			f.logf("artifacts: peer mirror %s for %s refused: %v; falling back", mirror, d, err)
+			continue
+		}
+		if res.Deduped {
+			f.recordCASHit(res.Size)
+		} else {
+			f.recordCASMiss(res.Size)
+		}
+		return FetchStats{
+			Path:     res.Path,
+			Bytes:    res.Size,
+			CacheHit: res.Deduped,
+		}, true
+	}
+	return FetchStats{}, false
 }
 
 func stripSpawnHeaders(h http.Header) {
