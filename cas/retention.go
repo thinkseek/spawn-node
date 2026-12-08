@@ -94,10 +94,19 @@ func PushVersion(dir, v string) error {
 // every abandoned staging directory (".staging-*" older than an hour) is
 // removed. It returns the names removed.
 func GCVersions(dir string, inUse map[string]bool, now time.Time) []string {
-	keep := map[string]bool{}
-	for i, v := range ReadVersions(dir) {
-		if i < 2 {
-			keep[v] = true
+	return GCVersionsKeep(dir, inUse, now, 2)
+}
+
+// GCVersionsKeep keeps the newest keep versions listed in .versions (none
+// when keep <= 0) plus any version in inUse, removing other version
+// directories and abandoned ".staging-*" directories older than an hour.
+func GCVersionsKeep(dir string, inUse map[string]bool, now time.Time, keep int) []string {
+	kept := map[string]bool{}
+	if keep > 0 {
+		for i, v := range ReadVersions(dir) {
+			if i < keep {
+				kept[v] = true
+			}
 		}
 	}
 	ents, _ := os.ReadDir(dir)
@@ -115,7 +124,7 @@ func GCVersions(dir string, inUse map[string]bool, now time.Time) []string {
 			}
 			continue
 		}
-		if strings.HasPrefix(name, ".") || keep[name] || inUse[name] {
+		if strings.HasPrefix(name, ".") || kept[name] || inUse[name] {
 			continue
 		}
 		if RemoveTree(filepath.Join(dir, name)) == nil {

@@ -157,7 +157,7 @@ type Node struct {
 	gcPol    gcPolicy // swapped whole by a config reload
 	// afterGCPolicy (tests) runs right after a GC pass takes its policy.
 	afterGCPolicy atomic.Pointer[func()]
-	baseQuotas    map[string]int64 // Options.Quotas or cas.DefaultQuotas
+	customQuotas  map[string]int64 // Options.Quotas when caller overrides defaults
 	gcMu          sync.Mutex       // one GC pass at a time
 	gcKick        chan struct{}
 	pressureMu    sync.Mutex
@@ -708,11 +708,10 @@ func Run(ctx context.Context, o Options) error {
 	if loadProbe == nil {
 		loadProbe = hostload.ReadMilli
 	}
-	n.baseQuotas = o.Quotas
-	if n.baseQuotas == nil {
-		n.baseQuotas = cas.DefaultQuotas
-	}
-	n.gcPol = gcPolicy{quotas: c.Quotas(n.baseQuotas), floors: c.Floors()}
+	gateCap, _ := effSpec.CapacitiesTotal.Get("gate_sandbox")
+	n.gateOffered.Store(gateCap > 0)
+	n.customQuotas = o.Quotas
+	n.gcPol = gcPolicy{quotas: c.Quotas(n.effectiveBaseQuotas(gateCap > 0)), floors: c.Floors()}
 	n.agentWork, n.tmpDir = agentWorkRoot, filepath.Clean(os.TempDir())
 	n.keep = []string{o.Root, workRoot, agentWorkRoot}
 	n.placement = []hostdisk.Path{
@@ -729,8 +728,6 @@ func Run(ctx context.Context, o Options) error {
 	if n.probeGate == nil {
 		n.probeGate = n.Executor.MissingPrograms
 	}
-	gateCap, _ := effSpec.CapacitiesTotal.Get("gate_sandbox")
-	n.gateOffered.Store(gateCap > 0)
 	n.Executor.SetGateSlots(gateCap)
 	workDirs = append(workDirs, c.L1Roots...)
 	n.dataDirs = slices.Clone(workDirs)
@@ -1182,10 +1179,20 @@ func prepareEffectiveSpec(
 	return out.WithCapacities(newCaps), resolved
 }
 
+func (n *Node) effectiveBaseQuotas(gateOffered bool) map[string]int64 {
+	if n.customQuotas != nil {
+		return n.customQuotas
+	}
+	if !gateOffered {
+		return cas.NonGateDefaultQuotas
+	}
+	return cas.DefaultQuotas
+}
+
 // needSync runs one sync at a time in the background; need_sync repeats on
 // every answer until the node holds it.
 func (n *Node) needSync(ctx context.Context, need map[string]string, logf func(string, ...any)) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !n.gateOffered.Load() {
 		return
 	}
 	n.syncMu.Lock()
@@ -1401,7 +1408,6 @@ func (n *Node) sweepJobDirs() []string {
 // quarter of its quotas.
 func (n *Node) GCOnce(p readiness.Pressure, logf func(string, ...any)) {
 	n.gcMu.Lock()
-	defer n.gcMu.Unlock()
 	running, pending := n.Leases.Snapshot()
 	held := map[string]bool{}
 	for _, h := range running {
@@ -1454,13 +1460,27 @@ func (n *Node) GCOnce(p readiness.Pressure, logf func(string, ...any)) {
 		logf("gc: removed results %v", rm)
 	}
 	n.Leases.PruneGC()
-	if rm := n.Syncer.GC(n.Executor.InUse()); len(rm) > 0 {
-		logf("gc: removed versions %v", rm)
+	gate := n.gateOffered.Load()
+	keep := 1
+	if !gate {
+		keep = 0
+	}
+	rmVersions := n.Syncer.GCWithKeep(n.Executor.InUse(), keep)
+	if len(rmVersions) > 0 {
+		logf("gc: removed versions %v", rmVersions)
+	}
+	n.gcMu.Unlock()
+	if !gate && len(rmVersions) > 0 && n.Loop != nil {
+		n.Loop.Between(func() {
+			if err := n.refreshSpec(); err != nil {
+				logf("spec: %v", err)
+			}
+		})
 	}
 }
 
 // gcPolicy is what one GC pass measures against: the store's full quotas
-// (gc_quotas over baseQuotas), the readiness floors and the node data
+// (gc_quotas over effective base quotas), the readiness floors and the node data
 // directories, taken together.
 type gcPolicy struct {
 	quotas   map[string]int64
@@ -1502,6 +1522,9 @@ func relieved(stopped bool) string {
 // (at most once a minute), when readiness reports pressure: a resource
 // under twice its floor, reclaimed before the node has to go unready.
 func (n *Node) gcLoop(ctx context.Context, logf func(string, ...any)) {
+	const initialGCDelay = 30 * time.Second
+	initT := time.NewTimer(initialGCDelay)
+	defer initT.Stop()
 	t := time.NewTicker(gcEvery)
 	defer t.Stop()
 	var last time.Time
@@ -1509,6 +1532,10 @@ func (n *Node) gcLoop(ctx context.Context, logf func(string, ...any)) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-initT.C:
+			if running, _ := n.Leases.Snapshot(); len(running) == 0 {
+				n.GCOnce(readiness.Pressure{}, logf)
+			}
 		case <-t.C:
 			if running, _ := n.Leases.Snapshot(); len(running) == 0 {
 				n.GCOnce(readiness.Pressure{}, logf)
