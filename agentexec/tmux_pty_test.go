@@ -446,6 +446,39 @@ func TestWithTermEnv(t *testing.T) {
 	}
 }
 
+// TestWithTermEnvForOSLocale pins the macOS launchd UTF-8 fallback: the
+// PTY child gets LC_CTYPE=en_US.UTF-8 only on darwin and only when no
+// non-empty LANG/LC_ALL/LC_CTYPE is inherited.
+func TestWithTermEnvForOSLocale(t *testing.T) {
+	const fallback = "LC_CTYPE=en_US.UTF-8"
+	cases := []struct {
+		name string
+		env  []string
+		goos string
+		want []string
+	}{
+		{"darwin no locale", []string{"PATH=/usr/bin", "TERM=dumb"}, "darwin",
+			[]string{"PATH=/usr/bin", "TERM=xterm-256color", fallback}},
+		{"darwin LANG set", []string{"LANG=fr_FR.UTF-8"}, "darwin",
+			[]string{"LANG=fr_FR.UTF-8", "TERM=xterm-256color"}},
+		{"darwin LC_ALL set", []string{"LC_ALL=C"}, "darwin",
+			[]string{"LC_ALL=C", "TERM=xterm-256color"}},
+		{"darwin LC_CTYPE set", []string{"LC_CTYPE=UTF-8"}, "darwin",
+			[]string{"LC_CTYPE=UTF-8", "TERM=xterm-256color"}},
+		{"darwin empty LC_CTYPE", []string{"LC_CTYPE=", "LANG=", "HOME=/h"}, "darwin",
+			[]string{"LANG=", "HOME=/h", "TERM=xterm-256color", fallback}},
+		{"linux no locale", []string{"PATH=/usr/bin"}, "linux",
+			[]string{"PATH=/usr/bin", "TERM=xterm-256color"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := withTermEnvForOS(tc.env, "xterm-256color", tc.goos); !slices.Equal(got, tc.want) {
+				t.Fatalf("withTermEnvForOS(%v, %q) = %v, want %v", tc.env, tc.goos, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDefaultWriteTmuxRawAgainstRealSession(t *testing.T) {
 	bin := tmuxTestBin(t)
 	sock, _, paneID, nonce := newRealTmuxSession(t, bin, "raw")

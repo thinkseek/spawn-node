@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,16 +34,32 @@ var (
 )
 
 // withTermEnv returns env with every inherited TERM entry removed and a
-// single authoritative TERM=<term> appended.
+// single authoritative TERM=<term> appended (see withTermEnvForOS).
 func withTermEnv(env []string, term string) []string {
-	out := make([]string, 0, len(env)+1)
+	return withTermEnvForOS(env, term, runtime.GOOS)
+}
+
+// withTermEnvForOS is withTermEnv for goos. On darwin, a launchd-started
+// node has no LANG/LC_ALL/LC_CTYPE, so the PTY child would fall back to
+// the C locale and mangle UTF-8; when none of them is non-empty, empty
+// LC_CTYPE= entries are dropped and LC_CTYPE=en_US.UTF-8 is appended.
+func withTermEnvForOS(env []string, term, goos string) []string {
+	out := make([]string, 0, len(env)+2)
+	hasLocale := false
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "TERM=") {
 			continue
 		}
+		if k, v, _ := strings.Cut(kv, "="); v != "" && (k == "LANG" || k == "LC_ALL" || k == "LC_CTYPE") {
+			hasLocale = true
+		}
 		out = append(out, kv)
 	}
-	return append(out, "TERM="+term)
+	out = append(out, "TERM="+term)
+	if goos == "darwin" && !hasLocale {
+		out = append(slices.DeleteFunc(out, func(kv string) bool { return kv == "LC_CTYPE=" }), "LC_CTYPE=en_US.UTF-8")
+	}
+	return out
 }
 
 // tmuxPTYAttachStream is a ttyd-grade native PTY attach: a real Unix PTY
