@@ -11,9 +11,9 @@ import (
 
 // The socket's server is this test process itself: same cgroup, shared.
 func TestHerdrCgroupSelfServedSocketShared(t *testing.T) {
-	self, ok := readCgroup2("self")
+	self, ok := readUnitCgroup("self")
 	if !ok {
-		t.Skip("no cgroup v2 on this host")
+		t.Skip("no cgroup on this host")
 	}
 	// Pin the socket directory under short /tmp instead of TMPDIR: the
 	// ADR-012 contract runs with a >=90-byte TMPDIR, and t.TempDir()/

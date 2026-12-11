@@ -110,3 +110,34 @@ func TestCgroupReportString(t *testing.T) {
 		}
 	}
 }
+
+func TestParseUnitCgroupHybridSystemdFallback(t *testing.T) {
+	hybridNode := "11:memory:/user.slice/user-1000.slice/user@1000.service/spawn-node.service\n" +
+		"1:name=systemd:/user.slice/user-1000.slice/user@1000.service/spawn-node.service\n" +
+		"0::/\n"
+	hybridHC := "11:memory:/user.slice/user-1000.slice/user@1000.service/hc-serve-e0c83cf2.service\n" +
+		"1:name=systemd:/user.slice/user-1000.slice/user@1000.service/hc-serve-e0c83cf2.service\n" +
+		"0::/\n"
+	self, ok1 := parseUnitCgroup([]byte(hybridNode))
+	peer, ok2 := parseUnitCgroup([]byte(hybridHC))
+	if !ok1 || !ok2 {
+		t.Fatalf("parseUnitCgroup failed: ok1=%v ok2=%v", ok1, ok2)
+	}
+	if self != "/user.slice/user-1000.slice/user@1000.service/spawn-node.service" {
+		t.Fatalf("self = %q", self)
+	}
+	if got := classifyPlacement(self, peer); got != PlacementSeparate {
+		t.Fatalf("hybrid systemd separate units classified as %v, want separate", got)
+	}
+	if got := classifyPlacement(self, self); got != PlacementShared {
+		t.Fatalf("hybrid systemd same unit classified as %v, want shared", got)
+	}
+	// Pure cgroup v2 root (container) keeps "/" when name=systemd is absent or "/".
+	if got, ok := parseUnitCgroup([]byte("1:name=systemd:/\n0::/\n")); !ok || got != "/" {
+		t.Fatalf("root-only hybrid got=(%q,%v), want (\"/\", true)", got, ok)
+	}
+	// Non-root cgroup v2 takes precedence over name=systemd.
+	if got, ok := parseUnitCgroup([]byte("1:name=systemd:/legacy\n0::/user.slice/app.service\n")); !ok || got != "/user.slice/app.service" {
+		t.Fatalf("unified v2 precedence got=(%q,%v)", got, ok)
+	}
+}

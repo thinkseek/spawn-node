@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -39,25 +40,31 @@ var sessionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 var ErrTranscript = errors.New("transcript: not a regular file")
 
 // SessionTailer follows one Claude Code session transcript,
-// <configDir>/projects/*/<session>.jsonl, from its start, and yields each
-// usage line once (by its key). The config directory and everything in it
-// are the engine's to write: each step below configDir's parent (the
-// node's) is opened on its own, never following a symlink and never
-// blocking (openStep: on Linux openat from the directory before), and
-// checked a directory, or a regular file for the transcript, before
-// anything is read; each Poll reads at most MaxPollBytes for at most
-// MaxPollTime.
+// <configDir>/projects/*/<session>.jsonl or (for router-selected sub-profiles
+// such as `seed-home`) <configDir>/<subProfile>/projects/*/<session>.jsonl, from
+// its start, and yields each usage line once (by its key). The config directory
+// and everything in it are the engine's to write: each step below configDir's
+// parent (the node's) is opened on its own, never following a symlink and never
+// blocking (openStep: on Linux openat from the directory before), and checked a
+// directory, or a regular file for the transcript, before anything is read; each
+// Poll reads at most MaxPollBytes for at most MaxPollTime.
 type SessionTailer struct {
-	configDir string
-	session   string
-	project   string // the <p> of projects/<p>/<session>.jsonl once found
-	offset    int64
-	last      os.FileInfo // the transcript's fstat at the last poll (its identity)
+	configDir  string
+	session    string
+	subProfile string // child dir holding projects/ when found under a router sub-profile
+	project    string // the <p> of projects/<p>/<session>.jsonl once found
+	offset     int64
+	last       os.FileInfo // the transcript's fstat at the last poll (its identity)
 	// scan is projects/ while a search the poll deadline cut is under
 	// way, and pending the entries of its last batch not looked at yet:
-	// the next poll goes on from there.
+	// the next poll goes on from there. After direct projects/ finishes
+	// without a match, subOpen/subDirs/subIdx walk 1-level sub-profiles.
 	scan     *os.File
 	pending  []os.DirEntry
+	subOpen  *os.File
+	subDirs  []string
+	subIdx   int
+	inSub    bool
 	skipping bool // inside a line over MaxUsageLineBytes: dropped up to its '\n'
 	seen     map[string]bool
 	key      func(UsageLine) string
@@ -73,6 +80,9 @@ func NewSessionTailer(configDir, session string, key func(UsageLine) string) *Se
 func (t *SessionTailer) Path() string {
 	if t.project == "" {
 		return ""
+	}
+	if t.subProfile != "" {
+		return filepath.Join(t.configDir, t.subProfile, "projects", t.project, t.session+".jsonl")
 	}
 	return filepath.Join(t.configDir, "projects", t.project, t.session+".jsonl")
 }
@@ -139,34 +149,94 @@ var findNow = time.Now
 // findBatch is how many entries of projects/ find reads at a time.
 const findBatch = 256
 
-// find looks for the transcript: projects/<p>/<session>.jsonl, <p> a real
-// directory (not a symlink), the file a regular one, reading projects/ in
-// batches of findBatch and looking at entries until deadline. Not there
-// (no projects/, no such file) is (false, true, nil); a search the
-// deadline cut is (false, false, nil) and goes on where it stopped at the
-// next poll (scan, pending); a failure to look is an error.
+// find looks for the transcript under direct `projects/` first, then across
+// 1-level non-hidden sub-profile `<subDir>/projects/` directories (e.g.
+// `seed-home`), reading each projects/ in batches of findBatch until deadline.
+// Security/IO errors on direct `projects/` fail immediately; non-profile or
+// symlinked sub-directories outside `configDir` are skipped without reading
+// outside `configDir`.
 func (t *SessionTailer) find(cfg *os.File, deadline time.Time) (found, searched bool, err error) {
 	if !sessionRE.MatchString(t.session) {
 		return false, false, fmt.Errorf("transcript: session id %q", t.session)
-	}
-	if t.scan == nil {
-		projects, err := openStep(cfg, "projects", true)
-		if errors.Is(err, fs.ErrNotExist) {
-			return false, true, nil
-		}
-		if err != nil {
-			return false, false, err
-		}
-		t.scan, t.pending = projects, nil
 	}
 	done := func(found, searched bool, err error) (bool, bool, error) {
 		t.ResetScan()
 		return found, searched, err
 	}
+	if !t.inSub {
+		if t.scan == nil {
+			projects, err := openStep(cfg, "projects", true)
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				t.inSub = true
+			case err != nil:
+				return false, false, err
+			default:
+				t.scan, t.pending = projects, nil
+			}
+		}
+		if !t.inSub {
+			proj, eof, err := t.scanProjects(deadline)
+			if err != nil {
+				return done(false, false, err)
+			}
+			if proj != "" {
+				t.subProfile, t.project = "", proj
+				return done(true, true, nil)
+			}
+			if !eof {
+				return false, false, nil
+			}
+			t.scan.Close()
+			t.scan, t.pending, t.inSub = nil, nil, true
+		}
+	}
+	if t.subDirs == nil {
+		subs, err := listSubProfiles(cfg)
+		if err != nil {
+			return done(false, false, err)
+		}
+		t.subDirs = subs
+	}
+	for t.subIdx < len(t.subDirs) {
+		if t.scan == nil {
+			if findNow().After(deadline) {
+				return false, false, nil
+			}
+			sub, projects, skip, err := openSubProjects(cfg, t.subDirs[t.subIdx])
+			if err != nil {
+				return done(false, false, err)
+			}
+			if skip {
+				t.subIdx++
+				continue
+			}
+			t.subOpen, t.scan, t.pending = sub, projects, nil
+		}
+		proj, eof, err := t.scanProjects(deadline)
+		if err != nil {
+			return done(false, false, err)
+		}
+		if proj != "" {
+			t.subProfile, t.project = t.subDirs[t.subIdx], proj
+			return done(true, true, nil)
+		}
+		if !eof {
+			return false, false, nil
+		}
+		t.scan.Close()
+		t.subOpen.Close()
+		t.scan, t.subOpen, t.pending = nil, nil, nil
+		t.subIdx++
+	}
+	return done(false, true, nil)
+}
+
+func (t *SessionTailer) scanProjects(deadline time.Time) (string, bool, error) {
 	for {
 		for len(t.pending) > 0 {
 			if findNow().After(deadline) {
-				return false, false, nil // kept: the next poll goes on
+				return "", false, nil // kept: the next poll goes on
 			}
 			e := t.pending[0]
 			t.pending = t.pending[1:]
@@ -177,37 +247,75 @@ func (t *SessionTailer) find(cfg *os.File, deadline time.Time) (found, searched 
 			switch {
 			case err == nil:
 				f.Close()
-				t.project = e.Name()
-				return done(true, true, nil)
+				return e.Name(), true, nil
 			case errors.Is(err, fs.ErrNotExist):
 			case errors.Is(err, ErrTranscript) && !errors.Is(err, errNotFile):
 				// projects/<p> is no real directory (now): not this one.
 			default:
-				return done(false, false, err)
+				return "", false, err
 			}
 		}
 		if findNow().After(deadline) {
-			return false, false, nil
+			return "", false, nil
 		}
 		ents, err := t.scan.ReadDir(findBatch)
 		if errors.Is(err, io.EOF) {
-			return done(false, true, nil)
+			return "", true, nil
 		}
 		if err != nil {
-			return done(false, false, err)
+			return "", false, err
 		}
 		t.pending = ents
 	}
 }
 
-// ResetScan lets go of a search under way: the next poll searches
-// projects/ from its start, so a project passed before the transcript
+func listSubProfiles(cfg *os.File) ([]string, error) {
+	ents, err := cfg.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	subs := make([]string, 0)
+	for _, e := range ents {
+		name := e.Name()
+		if name == "projects" || strings.HasPrefix(name, ".") || !e.IsDir() {
+			continue
+		}
+		subs = append(subs, name)
+	}
+	slices.Sort(subs)
+	return subs, nil
+}
+
+func openSubProjects(cfg *os.File, name string) (sub, projects *os.File, skip bool, err error) {
+	sub, err = openStep(cfg, name, true)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrTranscript) {
+			return nil, nil, true, nil
+		}
+		return nil, nil, false, err
+	}
+	projects, err = openStep(sub, "projects", true)
+	if err != nil {
+		sub.Close()
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrTranscript) {
+			return nil, nil, true, nil
+		}
+		return nil, nil, false, err
+	}
+	return sub, projects, false, nil
+}
+
+// ResetScan lets go of a search under way: the next poll searches from
+// direct `projects/` again, so a project passed before the transcript
 // appeared in it is looked at again (the drain after the engine exits).
 func (t *SessionTailer) ResetScan() {
 	if t.scan != nil {
 		t.scan.Close()
 	}
-	t.scan, t.pending = nil, nil
+	if t.subOpen != nil {
+		t.subOpen.Close()
+	}
+	t.scan, t.pending, t.subOpen, t.subDirs, t.subIdx, t.inSub = nil, nil, nil, nil, 0, false
 }
 
 // Close lets go of what the tailer holds (it can still poll: a new search
@@ -234,7 +342,16 @@ func (t *SessionTailer) openIn(projects *os.File, project string) (*os.File, err
 // open opens the transcript found, every step again (a step swapped for
 // a symlink or a FIFO since is refused), and returns it with its fstat.
 func (t *SessionTailer) open(cfg *os.File) (*os.File, os.FileInfo, error) {
-	projects, err := openStep(cfg, "projects", true)
+	base := cfg
+	if t.subProfile != "" {
+		sub, err := openStep(cfg, t.subProfile, true)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer sub.Close()
+		base = sub
+	}
+	projects, err := openStep(base, "projects", true)
 	if err != nil {
 		return nil, nil, err
 	}
