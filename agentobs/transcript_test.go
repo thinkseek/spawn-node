@@ -524,3 +524,123 @@ func TestSessionTailerPollLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionTailerSubProfileDiscoveryAndSafety(t *testing.T) {
+	session := "ef43e8ec-5a4d-4e3e-9259-78b104b31f8b"
+	key := func(u UsageLine) string { return u.MessageID }
+
+	t.Run("discovers sub-profile with and without direct projects", func(t *testing.T) {
+		for _, withDirectProjects := range []bool{false, true} {
+			cfg := t.TempDir()
+			if withDirectProjects {
+				if err := os.MkdirAll(filepath.Join(cfg, "projects", "other"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			subProj := filepath.Join(cfg, "seed-home", "projects", "ws")
+			if err := os.MkdirAll(subProj, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(subProj, session+".jsonl")
+			if err := os.WriteFile(file, []byte(usageLine("msg_sub_1")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tl := NewSessionTailer(cfg, session, key)
+			t.Cleanup(tl.Close)
+			got, complete, err := tl.Poll(false)
+			if err != nil || !complete || len(got) != 1 || got[0].MessageID != "msg_sub_1" {
+				t.Fatalf("withDirect=%v first poll: got=%+v complete=%v err=%v", withDirectProjects, got, complete, err)
+			}
+			if tl.Path() != file {
+				t.Fatalf("Path = %q, want %q", tl.Path(), file)
+			}
+			off := tl.Offset()
+			f, err := os.OpenFile(file, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(usageLine("msg_sub_2")); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			f.Close()
+
+			// Fresh tailer seeking from saved offset (hot-reload adoption) also finds sub-profile.
+			resumed := NewSessionTailer(cfg, session, key)
+			t.Cleanup(resumed.Close)
+			resumed.SeekOffset(off)
+			got2, complete2, err2 := resumed.Poll(true)
+			if err2 != nil || !complete2 || len(got2) != 1 || got2[0].MessageID != "msg_sub_2" {
+				t.Fatalf("resumed poll: got=%+v complete=%v err=%v", got2, complete2, err2)
+			}
+		}
+	})
+
+	t.Run("prefers direct projects over sub-profile", func(t *testing.T) {
+		cfg := t.TempDir()
+		direct := filepath.Join(cfg, "projects", "p", session+".jsonl")
+		sub := filepath.Join(cfg, "seed-home", "projects", "p", session+".jsonl")
+		for p, id := range map[string]string{direct: "msg_direct", sub: "msg_sub"} {
+			if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(usageLine(id)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tl := NewSessionTailer(cfg, session, key)
+		t.Cleanup(tl.Close)
+		got := poll(t, tl, true)
+		if len(got) != 1 || got[0].MessageID != "msg_direct" || tl.Path() != direct {
+			t.Fatalf("got=%+v path=%q, want direct %q", got, tl.Path(), direct)
+		}
+	})
+
+	t.Run("skips symlinked sub-profile and symlinked sub-profile projects", func(t *testing.T) {
+		outside := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(outside, "projects", "p"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outside, "projects", "p", session+".jsonl"), []byte(usageLine("leak")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg := t.TempDir()
+		// Sibling symlinked profile dir + symlinked projects under a real subdir + hidden .dot dir.
+		if err := os.Symlink(outside, filepath.Join(cfg, "aaa-sym-profile")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(cfg, "bbb-real-with-sym"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, "projects"), filepath.Join(cfg, "bbb-real-with-sym", "projects")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(cfg, ".hidden", "projects", "p"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cfg, ".hidden", "projects", "p", session+".jsonl"), []byte(usageLine("hidden_leak")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		tl := NewSessionTailer(cfg, session, key)
+		t.Cleanup(tl.Close)
+		got, complete, err := tl.Poll(true)
+		if err != nil || !complete || len(got) != 0 {
+			t.Fatalf("symlink/hidden sub-profiles should be skipped cleanly: got=%+v complete=%v err=%v", got, complete, err)
+		}
+
+		// Valid sub-profile after skipped ones is still discovered.
+		valid := filepath.Join(cfg, "seed-home", "projects", "ws", session+".jsonl")
+		if err := os.MkdirAll(filepath.Dir(valid), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(valid, []byte(usageLine("msg_ok")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tl.ResetScan()
+		got = poll(t, tl, true)
+		if len(got) != 1 || got[0].MessageID != "msg_ok" {
+			t.Fatalf("after reset scan: got=%+v", got)
+		}
+	})
+}

@@ -73,13 +73,13 @@ func HerdrCgroup(sockPath string) CgroupReport {
 	if err != nil {
 		return CgroupReport{Detail: err.Error()}
 	}
-	self, ok := readCgroup2("self")
+	self, ok := readUnitCgroup("self")
 	if !ok {
-		return CgroupReport{Detail: "own cgroup v2 path unreadable"}
+		return CgroupReport{Detail: "own cgroup path unreadable"}
 	}
-	peer, ok := readCgroup2(strconv.Itoa(pid))
+	peer, ok := readUnitCgroup(strconv.Itoa(pid))
 	if !ok {
-		return CgroupReport{Detail: "herdr-core cgroup v2 path unreadable"}
+		return CgroupReport{Detail: "herdr-core cgroup path unreadable"}
 	}
 	return CgroupReport{Placement: classifyPlacement(self, peer), Detail: peer}
 }
@@ -120,10 +120,31 @@ func parseCgroup2(b []byte) (string, bool) {
 	return "", false
 }
 
-func readCgroup2(pid string) (string, bool) {
+// parseUnitCgroup returns the unified cgroup v2 path when it identifies a
+// non-root unit/slice, falling back on hybrid v1/v2 systemd hosts (where `0::/`
+// is root while `name=systemd` holds the unit slice path) to the systemd v1
+// path before returning root `"/"`.
+func parseUnitCgroup(b []byte) (string, bool) {
+	v2, ok := parseCgroup2(b)
+	if ok && v2 != "/" {
+		return v2, true
+	}
+	for _, line := range bytes.Split(b, []byte("\n")) {
+		fields := bytes.SplitN(line, []byte(":"), 3)
+		if len(fields) == 3 && string(fields[1]) == "name=systemd" {
+			p := string(bytes.TrimSpace(fields[2]))
+			if len(p) > 1 && p[0] == '/' {
+				return p, true
+			}
+		}
+	}
+	return v2, ok
+}
+
+func readUnitCgroup(pid string) (string, bool) {
 	b, err := os.ReadFile("/proc/" + pid + "/cgroup")
 	if err != nil {
 		return "", false
 	}
-	return parseCgroup2(b)
+	return parseUnitCgroup(b)
 }
