@@ -13,6 +13,7 @@ import (
 	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -132,6 +133,8 @@ type Spec struct {
 	Versions        Ordered[string]   `json:"versions,omitempty"`
 	KeepAgentSocket string            `json:"keep_agent_socket,omitempty"`
 	KeepRoutes      map[string]string `json:"keep_routes,omitempty"`
+	// EngineModels: the models each engine accepts here (agent_engine_models).
+	EngineModels map[string][]string `json:"engine_models,omitempty"`
 }
 
 var keepRouteRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
@@ -139,6 +142,33 @@ var keepRouteRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 // ValidKeepRoute reports whether name matches Keep's route grammar
 // ([a-z0-9][a-z0-9._-]{0,63}).
 func ValidKeepRoute(name string) bool { return keepRouteRE.MatchString(name) }
+
+// MaxEngineModels bounds the models agent_engine_models lists per engine.
+const MaxEngineModels = 64
+
+var engineModelRE = regexp.MustCompile(`^[A-Za-z0-9._:/@-]{1,128}$`)
+
+// ValidateEngineModels validates optional agent_engine_models: each key a
+// valid engine id with 1..MaxEngineModels distinct model strings (gateway
+// paths or model ids).
+func ValidateEngineModels(m map[string][]string) error {
+	for _, eng := range slices.Sorted(maps.Keys(m)) {
+		if !proto.ValidEngine(eng) {
+			return fmt.Errorf("engine_models: invalid engine %q", eng)
+		}
+		seen := make(map[string]bool, len(m[eng]))
+		for _, model := range m[eng] {
+			if seen[model] || !engineModelRE.MatchString(model) {
+				return fmt.Errorf("engine_models[%s]: invalid or duplicate model %q", eng, model)
+			}
+			seen[model] = true
+		}
+		if n := len(m[eng]); n == 0 || n > MaxEngineModels {
+			return fmt.Errorf("engine_models[%s]: %d models, want 1..%d", eng, n, MaxEngineModels)
+		}
+	}
+	return nil
+}
 
 // ValidateKeepConfig validates optional local keep-agent settings: any socket
 // must be a clean absolute path below "/", every keep_routes entry must name a
@@ -190,6 +220,12 @@ func (s *Spec) Clone() *Spec {
 	c.Holds = append(Ordered[string](nil), s.Holds...)
 	c.Versions = append(Ordered[string](nil), s.Versions...)
 	c.KeepRoutes = maps.Clone(s.KeepRoutes)
+	if s.EngineModels != nil { // nil stays nil (omitted on the wire)
+		c.EngineModels = make(map[string][]string, len(s.EngineModels))
+		for eng, models := range s.EngineModels {
+			c.EngineModels[eng] = slices.Clone(models)
+		}
+	}
 	return &c
 }
 

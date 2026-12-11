@@ -915,11 +915,189 @@ func (j *Job) run() {
 	if j.r2 == nil {
 		_ = os.MkdirAll(tmpDir, 0o700)
 	}
+	var (
+		exitCode *int
+		wrapErr  string
+		handoff  *result.AgentHandoff
+	)
+	// A Keep route with no entry to serve the job ends it here, no engine (and
+	// no bwrap) launched; a refused one-shot run fails over once.
+	exhausted := func() bool {
+		if j.r2 == nil || j.r2.quotaS == "" {
+			return false
+		}
+		msg := "keep route " + j.e.cfg.KeepRoutes[j.in.Engine] + ": no entry left; no engine launched"
+		if j.r2.keepRetried {
+			msg = "keep route " + j.e.cfg.KeepRoutes[j.in.Engine] + ": no usable entry left after failover"
+		}
+		j.appendLog(msg)
+		j.finishResult(nil, result.WrapQuotaExhausted, nil)
+		return true
+	}
+	for {
+		if exhausted() {
+			return
+		}
+		start := j.e.cfg.Now()
+		var done bool
+		if exitCode, wrapErr, handoff, done = j.runAttempt(tmpDir); done {
+			return
+		}
+		if !j.keepFailover(exitCode, wrapErr, j.e.cfg.Now().Sub(start)) {
+			break
+		}
+	}
+	if exhausted() {
+		return // the failover found no other entry: the job ends as quota exhausted
+	}
+
+	j.setPhase(proto.PhaseCollecting)
+	// The agent's exit is confirmed first (a timeout, drain or cancel only
+	// asked for it): until then the engine may still write its transcript.
+	// Unconfirmed, nothing claims its usage delivered or its work returned.
+	usageComplete := true
+	if !j.ensureSettled() {
+		j.appendLog("the agent's exit was not confirmed: no usage delivered, no work returned")
+		j.usageFailed = true
+		usageComplete = false
+		handoff = nil // no drain hand-off of an agent that may still run
+		if j.getReason() == "" {
+			wrapErr = result.WrapSandboxFailed
+		}
+	} else if j.r2 != nil {
+		// The run is over: its last message too, the whole transcript read
+		// and acknowledged before anything claims it delivered.
+		usageComplete = j.drainUsage()
+	}
+	// What spawn-hc told the settle of the pane's end (it may have ended
+	// only after the last poll): its exit code stands for a run that ended
+	// on its own or was lost (a kill's or a drain's result carries none).
+	lost := abnormalEnd(j.lost())
+	if exitCode == nil && (lost || (wrapErr == "" && j.getReason() == "")) {
+		exitCode = j.endExit()
+	}
+	if lost {
+		// The pane was lost (seen at the last poll or only while settling):
+		// never a drain hand-off nor a completed run.
+		handoff = nil
+		if j.getReason() == "" {
+			wrapErr = result.WrapSandboxFailed
+		}
+	}
+	// The result's wire (upstream ResultMeta::validate): an exit status
+	// 0..255 or a signal 1..128, never both. Checked before the commit
+	// point: a run with an outcome the wire cannot carry is no completed
+	// run (no usage.acked, no agent_return); a kill reason stands.
+	if exitCode != nil && j.signal() != nil {
+		exitCode = nil
+	}
+	badExit := exitCode != nil && !validExit(*exitCode)
+	if s := j.signal(); badExit || (s != nil && !validSignal(*s)) {
+		j.appendLog(fmt.Sprintf("the pane's outcome is out of range (exit %v, signal %v): no outcome", fmtOutcome(exitCode), fmtOutcome(s)))
+		if badExit {
+			exitCode = nil
+		} else {
+			j.clearSignal()
+		}
+		if j.getReason() == "" {
+			wrapErr, handoff = result.WrapSandboxFailed, nil
+		}
+	}
+	if wrapErr == "" && j.getReason() == "" && exitCode == nil && j.signal() == nil {
+		// spawn-hc reported the pane finished with neither an exit code
+		// nor a signal: no outcome to publish, none is made up. A pane an
+		// external terminal.kill ended is no sandbox fault.
+		j.appendLog("the pane ended without an exit code or a signal: no outcome")
+		wrapErr, handoff = result.WrapSandboxFailed, nil
+		if j.paneKilled() {
+			wrapErr = result.WrapPaneKilled
+		}
+	}
+	if j.e.cfg.Pusher != nil {
+		usedUsage := j.r2 != nil && j.r2.usageSent && !j.usageFailed
+		if usedUsage {
+			// The result is published only once the gateway acknowledged
+			// every usage entry, so the cost fold has seen each message
+			// before the job is consumed. A fence, revocation or drain
+			// timeout ends the wait (cancelling j.ctx): the lease is then
+			// killed and its result dropped. Usage evicted or refused is
+			// never claimed delivered: the result is a sandbox failure
+			// without agent_return.
+			if err := j.awaitUsageAck(); err != nil {
+				j.appendLog("usage not delivered: " + err.Error())
+				j.usageFailed = true
+			}
+		}
+		// drain_handoff is the handoff's latest key only once the gateway
+		// acknowledged it (its ack true): never one evicted, refused or not
+		// delivered in time. Its wait is bounded independently of billing
+		// usage so repeated control-event refusals never discard a graceful
+		// handoff after billing has settled.
+		if handoff != nil && handoff.HandoffReason == "drain" && !j.usageFailed {
+			handoffKey, handoffID, handoffAck := j.emitDrainHandoff()
+			if handoffID != 0 {
+				handoffTimeout := handoffRoomWait
+				if j.e.cfg.UsageAckTimeout > 0 && j.e.cfg.UsageAckTimeout < handoffTimeout {
+					handoffTimeout = j.e.cfg.UsageAckTimeout
+				}
+				hCtx, hCancel := context.WithTimeout(j.ctx, handoffTimeout)
+				if err := j.e.cfg.Pusher.FlushThrough(hCtx, j.localTerm, handoffID); err != nil && j.getReason() == "" {
+					j.logf("flush drain_handoff: %v", err)
+				}
+				hCancel()
+			}
+			if handoffAck != nil {
+				select {
+				case ok := <-handoffAck:
+					if ok {
+						j.mu.Lock()
+						j.latestKey = handoffKey
+						j.mu.Unlock()
+					} else {
+						j.logf("drain_handoff not delivered: the handoff names the job's last event before it")
+					}
+				default:
+					j.logf("drain_handoff not acknowledged in time: the handoff names the job's last event before it")
+				}
+			}
+		} else if !usedUsage {
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
+				j.logf("flush events on finish: %v", err)
+			}
+			flushCancel()
+		}
+		if handoff != nil {
+			j.mu.Lock()
+			handoff.LatestKey = j.latestKey
+			j.mu.Unlock()
+		}
+	}
+	if j.r2 != nil && usageComplete && !j.usageFailed && wrapErr == "" && !abnormalEnd(j.lost()) && j.finalize() {
+		// Durably, before the result: a restart recovers a hand-back only
+		// once its usage was read to the end and delivered, and only of a
+		// run nothing (a kill reason, a loss, a drain, a sandbox failure)
+		// ended: a crash before meta.json never turns one into a completed
+		// result.
+		if err := markUsageAcked(j.r2.dir); err != nil {
+			j.appendLog("usage acknowledgement not recorded: " + err.Error())
+			j.usageFailed = true
+		} else {
+			j.agentReturnReady = true // settled (usageComplete), drained, acknowledged
+		}
+	}
+	j.finishResult(exitCode, wrapErr, handoff)
+}
+
+// runAttempt builds a run's environment and launch, starts it and
+// supervises its pane to its end. done reports the attempt wrote the job's
+// result itself (its exit was never confirmed, or the launch failed).
+func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff *result.AgentHandoff, done bool) {
 	_, envMap, err := j.buildWorkerEnv(tmpDir)
 	if err != nil {
 		j.appendLog("env error: " + err.Error())
 		j.finishResult(nil, result.WrapSandboxFailed, nil)
-		return
+		return nil, "", nil, true
 	}
 
 	var argv []string
@@ -937,7 +1115,7 @@ func (j *Job) run() {
 				wrap = result.WrapFetchFailed
 			}
 			j.finishResult(nil, wrap, nil)
-			return
+			return nil, "", nil, true
 		}
 	} else {
 		argv = j.engineArgv()
@@ -970,7 +1148,7 @@ func (j *Job) run() {
 	if err := j.persistLaunch(); err != nil {
 		j.appendLog("record the launch: " + err.Error())
 		j.finishResult(nil, result.WrapSandboxFailed, nil)
-		return
+		return nil, "", nil, true
 	}
 	runCtx, runCancel := context.WithTimeout(context.Background(), RunTerminalTimeout)
 	j.runCancel = runCancel
@@ -994,12 +1172,12 @@ func (j *Job) run() {
 		// (and kills what it started) before any result is written.
 		j.appendLog("lease ended while terminal.run was in flight")
 		j.finishEarly("")
-		return
+		return nil, "", nil, true
 	}
 	if err != nil {
 		j.appendLog("spawn-hc terminal.run failed: " + err.Error())
 		j.finishEarly(result.WrapSandboxFailed)
-		return
+		return nil, "", nil, true
 	}
 	j.mu.Lock()
 	j.herdrAddr = addr
@@ -1008,7 +1186,7 @@ func (j *Job) run() {
 	if j.ctx.Err() != nil {
 		j.forceTerminate()
 		j.finishEarly("")
-		return
+		return nil, "", nil, true
 	}
 	j.setPhase(proto.PhaseRunning)
 	j.appendLog("started terminal " + addr + " (" + j.in.Engine + ")")
@@ -1036,9 +1214,6 @@ func (j *Job) run() {
 	defer ticker.Stop()
 
 	var (
-		exitCode             *int
-		wrapErr              string
-		handoff              *result.AgentHandoff
 		drainTimer           *time.Timer
 		drainTimerC          <-chan time.Time
 		consecutiveGetErrors int
@@ -1258,142 +1433,7 @@ loop:
 		drainTimer.Stop()
 	}
 
-	j.setPhase(proto.PhaseCollecting)
-	// The agent's exit is confirmed first (a timeout, drain or cancel only
-	// asked for it): until then the engine may still write its transcript.
-	// Unconfirmed, nothing claims its usage delivered or its work returned.
-	usageComplete := true
-	if !j.ensureSettled() {
-		j.appendLog("the agent's exit was not confirmed: no usage delivered, no work returned")
-		j.usageFailed = true
-		usageComplete = false
-		handoff = nil // no drain hand-off of an agent that may still run
-		if j.getReason() == "" {
-			wrapErr = result.WrapSandboxFailed
-		}
-	} else if j.r2 != nil {
-		// The run is over: its last message too, the whole transcript read
-		// and acknowledged before anything claims it delivered.
-		usageComplete = j.drainUsage()
-	}
-	// What spawn-hc told the settle of the pane's end (it may have ended
-	// only after the last poll): its exit code stands for a run that ended
-	// on its own or was lost (a kill's or a drain's result carries none).
-	lost := abnormalEnd(j.lost())
-	if exitCode == nil && (lost || (wrapErr == "" && j.getReason() == "")) {
-		exitCode = j.endExit()
-	}
-	if lost {
-		// The pane was lost (seen at the last poll or only while settling):
-		// never a drain hand-off nor a completed run.
-		handoff = nil
-		if j.getReason() == "" {
-			wrapErr = result.WrapSandboxFailed
-		}
-	}
-	// The result's wire (upstream ResultMeta::validate): an exit status
-	// 0..255 or a signal 1..128, never both. Checked before the commit
-	// point: a run with an outcome the wire cannot carry is no completed
-	// run (no usage.acked, no agent_return); a kill reason stands.
-	if exitCode != nil && j.signal() != nil {
-		exitCode = nil
-	}
-	badExit := exitCode != nil && !validExit(*exitCode)
-	if s := j.signal(); badExit || (s != nil && !validSignal(*s)) {
-		j.appendLog(fmt.Sprintf("the pane's outcome is out of range (exit %v, signal %v): no outcome", fmtOutcome(exitCode), fmtOutcome(s)))
-		if badExit {
-			exitCode = nil
-		} else {
-			j.clearSignal()
-		}
-		if j.getReason() == "" {
-			wrapErr, handoff = result.WrapSandboxFailed, nil
-		}
-	}
-	if wrapErr == "" && j.getReason() == "" && exitCode == nil && j.signal() == nil {
-		// spawn-hc reported the pane finished with neither an exit code
-		// nor a signal: no outcome to publish, none is made up. A pane an
-		// external terminal.kill ended is no sandbox fault.
-		j.appendLog("the pane ended without an exit code or a signal: no outcome")
-		wrapErr, handoff = result.WrapSandboxFailed, nil
-		if j.paneKilled() {
-			wrapErr = result.WrapPaneKilled
-		}
-	}
-	if j.e.cfg.Pusher != nil {
-		usedUsage := j.r2 != nil && j.r2.usageSent && !j.usageFailed
-		if usedUsage {
-			// The result is published only once the gateway acknowledged
-			// every usage entry, so the cost fold has seen each message
-			// before the job is consumed. A fence, revocation or drain
-			// timeout ends the wait (cancelling j.ctx): the lease is then
-			// killed and its result dropped. Usage evicted or refused is
-			// never claimed delivered: the result is a sandbox failure
-			// without agent_return.
-			if err := j.awaitUsageAck(); err != nil {
-				j.appendLog("usage not delivered: " + err.Error())
-				j.usageFailed = true
-			}
-		}
-		// drain_handoff is the handoff's latest key only once the gateway
-		// acknowledged it (its ack true): never one evicted, refused or not
-		// delivered in time. Its wait is bounded independently of billing
-		// usage so repeated control-event refusals never discard a graceful
-		// handoff after billing has settled.
-		if handoff != nil && handoff.HandoffReason == "drain" && !j.usageFailed {
-			handoffKey, handoffID, handoffAck := j.emitDrainHandoff()
-			if handoffID != 0 {
-				handoffTimeout := handoffRoomWait
-				if j.e.cfg.UsageAckTimeout > 0 && j.e.cfg.UsageAckTimeout < handoffTimeout {
-					handoffTimeout = j.e.cfg.UsageAckTimeout
-				}
-				hCtx, hCancel := context.WithTimeout(j.ctx, handoffTimeout)
-				if err := j.e.cfg.Pusher.FlushThrough(hCtx, j.localTerm, handoffID); err != nil && j.getReason() == "" {
-					j.logf("flush drain_handoff: %v", err)
-				}
-				hCancel()
-			}
-			if handoffAck != nil {
-				select {
-				case ok := <-handoffAck:
-					if ok {
-						j.mu.Lock()
-						j.latestKey = handoffKey
-						j.mu.Unlock()
-					} else {
-						j.logf("drain_handoff not delivered: the handoff names the job's last event before it")
-					}
-				default:
-					j.logf("drain_handoff not acknowledged in time: the handoff names the job's last event before it")
-				}
-			}
-		} else if !usedUsage {
-			flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
-				j.logf("flush events on finish: %v", err)
-			}
-			flushCancel()
-		}
-		if handoff != nil {
-			j.mu.Lock()
-			handoff.LatestKey = j.latestKey
-			j.mu.Unlock()
-		}
-	}
-	if j.r2 != nil && usageComplete && !j.usageFailed && wrapErr == "" && !abnormalEnd(j.lost()) && j.finalize() {
-		// Durably, before the result: a restart recovers a hand-back only
-		// once its usage was read to the end and delivered, and only of a
-		// run nothing (a kill reason, a loss, a drain, a sandbox failure)
-		// ended: a crash before meta.json never turns one into a completed
-		// result.
-		if err := markUsageAcked(j.r2.dir); err != nil {
-			j.appendLog("usage acknowledgement not recorded: " + err.Error())
-			j.usageFailed = true
-		} else {
-			j.agentReturnReady = true // settled (usageComplete), drained, acknowledged
-		}
-	}
-	j.finishResult(exitCode, wrapErr, handoff)
+	return exitCode, wrapErr, handoff, false
 }
 
 // finalize is the one commit point between a completed run and Cancel:
@@ -1559,29 +1599,30 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		wrapErr, ret = result.WrapSandboxFailed, nil
 	}
 	j.noteKeepOutcome(exitCode, reason != "" || wrapErr != "" || sig != nil, logText)
+	// env: where the job ran, and the wait a route with no entry left asks.
+	env := &result.Env{Host: j.e.cfg.Host, Node: j.e.cfg.Node, Tier: j.e.cfg.Tier}
+	if j.r2 != nil {
+		env.QuotaRetryAfterS = j.r2.quotaS
+	}
 	elapsed := j.e.cfg.Now().Sub(j.started)
 	if elapsed < 0 {
 		elapsed = 0
 	}
 	// N1: upstream ResultMeta::validate enforces stdout_bytes <= log_bytes and slices log at stdout_bytes.
 	meta := result.Meta{
-		V:           1,
-		JobID:       j.g.JobID,
-		LeaseEpoch:  j.g.LeaseEpoch,
-		ExitCode:    exitCode,
-		Signal:      sig,
-		TimedOut:    reason == "timed_out",
-		SelfFenced:  reason == leases.KillSelfFenced,
-		Seconds:     int64(elapsed / time.Second),
-		StdoutBytes: logBytes,
-		LogBytes:    logBytes,
-		LogSHA256:   logHash,
-		Truncated:   truncated,
-		Env: &result.Env{
-			Host: j.e.cfg.Host,
-			Node: j.e.cfg.Node,
-			Tier: j.e.cfg.Tier,
-		},
+		V:            1,
+		JobID:        j.g.JobID,
+		LeaseEpoch:   j.g.LeaseEpoch,
+		ExitCode:     exitCode,
+		Signal:       sig,
+		TimedOut:     reason == "timed_out",
+		SelfFenced:   reason == leases.KillSelfFenced,
+		Seconds:      int64(elapsed / time.Second),
+		StdoutBytes:  logBytes,
+		LogBytes:     logBytes,
+		LogSHA256:    logHash,
+		Truncated:    truncated,
+		Env:          env,
 		WrapperError: wrapErr,
 		AgentHandoff: handoff,
 		AgentReturn:  ret,
@@ -1600,6 +1641,30 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		j.code = *exitCode
 	}
 	j.mu.Unlock()
+}
+
+// resetAttempt clears what the last attempt left before the next one runs in
+// the same job directory: its pane's place, and the workspace and hand-back
+// of a run that handed nothing back.
+func (j *Job) resetAttempt() {
+	st, out := j.r2, OutDir(j.r2.dir)
+	if st.release != nil {
+		st.release() // the next attempt holds its own
+		st.release = nil
+	}
+	for _, p := range []string{filepath.Join(ScratchDir(st.dir, st.ask.Tier), "ws"), ContextDir(st.dir),
+		filepath.Join(out, HandoffFile), filepath.Join(out, ReportFile), filepath.Join(out, BundleFile)} {
+		if err := safedir.RemovePath(p, j.e.cfg.fsOf); err != nil {
+			j.logf("keep failover: remove %s: %v", p, err)
+		}
+	}
+	j.mu.Lock()
+	j.herdrAddr, j.herdrPID, j.herdrStartID = "", 0, ""
+	j.herdrExited, j.herdrStruck = false, false
+	j.lostReason, j.exitSignal, j.settledExit = "", nil, nil
+	j.lastScreenDig, j.lastScreenTxt = "", ""
+	j.mu.Unlock()
+	j.setBlind(time.Time{})
 }
 
 // DefaultSettleTimeout bounds the wait for a job's confirmed exit.

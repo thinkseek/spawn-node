@@ -32,6 +32,9 @@ type fakeKeepReport struct {
 type fakeKeepServer struct {
 	sock, dir, mode, leaseErr, nextKey string
 	nextLease                          KeepLease
+	// leases and leaseErrs answer the next lease requests in order.
+	leases                             []KeepLease
+	leaseErrs                          []string
 	leaseRoutes, renewIDs, releasedIDs []string
 	reports                            []fakeKeepReport
 	active                             map[string]string
@@ -81,12 +84,20 @@ func startFakeKeepServer(t *testing.T) *fakeKeepServer {
 			if !strict(&req) {
 				return
 			}
-			if f.leaseRoutes = append(f.leaseRoutes, req.Route); f.leaseErr != "" {
+			lf, errMsg := f.nextLease, f.leaseErr
+			if len(f.leases) > 0 {
+				lf, f.leases = f.leases[0], f.leases[1:]
+			}
+			if len(f.leaseErrs) > 0 {
+				errMsg, f.leaseErrs = f.leaseErrs[0], f.leaseErrs[1:]
+			}
+			f.leaseRoutes = append(f.leaseRoutes, req.Route)
+			if errMsg != "" {
 				w.WriteHeader(503)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": f.leaseErr})
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": errMsg})
 				return
 			}
-			lf, dir := f.nextLease, filepath.Join(f.dir, f.nextLease.LeaseID)
+			dir := filepath.Join(f.dir, lf.LeaseID)
 			_ = os.MkdirAll(cmp.Or(lf.Home, dir), 0o700)
 			if f.nextKey != "" {
 				lf.APIKeyFile = cmp.Or(lf.APIKeyFile, filepath.Join(dir, "api_key"))
@@ -145,8 +156,11 @@ type scriptHerdr struct {
 	HerdrAPI
 	mu       sync.Mutex
 	req      RunTerminalReq
+	runs     int // terminal.run calls
 	screen   string
 	exitCode *int
+	exits    []int // one exit status per terminal.run, in order
+	cur      *int  // the last run's exit status
 	blockCh  chan struct{}
 	killed   bool
 }
@@ -164,10 +178,16 @@ func (s *scriptHerdr) KillTerminal(context.Context, string) error {
 	return nil
 }
 func (s *scriptHerdr) RunTerminal(_ context.Context, req RunTerminalReq) (string, error) {
-	s.req = req
-	if oi := slices.Index(req.Argv, "--out"); s.exitCode != nil && oi >= 0 {
+	s.req, s.runs = req, s.runs+1
+	exit := s.exitCode
+	if len(s.exits) > 0 {
+		v := s.exits[0]
+		s.exits, exit = s.exits[1:], &v
+	}
+	s.cur = exit
+	if oi := slices.Index(req.Argv, "--out"); exit != nil && oi >= 0 {
 		base := req.Argv[slices.Index(req.Argv, "--base")+1]
-		b, _ := json.Marshal(Handoff{Base: base, Head: base, BundleSHA256: proto.EmptySHA256Hex, EngineExit: s.exitCode})
+		b, _ := json.Marshal(Handoff{Base: base, Head: base, BundleSHA256: proto.EmptySHA256Hex, EngineExit: exit})
 		_ = os.WriteFile(filepath.Join(req.Argv[oi+1], HandoffFile), b, 0o600)
 	}
 	return "a-k", nil
@@ -186,7 +206,11 @@ func (s *scriptHerdr) GetTerminal(context.Context, string) (agentobs.HerdrTermin
 	if killed {
 		return agentobs.HerdrTerminalInfo{Address: "a-k", Reason: "killed"}, nil
 	}
-	return agentobs.HerdrTerminalInfo{Address: "a-k", Exit: s.exitCode}, nil
+	exit := s.exitCode
+	if s.cur != nil {
+		exit = s.cur
+	}
+	return agentobs.HerdrTerminalInfo{Address: "a-k", Exit: exit}, nil
 }
 func newKeepGrant(jobID, engine string) *proto.Grant {
 	raw, _ := json.Marshal(proto.AgentGrantInputs{Engine: engine, PromptMode: "interactive", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: strings.Repeat("a", 40)}})
