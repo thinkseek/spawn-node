@@ -618,7 +618,7 @@ func TestBootRefusesConfiguredRootKnownWithoutID(t *testing.T) {
 // (the host's live one): startup reconciliation would settle (kill) every
 // labelled pane on it as a launch of its own.
 func TestRunNeverTouchesDiscoveredHerdr(t *testing.T) {
-	xdg, err := os.MkdirTemp("", "xdg") // short: a unix socket path is bounded
+	xdg, err := os.MkdirTemp("/tmp", "sp-") // short under /tmp (< 104B sun_path under ADR-012 long TMPDIR)
 	if err != nil {
 		t.Fatal(err)
 	}
