@@ -82,4 +82,18 @@ printf 'module example.com/demo\ngo 1.26\nrequire example.com/used v1.0.0\nrequi
 chk "$D" 1 go-unused-dep "example.com/unused"
 printf '{"headroom_lines":10,"large_files":{"pkg/big.go":1300},"go_ratchets":{"nolint":0,"go_noinline":0,"unsafe_import":0,"init_func":0},"shell_libs":[],"allowlist":{"go.mod":["go-unused-dep"]}}\n' > "$D/scripts/code-health-watch.json"
 chk "$D" 0
+# 9. --diff-base PR net-LOC gate: passes small diff, warns >500, fails >--max-net-loc under --enforce
+D="$WORK/diff"; cp -a "$FX" "$D"
+git -C "$D" -c user.name=t -c user.email=t@t commit -qm base
+printf 'package pkg\n// a\n// b\n' > "$D/pkg/small.go"
+git -C "$D" add pkg/small.go && git -C "$D" -c user.name=t -c user.email=t@t commit -qm small
+OUT=$(python3 -I "$CHK" --root "$D" --enforce --diff-base HEAD~1 --max-net-loc 10 2>&1) || fail "diff small failed: $OUT"
+case "$OUT" in *"diff-bloat(HEAD~1..HEAD): +3/-0 net=3"*) pass=$((pass + 1)) ;; *) fail "missing diff-bloat summary: $OUT" ;; esac
+python3 -c 'import sys; open(sys.argv[1],"w").write("package pkg\n"+"// x\n"*520)' "$D/pkg/bloat.go"
+git -C "$D" add pkg/bloat.go && git -C "$D" -c user.name=t -c user.email=t@t commit -qm bloat
+OUT=$(python3 -I "$CHK" --root "$D" --enforce --diff-base HEAD~1 --max-net-loc 600 2>&1) || fail "diff warn failed: $OUT"
+case "$OUT" in *"diff-net-warn"*) pass=$((pass + 1)) ;; *) fail "missing diff-net-warn: $OUT" ;; esac
+OUT=$(python3 -I "$CHK" --root "$D" --enforce --diff-base HEAD~1 --max-net-loc 100 2>&1) && RC=0 || RC=$?
+[ "$RC" = 1 ] || fail "diff bloat rc=$RC want=1 ($OUT)"
+case "$OUT" in *"diff-net-bloat"*) pass=$((pass + 1)) ;; *) fail "missing diff-net-bloat: $OUT" ;; esac
 echo "test-check-code-health: $pass assertions passed"

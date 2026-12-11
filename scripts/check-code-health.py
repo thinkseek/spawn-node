@@ -5,6 +5,7 @@ import argparse, ast, json, os, re, subprocess, sys
 from pathlib import Path
 
 STALE_SHRINK = 200
+DIFF_SKIP = re.compile(r"(?:^|/)(?:go\.sum|pnpm-lock\.yaml|package-lock\.json|yarn\.lock|Cargo\.lock)$|\.snap$")
 PRUNE_DIRS = {".git", "dist", "vendor", ".venv", "__pycache__", ".cache", "node_modules"}
 GO_SIGNALS = ("nolint", "go_noinline", "unsafe_import", "init_func")
 HEREDOC_RE = re.compile(r"(?<!<)<<(-?)\s*\\?([\"']?)([A-Za-z_][A-Za-z0-9_-]*)\2(?=\s|$|[;&|)])")
@@ -72,7 +73,16 @@ def _list_files(root: Path) -> list[str]:
         dirs[:] = sorted(x for x in dirs if x not in PRUNE_DIRS and not os.path.islink(os.path.join(d, x)))
         out += [Path(d, f).relative_to(root).as_posix() for f in sorted(files) if not os.path.islink(os.path.join(d, f))]
     return out
-def analyze(root: Path) -> dict:
+def diff_bloat(root: Path, ref: str) -> tuple[int, int, int]:
+    out = subprocess.check_output(["git", "-C", str(root), "diff", "--numstat", f"{ref}...HEAD"]).decode("utf-8", "replace")
+    add = rem = 0
+    for line in out.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) == 3 and parts[0] != "-" and parts[1] != "-" and not DIFF_SKIP.search(parts[2].rstrip("}")):
+            add += int(parts[0]); rem += int(parts[1])
+    return add, rem, add - rem
+def analyze(root: Path, diff_base: str | None = None, max_net_loc: int = 1500) -> dict:
+    if max_net_loc < 0: raise ValueError("max-net-loc must be >= 0")
     cfg, ok_int = json.loads((root / "scripts" / "code-health-watch.json").read_text("utf-8")), lambda x: type(x) is int and x >= 0
     if not isinstance(cfg, dict): raise ValueError("config must be a JSON object")
     hr, watch, caps, libs, allow = cfg.get("headroom_lines", 250), cfg.get("large_files", {}), cfg.get("go_ratchets", {}), cfg.get("shell_libs", []), cfg.get("allowlist", {})
@@ -130,9 +140,16 @@ def analyze(root: Path) -> dict:
     for p in sorted(shell_libs - tset): flag(p, 0, "config-stale", "missing shell_lib", False)
     for sig, cap in sorted(caps.items()):
         if go_totals[sig] > cap: flag(".", 0, "go-ratchet-exceeded", f"{sig}: {go_totals[sig]} > cap {cap}", False)
+    db = None
+    if diff_base is not None:
+        add, rem, net = diff_bloat(root, diff_base)
+        db = {"base": diff_base, "added": add, "deleted": rem, "net": net, "max_net_loc": max_net_loc, "warn": net > 500}
+        if net > max_net_loc: flag(".", 0, "diff-net-bloat", f"{diff_base}..HEAD net={net} > {max_net_loc}", False)
     rows.sort(key=lambda r: (-r["lines"], r["path"]))
-    return {"ok": not blocking, "headroom_lines": hr, "large_files_watched": len(watch), "large_files": rows, "scripts_scanned": {"sh": sh_n, "py": py_n},
-            "acknowledged": ack, "go_ratchets": {s: {"actual": go_totals[s], "cap": caps.get(s)} for s in GO_SIGNALS}, "findings": blocking}
+    res = {"ok": not blocking, "headroom_lines": hr, "large_files_watched": len(watch), "large_files": rows, "scripts_scanned": {"sh": sh_n, "py": py_n},
+           "acknowledged": ack, "go_ratchets": {s: {"actual": go_totals[s], "cap": caps.get(s)} for s in GO_SIGNALS}, "findings": blocking}
+    if db is not None: res["diff_bloat"] = db
+    return res
 
 def ratchet_down(root: Path, res: dict) -> int:
     path = root / "scripts" / "code-health-watch.json"
@@ -149,17 +166,22 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Code-health watch, script risk, Go ratchets, and go.mod dep gate")
     for opt in ("--report", "--json", "--enforce", "--ratchet-down"): ap.add_argument(opt, action="store_true")
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
+    ap.add_argument("--diff-base", default=None)
+    ap.add_argument("--max-net-loc", type=int, default=1500)
     args = ap.parse_args(argv)
-    try: res = analyze(args.root.resolve())
+    try: res = analyze(args.root.resolve(), args.diff_base, args.max_net_loc)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc: print(f"code-health error: {exc}", file=sys.stderr); return 2
     if args.ratchet_down:
         print(f"code-health: ratcheted down {ratchet_down(args.root.resolve(), res)} entry(s)", file=sys.stderr)
-        res = analyze(args.root.resolve())
+        res = analyze(args.root.resolve(), args.diff_base, args.max_net_loc)
     if args.json: print(json.dumps(res, indent=2))
     else:
         print(f"code-health: watched={res['large_files_watched']} headroom=+{res['headroom_lines']} sh={res['scripts_scanned']['sh']} py={res['scripts_scanned']['py']} ack={res['acknowledged']} blocking={len(res['findings'])}")
         for r in res["large_files"][:5]: print(f"  top  {r['path']}: {r['lines']} ({r['delta']:+d}, rem {r['remaining']})")
         print("  go " + " ".join(f"{s}={v['actual']}/{v['cap']}" for s, v in res["go_ratchets"].items()))
+        if db := res.get("diff_bloat"):
+            print(f"  diff-bloat({db['base']}..HEAD): +{db['added']}/-{db['deleted']} net={db['net']}")
+            if db["warn"]: print(f"  WARN .:0 [diff-net-warn] {db['base']}..HEAD net={db['net']} > 500")
         for f in res["findings"]: print(f"  FAIL {f['path']}:{f['line']} [{f['rule']}] {f['detail']}")
     return 1 if (args.enforce and not res["ok"]) else 0
 if __name__ == "__main__": raise SystemExit(main())

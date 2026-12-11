@@ -2,6 +2,7 @@ package agentexec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,428 +12,157 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
 )
 
-const (
-	// DefaultKeepLeaseTTL is the default credential lease TTL requested from keep-agent.
-	DefaultKeepLeaseTTL = 5 * time.Minute
+const DefaultKeepLeaseTTL = 5 * time.Minute
 
-	// Canonical keep v0.2.0-k2b POST /v1/report outcome strings.
-	KeepOutcomeOK             = "ok"
-	KeepOutcomeRateLimited    = "rate_limited"
-	KeepOutcomeQuotaExhausted = "quota_exhausted"
-	KeepOutcomeAuthBroken     = "auth_broken"
-	KeepOutcomeEndpoint5xx    = "endpoint_5xx"
-
-	keepAcquireTimeout = 10 * time.Second
-	keepRenewTimeout   = 5 * time.Second
-	keepReleaseTimeout = 5 * time.Second
-	keepDialTimeout    = 3 * time.Second
-	keepMaxRespBytes   = 64 << 10
-	keepMaxKeyBytes    = 4 << 10
+var (
+	keepOutcomeAliases = map[string]string{"ok": "ok", "rate_limited": "rate_limited", "quota_exhausted": "quota_exhausted", "auth_broken": "auth_broken", "endpoint_5xx": "endpoint_5xx", "429": "rate_limited", "401": "auth_broken", "5xx": "endpoint_5xx"}
+	keepModelEnv       = map[string]string{"default": "ANTHROPIC_MODEL", "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL", "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL", "haiku": "ANTHROPIC_DEFAULT_HAIKU_MODEL"}
+	keepRateLimitRE    = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+429|status(?:\s+code|_code)?[:=\s]+429|error[:\s]+429|429\s+(?:too\s+many\s+requests|rate[\s_-]?limit)|too\s+many\s+requests|rate_limit_error|rate_limit_exceeded|rate\s+limit\s+exceeded)\b`)
+	keepAuthErrorRE    = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+401|status(?:\s+code|_code)?[:=\s]+401|error[:\s]+401|401\s+(?:unauthorized|authentication)|invalid_api_key|invalid\s+api\s+key|invalid\s+x-api-key|authentication_error)\b`)
+	keepEndpoint5xxRE  = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+5[0-9]{2}|status(?:\s+code|_code)?[:=\s]+5[0-9]{2}|error[:\s]+5[0-9]{2}|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout|529\s+(?:overloaded|service\s+overloaded))\b`)
+	keepRetryAfterRE   = regexp.MustCompile(`(?i)\bretry[-_\s]?after[:=\s]+([0-9]{1,5})\b`)
 )
 
-// KeepTimestamp accepts either an RFC3339 timestamp string or a Unix epoch
-// number (seconds or milliseconds) from keep-agent JSON responses.
-type KeepTimestamp struct {
-	raw string
-	t   time.Time
-}
-
-// Time returns the parsed timestamp (zero when absent or unparseable).
-func (kt KeepTimestamp) Time() time.Time { return kt.t }
-
-// String returns the raw timestamp representation.
-func (kt KeepTimestamp) String() string { return kt.raw }
-
-// MarshalJSON encodes the timestamp as a JSON string (or null when empty).
-func (kt KeepTimestamp) MarshalJSON() ([]byte, error) {
-	if kt.raw == "" && !kt.t.IsZero() {
-		return json.Marshal(kt.t.UTC().Format(time.RFC3339Nano))
-	}
-	return json.Marshal(kt.raw)
-}
-
-// UnmarshalJSON parses a JSON string (RFC3339/RFC3339Nano) or JSON number.
-func (kt *KeepTimestamp) UnmarshalJSON(b []byte) error {
-	b = bytes.TrimSpace(b)
-	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
-		*kt = KeepTimestamp{}
-		return nil
-	}
-	if b[0] == '"' {
-		var s string
-		if err := json.Unmarshal(b, &s); err != nil {
-			return err
-		}
-		kt.raw = s
-		if s == "" {
-			kt.t = time.Time{}
-			return nil
-		}
-		if parsed, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			kt.t = parsed
-		} else if parsed, err := time.Parse(time.RFC3339, s); err == nil {
-			kt.t = parsed
-		}
-		return nil
-	}
-	var n int64
-	if err := json.Unmarshal(b, &n); err != nil {
-		return err
-	}
-	kt.raw = strconv.FormatInt(n, 10)
-	if n > 1e12 {
-		kt.t = time.UnixMilli(n).UTC()
-	} else if n > 0 {
-		kt.t = time.Unix(n, 0).UTC()
-	}
-	return nil
-}
-
-// KeepLeaseRequest is the POST /v1/lease request payload.
-type KeepLeaseRequest struct {
-	Route      string `json:"route"`
-	Pin        string `json:"pin,omitempty"`
-	Session    string `json:"session,omitempty"`
-	TTLSeconds int64  `json:"ttl_seconds,omitempty"`
-}
-
-// KeepLeaseMeta is the "lease" object returned by POST /v1/lease.
-type KeepLeaseMeta struct {
-	LeaseID    string        `json:"lease_id"`
-	EntryID    string        `json:"entry_id"`
-	Kind       string        `json:"kind"`
-	Generation uint64        `json:"generation"`
-	Route      string        `json:"route"`
-	Node       string        `json:"node"`
-	IssuedAt   KeepTimestamp `json:"issued_at"`
-	ExpiresAt  KeepTimestamp `json:"expires_at"`
-}
-
-// KeepLeaseResponse is the response payload from POST /v1/lease.
-type KeepLeaseResponse struct {
-	Lease     KeepLeaseMeta `json:"lease"`
-	Dir       string        `json:"dir"`
-	LeaseFile string        `json:"lease_file"`
-	Source    string        `json:"source"`
-	Epoch     uint64        `json:"epoch"`
-}
-
-// KeepLeaseFile is the materialized lease.json written by keep-agent.
-type KeepLeaseFile struct {
-	LeaseID      string            `json:"lease_id"`
-	EntryID      string            `json:"entry_id"`
-	Kind         string            `json:"kind"`
-	Generation   uint64            `json:"generation"`
-	Fingerprint  string            `json:"fingerprint"`
-	ExpiresAt    KeepTimestamp     `json:"expires_at"`
-	Home         string            `json:"home"`
-	Protocol     string            `json:"protocol"`
-	BaseURL      string            `json:"base_url"`
-	ModelMap     map[string]string `json:"model_map"`
-	HeadersExtra map[string]string `json:"headers_extra"`
-	EgressProxy  string            `json:"egress_proxy"`
-	APIKeyFile   string            `json:"api_key_file"`
-}
-
-// KeepLease combines the POST /v1/lease response with the parsed lease.json.
+// KeepLease merges the POST /v1/lease envelope with the materialized lease.json.
 type KeepLease struct {
-	Meta      KeepLeaseMeta
-	Dir       string
-	LeaseFile string
-	Source    string
-	Epoch     uint64
-	Data      KeepLeaseFile
+	LeaseID     string            `json:"lease_id"`
+	Kind        string            `json:"kind,omitempty"`
+	ExpiresAt   time.Time         `json:"expires_at,omitzero"`
+	Home        string            `json:"home,omitempty"`
+	Protocol    string            `json:"protocol,omitempty"`
+	BaseURL     string            `json:"base_url,omitempty"`
+	ModelMap    map[string]string `json:"model_map,omitempty"`
+	EgressProxy string            `json:"egress_proxy,omitempty"`
+	APIKeyFile  string            `json:"api_key_file,omitempty"`
+	Dir         string            `json:"-"`
+	LeaseFile   string            `json:"-"`
 }
-
-// LeaseID returns the lease identifier.
-func (l *KeepLease) LeaseID() string {
-	if l == nil {
-		return ""
-	}
-	if l.Meta.LeaseID != "" {
-		return l.Meta.LeaseID
-	}
-	return l.Data.LeaseID
-}
-
-// Kind returns the credential kind (e.g. claude_proxy, codex_proxy, http_proxy, codex_cli, agy_cli).
-func (l *KeepLease) Kind() string {
-	if l == nil {
-		return ""
-	}
-	if l.Data.Kind != "" {
-		return l.Data.Kind
-	}
-	return l.Meta.Kind
-}
-
-// ExpiresAt returns the lease expiry timestamp (zero if unavailable).
-func (l *KeepLease) ExpiresAt() time.Time {
-	if l == nil {
-		return time.Time{}
-	}
-	if t := l.Data.ExpiresAt.Time(); !t.IsZero() {
-		return t
-	}
-	return l.Meta.ExpiresAt.Time()
-}
-
-// ResolvedAPIKeyFile returns the absolute clean path to api_key_file ("" when unset).
-func (l *KeepLease) ResolvedAPIKeyFile() string {
-	if l == nil || strings.TrimSpace(l.Data.APIKeyFile) == "" {
-		return ""
-	}
-	p := strings.TrimSpace(l.Data.APIKeyFile)
-	if filepath.IsAbs(p) {
-		return filepath.Clean(p)
-	}
-	base := l.Dir
-	if base == "" && l.LeaseFile != "" {
-		base = filepath.Dir(l.LeaseFile)
-	}
-	if base == "" {
-		return ""
-	}
-	return filepath.Clean(filepath.Join(base, p))
-}
-
-// KeepReportRequest is the POST /v1/report request payload.
-type KeepReportRequest struct {
-	LeaseID           string `json:"lease_id"`
-	Outcome           string `json:"outcome"`
-	RetryAfterSeconds int64  `json:"retry_after_seconds,omitempty"`
-}
-
-// KeepStatus is the non-secret state returned by GET /v1/state.
 type KeepStatus struct {
-	Node          string            `json:"node,omitempty"`
-	Mode          string            `json:"mode,omitempty"`
-	GraceUntil    KeepTimestamp     `json:"grace_until,omitempty"`
-	LastContact   KeepTimestamp     `json:"last_contact,omitempty"`
-	Instance      string            `json:"instance,omitempty"`
-	Epoch         uint64            `json:"epoch,omitempty"`
-	Held          []json.RawMessage `json:"held,omitempty"`
-	CachedSecrets int               `json:"cached_secrets,omitempty"`
-	Outbox        int               `json:"outbox,omitempty"`
-	StaticRoot    string            `json:"static_root,omitempty"`
+	Mode  string            `json:"mode,omitempty"`
+	Epoch uint64            `json:"epoch,omitempty"`
+	Held  []json.RawMessage `json:"held,omitempty"`
 }
 
-// CanonicalState reduces a successful GET /v1/state response to "connected",
-// "blind", or "down".
 func (s KeepStatus) CanonicalState() string {
-	switch strings.ToLower(strings.TrimSpace(s.Mode)) {
-	case "connected":
-		return "connected"
-	case "blind":
-		return "blind"
-	case "down":
-		return "down"
-	default:
-		return "down"
+	if m := strings.ToLower(strings.TrimSpace(s.Mode)); m == "connected" || m == "blind" {
+		return m
 	}
+	return "down"
 }
 
-// KeepClient is the local keep-agent credential lease client contract.
-type KeepClient interface {
-	Lease(ctx context.Context, req KeepLeaseRequest) (*KeepLease, error)
-	Renew(ctx context.Context, leaseID string, ttlSeconds int64) error
-	Report(ctx context.Context, req KeepReportRequest) error
-	Release(ctx context.Context, leaseID string) error
-	Status(ctx context.Context) (KeepStatus, error)
-}
+type KeepClient struct{ client *http.Client }
 
-// KeepUDSClient talks to a local keep-agent over HTTP-over-Unix-domain-socket.
-type KeepUDSClient struct {
-	socket string
-	client *http.Client
-}
-
-// NewKeepClient constructs a pure-stdlib HTTP-over-UDS client for keep-agent.
-func NewKeepClient(socket string) *KeepUDSClient {
-	dialer := &net.Dialer{Timeout: keepDialTimeout}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", socket)
-		},
+func NewKeepClient(socket string) *KeepClient {
+	d := &net.Dialer{Timeout: 3 * time.Second}
+	return &KeepClient{&http.Client{Transport: &http.Transport{
+		DialContext:     func(ctx context.Context, _, _ string) (net.Conn, error) { return d.DialContext(ctx, "unix", socket) },
 		IdleConnTimeout: 30 * time.Second,
-	}
-	return &KeepUDSClient{
-		socket: socket,
-		client: &http.Client{Transport: tr},
-	}
+	}}}
 }
 
-// Lease acquires a credential lease from keep-agent and reads its lease.json.
-func (c *KeepUDSClient) Lease(ctx context.Context, req KeepLeaseRequest) (*KeepLease, error) {
-	if req.Route == "" {
+func (c *KeepClient) Lease(ctx context.Context, route, session string, ttlS int64) (*KeepLease, error) {
+	if route == "" {
 		return nil, errors.New("keep-agent lease: empty route")
 	}
-	var resp KeepLeaseResponse
-	if err := c.doJSON(ctx, http.MethodPost, "/v1/lease", req, &resp); err != nil {
+	body := map[string]any{"route": route, "ttl_seconds": ttlS}
+	if session != "" {
+		body["session"] = session
+	}
+	var resp struct {
+		Lease     KeepLease `json:"lease"`
+		Dir       string    `json:"dir"`
+		LeaseFile string    `json:"lease_file"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/lease", body, &resp); err != nil {
 		return nil, err
 	}
-	if resp.Lease.LeaseID == "" {
-		return nil, errors.New("keep-agent lease: response missing lease_id")
+	if resp.Lease.LeaseID == "" || resp.LeaseFile == "" {
+		return nil, errors.New("keep-agent lease: missing lease_id or lease_file")
 	}
-	if resp.LeaseFile == "" {
-		return nil, errors.New("keep-agent lease: response missing lease_file")
+	lease := resp.Lease
+	if raw, err := readRegularNoFollow(resp.LeaseFile, 64<<10); err != nil {
+		return nil, fmt.Errorf("keep-agent lease: %w", err)
+	} else if err := json.Unmarshal(raw, &lease); err != nil {
+		return nil, fmt.Errorf("keep-agent lease: %w", err)
 	}
-	raw, err := readRegularNoFollow(resp.LeaseFile, keepMaxRespBytes)
-	if err != nil {
-		return nil, fmt.Errorf("keep-agent lease: read lease_file: %w", err)
+	if lease.LeaseID = cmp.Or(lease.LeaseID, resp.Lease.LeaseID); lease.LeaseID != resp.Lease.LeaseID {
+		return nil, errors.New("keep-agent lease: lease_id mismatch")
 	}
-	var data KeepLeaseFile
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return nil, fmt.Errorf("keep-agent lease: decode lease_file: %w", err)
+	lease.Dir, lease.LeaseFile, lease.Kind = resp.Dir, resp.LeaseFile, cmp.Or(lease.Kind, resp.Lease.Kind)
+	if p := strings.TrimSpace(lease.APIKeyFile); p != "" && !filepath.IsAbs(p) {
+		lease.APIKeyFile = filepath.Clean(filepath.Join(cmp.Or(lease.Dir, filepath.Dir(lease.LeaseFile)), p))
+	} else if p != "" {
+		lease.APIKeyFile = filepath.Clean(p)
 	}
-	if data.LeaseID != "" && data.LeaseID != resp.Lease.LeaseID {
-		return nil, errors.New("keep-agent lease: lease_file lease_id mismatch")
-	}
-	return &KeepLease{
-		Meta:      resp.Lease,
-		Dir:       resp.Dir,
-		LeaseFile: resp.LeaseFile,
-		Source:    resp.Source,
-		Epoch:     resp.Epoch,
-		Data:      data,
-	}, nil
+	return &lease, nil
 }
-
-// Renew extends an active lease's TTL.
-func (c *KeepUDSClient) Renew(ctx context.Context, leaseID string, ttlSeconds int64) error {
-	if leaseID == "" {
-		return errors.New("keep-agent renew: empty lease_id")
-	}
-	body := struct {
-		LeaseID    string `json:"lease_id"`
-		TTLSeconds int64  `json:"ttl_seconds,omitempty"`
-	}{LeaseID: leaseID, TTLSeconds: ttlSeconds}
-	return c.doJSON(ctx, http.MethodPost, "/v1/renew", body, nil)
+func (c *KeepClient) Renew(ctx context.Context, leaseID string, ttlS int64) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/renew", map[string]any{"lease_id": leaseID, "ttl_seconds": ttlS}, nil)
 }
-
-func canonicalKeepOutcome(outcome string) (string, bool) {
-	switch outcome {
-	case KeepOutcomeOK, KeepOutcomeRateLimited, KeepOutcomeQuotaExhausted, KeepOutcomeAuthBroken, KeepOutcomeEndpoint5xx:
-		return outcome, true
-	case "429":
-		return KeepOutcomeRateLimited, true
-	case "401":
-		return KeepOutcomeAuthBroken, true
-	case "5xx":
-		return KeepOutcomeEndpoint5xx, true
-	default:
-		return "", false
-	}
+func (c *KeepClient) Release(ctx context.Context, leaseID string) error {
+	return c.doJSON(ctx, http.MethodPost, "/v1/release", map[string]any{"lease_id": leaseID}, nil)
 }
-
-// Report reports an explicit credential outcome using keep v0.2.0-k2b's wire
-// vocabulary ("ok", "rate_limited", "quota_exhausted", "auth_broken",
-// "endpoint_5xx"). Shorthand aliases ("429", "401", "5xx") are normalized to
-// their canonical wire strings.
-func (c *KeepUDSClient) Report(ctx context.Context, req KeepReportRequest) error {
-	if req.LeaseID == "" {
-		return errors.New("keep-agent report: empty lease_id")
-	}
-	canonical, ok := canonicalKeepOutcome(req.Outcome)
-	if !ok {
-		return fmt.Errorf("keep-agent report: unsupported outcome %q", req.Outcome)
-	}
-	req.Outcome = canonical
-	return c.doJSON(ctx, http.MethodPost, "/v1/report", req, nil)
-}
-
-// Release releases an active lease so keep-agent wipes its tmpfs directory.
-func (c *KeepUDSClient) Release(ctx context.Context, leaseID string) error {
-	if leaseID == "" {
-		return errors.New("keep-agent release: empty lease_id")
-	}
-	body := struct {
-		LeaseID string `json:"lease_id"`
-	}{LeaseID: leaseID}
-	return c.doJSON(ctx, http.MethodPost, "/v1/release", body, nil)
-}
-
-// Status queries GET /v1/state for non-secret keep-agent health.
-func (c *KeepUDSClient) Status(ctx context.Context) (KeepStatus, error) {
+func (c *KeepClient) Status(ctx context.Context) (KeepStatus, error) {
 	var st KeepStatus
-	if err := c.doJSON(ctx, http.MethodGet, "/v1/state", nil, &st); err != nil {
-		return KeepStatus{}, err
+	return st, c.doJSON(ctx, http.MethodGet, "/v1/state", nil, &st)
+}
+func (c *KeepClient) Report(ctx context.Context, leaseID, outcome string, retryAfterS int64) error {
+	canonical, ok := keepOutcomeAliases[outcome]
+	if leaseID == "" || !ok {
+		return fmt.Errorf("keep-agent report: invalid lease_id or outcome %q", outcome)
 	}
-	return st, nil
+	body := map[string]any{"lease_id": leaseID, "outcome": canonical}
+	if retryAfterS > 0 {
+		body["retry_after_seconds"] = retryAfterS
+	}
+	return c.doJSON(ctx, http.MethodPost, "/v1/report", body, nil)
 }
 
-func (c *KeepUDSClient) doJSON(ctx context.Context, method, path string, reqBody any, respOut any) error {
-	if c == nil || c.socket == "" {
-		return errors.New("keep-agent: socket not configured")
-	}
-	var bodyReader io.Reader
-	if reqBody != nil {
-		b, err := json.Marshal(reqBody)
+func (c *KeepClient) doJSON(ctx context.Context, method, path string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
 		if err != nil {
-			return fmt.Errorf("keep-agent %s %s: marshal: %w", method, path, err)
+			return err
 		}
-		bodyReader = bytes.NewReader(b)
+		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://keep"+path, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, "http://keep"+path, body)
 	if err != nil {
-		return fmt.Errorf("keep-agent %s %s: %w", method, path, err)
+		return err
 	}
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("keep-agent %s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, keepMaxRespBytes+1))
-	if err != nil {
-		return fmt.Errorf("keep-agent %s %s: read response: %w", method, path, err)
-	}
-	if len(raw) > keepMaxRespBytes {
-		return fmt.Errorf("keep-agent %s %s: response over %d bytes", method, path, keepMaxRespBytes)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10+1))
+	if err != nil || len(raw) > 64<<10 {
+		return fmt.Errorf("keep-agent %s %s: read response: %v", method, path, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		detail := keepErrorDetail(raw)
-		if detail != "" {
-			return fmt.Errorf("keep-agent %s %s: status %d: %s", method, path, resp.StatusCode, detail)
-		}
-		return fmt.Errorf("keep-agent %s %s: status %d", method, path, resp.StatusCode)
+		var e struct{ Error, Message, Reason, Code string }
+		_ = json.Unmarshal(raw, &e)
+		msg := firstLineLimited(strings.TrimSpace(cmp.Or(e.Error, e.Message, e.Reason, e.Code)), 160)
+		return fmt.Errorf("keep-agent %s %s: status %d %s", method, path, resp.StatusCode, msg)
 	}
-	if respOut != nil && len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, respOut); err != nil {
-			return fmt.Errorf("keep-agent %s %s: decode response: %w", method, path, err)
-		}
+	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
+		return json.Unmarshal(raw, out)
 	}
 	return nil
 }
 
-// keepErrorDetail extracts a short non-secret error message from an error JSON body.
-func keepErrorDetail(raw []byte) string {
-	var e struct {
-		Error   string `json:"error"`
-		Message string `json:"message"`
-		Code    string `json:"code"`
-		Reason  string `json:"reason"`
-	}
-	if err := json.Unmarshal(raw, &e); err == nil {
-		for _, s := range []string{e.Error, e.Message, e.Reason, e.Code} {
-			if s = strings.TrimSpace(s); s != "" {
-				return firstLineLimited(s, 160)
-			}
-		}
-	}
-	return ""
-}
-
-// readRegularNoFollow reads a bounded regular file without following symlinks.
 func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, fmt.Errorf("path %q must be clean and absolute", path)
@@ -442,24 +172,162 @@ func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	if fi.Size() > maxBytes {
-		return nil, fmt.Errorf("%s exceeds %d bytes", path, maxBytes)
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() || fi.Size() > maxBytes {
+		return nil, fmt.Errorf("%s: invalid or oversized file", path)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
+	if err != nil || int64(len(b)) > maxBytes {
 		clear(b)
-		return nil, err
-	}
-	if int64(len(b)) > maxBytes {
-		clear(b)
-		return nil, fmt.Errorf("%s exceeds %d bytes", path, maxBytes)
+		return nil, fmt.Errorf("%s: read failed or exceeds %d bytes", path, maxBytes)
 	}
 	return b, nil
+}
+
+type keepRunState struct {
+	client             *KeepClient
+	lease              *KeepLease
+	ephemeralHome, out string
+	ttl                time.Duration
+	retryAfter         int64
+	renewCancel        context.CancelFunc
+	renewWG            sync.WaitGroup
+}
+
+func (e *Executor) acquireKeepForJob(g *proto.Grant, in proto.AgentGrantInputs, route, jobDir string) (*keepRunState, string, error) {
+	ttl := cmp.Or(e.cfg.KeepLeaseTTL, DefaultKeepLeaseTTL)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	lease, err := e.keep.Lease(ctx, route, cmp.Or(in.ResumeNativeSessionID, g.JobID), max(int64(ttl/time.Second), 1))
+	if err != nil {
+		return nil, "", err
+	}
+	st := &keepRunState{client: e.keep, lease: lease, ttl: ttl}
+	if lease.Kind == "claude_proxy" || lease.Kind == "codex_proxy" || lease.Kind == "http_proxy" || (lease.APIKeyFile != "" && lease.Home == "") {
+		st.ephemeralHome = filepath.Join(jobDir, "home")
+		if lease.APIKeyFile != "" && strings.TrimSpace(lease.BaseURL) != "" && os.MkdirAll(st.ephemeralHome, 0o700) == nil {
+			return st, st.ephemeralHome, nil
+		}
+	} else if h := strings.TrimSpace(lease.Home); h != "" && filepath.IsAbs(h) && filepath.Clean(h) == h && h != "/" {
+		if fi, err := os.Stat(h); err == nil && fi.IsDir() {
+			return st, h, nil
+		}
+	}
+	releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
+	return nil, "", fmt.Errorf("keep lease %s (%s): invalid lease payload or home", lease.LeaseID, lease.Kind)
+}
+
+func (j *Job) applyKeepEnv(env map[string]string) error {
+	if j.r2 == nil || j.r2.keep == nil {
+		return nil
+	}
+	lease := j.r2.keep.lease
+	if lease.APIKeyFile != "" {
+		raw, err := readRegularNoFollow(lease.APIKeyFile, 4<<10)
+		if err != nil {
+			return fmt.Errorf("keep lease: %w", err)
+		}
+		defer clear(raw)
+		key, baseURL := string(bytes.TrimRight(raw, "\r\n")), strings.TrimSpace(lease.BaseURL)
+		if key == "" {
+			return errors.New("keep lease: empty api_key_file")
+		}
+		if lease.Kind == "claude_proxy" || (lease.Kind != "codex_proxy" && strings.EqualFold(strings.TrimSpace(lease.Protocol), "anthropic")) {
+			env["ANTHROPIC_BASE_URL"], env["ANTHROPIC_AUTH_TOKEN"] = baseURL, key
+			for k, ek := range keepModelEnv {
+				if v := strings.TrimSpace(lease.ModelMap[k]); v != "" {
+					env[ek] = v
+				}
+			}
+		} else {
+			env["OPENAI_BASE_URL"], env["OPENAI_API_KEY"] = baseURL, key
+		}
+	}
+	if p := strings.TrimSpace(lease.EgressProxy); p != "" {
+		env["HTTPS_PROXY"], env["HTTP_PROXY"] = p, p
+	}
+	return nil
+}
+
+func (j *Job) startKeepRenew() {
+	if j.r2 == nil || j.r2.keep == nil {
+		return
+	}
+	k, interval := j.r2.keep, j.r2.keep.ttl/2
+	if rem := k.lease.ExpiresAt.Sub(j.e.cfg.Now()); !k.lease.ExpiresAt.IsZero() && rem > 0 {
+		interval = min(interval, rem/2)
+	}
+	interval = min(max(interval, min(time.Second, max(k.ttl/2, 20*time.Millisecond))), 5*time.Minute)
+	var rCtx context.Context
+	rCtx, k.renewCancel = context.WithCancel(context.Background())
+	k.renewWG.Add(1)
+	go func() {
+		defer k.renewWG.Done()
+		for t := time.NewTicker(interval); ; {
+			select {
+			case <-rCtx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+				reqCtx, reqCancel := context.WithTimeout(rCtx, 5*time.Second)
+				if err := k.client.Renew(reqCtx, k.lease.LeaseID, max(int64(k.ttl/time.Second), 1)); err != nil && rCtx.Err() == nil {
+					j.logf("keep renew %s: %v", k.lease.LeaseID, err)
+				}
+				reqCancel()
+			}
+		}
+	}()
+}
+
+func (j *Job) noteKeepOutcome(exitCode *int, aborted bool, logText string) {
+	if j.r2 == nil || j.r2.keep == nil || aborted || exitCode == nil {
+		return
+	}
+	k := j.r2.keep
+	if *exitCode == 0 {
+		k.out = "ok"
+		return
+	}
+	if len(logText) > 16<<10 {
+		logText = logText[len(logText)-(16<<10):]
+	}
+	switch {
+	case keepAuthErrorRE.MatchString(logText):
+		k.out = "auth_broken"
+	case keepRateLimitRE.MatchString(logText):
+		k.out = "rate_limited"
+		if m := keepRetryAfterRE.FindStringSubmatch(logText); len(m) == 2 {
+			if n, _ := strconv.ParseInt(m[1], 10, 64); n > 0 && n <= 86400 {
+				k.retryAfter = n
+			}
+		}
+	case keepEndpoint5xxRE.MatchString(logText):
+		k.out = "endpoint_5xx"
+	}
+}
+
+func (j *Job) finishKeepLease() {
+	if j.r2 == nil || j.r2.keep == nil {
+		return
+	}
+	k := j.r2.keep
+	if k.renewCancel != nil {
+		k.renewCancel()
+		k.renewWG.Wait()
+	}
+	if k.out != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := k.client.Report(ctx, k.lease.LeaseID, k.out, k.retryAfter); err != nil {
+			j.logf("keep report %s (%s): %v", k.lease.LeaseID, k.out, err)
+		}
+		cancel()
+	}
+	releaseKeepLease(k.client, k.lease.LeaseID, j.logf)
+}
+
+func releaseKeepLease(client *KeepClient, leaseID string, logf func(string, ...any)) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.Release(ctx, leaseID); err != nil && logf != nil {
+		logf("keep release %s: %v", leaseID, err)
+	}
 }

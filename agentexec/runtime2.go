@@ -204,7 +204,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	e.mu.Lock()
 	home, pin, jail := e.homes[in.Engine], e.pins[in.Engine], e.jail // one generation
 	e.mu.Unlock()
-	keepRoute := e.keepRoute(in.Engine)
+	keepRoute := e.cfg.KeepRoutes[in.Engine]
 	if keepRoute == "" {
 		if home == "" {
 			return nil, refuse("%s: no engine home for %s", proto.UnreadyExecutorMissing, in.Engine)
@@ -218,7 +218,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		} else if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
 			return nil, refuse("%s: engine home of %s is not a directory", proto.UnreadyExecutorMissing, in.Engine)
 		}
-	} else if e.keepClient() == nil {
+	} else if e.keep == nil {
 		return nil, refuse("%s: keep route %s for %s has no keep-agent client", proto.UnreadyExecutorMissing, keepRoute, in.Engine)
 	}
 	unattended := in.PromptMode == "oneshot"
@@ -252,7 +252,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	st := &r2{ask: ask, home: home, pin: pin, jail: jail, unattended: unattended}
 	undo := func() {
 		if st.keep != nil && st.keep.lease != nil {
-			releaseKeepLease(st.keep.client, st.keep.lease.LeaseID(), e.cfg.Logf)
+			releaseKeepLease(st.keep.client, st.keep.lease.LeaseID, e.cfg.Logf)
 			st.keep = nil
 		}
 		e.release(charges)

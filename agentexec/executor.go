@@ -88,7 +88,6 @@ type Config struct {
 	// static EngineHomes entry for that engine.
 	KeepAgentSocket string
 	KeepRoutes      map[string]string
-	Keep            KeepClient    // optional injected client (tests)
 	KeepLeaseTTL    time.Duration // optional lease TTL override (0: DefaultKeepLeaseTTL)
 
 	// Agent runtime 2 (grants with a workspace, AR-5C §4.3).
@@ -196,7 +195,7 @@ type Executor struct {
 	homes      map[string]string
 	pins       map[string]HomePin // the homes' pins (the daemon owns the handles)
 	jail       *Jail              // the agent jail in force (nil: none); a reload swaps it with the homes
-	keep       KeepClient         // default UDS keep-agent client when KeepAgentSocket is set
+	keep       *KeepClient        // default UDS keep-agent client when KeepAgentSocket is set
 
 	// live holds every job whose charges are not released: running,
 	// settling after its lease ended, or tainted (exit never confirmed:
@@ -274,8 +273,8 @@ func New(cfg Config) (*Executor, error) {
 		caps[k] = v
 	}
 	cfg.KeepRoutes = maps.Clone(cfg.KeepRoutes)
-	var keepClient KeepClient
-	if cfg.Keep == nil && cfg.KeepAgentSocket != "" {
+	var keepClient *KeepClient
+	if cfg.KeepAgentSocket != "" {
 		keepClient = NewKeepClient(cfg.KeepAgentSocket)
 	}
 	e := &Executor{
