@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -609,5 +610,62 @@ func TestBootRefusesConfiguredRootKnownWithoutID(t *testing.T) {
 				t.Fatalf("made on it: %v %v", ents, err)
 			}
 		})
+	}
+}
+
+// A test node, and a gate-only node with no spawn-hc configured and no
+// launch ever recorded, never connect to a spawn-hc they merely discover
+// (the host's live one): startup reconciliation would settle (kill) every
+// labelled pane on it as a launch of its own.
+func TestRunNeverTouchesDiscoveredHerdr(t *testing.T) {
+	xdg, err := os.MkdirTemp("/tmp", "sp-") // short under /tmp (< 104B sun_path under ADR-012 long TMPDIR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(xdg) })
+	sock := filepath.Join(xdg, "herdr-core", "default.sock")
+	if err := os.Mkdir(filepath.Dir(sock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var conns atomic.Int64
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			c.Close()
+		}
+	}()
+	t.Setenv("XDG_RUNTIME_DIR", xdg)
+	for _, k := range []string{"HC_SOCKET", "SPAWN_HERDR_SOCKET", "HERDR_SOCKET"} {
+		t.Setenv(k, "")
+	}
+	// Discovery would pick this fake first: the host's spawn-hc is never reached.
+	if got := agentexec.DiscoverHerdrSockets(os.Environ()); len(got) == 0 || got[0] != sock {
+		t.Fatalf("discovered %v, want %s first", got, sock)
+	}
+	for _, unconfigured := range []bool{false, true} {
+		n := newNode(t)
+		if unconfigured {
+			n.cfg.HerdrSocket = ""
+		}
+		n.start()
+		n.stop()
+		if c := conns.Load(); c != 0 {
+			t.Fatalf("unconfigured=%v: the discovered spawn-hc got %d connections, want 0", unconfigured, c)
+		}
+		if _, err := os.Stat(filepath.Join(n.root, "state", agentexec.LaunchesFile)); unconfigured && !os.IsNotExist(err) {
+			t.Fatalf("gate-only node wrote %s: %v", agentexec.LaunchesFile, err)
+		}
 	}
 }

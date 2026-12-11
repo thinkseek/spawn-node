@@ -145,6 +145,9 @@ func newCustomAgentNode(t *testing.T, specJSON []byte, cfg *Config) *node {
 	}
 	root := t.TempDir()
 	t.Cleanup(func() { cas.RemoveTree(root) })
+	if cfg.HerdrSocket == "" {
+		cfg.HerdrSocket = noHerdr(root)
+	}
 	st, err := identity.Open(filepath.Join(root, "state"))
 	if err != nil {
 		t.Fatal(err)

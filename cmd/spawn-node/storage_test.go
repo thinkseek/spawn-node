@@ -40,6 +40,9 @@ func hermeticProbes(o *daemon.Options) {
 	h := roomyHost()
 	o.Disks, o.Memory = h, h.Memory
 	o.ProbeGate = func() []string { return nil }
+	if o.Config.HerdrSocket == "" && o.HerdrClient == nil {
+		o.Config.HerdrSocket = filepath.Join(o.Root, "no-herdr", "default.sock") // never the host's live spawn-hc
+	}
 }
 
 // rootDeviceTempDir is a fresh directory on the scripted host's "/" (and

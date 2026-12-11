@@ -116,7 +116,7 @@ func TestRunSIGHUPReloadsConfigEndToEnd(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "node.json")
 	writeCfg := func(extra string) {
 		t.Helper()
-		body := `{"sandbox":"direct-unsafe","work_root":"` + workRoot + `","tmpfs_budget_mb":65536,"holds":{"pg":"16"}` + extra + `}`
+		body := `{"sandbox":"direct-unsafe","work_root":"` + workRoot + `","herdr_socket":"` + filepath.Join(root, "no-herdr", "default.sock") + `","tmpfs_budget_mb":65536,"holds":{"pg":"16"}` + extra + `}`
 		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}

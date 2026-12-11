@@ -64,6 +64,9 @@ func (n *node) hermetic(o *Options) {
 	}
 }
 
+// noHerdr is a spawn-hc socket path under root that never exists.
+func noHerdr(root string) string { return filepath.Join(root, "no-herdr", "default.sock") }
+
 func newNode(t *testing.T) *node {
 	t.Helper()
 	seed, _ := hex.DecodeString("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f")
@@ -89,7 +92,8 @@ func newNode(t *testing.T) *node {
 	}
 	st.Close()
 	n := &node{t: t, gw: gw, g: g, root: root, nodeID: res.NodeID, host: roomyHost(),
-		cfg: &Config{Sandbox: "direct-unsafe", Holds: map[string]string{"pg": "16"}}}
+		// HerdrSocket: never the host's live spawn-hc (discovery would find it).
+		cfg: &Config{Sandbox: "direct-unsafe", Holds: map[string]string{"pg": "16"}, HerdrSocket: noHerdr(root)}}
 	gw.OnSpec = func(env proto.Envelope, body []byte) fakegw.Reply {
 		n.mu.Lock()
 		n.specs = append(n.specs, append([]byte(nil), body...))
