@@ -86,8 +86,11 @@ type Config struct {
 	KeepAgentSocket string `json:"keep_agent_socket,omitempty"`
 	// KeepRoutes maps agent engine name (e.g. "claude", "codex", "agy") to a
 	// Keep route name for per-job credential leasing.
-	KeepRoutes         map[string]string `json:"keep_routes,omitempty"`
-	parsedDrainTimeout time.Duration     // populated by LoadConfig
+	KeepRoutes map[string]string `json:"keep_routes,omitempty"`
+	// AgentEngineModels: the models each engine accepts here (the spec's
+	// engine_models). Reloadable.
+	AgentEngineModels  map[string][]string `json:"agent_engine_models,omitempty"`
+	parsedDrainTimeout time.Duration       // populated by LoadConfig
 	// configuredHomes is the engine homes as configured when
 	// AgentEngineHomes holds them as resolved (withHomes).
 	configuredHomes map[string]string
@@ -353,22 +356,6 @@ func (c *Config) validate() error {
 			return invalidField("agent_engine_homes", "agent_engine_homes[%s]: %q is not a clean absolute path below /", eng, home)
 		}
 	}
-	if c.L1CapMB < 0 || c.L1CapMB > proto.MaxTmpfsBudgetMB {
-		return invalidField("l1_cap_mb", "l1_cap_mb %d must be 0 to %d", c.L1CapMB, int64(proto.MaxTmpfsBudgetMB))
-	}
-	for _, r := range c.L1Roots {
-		if !filepath.IsAbs(r) || filepath.Clean(r) != r || r == "/" {
-			return invalidField("l1_roots", "l1_roots: %q is not a clean absolute path below /", r)
-		}
-	}
-	for eng, home := range c.AgentEngineHomes {
-		if !proto.ValidEngine(eng) {
-			return invalidField("agent_engine_homes", "agent_engine_homes: engine %q", eng)
-		}
-		if !filepath.IsAbs(home) || filepath.Clean(home) != home || home == "/" {
-			return invalidField("agent_engine_homes", "agent_engine_homes[%s]: %q is not a clean absolute path below /", eng, home)
-		}
-	}
 	for ns, q := range c.GCQuotas {
 		if _, ok := cas.DefaultQuotas[ns]; !ok {
 			return invalidField("gc_quotas", "gc_quotas: unknown namespace %q", ns)
@@ -405,6 +392,9 @@ func (c *Config) validate() error {
 		if !spec.ValidKeepRoute(route) {
 			return invalidField("keep_routes", "keep_routes[%s]: route %q", eng, route)
 		}
+	}
+	if err := spec.ValidateEngineModels(c.AgentEngineModels); err != nil {
+		return invalidField("agent_engine_models", "%v", err)
 	}
 	return nil
 }

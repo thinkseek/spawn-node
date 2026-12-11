@@ -246,6 +246,9 @@ func BaseSpec(enrolled []byte, c *Config) (*spec.Spec, error) {
 	if c.Holds != nil {
 		s.Holds = spec.CanonicalHolds(c.Holds)
 	}
+	if len(c.AgentEngineModels) > 0 {
+		s.EngineModels = c.AgentEngineModels
+	}
 	if s.CellID == "" {
 		s.CellID = "c0"
 	}

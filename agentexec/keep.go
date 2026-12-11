@@ -13,12 +13,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -28,14 +30,22 @@ var (
 	keepOutcomeAliases = map[string]string{"ok": "ok", "rate_limited": "rate_limited", "quota_exhausted": "quota_exhausted", "auth_broken": "auth_broken", "endpoint_5xx": "endpoint_5xx", "429": "rate_limited", "401": "auth_broken", "5xx": "endpoint_5xx"}
 	keepModelEnv       = map[string]string{"default": "ANTHROPIC_MODEL", "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL", "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL", "haiku": "ANTHROPIC_DEFAULT_HAIKU_MODEL"}
 	keepRateLimitRE    = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+429|status(?:\s+code|_code)?[:=\s]+429|error[:\s]+429|429\s+(?:too\s+many\s+requests|rate[\s_-]?limit)|too\s+many\s+requests|rate_limit_error|rate_limit_exceeded|rate\s+limit\s+exceeded)\b`)
-	keepAuthErrorRE    = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+401|status(?:\s+code|_code)?[:=\s]+401|error[:\s]+401|401\s+(?:unauthorized|authentication)|invalid_api_key|invalid\s+api\s+key|invalid\s+x-api-key|authentication_error)\b`)
+	keepAuthErrorRE    = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+401|status(?:\s+code|_code)?[:=\s]+401|error[:\s]+401|401\s+(?:unauthorized|authentication)|invalid_api_key|invalid\s+api\s+key|invalid\s+x-api-key|authentication_error|unauthenticated|invalid_grant|please\s+sign\s+in)\b`)
+	keepQuotaRE        = regexp.MustCompile(`(?i)\b(?:resource_exhausted|individual\s+quota\s+reached|quota_exhausted|error_code["\s:=]+429)\b`)
+	keepResetsInRE     = regexp.MustCompile(`(?i)\bresets\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?`)
 	keepEndpoint5xxRE  = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+5[0-9]{2}|status(?:\s+code|_code)?[:=\s]+5[0-9]{2}|error[:\s]+5[0-9]{2}|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout|529\s+(?:overloaded|service\s+overloaded))\b`)
 	keepRetryAfterRE   = regexp.MustCompile(`(?i)\bretry[-_\s]?after[:=\s]+([0-9]{1,5})\b`)
+	keepCoolingUntilRE = regexp.MustCompile(`(?i)\bcooling\s+until\s+([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2}))`)
+	// keepExhaustedHints: a lease refusal saying no entry of the route can serve.
+	keepExhaustedHints = []string{"no entry available", "cooling", "auth broken", "disabled"}
 )
 
 // KeepLease merges the POST /v1/lease envelope with the materialized lease.json.
 type KeepLease struct {
-	LeaseID     string            `json:"lease_id"`
+	LeaseID string `json:"lease_id"`
+	// EntryID names the credential behind the lease: a re-lease of the
+	// same route returns another one only from another entry.
+	EntryID     string            `json:"entry_id,omitempty"`
 	Kind        string            `json:"kind,omitempty"`
 	ExpiresAt   time.Time         `json:"expires_at,omitzero"`
 	Home        string            `json:"home,omitempty"`
@@ -154,7 +164,7 @@ func (c *KeepClient) doJSON(ctx context.Context, method, path string, in, out an
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var e struct{ Error, Message, Reason, Code string }
 		_ = json.Unmarshal(raw, &e)
-		msg := firstLineLimited(strings.TrimSpace(cmp.Or(e.Error, e.Message, e.Reason, e.Code)), 160)
+		msg := firstLineLimited(strings.TrimSpace(cmp.Or(e.Error, e.Message, e.Reason, e.Code)), 512)
 		return fmt.Errorf("keep-agent %s %s: status %d %s", method, path, resp.StatusCode, msg)
 	}
 	if out != nil && len(bytes.TrimSpace(raw)) > 0 {
@@ -293,6 +303,9 @@ func (j *Job) noteKeepOutcome(exitCode *int, aborted bool, logText string) {
 	switch {
 	case keepAuthErrorRE.MatchString(logText):
 		k.out = "auth_broken"
+	case keepQuotaRE.MatchString(logText):
+		k.out = "quota_exhausted"
+		k.retryAfter = keepRetryWindow(logText, j.e.cfg.Now, 3600)
 	case keepRateLimitRE.MatchString(logText):
 		k.out = "rate_limited"
 		if m := keepRetryAfterRE.FindStringSubmatch(logText); len(m) == 2 {
@@ -303,6 +316,110 @@ func (j *Job) noteKeepOutcome(exitCode *int, aborted bool, logText string) {
 	case keepEndpoint5xxRE.MatchString(logText):
 		k.out = "endpoint_5xx"
 	}
+}
+
+// keepFailoverWindow bounds a refused run's backup failover;
+// keepQuotaRetryDefault is the wait (seconds) Keep names none.
+const (
+	keepFailoverWindow    = 60 * time.Second
+	keepQuotaRetryDefault = 1800
+)
+
+// keepRetryWindow is the wait text names ("Resets in 1h2m3s", a retry-after,
+// else the earliest "cooling until" ahead of nowf), clamped to [60, 86400]s; def if none.
+func keepRetryWindow(text string, nowf func() time.Time, def int64) int64 {
+	now := time.Now()
+	if nowf != nil {
+		now = cmp.Or(nowf(), now)
+	}
+	var n int64
+	if m := keepResetsInRE.FindStringSubmatch(text); len(m) == 4 {
+		for i, unit := range []int64{3600, 60, 1} {
+			v, _ := strconv.ParseInt(m[i+1], 10, 64)
+			n += v * unit
+		}
+	}
+	if m := keepRetryAfterRE.FindStringSubmatch(text); n == 0 && len(m) == 2 {
+		n, _ = strconv.ParseInt(m[1], 10, 64)
+	}
+	if n == 0 { // every entry cooling: the earliest wait ahead, rounded up
+		for _, m := range keepCoolingUntilRE.FindAllStringSubmatch(text, -1) {
+			t, err := time.Parse(time.RFC3339, m[1])
+			if s := int64((t.Sub(now) + time.Second - 1) / time.Second); err == nil && s > 0 && (n == 0 || s < n) {
+				n = s
+			}
+		}
+	}
+	return min(max(cmp.Or(n, def), 60), 86400)
+}
+
+// isKeepExhaustedErr reports a Keep lease refusal naming no entry able to
+// serve the route; a merely busy one (full, bound to other nodes) is healthy.
+func isKeepExhaustedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "full (") || strings.Contains(msg, "bound to ") {
+		return false
+	}
+	return slices.ContainsFunc(keepExhaustedHints, func(hint string) bool { return strings.Contains(msg, hint) })
+}
+
+// keepFailover re-runs once, inside the same job, a one-shot run a Keep entry
+// refused for quota or broken auth: the entry is reported (fleet-wide
+// cooldown) and released at once, a backup entry of the route leased. It
+// reports whether the job is re-run; with no other entry, quotaS ends it.
+func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration) bool {
+	st, route := j.r2, j.e.cfg.KeepRoutes[j.in.Engine]
+	if st == nil || st.keep == nil || !st.unattended || route == "" || j.getReason() != "" ||
+		wrapErr != "" || j.ctx.Err() != nil || exitCode == nil || *exitCode == 0 || elapsed > keepFailoverWindow {
+		return false
+	}
+	j.mu.Lock()
+	raw := string(j.logBuf.buf)
+	j.mu.Unlock()
+	k, prev := st.keep, st.keep.lease.EntryID
+	j.noteKeepOutcome(exitCode, false, agentobs.RedactString(raw))
+	if k.out != "quota_exhausted" && k.out != "auth_broken" {
+		return false
+	}
+	// Only a run that handed no work back is re-run: a committed head is the
+	// job's result.
+	if b, err := readOut(st.dir, HandoffFile, MaxHandoffBytes); err == nil {
+		var h Handoff
+		if json.Unmarshal(b, &h) != nil || (h.Head != "" && h.Head != h.Base) {
+			return false
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	j.finishKeepLease() // report the outcome, release the entry's slot now
+	st.keep = nil
+	if st.keepRetried { // the backup entry refused too: no usable entry is left
+		st.quotaS = strconv.FormatInt(cmp.Or(k.retryAfter, keepQuotaRetryDefault), 10)
+		return false
+	}
+	st.keepRetried = true
+	next, home, err := j.e.acquireKeepForJob(j.g, j.in, route, st.dir)
+	same := err == nil && (next.lease.EntryID == "" || next.lease.EntryID == prev)
+	if same {
+		releaseKeepLease(next.client, next.lease.LeaseID, j.logf) // the same entry again: no other is left
+		err = fmt.Errorf("keep route %s: no entry besides %s (%s)", route, prev, k.out)
+	}
+	if err != nil {
+		j.logf("keep backup for %s (route %s): %v", j.in.Engine, route, err)
+		if same || isKeepExhaustedErr(err) { // a transient failure leaves the run's own exit
+			st.quotaS = strconv.FormatInt(keepRetryWindow(err.Error(), j.e.cfg.Now, keepQuotaRetryDefault), 10)
+		}
+		return false
+	}
+	st.keep, st.pin = next, HomePin{}
+	st.stageHome(j.in.Engine, home)
+	j.startKeepRenew()
+	j.resetAttempt()
+	j.appendLog(fmt.Sprintf("keep: entry %s refused (%s); failed over to %s", prev, k.out, next.lease.EntryID))
+	return true
 }
 
 func (j *Job) finishKeepLease() {

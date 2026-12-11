@@ -35,7 +35,7 @@ var reloadableKeys = map[string]bool{
 	"agent_engines": true, "gate_cap_mb": true, "min_free_gb": true,
 	"root_min_free_gb": true, "work_min_free_gb": true, "mem_min_free_gb": true,
 	"gc_quotas": true, "tmpfs_budget_mb": true, "agent_engine_homes": true,
-	"peer_mirrors": true,
+	"peer_mirrors": true, "agent_engine_models": true,
 }
 
 // specKeys rebuild the advertised spec (BaseSpec, agent probes) and are
@@ -43,6 +43,7 @@ var reloadableKeys = map[string]bool{
 var specKeys = map[string]bool{
 	"labels": true, "resources_total": true, "capacities_total": true, "versions": true, "agent_engines": true,
 	"tmpfs_budget_mb": true, "agent_engine_homes": true, // the homes decide the engine pools and the jail
+	"agent_engine_models": true, // advertised so admission matches the models the node runs
 }
 
 // ReloadResult is what one reload did. Keys are configuration key names.

@@ -42,6 +42,9 @@ const (
 	// WrapAgentDrained marks a JobKind::Agent lease interrupted by cooperative Epoch Drain for handoff.
 	// Experimental Wave 2 (AR-5B) node-side outcome code.
 	WrapAgentDrained = "agent_drained"
+	// WrapQuotaExhausted: every Keep entry of the job's route was exhausted,
+	// cooling, broken or disabled, so no engine ran (a verdict, not a fault).
+	WrapQuotaExhausted = "quota_exhausted"
 )
 
 // Inputs are the five input fields the primary compares (shadow.rs
@@ -60,6 +63,9 @@ type Env struct {
 	Toolchain string `json:"toolchain"`
 	Node      string `json:"node"`
 	Tier      string `json:"tier"`
+	// QuotaRetryAfterS: the seconds a quota_exhausted result asks the gateway
+	// to wait (spawn's spawn_node_admits reads env["quota_retry_after_s"]).
+	QuotaRetryAfterS string `json:"quota_retry_after_s,omitempty"`
 }
 
 // AgentHandoff carries optional Epoch Drain graceful-handoff state for JobKind::Agent

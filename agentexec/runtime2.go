@@ -159,6 +159,11 @@ type r2 struct {
 	lastUsageID uint64
 	// keep holds this job's optional local keep-agent credential lease.
 	keep *keepRunState
+	// keepRetried: the one in-job backup Keep entry was already leased.
+	keepRetried bool
+	// quotaS: the wait the result asks for after the route exhausted ("")
+	// (env.quota_retry_after_s).
+	quotaS string
 }
 
 func refuse(format string, a ...any) error {
@@ -310,22 +315,28 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	}
 	if keepRoute != "" {
 		kState, kHome, err := e.acquireKeepForJob(g, in, keepRoute, st.dir)
-		if err != nil {
+		switch {
+		case err == nil:
+			st.keep = kState
+			st.home = kHome
+			st.pin = HomePin{}
+			home = kHome
+		case unattended && isKeepExhaustedErr(err):
+			// No entry can serve: the job is admitted and ends as quota
+			// exhausted, no engine (and no bwrap) launched.
+			st.quotaS = strconv.FormatInt(keepRetryWindow(err.Error(), e.cfg.Now, keepQuotaRetryDefault), 10)
+		default:
 			undo()
 			_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
 			return nil, refuse("keep lease for %s (route %s): %v", in.Engine, keepRoute, err)
 		}
-		st.keep = kState
-		st.home = kHome
-		st.pin = HomePin{}
-		home = kHome
 	}
 	// Crash-safe resume / cross-host failover (spawn-node#32): a grant
 	// naming snapshot_digest restores the checkpoint workspace via cassync
 	// before the engine (and its wrap) starts. The snapshot is staged under
 	// the job directory as `snapshot/`; the recovery/wrap path consumes it
 	// as the workspace source alongside the mirror checkout.
-	if in.SnapshotDigest != "" {
+	if in.SnapshotDigest != "" && st.quotaS == "" {
 		snapDir := filepath.Join(st.dir, "snapshot")
 		if err := e.MaterializeSnapshot(context.Background(), g, in, snapDir); err != nil {
 			undo()
@@ -334,12 +345,8 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		}
 		st.snapshotDir = snapDir
 	}
-	if claudeEngine(in.Engine) {
-		st.configDir, st.setConfig = ClaudeConfigDir(home)
-		st.tailDir = st.configDir
-		if r, err := filepath.EvalSymlinks(home); err == nil {
-			st.tailDir, _ = ClaudeConfigDir(r)
-		}
+	if claudeEngine(in.Engine) && st.quotaS == "" {
+		st.stageHome(in.Engine, home)
 		st.session = in.ResumeNativeSessionID
 		if st.session == "" {
 			if st.session, err = newSessionID(); err != nil {
@@ -365,6 +372,24 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		e.cfg.Watchdog.Watch(id, charge, j.Cancel)
 	}
 	return j, nil
+}
+
+// stageHome makes home the job's engine home and stages what follows from it
+// (a Claude config and transcript directory). A pinned home's pin is the caller's.
+func (st *r2) stageHome(engine, home string) {
+	st.home = home
+	if st.tailer != nil {
+		st.tailer.Close()
+		st.tailer = nil
+	}
+	if !claudeEngine(engine) {
+		return
+	}
+	st.configDir, st.setConfig = ClaudeConfigDir(home)
+	st.tailDir = st.configDir
+	if r, err := filepath.EvalSymlinks(home); err == nil {
+		st.tailDir, _ = ClaudeConfigDir(r)
+	}
 }
 
 // r2Env is the engine's environment: HOME its engine home, TMPDIR in its

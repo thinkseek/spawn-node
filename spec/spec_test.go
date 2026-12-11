@@ -335,3 +335,16 @@ func TestKeepConfigValidation(t *testing.T) {
 		})
 	}
 }
+
+// EngineModels are cloned deeply (no spec shares another's models).
+func TestEngineModels(t *testing.T) {
+	s := &spec.Spec{Name: "n1", EngineModels: map[string][]string{"agy": {"gemini-3-pro"}}}
+	cl := s.Clone()
+	cl.EngineModels["agy"][0] = "mutated"
+	if s.EngineModels["agy"][0] != "gemini-3-pro" {
+		t.Fatal("Clone aliased EngineModels")
+	}
+	if (&spec.Spec{Name: "n1"}).Clone().EngineModels != nil {
+		t.Fatal("Clone made a nil EngineModels")
+	}
+}
