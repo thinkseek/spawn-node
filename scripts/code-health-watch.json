@@ -1,0 +1,27 @@
+{
+  "headroom_lines": 250,
+  "large_files": {
+    "agentexec/executor.go": 2135,
+    "agentexec/observe_discover.go": 1552,
+    "agentobs/redact.go": 1326,
+    "executor/executor.go": 1759,
+    "front/node_gw.go": 1676,
+    "heartbeat/heartbeat.go": 1203,
+    "internal/daemon/daemon.go": 1729,
+    "sandbox/ns_linux.go": 1375,
+    "scripts/check-docs.py": 449,
+    "scripts/test-check-docs.sh": 440
+  },
+  "go_ratchets": {
+    "nolint": 0,
+    "go_noinline": 0,
+    "unsafe_import": 5,
+    "init_func": 11
+  },
+  "shell_libs": [],
+  "allowlist": {
+    "scripts/test-check-docs.sh": [
+      "shell-rm-rf-unsafe"
+    ]
+  }
+}
