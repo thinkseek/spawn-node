@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -498,5 +500,159 @@ func TestDoctorAgentPartialDegradationStrictFails(t *testing.T) {
 	}
 	if len(rep.AgentReadiness.Issues) == 0 {
 		t.Fatalf("expected non-empty agent issues: %+v", rep.AgentReadiness)
+	}
+}
+
+func TestDoctorKeepAgentStatus(t *testing.T) {
+	root := t.TempDir()
+	casDir := filepath.Join(root, "cas")
+	if _, err := d6cas.Open(casDir); err != nil {
+		t.Fatal(err)
+	}
+
+	origNS, origBwrap, origHerdr, origEngine := probeSandboxSupported, probeBwrap, probeHerdr, probeEngine
+	t.Cleanup(func() {
+		probeSandboxSupported = origNS
+		probeBwrap = origBwrap
+		probeHerdr = origHerdr
+		probeEngine = origEngine
+	})
+	probeSandboxSupported = func() bool { return false }
+	probeBwrap = func(_ context.Context, _ bool) bwrapReport { return bwrapReport{} }
+	probeHerdr = func(_ context.Context, sock string) agentexec.HerdrProbeResult {
+		return agentexec.HerdrProbeResult{OK: true, Socket: sock, Generation: 1, Version: "herdr-0.9.0"}
+	}
+	probeEngine = func(_ context.Context, engine, bin string) agentexec.EngineProbeResult {
+		return agentexec.EngineProbeResult{Engine: engine, OK: true, Binary: bin, Version: engine + " 1.0"}
+	}
+
+	// Start a real short-path fake UDS keep-agent server (ADR-012 safe).
+	sockDir, err := os.MkdirTemp("/tmp", "dk-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "ka.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curMode := "connected"
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/state" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"node":           "n252",
+			"mode":           curMode,
+			"epoch":          4,
+			"held":           []any{},
+			"cached_secrets": 2,
+			"outbox":         0,
+		})
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close(); _ = ln.Close() })
+
+	writeCfg := func(m map[string]any) string {
+		p := filepath.Join(root, "cfg.json")
+		b, _ := json.Marshal(m)
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Unconfigured keep_agent_socket -> omitted and healthy.
+	t.Setenv("SPAWN_KEEP_AGENT_SOCKET", "")
+	cfgUnconf := writeCfg(map[string]any{
+		"herdr_socket":     filepath.Join(root, "hc.sock"),
+		"agent_engines":    map[string]string{"claude": "/bin/sh"},
+		"capacities_total": map[string]int64{"gate_sandbox": 0, "agent_claude": 1},
+	})
+	var out, errb bytes.Buffer
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgUnconf, "--json"}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("doctor unconfigured = %d stderr=%s", code, errb.String())
+	}
+	var rep diagnosticReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.KeepAgent != nil {
+		t.Fatalf("expected nil KeepAgent when unconfigured, got %+v", rep.KeepAgent)
+	}
+
+	// 2. Configured keep_agent_socket + keep_routes: connected, then blind, then down.
+	cfgKeep := writeCfg(map[string]any{
+		"herdr_socket":      filepath.Join(root, "hc.sock"),
+		"agent_engines":     map[string]string{"claude": "/bin/sh"},
+		"capacities_total":  map[string]int64{"gate_sandbox": 0, "agent_claude": 1},
+		"keep_agent_socket": sock,
+		"keep_routes":       map[string]string{"claude": "claude-main"},
+	})
+	for _, wantState := range []string{"connected", "blind"} {
+		curMode = wantState
+		out.Reset()
+		errb.Reset()
+		if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgKeep, "--json"}, nil, &out, &errb); code != exitOK {
+			t.Fatalf("doctor(%s) = %d stderr=%s", wantState, code, errb.String())
+		}
+		rep = diagnosticReport{}
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.KeepAgent == nil || rep.KeepAgent.State != wantState || rep.KeepAgent.Epoch != 4 {
+			t.Fatalf("KeepAgent(%s) = %+v", wantState, rep.KeepAgent)
+		}
+		if rep.AgentReadiness == nil || !rep.AgentReadiness.Ready {
+			t.Fatalf("AgentReadiness(%s) should be ready: %+v", wantState, rep.AgentReadiness)
+		}
+	}
+
+	// Explicit --keep-agent-socket flag probes socket even without --config or env.
+	curMode = "connected"
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--keep-agent-socket", sock, "--json"}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("doctor --keep-agent-socket = %d stderr=%s", code, errb.String())
+	}
+	rep = diagnosticReport{}
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.KeepAgent == nil || rep.KeepAgent.State != "connected" || rep.KeepAgent.Socket != sock || rep.KeepAgent.Epoch != 4 {
+		t.Fatalf("KeepAgent(--keep-agent-socket) = %+v", rep.KeepAgent)
+	}
+
+	// Text mode surfaces keep_agent line.
+	curMode = "blind"
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgKeep}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("doctor text = %d stderr=%s", code, errb.String())
+	}
+	if !strings.Contains(out.String(), "keep_agent: state=blind socket="+sock) {
+		t.Fatalf("doctor text output missing keep_agent line:\n%s", out.String())
+	}
+
+	// Down keep-agent surfaces state=down and fails --strict when keep_routes depend on it.
+	_ = srv.Close()
+	_ = ln.Close()
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgKeep, "--json", "--strict"}, nil, &out, &errb); code != exitFailure {
+		t.Fatalf("doctor down --strict = %d, want %d\nout=%s", code, exitFailure, out.String())
+	}
+	rep = diagnosticReport{}
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.KeepAgent == nil || rep.KeepAgent.State != "down" {
+		t.Fatalf("expected KeepAgent state=down, got %+v", rep.KeepAgent)
+	}
+	if rep.AgentReadiness == nil || rep.AgentReadiness.Ready {
+		t.Fatalf("expected AgentReadiness unhealthy when keep-agent is down: %+v", rep.AgentReadiness)
 	}
 }

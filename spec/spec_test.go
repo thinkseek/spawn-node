@@ -281,3 +281,57 @@ func TestEffectiveHoldsMapPreservesExplicitEmptyPlatformHolds(t *testing.T) {
 		t.Fatalf("HoldsMap = %v", wire)
 	}
 }
+
+func TestKeepConfigValidation(t *testing.T) {
+	// Valid socket + routes round-trip via Parse / Marshal / Clone.
+	raw := []byte(`{"v":1,"name":"n1","cell_id":"c0","labels":[],"resources_total":{"cores":4,"mem_mb":8192,"disk_mb":10000},"capacities_total":{},"tmpfs_budget_mb":0,"holds":{},"keep_agent_socket":"/run/user/1000/keep-agent/keep-agent.sock","keep_routes":{"claude":"claude-main","codex":"codex_v2.1"}}`)
+	s, err := spec.Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse valid keep spec: %v", err)
+	}
+	if s.KeepAgentSocket != "/run/user/1000/keep-agent/keep-agent.sock" || s.KeepRoutes["claude"] != "claude-main" || s.KeepRoutes["codex"] != "codex_v2.1" {
+		t.Fatalf("parsed keep fields = (%q, %v)", s.KeepAgentSocket, s.KeepRoutes)
+	}
+	cl := s.Clone()
+	cl.KeepRoutes["claude"] = "mutated"
+	if s.KeepRoutes["claude"] != "claude-main" {
+		t.Fatal("Clone aliased KeepRoutes")
+	}
+	if _, err := s.Marshal(); err != nil {
+		t.Fatalf("Marshal valid keep spec: %v", err)
+	}
+
+	// Empty keep config stays valid and omitted on wire.
+	empty := &spec.Spec{Name: "n1", CellID: "c0"}
+	b, err := empty.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal empty keep spec: %v", err)
+	}
+	if string(b) != `{"v":1,"name":"n1","cell_id":"c0","labels":[],"resources_total":{"cores":0,"mem_mb":0,"disk_mb":0},"capacities_total":{},"tmpfs_budget_mb":0,"holds":{}}` {
+		t.Fatalf("unexpected empty keep marshal: %s", b)
+	}
+
+	// Invalid cases must be rejected.
+	bad := []struct {
+		name   string
+		socket string
+		routes map[string]string
+	}{
+		{"routes_without_socket", "", map[string]string{"claude": "claude-main"}},
+		{"relative_socket", "run/keep-agent.sock", map[string]string{"claude": "claude-main"}},
+		{"unclean_socket", "/run/keep/../keep-agent.sock", map[string]string{"claude": "claude-main"}},
+		{"root_socket", "/", nil},
+		{"bad_route_uppercase", "/run/keep.sock", map[string]string{"claude": "ClaudeMain"}},
+		{"bad_route_leading_dash", "/run/keep.sock", map[string]string{"claude": "-claude"}},
+		{"bad_route_empty", "/run/keep.sock", map[string]string{"claude": ""}},
+		{"bad_route_too_long", "/run/keep.sock", map[string]string{"claude": "a" + string(make([]byte, 64))}},
+		{"bad_engine_name", "/run/keep.sock", map[string]string{"BAD ENGINE": "claude-main"}},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := spec.ValidateKeepConfig(tc.socket, tc.routes); err == nil {
+				t.Fatalf("ValidateKeepConfig(%q, %v) succeeded, want error", tc.socket, tc.routes)
+			}
+		})
+	}
+}

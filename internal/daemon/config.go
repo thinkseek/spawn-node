@@ -80,7 +80,13 @@ type Config struct {
 	L1Roots []string `json:"l1_roots,omitempty"`
 	// AgentEngineHomes is one engine home per engine (agent runtime 2):
 	// the engine's HOME, a login made on this machine. Reloadable.
-	AgentEngineHomes   map[string]string `json:"agent_engine_homes,omitempty"`
+	AgentEngineHomes map[string]string `json:"agent_engine_homes,omitempty"`
+	// KeepAgentSocket is the optional local keep-agent Unix domain socket
+	// path (also overridable via SPAWN_KEEP_AGENT_SOCKET or CLI flag).
+	KeepAgentSocket string `json:"keep_agent_socket,omitempty"`
+	// KeepRoutes maps agent engine name (e.g. "claude", "codex", "agy") to a
+	// Keep route name for per-job credential leasing.
+	KeepRoutes         map[string]string `json:"keep_routes,omitempty"`
 	parsedDrainTimeout time.Duration     // populated by LoadConfig
 	// configuredHomes is the engine homes as configured when
 	// AgentEngineHomes holds them as resolved (withHomes).
@@ -386,6 +392,35 @@ func (c *Config) validate() error {
 			norm[i] = u
 		}
 		c.PeerMirrors = norm
+	}
+	if c.KeepAgentSocket != "" {
+		if !filepath.IsAbs(c.KeepAgentSocket) || filepath.Clean(c.KeepAgentSocket) != c.KeepAgentSocket || c.KeepAgentSocket == "/" {
+			return invalidField("keep_agent_socket", "keep_agent_socket %q must be a clean absolute path below /", c.KeepAgentSocket)
+		}
+	}
+	for eng, route := range c.KeepRoutes {
+		if !proto.ValidEngine(eng) {
+			return invalidField("keep_routes", "keep_routes: engine %q", eng)
+		}
+		if !spec.ValidKeepRoute(route) {
+			return invalidField("keep_routes", "keep_routes[%s]: route %q", eng, route)
+		}
+	}
+	return nil
+}
+
+// ValidateKeep checks keep_agent_socket and keep_routes together (after any
+// CLI flag or SPAWN_KEEP_AGENT_SOCKET env override has been applied).
+func (c *Config) ValidateKeep() error {
+	if c == nil {
+		return nil
+	}
+	if err := spec.ValidateKeepConfig(c.KeepAgentSocket, c.KeepRoutes); err != nil {
+		key := "keep_routes"
+		if strings.HasPrefix(err.Error(), "keep_agent_socket") {
+			key = "keep_agent_socket"
+		}
+		return invalidField(key, "%s", err.Error())
 	}
 	return nil
 }

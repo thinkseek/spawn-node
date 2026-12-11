@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/thinkseek/spawn-node/identity"
@@ -17,6 +18,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/internal/upgrade"
 	"github.com/thinkseek/spawn-node/sandbox"
+	"github.com/thinkseek/spawn-node/spec"
 )
 
 func init() {
@@ -81,6 +83,7 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	root := fs.String("root", "", "state root (default $HOME/.spawn-node)")
 	config := fs.String("config", "", "node configuration file (JSON)")
 	drainTimeoutFlag := fs.String("drain-timeout", "", "graceful drain timeout (default 5m, or SPAWN_NODE_DRAIN_TIMEOUT)")
+	keepAgentSocketFlag := fs.String("keep-agent-socket", "", "optional local keep-agent Unix socket path (or SPAWN_KEEP_AGENT_SOCKET)")
 	switch err := fs.Parse(args); {
 	case errors.Is(err, flag.ErrHelp):
 		fmt.Fprint(stdout, "usage:"+runUsage+"\nflags:\n")
@@ -112,6 +115,17 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	}
 	drainTimeout, err := resolvePositiveDuration("drain-timeout", *drainTimeoutFlag, flagWasSet(fs, "drain-timeout"), "SPAWN_NODE_DRAIN_TIMEOUT", cfg.ParsedDrainTimeout())
 	if err != nil {
+		fmt.Fprintln(stderr, "spawn-node run:", err)
+		return exitUsage
+	}
+	keepAgentSocket := cfg.KeepAgentSocket
+	if envSock := strings.TrimSpace(os.Getenv("SPAWN_KEEP_AGENT_SOCKET")); envSock != "" {
+		keepAgentSocket = envSock
+	}
+	if flagWasSet(fs, "keep-agent-socket") {
+		keepAgentSocket = strings.TrimSpace(*keepAgentSocketFlag)
+	}
+	if err := spec.ValidateKeepConfig(keepAgentSocket, cfg.KeepRoutes); err != nil {
 		fmt.Fprintln(stderr, "spawn-node run:", err)
 		return exitUsage
 	}
@@ -220,18 +234,19 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	}()
 
 	opt := daemon.Options{
-		Gateway:      g,
-		Root:         dir,
-		State:        st,
-		Config:       cfg,
-		Drain:        drainCh,
-		DrainTimeout: drainTimeout,
-		Logf:         logger.Printf,
-		ConfigPath:   configPath,
-		Reload:       reloadCh,
-		Upgrade:      upg,
-		Handover:     handoverCh,
-		OnHandover:   markHandover,
+		Gateway:         g,
+		Root:            dir,
+		State:           st,
+		Config:          cfg,
+		Drain:           drainCh,
+		DrainTimeout:    drainTimeout,
+		KeepAgentSocket: keepAgentSocket,
+		Logf:            logger.Printf,
+		ConfigPath:      configPath,
+		Reload:          reloadCh,
+		Upgrade:         upg,
+		Handover:        handoverCh,
+		OnHandover:      markHandover,
 	}
 	if runHook != nil {
 		runHook(&opt)

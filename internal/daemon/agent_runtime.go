@@ -65,7 +65,7 @@ func unattendedOffered(base *spec.Spec, c *Config, nsSupported, defaultLauncher 
 		return false
 	}
 	gates, _ := base.CapacitiesTotal.Get("gate_sandbox")
-	return gates > 0 || len(c.AgentEngineHomes) > 0
+	return gates > 0 || len(c.AgentEngineHomes) > 0 || len(c.KeepRoutes) > 0 || len(base.KeepRoutes) > 0
 }
 
 // rootWritePaths is every place the node writes: state, the work roots,
@@ -209,7 +209,7 @@ const (
 // versions["agent-jail"] ("" off Linux, always).
 func jailSetup(ctx context.Context, c *Config, nsSupported, defaultLauncher bool, stateDir, scratch string, masks agentexec.MaskSet,
 	probe func(context.Context, agentexec.JailProbe) (string, error), logf func(string, ...any)) (*agentexec.Jail, string) {
-	if runtime.GOOS != "linux" || !nsSupported || !defaultLauncher || c.Sandbox == "direct-unsafe" || len(c.AgentEngineHomes) == 0 {
+	if runtime.GOOS != "linux" || !nsSupported || !defaultLauncher || c.Sandbox == "direct-unsafe" || (len(c.AgentEngineHomes) == 0 && len(c.KeepRoutes) == 0 && masks.KeepAgentSocket == "") {
 		return nil, ""
 	}
 	path := c.GatePath
@@ -238,8 +238,12 @@ func jailSetup(ctx context.Context, c *Config, nsSupported, defaultLauncher bool
 		probe = func(ctx context.Context, p agentexec.JailProbe) (string, error) { return p.Run(ctx) }
 	}
 	ms := masks.Masks()
+	unreachable := herdrSockets(c.HerdrSocket, masks.Environ)
+	if masks.KeepAgentSocket != "" {
+		unreachable = append(unreachable, masks.KeepAgentSocket)
+	}
 	version, err := probe(ctx, agentexec.JailProbe{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: ms, FormerRoots: masks.FormerRoots,
-		NodeKey: filepath.Join(stateDir, identity.KeyFile), Unreachable: herdrSockets(c.HerdrSocket, masks.Environ),
+		NodeKey: filepath.Join(stateDir, identity.KeyFile), Unreachable: unreachable,
 		Homes: slices.Sorted(maps.Values(c.AgentEngineHomes)), Scratch: scratch})
 	if err != nil {
 		logf("agent jail: %v: unattended agents are not offered", err)
@@ -459,7 +463,7 @@ func (n *Node) rejailAfterRelease(ctx context.Context) {
 	n.reloadMu.Lock()
 	defer n.reloadMu.Unlock()
 	c := n.cfg
-	if c == nil || len(c.AgentEngineHomes) == 0 {
+	if c == nil || (len(c.AgentEngineHomes) == 0 && len(c.KeepRoutes) == 0) {
 		return
 	}
 	homes := n.canonHomes
