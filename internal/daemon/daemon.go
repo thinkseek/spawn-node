@@ -66,6 +66,8 @@ type Options struct {
 	// Drain and DrainTimeout coordinate graceful epoch drain on signals/tests.
 	Drain        <-chan struct{}
 	DrainTimeout time.Duration
+	// KeepAgentSocket overrides Config.KeepAgentSocket (CLI flag / env).
+	KeepAgentSocket string
 	// TelemetryFlushInterval rate-limits background telemetry.json writes (zero: defaultTelemetryFlushInterval).
 	TelemetryFlushInterval time.Duration
 	// Agent readiness and platform hooks (primarily for tests).
@@ -349,6 +351,23 @@ func Run(ctx context.Context, o Options) error {
 	if err := CheckTmpfsBudget(base.TmpfsBudgetMB); err != nil {
 		return fmt.Errorf("enrolled spec or config: %w", err)
 	}
+	keepSocket := strings.TrimSpace(o.KeepAgentSocket)
+	if keepSocket == "" {
+		keepSocket = strings.TrimSpace(os.Getenv("SPAWN_KEEP_AGENT_SOCKET"))
+	}
+	if keepSocket == "" {
+		keepSocket = c.KeepAgentSocket
+	}
+	if keepSocket == "" {
+		keepSocket = base.KeepAgentSocket
+	}
+	keepRoutes := c.KeepRoutes
+	if len(keepRoutes) == 0 && len(base.KeepRoutes) > 0 {
+		keepRoutes = base.KeepRoutes
+	}
+	if err := spec.ValidateKeepConfig(keepSocket, keepRoutes); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
 	sandboxSupportedFn := o.SandboxSupported
 	if sandboxSupportedFn == nil {
 		sandboxSupportedFn = sandbox.Supported
@@ -394,6 +413,8 @@ func Run(ctx context.Context, o Options) error {
 		wr, awr := c.WorkRoots(o.Root)
 		node := []string{st.Dir, filepath.Join(o.Root, "cas"), filepath.Join(o.Root, "results"), wr, awr, o.ConfigPath}
 		node = append(node, agentexec.HerdrMaskDirs(c.HerdrSocket, os.Environ())...)
+		userHome, _ := os.UserHomeDir()
+		node = append(node, agentexec.KeepMaskDirs(keepSocket, userHome, os.Environ())...)
 		roots := slices.Clone(c.L1Roots)
 		if n != nil && n.Tiers != nil {
 			roots = append(roots, n.Tiers.L1Roots()...) // held and retained former roots
@@ -401,7 +422,6 @@ func Run(ctx context.Context, o Options) error {
 		for _, r := range roots {
 			node = append(node, filepath.Join(r, "spawn-node"))
 		}
-		userHome, _ := os.UserHomeDir()
 		creds := agentexec.MaskSet{Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR")}.Masks()
 		return engineHomeConflict(c.AgentEngineHomes, node, c.ForbidReadablePaths, creds)
 	}
@@ -477,7 +497,7 @@ func Run(ctx context.Context, o Options) error {
 		StateDir: st.Dir, CAS: store.Root, Results: n.results, AgentRoot: agentWorkRoot,
 		GateJobs: filepath.Join(workRoot, "w"), ConfigFile: o.ConfigPath, ForbidReadable: c.ForbidReadablePaths,
 		Home: home, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
-		HerdrSocket: c.HerdrSocket, Environ: os.Environ(),
+		HerdrSocket: c.HerdrSocket, KeepAgentSocket: keepSocket, Environ: os.Environ(),
 	}
 	n.noteEngineHomes(c.AgentEngineHomes, canon)
 	n.activeHomes = engineHomeForms(canon)
@@ -866,6 +886,8 @@ func Run(ctx context.Context, o Options) error {
 		PollInterval:         o.AgentEventPollInterval,
 		HerdrSocket:          c.HerdrSocket,
 		Herdr:                o.HerdrClient,
+		KeepAgentSocket:      keepSocket,
+		KeepRoutes:           keepRoutes,
 		Pusher:               n.AgentPusher,
 		Cursors:              n.AgentCursors,
 		Jail:                 jail,
@@ -1110,10 +1132,10 @@ func prepareEffectiveSpec(
 		// (runtime 2 would refuse its every grant). The same homed
 		// condition is what makes the r2 context-pack path available, so
 		// context-pack "1" is advertised with agent-runtime "2".
-		if len(c.AgentEngineHomes) > 0 {
+		if len(c.AgentEngineHomes) > 0 || len(c.KeepRoutes) > 0 || len(base.KeepRoutes) > 0 {
 			homed := false
 			for _, eng := range slices.Sorted(maps.Keys(engineSet)) {
-				if validEngineHome(c.AgentEngineHomes[eng]) {
+				if validEngineHome(c.AgentEngineHomes[eng]) || c.KeepRoutes[eng] != "" || base.KeepRoutes[eng] != "" {
 					homed = true
 					continue
 				}

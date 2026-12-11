@@ -30,11 +30,11 @@ func init() {
 	commands["doctor"] = cmdDoctor
 	commands["status"] = cmdStatus
 	extraUsage = append(extraUsage, `
-  spawn-node status [--root <dir>] [--cas <dir>] [--config <file>] [--json]
+  spawn-node status [--root <dir>] [--cas <dir>] [--config <file>] [--keep-agent-socket <path>] [--json]
       Read-only summary of buildinfo, zero-DB boundary, sandbox capabilities,
       d6-cas-v1 store state, storage (disks, memory, root-disk advisory,
       readiness floors), and optional M2 gate config readiness.
-  spawn-node doctor [--root <dir>] [--cas <dir>] [--config <file>] [--json] [--strict]
+  spawn-node doctor [--root <dir>] [--cas <dir>] [--config <file>] [--keep-agent-socket <path>] [--json] [--strict]
       Read-only diagnostics including bwrap probe, zero-DB check, CAS layout,
       storage readiness, M2 gate readiness checks, and the advisory Linux OOM
       order (oom_protection); exits 1 under --strict when unhealthy.
@@ -115,6 +115,13 @@ type agentReadinessReport struct {
 	Issues          []string                               `json:"issues,omitempty"`
 }
 
+type keepAgentReport struct {
+	Socket string `json:"socket"`
+	State  string `json:"state"` // "connected", "blind", or "down"
+	Epoch  uint64 `json:"epoch,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
 type diagnosticReport struct {
 	Mode           string                `json:"mode"`
 	Root           string                `json:"root"`
@@ -125,6 +132,7 @@ type diagnosticReport struct {
 	CAS            d6cas.InspectReport   `json:"cas"`
 	Storage        *storageReport        `json:"storage"`
 	Telemetry      *daemon.NodeTelemetry `json:"telemetry,omitempty"`
+	KeepAgent      *keepAgentReport      `json:"keep_agent,omitempty"`
 	GateReadiness  *gateReadinessReport  `json:"gate_readiness,omitempty"`
 	AgentReadiness *agentReadinessReport `json:"agent_readiness,omitempty"`
 	// TmpfsBudgetIssue: the effective tmpfs_budget_mb (config over the
@@ -143,6 +151,7 @@ var (
 	probeSandboxSupported = sandbox.Supported
 	probeHerdr            = agentexec.ProbeHerdr
 	probeEngine           = agentexec.ProbeEngine
+	probeKeepAgent        = defaultProbeKeepAgent
 )
 
 func cmdStatus(args []string, _ io.Reader, stdout, stderr io.Writer) int {
@@ -159,6 +168,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 	root := fs.String("root", "", "state root (default $HOME/.spawn-node)")
 	casRoot := fs.String("cas", "", "CAS root directory (default <root>/cas)")
 	configPath := fs.String("config", "", "optional node config JSON for read-only M2 gate readiness audit")
+	keepAgentSocketFlag := fs.String("keep-agent-socket", "", "optional local keep-agent Unix socket path (or SPAWN_KEEP_AGENT_SOCKET)")
 	asJSON := fs.Bool("json", false, "emit JSON report")
 	var strict *bool
 	if allowStrict {
@@ -230,7 +240,21 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 
 	var readiness *gateReadinessReport
 	var agentReadiness *agentReadinessReport
+	var keepReport *keepAgentReport
 	tmpfsIssue := tmpfsBudgetIssue(cfg, stateDir) // with or without --config
+	keepSock := ""
+	if cfg != nil {
+		keepSock = cfg.KeepAgentSocket
+	}
+	if envSock := strings.TrimSpace(os.Getenv("SPAWN_KEEP_AGENT_SOCKET")); envSock != "" {
+		keepSock = envSock
+	}
+	if flagWasSet(fs, "keep-agent-socket") {
+		keepSock = strings.TrimSpace(*keepAgentSocketFlag)
+	}
+	if keepSock != "" {
+		keepReport = probeKeepAgent(ctx, keepSock)
+	}
 	if cfg != nil {
 		hasGate, hasAgent := doctorScopes(cfg, stateDir)
 		if hasGate {
@@ -238,6 +262,19 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		}
 		if hasAgent {
 			agentReadiness = evaluateAgentReadiness(ctx, cfg)
+			if len(cfg.KeepRoutes) > 0 && keepReport == nil {
+				agentReadiness.Issues = append(agentReadiness.Issues, "keep_routes configured without keep_agent_socket")
+				sort.Strings(agentReadiness.Issues)
+				agentReadiness.Ready = false
+			} else if len(cfg.KeepRoutes) > 0 && keepReport != nil && keepReport.State == "down" {
+				errMsg := keepReport.Error
+				if errMsg == "" {
+					errMsg = "down"
+				}
+				agentReadiness.Issues = append(agentReadiness.Issues, "keep-agent down: "+errMsg)
+				sort.Strings(agentReadiness.Issues)
+				agentReadiness.Ready = false
+			}
 		}
 	}
 
@@ -279,6 +316,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		CAS:              casRes,
 		Storage:          storage,
 		Telemetry:        tel,
+		KeepAgent:        keepReport,
 		GateReadiness:    readiness,
 		AgentReadiness:   agentReadiness,
 		Healthy:          healthy,
@@ -560,7 +598,7 @@ func configHasAgent(cfg *daemon.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	if len(cfg.AgentEngines) > 0 || cfg.HerdrSocket != "" {
+	if len(cfg.AgentEngines) > 0 || cfg.HerdrSocket != "" || len(cfg.KeepRoutes) > 0 {
 		return true
 	}
 	for _, kv := range cfg.Capacities {
@@ -754,6 +792,30 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 		if len(ar.Issues) > 0 {
 			fmt.Fprintf(w, "agent_issues: %s\n", strings.Join(ar.Issues, "; "))
 		}
+	}
+	if ka := rep.KeepAgent; ka != nil {
+		fmt.Fprintf(w, "keep_agent: state=%s socket=%s", ka.State, ka.Socket)
+		if ka.Epoch > 0 {
+			fmt.Fprintf(w, " epoch=%d", ka.Epoch)
+		}
+		if ka.Error != "" {
+			fmt.Fprintf(w, " error=%q", ka.Error)
+		}
+		fmt.Fprintln(w)
+	}
+}
+
+func defaultProbeKeepAgent(ctx context.Context, sock string) *keepAgentReport {
+	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	st, err := agentexec.NewKeepClient(sock).Status(pCtx)
+	if err != nil {
+		return &keepAgentReport{Socket: sock, State: "down", Error: firstLineLimited(err.Error(), 160)}
+	}
+	return &keepAgentReport{
+		Socket: sock,
+		State:  st.CanonicalState(),
+		Epoch:  st.Epoch,
 	}
 }
 

@@ -10,6 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"path/filepath"
+	"regexp"
 	"sort"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -118,15 +121,47 @@ var HoldKeys = []string{"registry", "web_lock", "toolchain", "pg"}
 
 // Spec is the node's spec, fields in the order of section 3.3.
 type Spec struct {
-	V               int             `json:"v"`
-	Name            string          `json:"name"`
-	CellID          string          `json:"cell_id"`
-	Labels          []string        `json:"labels"`
-	ResourcesTotal  Resources       `json:"resources_total"`
-	CapacitiesTotal Ordered[int64]  `json:"capacities_total"`
-	TmpfsBudgetMB   int64           `json:"tmpfs_budget_mb"`
-	Holds           Ordered[string] `json:"holds"`
-	Versions        Ordered[string] `json:"versions,omitempty"`
+	V               int               `json:"v"`
+	Name            string            `json:"name"`
+	CellID          string            `json:"cell_id"`
+	Labels          []string          `json:"labels"`
+	ResourcesTotal  Resources         `json:"resources_total"`
+	CapacitiesTotal Ordered[int64]    `json:"capacities_total"`
+	TmpfsBudgetMB   int64             `json:"tmpfs_budget_mb"`
+	Holds           Ordered[string]   `json:"holds"`
+	Versions        Ordered[string]   `json:"versions,omitempty"`
+	KeepAgentSocket string            `json:"keep_agent_socket,omitempty"`
+	KeepRoutes      map[string]string `json:"keep_routes,omitempty"`
+}
+
+var keepRouteRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+
+// ValidKeepRoute reports whether name matches Keep's route grammar
+// ([a-z0-9][a-z0-9._-]{0,63}).
+func ValidKeepRoute(name string) bool { return keepRouteRE.MatchString(name) }
+
+// ValidateKeepConfig validates optional local keep-agent settings: any socket
+// must be a clean absolute path below "/", every keep_routes entry must name a
+// valid engine and Keep route, and non-empty keep_routes requires
+// keep_agent_socket.
+func ValidateKeepConfig(socket string, routes map[string]string) error {
+	if socket != "" {
+		if !filepath.IsAbs(socket) || filepath.Clean(socket) != socket || socket == "/" {
+			return fmt.Errorf("keep_agent_socket %q must be a clean absolute path below /", socket)
+		}
+	}
+	for eng, route := range routes {
+		if !proto.ValidEngine(eng) {
+			return fmt.Errorf("keep_routes: invalid engine %q", eng)
+		}
+		if !ValidKeepRoute(route) {
+			return fmt.Errorf("keep_routes[%s]: invalid route %q", eng, route)
+		}
+	}
+	if len(routes) > 0 && socket == "" {
+		return errors.New("keep_routes requires keep_agent_socket")
+	}
+	return nil
 }
 
 // Parse reads a spec, keeping key orders.
@@ -141,6 +176,9 @@ func Parse(b []byte) (*Spec, error) {
 	if s.V != 1 {
 		return nil, fmt.Errorf("spec: version %d", s.V)
 	}
+	if err := ValidateKeepConfig(s.KeepAgentSocket, s.KeepRoutes); err != nil {
+		return nil, fmt.Errorf("spec: %w", err)
+	}
 	return &s, nil
 }
 
@@ -151,6 +189,7 @@ func (s *Spec) Clone() *Spec {
 	c.CapacitiesTotal = append(Ordered[int64](nil), s.CapacitiesTotal...)
 	c.Holds = append(Ordered[string](nil), s.Holds...)
 	c.Versions = append(Ordered[string](nil), s.Versions...)
+	c.KeepRoutes = maps.Clone(s.KeepRoutes)
 	return &c
 }
 
@@ -292,6 +331,9 @@ func (s *Spec) EffectiveHoldsMap() map[string]string {
 func (s *Spec) Marshal() ([]byte, error) {
 	c := s.Clone()
 	c.V = 1
+	if err := ValidateKeepConfig(c.KeepAgentSocket, c.KeepRoutes); err != nil {
+		return nil, fmt.Errorf("spec: %w", err)
+	}
 	if c.Labels == nil {
 		c.Labels = []string{}
 	}

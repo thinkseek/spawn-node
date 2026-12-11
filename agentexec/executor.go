@@ -82,6 +82,14 @@ type Config struct {
 	HerdrSocket string
 	Herdr       HerdrAPI // optional injected client (tests)
 
+	// Optional local keep-agent credential leasing. When KeepRoutes names an
+	// engine, runtime-2 acquires a per-job Keep lease instead of requiring a
+	// static EngineHomes entry for that engine.
+	KeepAgentSocket string
+	KeepRoutes      map[string]string
+	Keep            KeepClient    // optional injected client (tests)
+	KeepLeaseTTL    time.Duration // optional lease TTL override (0: DefaultKeepLeaseTTL)
+
 	// Agent runtime 2 (grants with a workspace, AR-5C §4.3).
 	//
 	// Jail starts engines under bwrap; nil on a node without one, which
@@ -187,6 +195,7 @@ type Executor struct {
 	homes      map[string]string
 	pins       map[string]HomePin // the homes' pins (the daemon owns the handles)
 	jail       *Jail              // the agent jail in force (nil: none); a reload swaps it with the homes
+	keep       KeepClient         // default UDS keep-agent client when KeepAgentSocket is set
 
 	// live holds every job whose charges are not released: running,
 	// settling after its lease ended, or tainted (exit never confirmed:
@@ -263,11 +272,17 @@ func New(cfg Config) (*Executor, error) {
 	for k, v := range cfg.Capacities {
 		caps[k] = v
 	}
+	cfg.KeepRoutes = maps.Clone(cfg.KeepRoutes)
+	var keepClient KeepClient
+	if cfg.Keep == nil && cfg.KeepAgentSocket != "" {
+		keepClient = NewKeepClient(cfg.KeepAgentSocket)
+	}
 	e := &Executor{
 		cfg:        cfg,
 		capacities: caps,
 		used:       map[string]int64{},
 		jail:       cfg.Jail,
+		keep:       keepClient,
 		live:       map[proto.JobEpoch]*Job{},
 		launches:   map[proto.JobEpoch]launchRecord{},
 		stop:       make(chan struct{}),
@@ -741,6 +756,9 @@ func (j *Job) buildWorkerEnv(tmpDir string) ([]string, map[string]string, error)
 	for k, v := range j.g.Env {
 		envMap[k] = v
 	}
+	if err := j.applyKeepEnv(envMap); err != nil {
+		return nil, nil, err
+	}
 	// The launch identity the reaper matches: set last, so no grant env
 	// can borrow another job's.
 	for _, kv := range j.markers() {
@@ -884,12 +902,14 @@ func (j *Job) run() {
 		} else {
 			j.e.taint(j)
 		}
+		j.finishKeepLease()
 		close(j.done)
 		r := j.getReason()
 		if r != leases.KillFenced && r != leases.KillRevoked && r != leases.KillDrainTimeout {
 			j.e.cfg.OnFinished(proto.JobEpoch{JobID: j.g.JobID, LeaseEpoch: j.g.LeaseEpoch})
 		}
 	}()
+	j.startKeepRenew()
 
 	tmpDir := filepath.Join(j.workDir, ".tmp")
 	if j.r2 == nil {
@@ -1535,6 +1555,7 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		// No outcome at all (the gateway refuses such a result).
 		wrapErr, ret = result.WrapSandboxFailed, nil
 	}
+	j.noteKeepOutcome(exitCode, reason != "" || wrapErr != "" || sig != nil, logText)
 	elapsed := j.e.cfg.Now().Sub(j.started)
 	if elapsed < 0 {
 		elapsed = 0

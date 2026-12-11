@@ -165,7 +165,7 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 	// The jail is staged again whenever there are engine homes (or a jail
 	// in force): a symlinked home may resolve elsewhere with the map
 	// unchanged; the new jail masks its new target's parent.
-	if len(next.AgentEngineHomes) > 0 || (n.AgentExecutor != nil && n.AgentExecutor.Jail() != nil) {
+	if len(next.AgentEngineHomes) > 0 || len(next.KeepRoutes) > 0 || (n.AgentExecutor != nil && n.AgentExecutor.Jail() != nil) {
 		if reason := n.stageJail(ctx, st); reason != "" {
 			return n.reloadFailed(reason)
 		}

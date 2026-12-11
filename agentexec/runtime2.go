@@ -157,6 +157,8 @@ type r2 struct {
 	// lastUsageID is the pusher's id of the last usage event queued: the
 	// result waits for the gateway to settle up to it (awaitUsageAck).
 	lastUsageID uint64
+	// keep holds this job's optional local keep-agent credential lease.
+	keep *keepRunState
 }
 
 func refuse(format string, a ...any) error {
@@ -202,17 +204,22 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	e.mu.Lock()
 	home, pin, jail := e.homes[in.Engine], e.pins[in.Engine], e.jail // one generation
 	e.mu.Unlock()
-	if home == "" {
-		return nil, refuse("%s: no engine home for %s", proto.UnreadyExecutorMissing, in.Engine)
-	}
-	if pin.Pinned() {
-		// Still the directory staged: no component of its path swapped
-		// for a symlink, no other directory in its place.
-		if err := pin.Check(home); err != nil {
-			return nil, refuse("%s: engine home of %s: %v", proto.UnreadyExecutorMissing, in.Engine, err)
+	keepRoute := e.keepRoute(in.Engine)
+	if keepRoute == "" {
+		if home == "" {
+			return nil, refuse("%s: no engine home for %s", proto.UnreadyExecutorMissing, in.Engine)
 		}
-	} else if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
-		return nil, refuse("%s: engine home of %s is not a directory", proto.UnreadyExecutorMissing, in.Engine)
+		if pin.Pinned() {
+			// Still the directory staged: no component of its path swapped
+			// for a symlink, no other directory in its place.
+			if err := pin.Check(home); err != nil {
+				return nil, refuse("%s: engine home of %s: %v", proto.UnreadyExecutorMissing, in.Engine, err)
+			}
+		} else if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
+			return nil, refuse("%s: engine home of %s is not a directory", proto.UnreadyExecutorMissing, in.Engine)
+		}
+	} else if e.keepClient() == nil {
+		return nil, refuse("%s: keep route %s for %s has no keep-agent client", proto.UnreadyExecutorMissing, keepRoute, in.Engine)
 	}
 	unattended := in.PromptMode == "oneshot"
 	if unattended && jail == nil {
@@ -244,6 +251,10 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
 	st := &r2{ask: ask, home: home, pin: pin, jail: jail, unattended: unattended}
 	undo := func() {
+		if st.keep != nil && st.keep.lease != nil {
+			releaseKeepLease(st.keep.client, st.keep.lease.LeaseID(), e.cfg.Logf)
+			st.keep = nil
+		}
 		e.release(charges)
 		if st.reserved {
 			e.cfg.Tiers.Release(id)
@@ -296,6 +307,18 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 			undo()
 			return nil, err
 		}
+	}
+	if keepRoute != "" {
+		kState, kHome, err := e.acquireKeepForJob(g, in, keepRoute, st.dir)
+		if err != nil {
+			undo()
+			_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
+			return nil, refuse("keep lease for %s (route %s): %v", in.Engine, keepRoute, err)
+		}
+		st.keep = kState
+		st.home = kHome
+		st.pin = HomePin{}
+		home = kHome
 	}
 	// Crash-safe resume / cross-host failover (spawn-node#32): a grant
 	// naming snapshot_digest restores the checkpoint workspace via cassync
@@ -481,10 +504,18 @@ func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 	if p, err := lookEngine(l.Engine[0], j.e.cfg.Path); err == nil {
 		l.Visible = append(l.Visible, p)
 	}
-	// The socket this very job's terminal runs under: its directory is
+	// The socket this very job's terminal runs under and host Keep dirs:
 	// hidden whatever the static mask set says (a reachable spawn-hc lets
-	// the engine open an unjailed pane: probe H5).
-	l.Masks = HerdrMaskDirs(st.herdrSock, nil)
+	// the engine open an unjailed pane: probe H5; host Keep dirs hold
+	// keep-agent.sock, static secrets and other jobs' leases).
+	l.Masks = append(HerdrMaskDirs(st.herdrSock, nil), KeepMaskDirs(j.e.cfg.KeepAgentSocket, j.e.cfg.Home, nil)...)
+	if st.keep != nil && st.keep.lease != nil && st.keep.lease.Dir != "" {
+		ld := filepath.Clean(st.keep.lease.Dir)
+		if filepath.IsAbs(ld) && ld != "/" && ld != st.home &&
+			!withinDir(ld, st.dir) && (mirror == "" || !withinDir(ld, mirror)) && !withinDir(ld, self) {
+			l.Masks = append(l.Masks, ld)
+		}
+	}
 	return st.jail.Argv(l)
 }
 
@@ -804,6 +835,11 @@ func (j *Job) r2Done() {
 	}
 	if err := safedir.RemovePath(ContextDir(st.dir), j.e.cfg.fsOf); err != nil {
 		j.logf("remove context pack: %v", err)
+	}
+	if st.keep != nil && st.keep.ephemeralHome != "" {
+		if err := safedir.RemovePath(st.keep.ephemeralHome, j.e.cfg.fsOf); err != nil {
+			j.logf("remove ephemeral keep home: %v", err)
+		}
 	}
 	if st.reserved {
 		j.e.cfg.Tiers.Release(id)

@@ -467,7 +467,8 @@ type MaskSet struct {
 	XDGConfigHome   string   // "": <home>/.config
 	XDGRuntimeDir   string   // herdr-core and the user's sockets
 	HerdrSocket     string   // the configured spawn-hc socket ("": discovered)
-	Environ         []string // the daemon's environment (where herdr-core sockets are discovered)
+	KeepAgentSocket string   // the configured keep-agent socket ("": none)
+	Environ         []string // the daemon's environment (where herdr-core/keep sockets are discovered)
 }
 
 // Masks lists s's paths, plus /tmp, /dev/shm, $XDG_CONFIG_HOME/herdr and
@@ -487,6 +488,7 @@ func (s MaskSet) Masks() []string {
 	add(s.ForbidReadable...)
 	add("/tmp", "/dev/shm")
 	add(HerdrMaskDirs(s.HerdrSocket, s.Environ)...)
+	add(KeepMaskDirs(s.KeepAgentSocket, s.Home, s.Environ)...)
 	cfg := s.XDGConfigHome
 	if cfg == "" && s.Home != "" {
 		cfg = filepath.Join(s.Home, ".config")
@@ -548,6 +550,57 @@ func HerdrMaskDirs(sock string, environ []string) []string {
 			add(filepath.Join(t, "herdr-core"))
 		}
 		add(filepath.Join(os.TempDir(), "herdr-core"))
+	}
+	return out
+}
+
+// KeepMaskDirs returns the host Keep directories that must be masked inside
+// the agent jail so an engine cannot access keep-agent.sock, keepd.sock,
+// static secrets, or other jobs' leases. A job's own Launch.Home (e.g. a CLI
+// lease.Home or ephemeral per-job home) is bound afterward per bwrap's
+// last-mount-wins rule.
+func KeepMaskDirs(sock, home string, environ []string) []string {
+	env := map[string]string{}
+	for _, kv := range environ {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(d string) {
+		d = filepath.Clean(d)
+		if !filepath.IsAbs(d) || d == "/" {
+			return
+		}
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+		if real, err := filepath.EvalSymlinks(d); err == nil && real != d && real != "/" && !seen[real] {
+			seen[real] = true
+			out = append(out, real)
+		}
+	}
+	for _, s := range []string{sock, env["SPAWN_KEEP_AGENT_SOCKET"]} {
+		if s = strings.TrimSpace(s); s != "" {
+			add(filepath.Dir(s))
+		}
+	}
+	uid := strconv.Itoa(os.Getuid())
+	add(filepath.Join("/run/user", uid, "keep"))
+	add(filepath.Join("/run/user", uid, "keep-agent"))
+	if x := env["XDG_RUNTIME_DIR"]; x != "" {
+		add(filepath.Join(x, "keep"))
+		add(filepath.Join(x, "keep-agent"))
+	}
+	add("/run/keep")
+	add("/run/keep-jobs")
+	if home == "" {
+		home = env["HOME"]
+	}
+	if h := filepath.Clean(home); home != "" && filepath.IsAbs(h) && h != "/" {
+		add(filepath.Join(h, ".keep"))
 	}
 	return out
 }
