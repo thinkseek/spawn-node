@@ -129,8 +129,14 @@ jobs:
           fi
 
       - name: Compile Python scripts
-        run: python3 -m py_compile scripts/check-docs.py scripts/ci-go-test-summary.py
+        run: python3 -m py_compile scripts/check-docs.py scripts/ci-go-test-summary.py scripts/check-code-health.py
 
       - name: ShellCheck
-        # scripts/*.sh already includes scripts/test-check-docs.sh.
+        # scripts/*.sh covers scripts/test-check-docs.sh and scripts/test-check-code-health.sh.
         run: shellcheck scripts/*.sh
+
+      - name: Code health gate
+        run: python3 -I scripts/check-code-health.py --enforce
+
+      - name: Code health self-tests
+        run: bash scripts/test-check-code-health.sh
