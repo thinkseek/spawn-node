@@ -1289,9 +1289,13 @@ loop:
 	}
 	if wrapErr == "" && j.getReason() == "" && exitCode == nil && j.signal() == nil {
 		// spawn-hc reported the pane finished with neither an exit code
-		// nor a signal: no outcome to publish, none is made up.
+		// nor a signal: no outcome to publish, none is made up. A pane an
+		// external terminal.kill ended is no sandbox fault.
 		j.appendLog("the pane ended without an exit code or a signal: no outcome")
 		wrapErr, handoff = result.WrapSandboxFailed, nil
+		if j.paneKilled() {
+			wrapErr = result.WrapPaneKilled
+		}
 	}
 	if j.e.cfg.Pusher != nil {
 		usedUsage := j.r2 != nil && j.r2.usageSent && !j.usageFailed
@@ -1474,6 +1478,14 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 
 	reason := j.getReason()
 	sig := j.signal()
+	// fault is what a run ending with no outcome of its own and no work
+	// returned publishes: pane_killed for a pane an external terminal.kill
+	// ended (spawn-hc's "killed" reason), sandbox_failed otherwise. Never the
+	// other way round: a killed pane is no sandbox fault.
+	fault := result.WrapSandboxFailed
+	if wrapErr == "" && j.paneKilled() {
+		fault = result.WrapPaneKilled
+	}
 	var ret *result.AgentReturn
 	switch w := killedFor(reason); {
 	case w != "":
@@ -1490,7 +1502,7 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		// Not settled, drained, acknowledged and committed: a hand-back on
 		// disk is not returned.
 		if wrapErr == "" && reason == "" {
-			wrapErr = result.WrapSandboxFailed
+			wrapErr = fault
 		}
 	case j.r2 != nil:
 		r, engineSig, err := j.agentReturn()
@@ -1502,9 +1514,9 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 			}
 		case wrapErr == "" && reason == "" && !errors.Is(err, os.ErrNotExist):
 			j.logf("agent return: %v", err)
-			wrapErr = result.WrapSandboxFailed
+			wrapErr = fault
 		case wrapErr == "" && reason == "":
-			wrapErr = result.WrapSandboxFailed // the wrapper handed nothing back
+			wrapErr = fault // the wrapper handed nothing back
 		}
 	}
 	// The result's wire, checked again on what is published (the
@@ -1633,6 +1645,15 @@ func abnormalEnd(reason string) bool {
 		return true
 	}
 	return false
+}
+
+// paneKilled reports a runtime-2 run an external terminal.kill ended: the
+// pane is gone with spawn-hc's "killed" reason, no kill reason of the
+// node's own (a drain, a timeout, a watchdog kill) ended it, and its usage
+// was not failed. Such a run returns no work, but it is no sandbox fault:
+// the result says pane_killed, never sandbox_failed.
+func (j *Job) paneKilled() bool {
+	return j.r2 != nil && !j.usageFailed && j.getReason() == "" && j.lost() == "killed"
 }
 
 // lost is spawn-hc's reason for the pane's end ("" when none).

@@ -30,6 +30,11 @@ const (
 	WrapPopulateFailed        = "populate_failed"
 	WrapSandboxFailed         = "sandbox_failed"
 	WrapTmpfsBudgetExceeded   = "tmpfs_budget_exceeded"
+	// WrapPaneKilled: an agent pane an external terminal.kill ended
+	// (spawn-hc's "killed" reason) without handing work back. Not a sandbox
+	// fault: the kill stays distinct from one. (Rust
+	// spawn_core::node_proto::result::PANE_KILLED.)
+	WrapPaneKilled = "pane_killed"
 	// WrapScratchBudgetExceeded: the watchdog killed an L1 job because its
 	// data mount fell under half its floor (D2); it is requeued elsewhere.
 	WrapScratchBudgetExceeded = "scratch_budget_exceeded"
