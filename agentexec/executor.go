@@ -71,6 +71,7 @@ type Config struct {
 	Node           string
 	Tier           string
 	BootID         string
+	NodeID         string // stamped as spawn_node_id: ReconcileDetached never kills another node's panes
 	Capacities     map[string]int64
 	Engines        map[string]string // optional explicit binary per engine
 	Path           string
@@ -955,6 +956,9 @@ func (j *Job) run() {
 			"spawn_engine":    j.in.Engine,
 		},
 		Env: envMap,
+	}
+	if j.e.cfg.NodeID != "" {
+		req.Labels["spawn_node_id"] = j.e.cfg.NodeID
 	}
 	if t := procTicksNow(); t > launchSlackTicks {
 		j.minStartTick = t - launchSlackTicks

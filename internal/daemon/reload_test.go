@@ -279,7 +279,8 @@ func TestReloadAgentEngines(t *testing.T) {
 	bin := makePortableEngineScript(t, "claude")
 	enrolled := []byte(`{"v":1,"name":"mac24","cell_id":"c0","labels":["darwin"],"resources_total":{"cores":12,"mem_mb":65536,"disk_mb":500000},"capacities_total":{"gate_sandbox":1},"tmpfs_budget_mb":4096}`)
 	path := filepath.Join(t.TempDir(), "node.json")
-	writeConfig(t, path, `{"sandbox":"direct-unsafe","agent_engines":{"claude":"`+bin+`"}}`)
+	hs := `"herdr_socket":"` + noHerdr(t.TempDir()) + `",` // a restart-only key: the same in every body
+	writeConfig(t, path, `{`+hs+`"sandbox":"direct-unsafe","agent_engines":{"claude":"`+bin+`"}}`)
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -294,7 +295,7 @@ func TestReloadAgentEngines(t *testing.T) {
 			return agentexec.EngineProbeResult{Engine: engine, OK: true, Binary: b, Version: engine + " 1.0"}
 		}
 	})
-	writeConfig(t, path, `{"sandbox":"direct-unsafe","agent_engines":{"claude":"`+bin+`","codex":"`+bin+`"},"capacities_total":{"gate_sandbox":1,"agent_claude":2}}`)
+	writeConfig(t, path, `{`+hs+`"sandbox":"direct-unsafe","agent_engines":{"claude":"`+bin+`","codex":"`+bin+`"},"capacities_total":{"gate_sandbox":1,"agent_claude":2}}`)
 	if res := d.Reload(context.Background(), path); res.Event != EventReloaded || !slices.Equal(res.Keys, []string{"agent_engines", "capacities_total"}) {
 		t.Fatalf("reload = %+v", res)
 	}

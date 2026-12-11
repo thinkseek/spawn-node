@@ -872,6 +872,12 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	snapMaterializer, checkpointPusher := newHotReloadAdapters(o, n, primary, logf)
+	// A node with no spawn-hc configured that never recorded a launch
+	// owns no detached pane: it must not discover the host's spawn-hc
+	// and settle (kill) another spawn-node's panes as its own.
+	launchesPath := filepath.Join(st.Dir, agentexec.LaunchesFile)
+	_, lerr := os.Stat(launchesPath)
+	detached := len(c.AgentEngines) > 0 || c.HerdrSocket != "" || o.HerdrClient != nil || !os.IsNotExist(lerr)
 	n.AgentExecutor, err = agentexec.New(agentexec.Config{
 		WorkRoot:             agentWorkRoot,
 		ForbiddenRoots:       []string{st.Dir, filepath.Join(o.Root, "cas")},
@@ -879,6 +885,7 @@ func Run(ctx context.Context, o Options) error {
 		Node:                 effSpec.Name,
 		Tier:                 tierOf(effSpec, c),
 		BootID:               bootID,
+		NodeID:               n.nodeID,
 		Capacities:           agentCaps,
 		Engines:              engines,
 		Path:                 c.GatePath,
@@ -899,7 +906,7 @@ func Run(ctx context.Context, o Options) error {
 		Watchdog:             n.Watchdog,
 		Logf:                 logf,
 		OnFault:              n.MarkTelemetryDirty,
-		LaunchesPath:         filepath.Join(st.Dir, agentexec.LaunchesFile),
+		LaunchesPath:         launchesPath,
 		HandoverPath:         filepath.Join(st.Dir, hotreload.ManifestFile),
 		HandoverGrants:       n.Leases.SignedGrants,
 		SnapshotMaterializer: snapMaterializer,
@@ -931,17 +938,19 @@ func Run(ctx context.Context, o Options) error {
 	// Agents a previous run left behind are settled (or held, tainted)
 	// before the first sweep and the first beat: their directories and
 	// capacity are never handed out while they may run.
-	if err := n.AgentExecutor.ReconcileDetached(ctx, func(je proto.JobEpoch) bool {
-		if handoverEpochs[je] {
-			return true // PR-C2 handover session: Adopt re-attaches it
+	if detached {
+		if err := n.AgentExecutor.ReconcileDetached(ctx, func(je proto.JobEpoch) bool {
+			if handoverEpochs[je] {
+				return true // PR-C2 handover session: Adopt re-attaches it
+			}
+			running, _ := n.Leases.Snapshot()
+			return slices.ContainsFunc(running, func(h leases.Held) bool { return h.JobEpoch == je })
+		}); err != nil {
+			// The launches file unreadable: which agents may still run, and
+			// whose directories they use, is unknown. Nothing is swept and no
+			// job admitted.
+			return fmt.Errorf("startup: reconcile agents left by the last run: %w", err)
 		}
-		running, _ := n.Leases.Snapshot()
-		return slices.ContainsFunc(running, func(h leases.Held) bool { return h.JobEpoch == je })
-	}); err != nil {
-		// The launches file unreadable: which agents may still run, and
-		// whose directories they use, is unknown. Nothing is swept and no
-		// job admitted.
-		return fmt.Errorf("startup: reconcile agents left by the last run: %w", err)
 	}
 	// PR-C2 Executor.Adopt: reconnect the live detached spawn-hc sessions
 	// whose leases the persisted lease table still holds, plus the
@@ -956,9 +965,11 @@ func Run(ctx context.Context, o Options) error {
 	for je := range handoverEpochs {
 		heldLeases[je] = true
 	}
-	adoptRep, err := n.AgentExecutor.Adopt(ctx, heldLeases)
-	if err != nil {
-		return fmt.Errorf("startup: adopt detached agents: %w", err)
+	var adoptRep *hotreload.Report
+	if detached {
+		if adoptRep, err = n.AgentExecutor.Adopt(ctx, heldLeases); err != nil {
+			return fmt.Errorf("startup: adopt detached agents: %w", err)
+		}
 	}
 	// Re-register the handover leases in this boot's lease table from the
 	// signed grants persisted in the manifest, so the re-attached Jobs'

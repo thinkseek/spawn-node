@@ -291,6 +291,37 @@ func TestReconcileDetachedClearsConfirmed(t *testing.T) {
 	waitDone(t, j, 5*time.Second, "job did not stop")
 }
 
+// Another spawn-node's labelled pane on the same spawn-hc is never
+// settled as a launch left behind; this node's own, and an unowned
+// (pre-spawn_node_id) one, still are.
+func TestReconcileDetachedLeavesOtherNodesPanes(t *testing.T) {
+	owned := func(job, node string) map[string]string {
+		l := launchLabels(job, "1", "nonce-"+job)
+		if node != "" {
+			l["spawn_node_id"] = node
+		}
+		return l
+	}
+	api := newDetachedHerdr(true, map[string]map[string]string{
+		"a-other":   owned("agent-other1", "node-b"),
+		"a-mine":    owned("agent-mine01", "node-a"),
+		"a-unowned": owned("agent-legacy", ""),
+	})
+	exec := newSettleExec(t, api, func(c *agentexec.Config) {
+		c.LaunchesPath = filepath.Join(t.TempDir(), agentexec.LaunchesFile)
+		c.NodeID = "node-a"
+	})
+	reconcile(t, exec, 2*time.Second)
+	if slices.Contains(api.killed, "a-other") || slices.Contains(api.removed, "a-other") {
+		t.Fatalf("another node's pane was settled: killed %v removed %v", api.killed, api.removed)
+	}
+	for _, a := range []string{"a-mine", "a-unowned"} {
+		if !slices.Contains(api.killed, a) {
+			t.Fatalf("%s not killed: %v", a, api.killed)
+		}
+	}
+}
+
 // P1-5: a lease still running (leased) is never reconciled as detached.
 func TestReconcileDetachedSkipsLeased(t *testing.T) {
 	path := writeDetached(t, t.TempDir())

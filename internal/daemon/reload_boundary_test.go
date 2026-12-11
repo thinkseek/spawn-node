@@ -140,7 +140,8 @@ func TestReloadLogsNoConfigValues(t *testing.T) {
 	bin := makePortableEngineScript(t, "claude")
 	enrolled := []byte(`{"v":1,"name":"mac24","cell_id":"c0","labels":["darwin"],"resources_total":{"cores":12,"mem_mb":65536,"disk_mb":500000},"capacities_total":{"gate_sandbox":1},"tmpfs_budget_mb":4096}`)
 	path := filepath.Join(t.TempDir(), "node.json")
-	writeConfig(t, path, `{"sandbox":"direct-unsafe","agent_engines":{"claude":"`+bin+`"}}`)
+	hs := `"herdr_socket":"` + noHerdr(t.TempDir()) + `",` // a restart-only key: the same in every body
+	writeConfig(t, path, `{`+hs+`"sandbox":"direct-unsafe","agent_engines":{"claude":"`+bin+`"}}`)
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -161,12 +162,12 @@ func TestReloadLogsNoConfigValues(t *testing.T) {
 	gone := "/nonexistent/" + sentinel + "/codex"
 	huge := strings.Repeat(sentinel, 70<<10/len(sentinel))
 	for _, tc := range []struct{ body, event string }{
-		{`{"sandbox":"direct-unsafe","agent_engines":{"claude":"` + bin + `","codex":"` + gone + `"}}`, EventReloaded},
-		{`{"sandbox":"direct-unsafe","agent_engines":{"codex":"` + gone + `"},"labels":["` + huge + `"]}`, EventReloadFailed},
-		{`{"sandbox":"direct-unsafe","drain_timeout":"` + sentinel + `"}`, EventReloadFailed},
-		{`{"sandbox":"direct-unsafe","gate_cap_mb":"` + sentinel + `"}`, EventReloadFailed},
-		{`{"sandbox":"direct-unsafe","pg_dsn":"postgres://u:` + sentinel + `@db/x","work_root":"/` + sentinel + `"}`, EventReloadRefused},
-		{`{"sandbox":"direct-unsafe"} {"x":"` + sentinel + `"}`, EventReloadFailed},
+		{`{` + hs + `"sandbox":"direct-unsafe","agent_engines":{"claude":"` + bin + `","codex":"` + gone + `"}}`, EventReloaded},
+		{`{` + hs + `"sandbox":"direct-unsafe","agent_engines":{"codex":"` + gone + `"},"labels":["` + huge + `"]}`, EventReloadFailed},
+		{`{` + hs + `"sandbox":"direct-unsafe","drain_timeout":"` + sentinel + `"}`, EventReloadFailed},
+		{`{` + hs + `"sandbox":"direct-unsafe","gate_cap_mb":"` + sentinel + `"}`, EventReloadFailed},
+		{`{` + hs + `"sandbox":"direct-unsafe","pg_dsn":"postgres://u:` + sentinel + `@db/x","work_root":"/` + sentinel + `"}`, EventReloadRefused},
+		{`{` + hs + `"sandbox":"direct-unsafe"} {"x":"` + sentinel + `"}`, EventReloadFailed},
 	} {
 		writeConfig(t, path, tc.body)
 		if res := d.Reload(context.Background(), path); res.Event != tc.event {

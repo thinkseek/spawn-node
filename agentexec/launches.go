@@ -278,6 +278,9 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 			if !isLocalTerminalAddr(p.Address) {
 				continue // another machine's pane
 			}
+			if owner := p.Labels["spawn_node_id"]; owner != "" && e.cfg.NodeID != "" && owner != e.cfg.NodeID {
+				continue // another spawn-node's pane on this spawn-hc
+			}
 			epoch, perr := strconv.ParseUint(p.Labels["spawn_job_epoch"], 10, 64)
 			r := launchRecord{JobID: p.Labels["spawn_job_id"], LeaseEpoch: epoch, Launch: p.Labels["spawn_launch"], HerdrAddr: p.Address}
 			if r.JobID == "" || r.Launch == "" || perr != nil {
