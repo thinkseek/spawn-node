@@ -97,7 +97,9 @@ func ResolveEngine(engine, configured, path string) (string, error) {
 func claudeEngine(engine string) bool { return engine == "claude" }
 
 // unattendedEngines are the engines that can run without an operator.
-func unattendedEngine(engine string) bool { return engine == "claude" || engine == "codex" }
+func unattendedEngine(engine string) bool {
+	return engine == "claude" || engine == "codex" || engine == "agy"
+}
 
 // ClaudeConfigDir is a Claude engine home's config directory: the home
 // itself when settings.json sits directly in it (a CLAUDE_CONFIG_DIR, as
@@ -364,12 +366,21 @@ func (j *Job) r2Env(env map[string]string) {
 	}
 }
 
+// agyUnattendedSettings is the inline --settings JSON for an unattended agy
+// print run: every tool call auto-proceeds and the feedback survey is off
+// so the non-interactive turn never blocks on UI. The staged engine home
+// (HOME=st.home) carries agy's login under .gemini/antigravity-cli.
+const agyUnattendedSettings = `{"toolPermission":"always-proceed","showFeedbackSurvey":false}`
+
 // r2EngineArgv is the engine's argv: unattended Claude runs
 // `-p --dangerously-skip-permissions --setting-sources user --session-id
 // <uuid> [--model M] <prompt>`; attended Claude has no -p, no skip and gets
 // its prompt through the pane. Claude reads user settings only: the engine
 // home configures it (its model route included), never the workspace's
-// project settings. Codex runs `exec` unattended.
+// project settings. Codex runs `exec` unattended. Unattended agy runs
+// `agy -p <prompt>`: -p/--print takes the prompt as its own string argument
+// (it is not a boolean flag), so the prompt is passed inside the agy case
+// and the generic positional append adds none for agy.
 func (j *Job) r2EngineArgv() []string {
 	st, in := j.r2, j.in
 	a := []string{EngineBinary(in.Engine, j.engineBin)}
@@ -392,12 +403,23 @@ func (j *Job) r2EngineArgv() []string {
 		if in.Model != "" {
 			a = append(a, "--model", in.Model)
 		}
+	case in.Engine == "agy" && st.unattended:
+		a = append(a, "--dangerously-skip-permissions", "--settings", agyUnattendedSettings)
+		if in.ResumeNativeSessionID != "" {
+			a = append(a, "--conversation", in.ResumeNativeSessionID)
+		}
+		if in.Model != "" {
+			a = append(a, "--model", in.Model)
+		}
+		if in.InitialPrompt != "" {
+			a = append(a, "-p", in.InitialPrompt)
+		}
 	default:
 		if in.Model != "" {
 			a = append(a, "--model", in.Model)
 		}
 	}
-	if st.unattended && in.InitialPrompt != "" {
+	if st.unattended && in.InitialPrompt != "" && in.Engine != "agy" {
 		a = append(a, in.InitialPrompt)
 	}
 	return a

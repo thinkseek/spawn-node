@@ -344,9 +344,10 @@ func TestRuntime2Refusals(t *testing.T) {
 }
 
 // Unattended Claude: -p and skip-permissions, user settings only, the
-// session id, the model, the prompt last; codex runs exec. There is no
-// engine besides claude and codex: a backend (Seed through model-relay) is
-// the claude engine's home configuration, so "ccr" is no engine at all.
+// session id, the model, the prompt last; codex runs exec; agy runs print
+// with the prompt as -p's own argument. A backend (Seed through
+// model-relay) is the claude engine's home configuration, so "ccr" is no
+// engine at all.
 func TestRuntime2EngineArgv(t *testing.T) {
 	j := &Job{in: proto.AgentGrantInputs{Engine: "claude", Model: "claude-opus-5-5", InitialPrompt: "do it"},
 		r2: &r2{unattended: true, session: "s-1"}, engineBin: "/bin/claude"}
@@ -364,6 +365,124 @@ func TestRuntime2EngineArgv(t *testing.T) {
 	j.in.Engine, j.r2.unattended = "codex", true
 	if got := strings.Join(j.r2EngineArgv(), " "); got != "codex exec --dangerously-bypass-approvals-and-sandbox --model claude-opus-5-5 do it" {
 		t.Fatalf("codex unattended: %s", got)
+	}
+}
+
+// Unattended agy: -p/--print takes the prompt as its own string argument
+// (verified against agy 1.5.27: a bare "-p" fails with "flag needs an
+// argument: -p"), so the prompt is passed once, immediately after -p, and
+// never appended again as a positional.
+func TestRuntime2AgyUnattendedArgv(t *testing.T) {
+	if !unattendedEngine("agy") {
+		t.Fatal("agy must be an unattended engine")
+	}
+	for _, eng := range []string{"claude", "codex"} {
+		if !unattendedEngine(eng) {
+			t.Fatalf("%s must stay unattended", eng)
+		}
+	}
+	for _, eng := range []string{"ccr", "gemini", "opencode", "cursor-agent", ""} {
+		if unattendedEngine(eng) {
+			t.Fatalf("%q must not be an unattended engine", eng)
+		}
+	}
+	// The inline settings must be compact JSON carrying the two keys.
+	var settings map[string]any
+	if err := json.Unmarshal([]byte(agyUnattendedSettings), &settings); err != nil {
+		t.Fatalf("settings not JSON: %v", err)
+	}
+	if settings["toolPermission"] != "always-proceed" || settings["showFeedbackSurvey"] != false {
+		t.Fatalf("unexpected settings: %s", agyUnattendedSettings)
+	}
+
+	cases := []struct {
+		name string
+		in   proto.AgentGrantInputs
+		bin  string
+		want []string
+	}{
+		{
+			name: "model and prompt",
+			in:   proto.AgentGrantInputs{Engine: "agy", Model: "gemini-3-pro", InitialPrompt: "fix the bug"},
+			bin:  "/opt/agy/bin/agy",
+			want: []string{"/opt/agy/bin/agy", "--dangerously-skip-permissions", "--settings", agyUnattendedSettings,
+				"--model", "gemini-3-pro", "-p", "fix the bug"},
+		},
+		{
+			name: "conversation resume with one prompt",
+			in:   proto.AgentGrantInputs{Engine: "agy", Model: "gemini-3-pro", ResumeNativeSessionID: "conv-abc", InitialPrompt: "continue"},
+			bin:  "",
+			want: []string{"agy", "--dangerously-skip-permissions", "--settings", agyUnattendedSettings,
+				"--conversation", "conv-abc", "--model", "gemini-3-pro", "-p", "continue"},
+		},
+		{
+			name: "no model",
+			in:   proto.AgentGrantInputs{Engine: "agy", InitialPrompt: "hello"},
+			bin:  "agy",
+			want: []string{"agy", "--dangerously-skip-permissions", "--settings", agyUnattendedSettings, "-p", "hello"},
+		},
+		{
+			name: "resume without model or prompt",
+			in:   proto.AgentGrantInputs{Engine: "agy", ResumeNativeSessionID: "c1"},
+			bin:  "agy",
+			want: []string{"agy", "--dangerously-skip-permissions", "--settings", agyUnattendedSettings, "--conversation", "c1"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			j := &Job{in: tc.in, r2: &r2{unattended: true}, engineBin: tc.bin}
+			got := j.r2EngineArgv()
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("argv mismatch:\n got %#v\nwant %#v", got, tc.want)
+			}
+			// The prompt is -p's value exactly once and is not a trailing
+			// duplicate positional.
+			if tc.in.InitialPrompt != "" {
+				count := 0
+				for _, arg := range got {
+					if arg == tc.in.InitialPrompt {
+						count++
+					}
+				}
+				if count != 1 {
+					t.Fatalf("prompt appears %d times in %v", count, got)
+				}
+				i := slices.Index(got, "-p")
+				if i < 0 || i+1 >= len(got) || got[i+1] != tc.in.InitialPrompt {
+					t.Fatalf("-p must be immediately followed by the prompt: %v", got)
+				}
+				if got[len(got)-1] != tc.in.InitialPrompt {
+					t.Fatalf("prompt must be the final argument: %v", got)
+				}
+			}
+		})
+	}
+}
+
+// Unattended runs of engines not on the allow-list are refused at admission
+// even when a jail and an engine home are present.
+func TestRuntime2UnsupportedEngineOneshotRefused(t *testing.T) {
+	root := t.TempDir()
+	homes := map[string]string{}
+	for _, eng := range []string{"gemini", "ccr"} {
+		h := filepath.Join(root, "home-"+eng)
+		if err := os.MkdirAll(h, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		homes[eng] = h
+	}
+	e, err := New(Config{WorkRoot: root, Herdr: &procHerdr{}, EngineHomes: homes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.jail = &Jail{} // a jail is present; the engine gate must still refuse
+	for _, eng := range []string{"gemini", "ccr"} {
+		in := proto.AgentGrantInputs{Engine: eng, PromptMode: "oneshot", InitialPrompt: "hi"}
+		g := &proto.Grant{V: 1, JobID: "job-" + eng, LeaseEpoch: 1, Kind: proto.JobKindAgent}
+		if _, err := e.startRuntime2(g, in, filepath.Join(root, "result-"+eng)); err == nil ||
+			!strings.Contains(err.Error(), "runs attended only") {
+			t.Fatalf("%s oneshot: want attended-only refusal, got %v", eng, err)
+		}
 	}
 }
 
