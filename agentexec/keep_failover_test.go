@@ -26,7 +26,9 @@ func TestKeepQuotaAndAuthClassification(t *testing.T) {
 	}{
 		{"Error: RESOURCE_EXHAUSTED: Individual quota reached. Resets in 31h35m16s", "quota_exhausted", 86400},
 		{"RESOURCE_EXHAUSTED: quota_exhausted. Resets in 2m30s", "quota_exhausted", 150},
-		{`{"error_code": 429}`, "quota_exhausted", 3600},
+		{`{"error_code": 429}`, "rate_limited", 0},
+		{`{"error_code":429,"retry_after":7,"status":"RESOURCE_EXHAUSTED"}`, "rate_limited", 7},
+		{`{"error_code":429,"code":"insufficient_quota"}`, "quota_exhausted", 3600},
 		{"status: UNAUTHENTICATED (code 16)", "auth_broken", 0},
 		{"token exchange: invalid_grant", "auth_broken", 0},
 		{"Please sign in to continue", "auth_broken", 0},
