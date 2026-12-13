@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,8 @@ const (
 	wsOpPing   byte = 0x9
 	wsOpPong   byte = 0xA
 )
+
+var errBridgeBeatFirst = errors.New("bridge upgrade: beat_first")
 
 type wsConn struct {
 	conn    net.Conn
@@ -88,14 +91,18 @@ func dialBridgeWS(ctx context.Context, gw *transport.Gateway, signer Signer, pri
 		return nil, err
 	}
 	secKey := base64.StdEncoding.EncodeToString(nonce[:])
-	signedReq, err := signer.NewRequest(http.MethodGet, proto.TerminalBridgePath, nil)
+	signTarget := u.RequestURI()
+	if signTarget == "" {
+		signTarget = proto.TerminalBridgePath
+	}
+	signedReq, err := signer.NewRequest(http.MethodGet, signTarget, nil)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
 	// Through a plain-HTTP proxy the request target must be absolute-form;
 	// after a CONNECT tunnel (https) or on a direct dial it stays origin-form.
-	requestTarget := u.RequestURI()
+	requestTarget := signTarget
 	if tunnel.Proxy != nil && u.Scheme == "http" {
 		requestTarget = u.String()
 	}
@@ -116,10 +123,24 @@ func dialBridgeWS(ctx context.Context, gw *transport.Gateway, signer Signer, pri
 		return nil, err
 	}
 	if _, err := proto.VerifyBridgeUpgrade(primary, signedReq.Envelope, resp.StatusCode, resp.Header, secKey); err != nil {
+		var body []byte
 		if resp.Body != nil {
+			body, _ = io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 		}
 		_ = conn.Close()
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			var refusal struct {
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal(body, &refusal)
+			if resp.StatusCode == http.StatusConflict && refusal.Error == "beat_first" {
+				return nil, fmt.Errorf("%w (status %d)", errBridgeBeatFirst, resp.StatusCode)
+			}
+			if refusal.Error != "" {
+				return nil, fmt.Errorf("bridge upgrade failed (status %d %s)", resp.StatusCode, refusal.Error)
+			}
+		}
 		return nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})

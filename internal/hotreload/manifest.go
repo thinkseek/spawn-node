@@ -79,11 +79,19 @@ type Session struct {
 
 	// Genuine resume state the adopting process needs to re-attach the
 	// observation loop and continue the turn-checkpoint sequence.
-	// Engine is the agent engine id ("claude", "codex") for event building.
+	// Engine is the agent engine id ("claude", "codex", "agy") for event building.
 	Engine string `json:"engine,omitempty"`
 	// ConfigDir is the Claude config/tail directory the surviving engine's
 	// transcript lives under (the r2 configDir/tailDir).
 	ConfigDir string `json:"config_dir,omitempty"`
+	// AgyHome is the agy engine HOME directory whose
+	// .gemini/antigravity-cli/brain/<conv-uuid>/.system_generated/logs/transcript.jsonl
+	// the surviving agy engine writes to.
+	AgyHome string `json:"agy_home,omitempty"`
+	// StartedAtMs is the original job start timestamp (Unix ms) preserved
+	// across handover so agy transcript discovery cutoff never drops a
+	// transcript created before the reload.
+	StartedAtMs int64 `json:"started_at_ms,omitempty"`
 	// JobDir is the runtime-2 job directory (<agentRoot>/<job>.<epoch>);
 	// its <tier>/ws is the engine workspace and out/ holds the hand-back.
 	JobDir string `json:"job_dir,omitempty"`
@@ -405,6 +413,7 @@ func Plan(m *Manifest, panes []LivePane, held map[proto.JobEpoch]bool, cursors m
 			s := Session{
 				JobID: je.JobID, LeaseEpoch: je.LeaseEpoch, Launch: launch,
 				HerdrAddr: p.Address, CgroupScope: ScopeHC,
+				Engine: strings.TrimSpace(p.Labels["spawn_engine"]),
 			}
 			adopt(s, p, true)
 		}

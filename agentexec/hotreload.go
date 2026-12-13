@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
@@ -125,9 +127,13 @@ func (j *Job) handoverSession(e *Executor) hotreload.Session {
 		if st.configDir == "" {
 			s.ConfigDir = st.tailDir
 		}
+		s.AgyHome = st.agyHome
 		s.SnapshotDir = st.snapshotDir
 		s.Tier = st.ask.Tier.String()
 		s.ScratchMB = st.ask.MB
+	}
+	if !j.started.IsZero() {
+		s.StartedAtMs = j.started.UnixMilli()
 	}
 	// The observation loop persists the tail offset to the cursor store
 	// every tick; it is the freshest line-aligned position. The tailer's
@@ -300,20 +306,36 @@ func (e *Executor) attachAdoptedJob(client HerdrAPI, a hotreload.AdoptedSession)
 	} else if a.ScratchMB > 0 {
 		ask.MB = a.ScratchMB
 	}
+	agyHome := strings.TrimSpace(a.AgyHome)
+	if agyHome == "" && agyEngine(in.Engine) {
+		if a.JobDir != "" {
+			cand := filepath.Join(a.JobDir, "home")
+			if fi, statErr := os.Stat(cand); statErr == nil && fi.IsDir() {
+				agyHome = cand
+			}
+		}
+		if agyHome == "" {
+			agyHome = strings.TrimSpace(e.EngineHomes()[in.Engine])
+		}
+	}
+	if agyHome != "" {
+		if resolved, rerr := filepath.EvalSymlinks(agyHome); rerr == nil {
+			agyHome = resolved
+		}
+	}
+	started := e.cfg.Now()
+	if a.StartedAtMs > 0 {
+		started = time.UnixMilli(a.StartedAtMs)
+	}
 	st := &r2{
 		ask:         ask,
-		home:        "", // the engine home belongs to the surviving process's launch; observation only needs configDir
+		home:        "", // the engine home belongs to the surviving process's launch; observation only needs configDir/agyHome
 		dir:         a.JobDir,
 		configDir:   a.ConfigDir,
 		tailDir:     a.ConfigDir,
+		agyHome:     agyHome,
 		session:     a.NativeSessionID,
 		snapshotDir: a.SnapshotDir,
-	}
-	if st.configDir == "" {
-		// Older manifests / discovered panes without a config dir: the
-		// tailer searches the default Claude layout under the node's home
-		// is not knowable here; leave configDir empty so tailUsage is a
-		// no-op rather than tailing the wrong tree.
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	j := &Job{
@@ -332,7 +354,7 @@ func (e *Executor) attachAdoptedJob(client HerdrAPI, a hotreload.AdoptedSession)
 		cancel:             cancel,
 		drainCh:            make(chan struct{}),
 		done:               make(chan struct{}),
-		started:            e.cfg.Now(),
+		started:            started,
 		code:               -1,
 		phase:              proto.PhaseRunning,
 		logBuf:             boundedTailBuffer{max: e.cfg.MaxLogBytes},
@@ -354,7 +376,16 @@ func (e *Executor) attachAdoptedJob(client HerdrAPI, a hotreload.AdoptedSession)
 			seek = c.TranscriptOffset
 		}
 	}
-	if st.configDir != "" && st.session != "" && e.cfg.Pusher != nil {
+	st.restored = seek
+	if st.agyHome != "" && e.cfg.Pusher != nil {
+		resumeID := in.ResumeNativeSessionID
+		if resumeID == "" {
+			resumeID = st.session
+		}
+		agyTailer := agentobs.NewAgyTranscriptTailer(st.agyHome, started, resumeID)
+		agyTailer.SeekOffset(seek)
+		st.agyTailer = agyTailer
+	} else if st.configDir != "" && st.session != "" && e.cfg.Pusher != nil {
 		tailer := agentobs.NewSessionTailer(st.tailDir, st.session, j.usageKey)
 		tailer.SeekOffset(seek)
 		st.tailer = tailer
@@ -416,6 +447,15 @@ func reconstructAdoptedGrant(s hotreload.Session) (*proto.Grant, proto.AgentGran
 			return nil, in, fmt.Errorf("parse persisted grant inputs: %w", err)
 		}
 		in = parsed
+	} else if len(g.Inputs) > 0 {
+		parsed, err := proto.ParseAgentGrantInputs(g.Inputs)
+		if err != nil {
+			return nil, in, fmt.Errorf("parse persisted grant.inputs: %w", err)
+		}
+		in = parsed
+	}
+	if in.Engine == "" {
+		in.Engine = strings.TrimSpace(s.Engine)
 	}
 	if in.Engine == "" {
 		in.Engine = "claude"

@@ -193,6 +193,107 @@ func TestTerminalBridgeSessionFlow(t *testing.T) {
 	}
 }
 
+func TestTerminalBridge409BeatFirstWakesOnNotify(t *testing.T) {
+	nodePub, nodePriv, _ := ed25519.GenerateKey(nil)
+	gwPub, gwPriv, _ := ed25519.GenerateKey(nil)
+	signer := &stubSigner{priv: nodePriv, nodeID: proto.SHA256Hex(nodePub), boot: strings.Repeat("b", 32)}
+	backend := &stubBackend{attach: &fakeAttach{}}
+
+	var attempts atomic.Int32
+	beatFirstSeen := make(chan struct{}, 1)
+	connectedCh := make(chan struct{})
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawReq := &proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header}
+		env, err := proto.CheckRequest(rawReq, nodePub)
+		if err != nil {
+			t.Errorf("CheckRequest: %v", err)
+			w.WriteHeader(400)
+			return
+		}
+		n := attempts.Add(1)
+		st := uint64(1795600000123)
+		if n == 1 {
+			body := []byte(`{"error":"beat_first"}`)
+			sig, _ := (proto.RespInput{Status: 409, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: st, BodySHA256Hex: proto.SHA256Hex(body)}).Sign(gwPriv)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
+			w.Header().Set(proto.HeaderPrimarySig, sig)
+			w.Header().Set(proto.HeaderServerTimeMs, "1795600000123")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write(body)
+			return
+		}
+		sig, _ := (proto.RespInput{Status: 101, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: st, BodySHA256Hex: proto.EmptySHA256Hex}).Sign(gwPriv)
+		h := w.Header()
+		h.Set("Upgrade", "websocket")
+		h.Set("Connection", "Upgrade")
+		h.Set("Sec-WebSocket-Accept", proto.WSAcceptKey(r.Header.Get("Sec-WebSocket-Key")))
+		h.Set("Sec-WebSocket-Protocol", proto.BridgeWSSubprotocol)
+		h.Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
+		h.Set(proto.HeaderPrimarySig, sig)
+		h.Set(proto.HeaderServerTimeMs, "1795600000123")
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("no hijacker")
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+		_ = h.Write(rw)
+		_, _ = rw.WriteString("\r\n")
+		_ = rw.Flush()
+		op, inv, err := readMaskedClientFrame(rw.Reader)
+		if err != nil || op != wsOpText || !strings.Contains(string(inv), `"kind":"inventory"`) {
+			t.Errorf("initial frame after 409 recovery = (%d, %q, %v)", op, inv, err)
+			return
+		}
+		close(connectedCh)
+	}))
+	defer srv.Close()
+
+	gw, err := transport.ParseGateway(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, err := NewTerminalBridge(BridgeConfig{
+		Gateway: gw,
+		Signer:  signer,
+		Primary: gwPub,
+		Backend: backend,
+		// Deliberately huge backoff so only Notify() can recover in time.
+		Backoff: transport.BackoffPolicy{Base: 30 * time.Second, Cap: 60 * time.Second, MaxShift: 2},
+		OnBeatFirst: func() {
+			select {
+			case beatFirstSeen <- struct{}{}:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go br.Run(ctx)
+
+	select {
+	case <-beatFirstSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnBeatFirst was not called after 409 beat_first")
+	}
+	// Simulate Loop.OnAck firing right after heartbeat refreshes gateway KeyCache.
+	br.Notify()
+	select {
+	case <-connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("bridge did not reconnect immediately after Notify()")
+	}
+}
+
 func readMaskedClientFrame(br *bufio.Reader) (byte, []byte, error) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {

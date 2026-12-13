@@ -41,6 +41,25 @@ func TestHeartbeatTmpfsBudgetBounds(t *testing.T) {
 	}
 }
 
+func TestHeartbeatCapacityBounds(t *testing.T) {
+	for _, tc := range []struct {
+		pool proto.Pool
+		ok   bool
+	}{
+		{proto.Pool{Name: "gate_sandbox", Free: 0, Total: 0}, true},
+		{proto.Pool{Name: "gate_sandbox", Free: 2, Total: 4}, true},
+		{proto.Pool{Name: "gate_sandbox", Free: -1, Total: 0}, false},
+		{proto.Pool{Name: "gate_sandbox", Free: 0, Total: -1}, false},
+		{proto.Pool{Name: "gate_sandbox", Free: 5, Total: 4}, false},
+	} {
+		hb := buildBeat(t)
+		hb.Capacities = proto.Pools{tc.pool}
+		if err := proto.ValidateHeartbeat(hb); (err == nil) != tc.ok {
+			t.Errorf("%+v: ValidateHeartbeat = %v, want ok %v", tc.pool, err, tc.ok)
+		}
+	}
+}
+
 func TestMaxTmpfsBudgetBytesFitInt64(t *testing.T) {
 	if proto.MaxTmpfsBudgetMB != 1<<43-1 || proto.MaxTmpfsBudgetMB > proto.MaxWireSize {
 		t.Fatalf("MaxTmpfsBudgetMB = %d", int64(proto.MaxTmpfsBudgetMB))

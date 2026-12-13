@@ -3,7 +3,6 @@ package heartbeat
 import (
 	"encoding/json"
 	"math"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -195,11 +194,11 @@ func freeOf(pools proto.Pools, name string) int64 {
 	return 0
 }
 
-// Held costs of both signs (from a lease table; grants refuse negative
-// costs) cancel in the free count now, but releasing only some of them
-// moves it to either end: BeatFits sizes the widest end. Sums are exact
-// (16 - MaxInt64 - MinInt64 = 17, in any order) and only a result past
-// int64 saturates, never wraps.
+// Pool free counts are always clamped to [0, max(total, 0)] — matching the
+// Rust gateway's unsigned Pool { free: u64, total: u64 } wire contract — so
+// lowering a pool's total below currently running leases (e.g. gate_sandbox
+// downgraded to 0 on SIGHUP or missing sandbox probe) reports free=0 instead
+// of a negative integer that causes 400 bad_request rejections.
 func TestBeatFitsSizesPartialReleaseOfSignedCosts(t *testing.T) {
 	h := newHarness(t, opts{})
 	pools := proto.Pools{{Name: "gate_sandbox", Free: 5, Total: 5}, {Name: "batch_cpu", Free: 16, Total: 16}}
@@ -208,23 +207,49 @@ func TestBeatFitsSizesPartialReleaseOfSignedCosts(t *testing.T) {
 	neg := h.holdLease("gate-signed-cost-neg-1", map[string]int64{"gate_sandbox": -100000, "batch_cpu": math.MinInt64})
 
 	hb, _, _ := h.builtBeat()
-	if g, b := freeOf(hb.Capacities, "gate_sandbox"), freeOf(hb.Capacities, "batch_cpu"); g != 5 || b != 17 {
-		t.Fatalf("now: gate_sandbox free %d, batch_cpu free %d, want 5 and 17 (exact sums)", g, b)
+	if g, b := freeOf(hb.Capacities, "gate_sandbox"), freeOf(hb.Capacities, "batch_cpu"); g != 5 || b != 16 {
+		t.Fatalf("now: gate_sandbox free %d, batch_cpu free %d, want 5 and 16 (clamped to [0, total])", g, b)
+	}
+	if err := proto.ValidateHeartbeat(hb); err != nil {
+		t.Fatalf("ValidateHeartbeat failed: %v", err)
 	}
 	worst := h.worstPools(pools)
-	if g := freeOf(worst, "gate_sandbox"); len(strconv.FormatInt(g, 10)) != len("-99995") {
-		t.Fatalf("worst gate_sandbox free %d, want a width of 6", g)
+	if g := freeOf(worst, "gate_sandbox"); g != 5 {
+		t.Fatalf("worst gate_sandbox free %d, want 5", g)
 	}
-	if b := freeOf(worst, "batch_cpu"); b != 16-math.MaxInt64 {
-		t.Fatalf("worst batch_cpu free %d, want %d (saturated, not wrapped)", b, int64(16-math.MaxInt64))
+	if b := freeOf(worst, "batch_cpu"); b != 16 {
+		t.Fatalf("worst batch_cpu free %d, want 16", b)
 	}
-	// Release only the negative lease: the beat reaches the sized end.
+	// Release only the negative lease: both pools clamp cleanly to 0, never negative.
 	h.mgr.MarkFinished(neg, 0)
 	hb, _, _ = h.builtBeat()
-	if g := freeOf(hb.Capacities, "gate_sandbox"); g != -99995 {
-		t.Fatalf("after the partial release gate_sandbox free %d, want -99995", g)
+	if g := freeOf(hb.Capacities, "gate_sandbox"); g != 0 {
+		t.Fatalf("after partial release gate_sandbox free %d, want 0", g)
 	}
-	if b := freeOf(hb.Capacities, "batch_cpu"); b != 16-math.MaxInt64 {
-		t.Fatalf("after the partial release batch_cpu free %d", b)
+	if b := freeOf(hb.Capacities, "batch_cpu"); b != 0 {
+		t.Fatalf("after partial release batch_cpu free %d, want 0", b)
+	}
+	if err := proto.ValidateHeartbeat(hb); err != nil {
+		t.Fatalf("ValidateHeartbeat after partial release failed: %v", err)
+	}
+}
+
+// Downgrading gate_sandbox total to 0 while a lease holds 1 slot must emit
+// free=0 (not free=-1) so the Rust gateway never rejects heartbeats with 400.
+func TestBeatClampsDowngradedPoolToZero(t *testing.T) {
+	h := newHarness(t, opts{})
+	h.loop.SetSpecPools(h.loop.Spec(), proto.Pools{{Name: "gate_sandbox", Free: 4, Total: 4}})
+	h.holdLease("gate-downgrade-1", map[string]int64{"gate_sandbox": 1})
+	h.loop.SetSpecPools(h.loop.Spec(), proto.Pools{{Name: "gate_sandbox", Free: 0, Total: 0}})
+
+	hb, _, ok := h.builtBeat()
+	if !ok {
+		t.Fatal("beat did not fit")
+	}
+	if g := freeOf(hb.Capacities, "gate_sandbox"); g != 0 {
+		t.Fatalf("downgraded gate_sandbox free = %d, want 0", g)
+	}
+	if err := proto.ValidateHeartbeat(hb); err != nil {
+		t.Fatalf("downgraded heartbeat failed validation: %v", err)
 	}
 }

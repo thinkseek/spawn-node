@@ -799,6 +799,9 @@ func Run(ctx context.Context, o Options) error {
 			}
 			n.Submitter.Notify()
 			n.AgentPusher.Notify()
+			if n.TerminalBridge != nil {
+				n.TerminalBridge.Notify()
+			}
 			if o.Upgrade != nil {
 				o.Upgrade.OnSignedBeat()
 			}
@@ -875,7 +878,12 @@ func Run(ctx context.Context, o Options) error {
 		Signer:  n.Loop,
 		Primary: primary,
 		Backend: obsBackend,
-		Logf:    logf,
+		OnBeatFirst: func() {
+			if n.Loop != nil {
+				n.Loop.Notify("bridge_beat_first")
+			}
+		},
+		Logf: logf,
 	})
 	if err != nil {
 		return err

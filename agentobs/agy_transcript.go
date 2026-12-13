@@ -83,6 +83,25 @@ func NewAgyTranscriptTailer(homeDir string, jobStart time.Time, resumeSessionID 
 // SessionID returns the discovered conversation UUID ("" before discovery).
 func (t *AgyTranscriptTailer) SessionID() string { return t.session }
 
+// Offset returns the line-aligned byte offset safe to resume from after a hot
+// reload. While an incomplete step is open at EOF, it holds back at that step's
+// earliest offset so handover never drops an in-progress turn.
+func (t *AgyTranscriptTailer) Offset() int64 {
+	if t.hasOpenStep {
+		return t.earliestOpen
+	}
+	return t.offset
+}
+
+// SeekOffset sets the starting byte offset before the first Poll so an adopted
+// job resumes after already-ingested transcript lines without replaying them.
+// If the file is shorter than off, Poll's shrink check rewinds cleanly to 0.
+func (t *AgyTranscriptTailer) SeekOffset(off int64) {
+	if off > 0 {
+		t.offset = off
+	}
+}
+
 func validAgySessionID(id string) bool {
 	return id != "" && sessionRE.MatchString(id) && !strings.Contains(id, "..")
 }

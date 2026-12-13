@@ -109,6 +109,12 @@ loop:
 		if err := j.awaitUsageAck(); err != nil {
 			j.appendLog("usage not delivered: " + err.Error())
 			j.usageFailed = true
+		} else if j.r2.agyTailer != nil && j.e.cfg.Pusher.LastQueuedID(j.localTerm) > j.r2.lastUsageID {
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
+				j.logf("flush trailing agy events on finish: %v", err)
+			}
+			flushCancel()
 		}
 	}
 	if exitCode == nil {
@@ -182,10 +188,18 @@ func (j *Job) sampleAdoptedPane() (bool, *int) {
 // observation goroutine, which alone drives the tailer.
 func (j *Job) persistTailCursor() {
 	st := j.r2
-	if st == nil || st.tailer == nil || j.e.cfg.Cursors == nil || j.localTerm == "" {
+	if st == nil || j.e.cfg.Cursors == nil || j.localTerm == "" {
 		return
 	}
-	off := st.tailer.Offset()
+	var off int64
+	switch {
+	case st.agyTailer != nil:
+		off = st.agyTailer.Offset()
+	case st.tailer != nil:
+		off = st.tailer.Offset()
+	default:
+		return
+	}
 	if off <= 0 || off == st.lastCursorOff {
 		return
 	}
