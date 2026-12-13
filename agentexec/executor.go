@@ -1031,6 +1031,12 @@ func (j *Job) run() {
 			if err := j.awaitUsageAck(); err != nil {
 				j.appendLog("usage not delivered: " + err.Error())
 				j.usageFailed = true
+			} else if j.r2.agyTailer != nil && j.e.cfg.Pusher.LastQueuedID(j.localTerm) > j.r2.lastUsageID {
+				flushCtx, flushCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				if err := j.e.cfg.Pusher.FlushTerminal(flushCtx, j.localTerm); err != nil && j.getReason() == "" {
+					j.logf("flush trailing agy events on finish: %v", err)
+				}
+				flushCancel()
 			}
 		}
 		// drain_handoff is the handoff's latest key only once the gateway
@@ -1131,11 +1137,12 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 		Cols: 200,
 		Rows: 120,
 		Labels: map[string]string{
-			"spawn_job_id":    j.g.JobID,
-			"spawn_job_epoch": strconv.FormatUint(j.g.LeaseEpoch, 10),
-			"spawn_launch":    j.launch,
-			"spawn_terminal":  j.localTerm,
-			"spawn_engine":    j.in.Engine,
+			herdrJobIDLabel:    j.g.JobID,
+			"spawn_job_epoch":  strconv.FormatUint(j.g.LeaseEpoch, 10),
+			"spawn_launch":     j.launch,
+			herdrOwnerLabel:    "spawn",
+			herdrTerminalLabel: j.localTerm,
+			"spawn_engine":     j.in.Engine,
 		},
 		Env: envMap,
 	}

@@ -29,7 +29,11 @@ func TestUsageReportNamesTheSourceAndWhyUsageIsMissing(t *testing.T) {
 		wantSource string
 		wantReason string
 	}{
-		{"agy has no native usage", "agy", &r2{}, false, proto.UsageReportUnavailable, proto.UsageReportNoNativeUsage},
+		{"agy without a transcript dir", "agy", &r2{}, false, proto.UsageReportUnavailable, proto.UsageReportNoNativeUsage},
+		{"agy read and sent usage", "agy", &r2{agyHome: "/h", usageLines: 2, reportedModel: "gemini-4-neon"}, false, proto.UsageReportNativeSession, ""},
+		{"agy read nothing", "agy", &r2{agyHome: "/h"}, false, proto.UsageReportUnavailable, proto.UsageReportTranscriptEmpty},
+		{"agy usage not delivered", "agy", &r2{agyHome: "/h", usageLines: 1}, true, proto.UsageReportUnavailable, proto.UsageReportNotDelivered},
+		{"agy unreadable", "agy", &r2{agyHome: "/h"}, true, proto.UsageReportUnavailable, proto.UsageReportTranscriptUnreadable},
 		{"claude without a transcript dir", "claude", &r2{}, false, proto.UsageReportUnavailable, proto.UsageReportNoNativeUsage},
 		{"claude read and sent usage", "claude", &r2{configDir: "/h/.claude", usageLines: 4, reportedModel: "claude-opus-5-5"}, false, proto.UsageReportNativeSession, ""},
 		{"claude read nothing", "claude", &r2{configDir: "/h/.claude"}, false, proto.UsageReportUnavailable, proto.UsageReportTranscriptEmpty},

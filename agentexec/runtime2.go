@@ -96,6 +96,16 @@ func ResolveEngine(engine, configured, path string) (string, error) {
 // claudeEngine reports the Claude Code engine.
 func claudeEngine(engine string) bool { return engine == "claude" }
 
+// agyEngine reports an Antigravity (agy) engine identifier.
+func agyEngine(engine string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(engine)))
+	switch base {
+	case "agy", "agy-router", "antigravity":
+		return true
+	}
+	return false
+}
+
 // unattendedEngines are the engines that can run without an operator.
 func unattendedEngine(engine string) bool {
 	return engine == "claude" || engine == "codex" || engine == "agy"
@@ -142,11 +152,13 @@ type r2 struct {
 	// symlinked home): the tailer follows no symlink of its own below
 	// the home's parent.
 	tailDir    string
+	agyHome    string // resolved agy engine home ("": not an agy engine)
 	session    string // the native session id the engine writes
 	unattended bool
 	release    func() // the mirror hold
 	herdrSock  string // the spawn-hc socket this job's terminal runs under ("": injected)
 	tailer     *agentobs.SessionTailer
+	agyTailer  *agentobs.AgyTranscriptTailer
 	usageSent  bool
 	// usageLines is how many native usage entries this job queued, and
 	// reportedModel the last model its transcript named: the usage report
@@ -360,17 +372,22 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		}
 		st.snapshotDir = snapDir
 	}
-	if claudeEngine(in.Engine) && st.quotaS == "" {
-		st.stageHome(in.Engine, home)
-		if !unattended {
-			st.session = in.ResumeNativeSessionID
-		}
-		if st.session == "" {
-			if st.session, err = newSessionID(); err != nil {
-				undo()
-				_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
-				return nil, err
+	if st.quotaS == "" {
+		switch {
+		case claudeEngine(in.Engine):
+			st.stageHome(in.Engine, home)
+			if !unattended {
+				st.session = in.ResumeNativeSessionID
 			}
+			if st.session == "" {
+				if st.session, err = newSessionID(); err != nil {
+					undo()
+					_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
+					return nil, err
+				}
+			}
+		case agyEngine(in.Engine):
+			st.stageHome(in.Engine, home)
 		}
 	}
 	if err := os.MkdirAll(resultDir, 0o700); err != nil {
@@ -397,20 +414,28 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 }
 
 // stageHome makes home the job's engine home and stages what follows from it
-// (a Claude config and transcript directory). A pinned home's pin is the caller's.
+// (a Claude config and transcript directory, or an agy transcript home).
+// A pinned home's pin is the caller's.
 func (st *r2) stageHome(engine, home string) {
 	st.home = home
 	if st.tailer != nil {
 		st.tailer.Close()
 		st.tailer = nil
 	}
-	if !claudeEngine(engine) {
-		return
-	}
-	st.configDir, st.setConfig = ClaudeConfigDir(home)
-	st.tailDir = st.configDir
-	if r, err := filepath.EvalSymlinks(home); err == nil {
-		st.tailDir, _ = ClaudeConfigDir(r)
+	st.agyTailer = nil
+	st.agyHome = ""
+	switch {
+	case claudeEngine(engine):
+		st.configDir, st.setConfig = ClaudeConfigDir(home)
+		st.tailDir = st.configDir
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			st.tailDir, _ = ClaudeConfigDir(r)
+		}
+	case agyEngine(engine):
+		st.agyHome = home
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			st.agyHome = r
+		}
 	}
 }
 
@@ -588,7 +613,13 @@ func (j *Job) usageKey(u agentobs.UsageLine) string {
 // Nothing more is read while one waits.
 func (j *Job) tailUsage(drain bool) (bool, error) {
 	st := j.r2
-	if st == nil || st.configDir == "" || j.e.cfg.Pusher == nil {
+	if st == nil || j.e.cfg.Pusher == nil {
+		return true, nil
+	}
+	if st.agyHome != "" {
+		return j.tailAgy(drain)
+	}
+	if st.configDir == "" {
 		return true, nil
 	}
 	if st.tailer == nil {
@@ -615,8 +646,86 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 		lines, complete, err = st.tailer.PollLimit(drain, limit)
 		st.pending = lines
 	}
+	if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
+		if perr != nil {
+			return false, perr
+		}
+		return false, err
+	}
+	return complete, err
+}
+
+func (j *Job) tailAgy(drain bool) (bool, error) {
+	st := j.r2
+	if st == nil || st.agyHome == "" || j.e.cfg.Pusher == nil {
+		return true, nil
+	}
+	if st.agyTailer == nil {
+		started := j.started
+		if started.IsZero() && j.e.cfg.Now != nil {
+			started = j.e.cfg.Now()
+		}
+		st.agyTailer = agentobs.NewAgyTranscriptTailer(st.agyHome, started, j.in.ResumeNativeSessionID)
+	}
+	if len(st.pending) > 0 {
+		if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
+			return false, perr
+		}
+	}
+	p := j.e.cfg.Pusher
+	if !drain {
+		if maxQ := p.QueueCap(); maxQ > 0 && p.PendingUsage(j.localTerm) >= maxQ {
+			return false, nil
+		}
+	}
+	events, complete, err := st.agyTailer.Poll(drain)
+	if sid := st.agyTailer.SessionID(); sid != "" && st.session != sid {
+		st.session = sid
+		j.mu.Lock()
+		j.nativeSessID = sid
+		j.mu.Unlock()
+	}
+	for _, aev := range events {
+		if aev.Usage != nil {
+			st.pending = append(st.pending, *aev.Usage)
+			continue
+		}
+		entry, berr := agentobs.BuildAgyEvent(j.e.cfg.BootID, j.localTerm, "agy", aev)
+		if berr != nil {
+			j.logf("build agy event: %v", berr)
+			continue
+		}
+		kept, eerr := p.EnqueueKept(j.localTerm, agentobs.UsageFidelity, entry.SourceEventID, entry)
+		if eerr != nil {
+			j.logf("enqueue agy event: %v", eerr)
+			continue
+		}
+		if kept {
+			j.mu.Lock()
+			j.latestKey = entry.SourceEventID
+			j.mu.Unlock()
+		}
+	}
+	if len(st.pending) > 0 {
+		if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
+			if perr != nil {
+				return false, perr
+			}
+			return false, err
+		}
+	}
+	return complete, err
+}
+
+func (j *Job) enqueuePendingUsage(drain bool) (bool, error) {
+	st := j.r2
+	p := j.e.cfg.Pusher
+	usageEngine := j.in.Engine
+	if agyEngine(usageEngine) {
+		usageEngine = "agy"
+	}
 	for len(st.pending) > 0 {
-		ev, berr := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, st.session, st.pending[0])
+		ev, berr := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, usageEngine, st.session, st.pending[0])
 		var id uint64
 		ok := false
 		if berr == nil {
@@ -624,7 +733,7 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 		}
 		if berr == nil && !ok {
 			if !drain {
-				return false, err // the rest waits for the next tick
+				return false, nil // the rest waits for the next tick
 			}
 			berr = j.awaitUsageRoom() // one usage slot free, or the lease over
 		}
@@ -652,7 +761,7 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 		j.noteTurnBoundary(ev.SourceEventID)
 	}
 	st.pending = nil
-	return complete, err
+	return true, nil
 }
 
 // drainUsage reads the transcript to its end once the engine is gone,

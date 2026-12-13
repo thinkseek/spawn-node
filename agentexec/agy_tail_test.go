@@ -1,0 +1,181 @@
+package agentexec
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+func TestAgyEngineMatching(t *testing.T) {
+	for _, yes := range []string{"agy", "agy-router", "antigravity", "/usr/local/bin/agy", "  AGY  "} {
+		if !agyEngine(yes) {
+			t.Fatalf("agyEngine(%q) = false, want true", yes)
+		}
+	}
+	for _, no := range []string{"claude", "codex", "agycli", "agy1", ""} {
+		if agyEngine(no) {
+			t.Fatalf("agyEngine(%q) = true, want false", no)
+		}
+	}
+}
+
+func TestJobTailAgyEmitsEventsAndModelUsage(t *testing.T) {
+	_, primary, _ := ed25519.GenerateKey(rand.Reader)
+	_, node, _ := ed25519.GenerateKey(rand.Reader)
+	gw := &reportGateway{}
+	srv := gw.server(t, primary)
+	defer srv.Close()
+	p := reportPusher(t, srv, primary, node)
+
+	home := t.TempDir()
+	convID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	logsDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(logsDir, "transcript.jsonl")
+
+	st := &r2{}
+	st.stageHome("agy", home)
+	if st.agyHome == "" {
+		t.Fatal("stageHome did not set agyHome")
+	}
+	j := &Job{
+		e: &Executor{cfg: Config{
+			Pusher:          p,
+			BootID:          "boot12345678",
+			Now:             time.Now,
+			UsageAckTimeout: 5 * time.Second,
+			Logf:            func(string, ...any) {},
+		}},
+		g:         &proto.Grant{Kind: proto.JobKindAgent, JobID: "job-agy-1", LeaseEpoch: 1, Attempt: 1},
+		in:        proto.AgentGrantInputs{Engine: "agy", Model: "gemini-4-neon"},
+		localTerm: "a-agy1",
+		ctx:       context.Background(),
+		started:   time.Now().Add(-time.Second),
+		r2:        st,
+	}
+
+	stepRunning := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-12-13T10:10:00Z","model":"gemini-4-neon","tool_calls":[{"name":"read_file","args":{"Path":"/repo/main.go"}}]}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(stepRunning), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.tailUsage(false); err != nil {
+		t.Fatalf("live tailUsage: %v", err)
+	}
+	if j.nativeSessID != convID {
+		t.Fatalf("nativeSessID = %q, want %q", j.nativeSessID, convID)
+	}
+
+	stepDone := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-13T10:10:02Z","model":"gemini-4-neon","content":"All checks pass.","input_tokens":500,"cache_read_tokens":100,"output_tokens":42,"tool_calls":[{"name":"read_file","args":{"Path":"/repo/main.go"}}]}` + "\n"
+	if err := os.WriteFile(transcriptPath, []byte(stepDone), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !j.drainUsage() {
+		t.Fatal("drainUsage returned false")
+	}
+	if err := p.FlushTerminal(context.Background(), j.localTerm); err != nil {
+		t.Fatalf("FlushTerminal: %v", err)
+	}
+
+	if st.usageLines != 1 || st.reportedModel != "gemini-4-neon" || !st.usageSent {
+		t.Fatalf("unexpected usage state: lines=%d model=%q sent=%v", st.usageLines, st.reportedModel, st.usageSent)
+	}
+	if rep := j.usageReport(nil, ""); rep.Source != proto.UsageReportNativeSession || rep.ReportedModel != "gemini-4-neon" {
+		t.Fatalf("unexpected usageReport: %+v", rep)
+	}
+
+	var kinds []string
+	for _, body := range gw.sent() {
+		var push proto.AgentEventsPush
+		if err := json.Unmarshal(body, &push); err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range push.Events {
+			if ev.Kind.Detail.Fidelity != agentobs.UsageFidelity {
+				t.Fatalf("fidelity = %q", ev.Kind.Detail.Fidelity)
+			}
+			if ev.Kind.Detail.Engine == nil || *ev.Kind.Detail.Engine != "agy" {
+				t.Fatalf("engine = %v", ev.Kind.Detail.Engine)
+			}
+			if ev.Kind.Detail.NativeSessionID == nil || *ev.Kind.Detail.NativeSessionID != convID {
+				t.Fatalf("native_session_id = %v", ev.Kind.Detail.NativeSessionID)
+			}
+			kinds = append(kinds, ev.Kind.Detail.EventKind)
+		}
+	}
+	want := []string{"tool_started", "tool_completed", "assistant_message", "model_usage"}
+	if len(kinds) != len(want) {
+		t.Fatalf("delivered kinds = %v, want %v", kinds, want)
+	}
+	for i := range want {
+		if kinds[i] != want[i] {
+			t.Fatalf("delivered kinds = %v, want %v", kinds, want)
+		}
+	}
+}
+
+type labelCaptureHerdr struct {
+	req RunTerminalReq
+}
+
+func (h *labelCaptureHerdr) ServerStatus(context.Context) (ServerStatus, error) {
+	return ServerStatus{Generation: 1}, nil
+}
+func (h *labelCaptureHerdr) ListTerminals(context.Context) ([]string, error) { return nil, nil }
+func (h *labelCaptureHerdr) RunTerminal(_ context.Context, req RunTerminalReq) (string, error) {
+	h.req = req
+	return "hc-1", nil
+}
+func (h *labelCaptureHerdr) GetTerminal(context.Context, string) (agentobs.HerdrTerminalInfo, error) {
+	zero := 0
+	return agentobs.HerdrTerminalInfo{Address: "hc-1", Alive: false, Exit: &zero}, nil
+}
+func (h *labelCaptureHerdr) ReadTerminal(context.Context, string, int) (string, error) {
+	return "", nil
+}
+func (h *labelCaptureHerdr) SendText(context.Context, string, string) error { return nil }
+func (h *labelCaptureHerdr) KillTerminal(context.Context, string) error     { return nil }
+
+func TestExecutorRunTerminalSetsSpawnOwner(t *testing.T) {
+	work := t.TempDir()
+	resDir := t.TempDir()
+	h := &labelCaptureHerdr{}
+	exec, err := New(Config{
+		WorkRoot:     work,
+		Capacities:   map[string]int64{"agent_agy": 1},
+		Engines:      map[string]string{"agy": "/bin/sh"},
+		Herdr:        h,
+		PollInterval: 5 * time.Millisecond,
+		Logf:         func(string, ...any) {},
+		OnFinished:   func(proto.JobEpoch) {},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	g := &proto.Grant{
+		V: 1, JobID: "job-owner-1", LeaseEpoch: 1, Kind: proto.JobKindAgent,
+		Cost:   map[string]int64{"agent_agy": 1},
+		Inputs: json.RawMessage(`{"engine":"agy","terminal":"a-owner1","working_dir":"."}`),
+	}
+	job, err := exec.Start(g, resDir)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	<-job.Done()
+	if h.req.Labels[herdrOwnerLabel] != "spawn" {
+		t.Fatalf("RunTerminalReq.Labels[%q] = %q, want %q (all: %v)", herdrOwnerLabel, h.req.Labels[herdrOwnerLabel], "spawn", h.req.Labels)
+	}
+	origin := deriveOrigin(h.req.Labels)
+	if origin.Kind != "spawn_managed" || origin.OwnerSession != "spawn" || origin.TerminalName != "a-owner1" {
+		t.Fatalf("deriveOrigin(RunTerminalReq.Labels) = %+v", origin)
+	}
+}

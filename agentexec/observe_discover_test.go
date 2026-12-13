@@ -450,3 +450,62 @@ func TestDiscoverHerdrSocketsHCSocketAndInternalSockets(t *testing.T) {
 		}
 	}
 }
+
+func TestDeriveOriginSpawnManagedParity(t *testing.T) {
+	ws := "/repo/ws"
+	cases := []struct {
+		name   string
+		labels map[string]string
+		want   proto.TerminalOrigin
+	}{
+		{
+			name:   "explicit owner and terminal with workspace",
+			labels: map[string]string{"spawn_owner": "loop1", "spawn_terminal": "t1", "spawn_workspace": ws},
+			want:   proto.TerminalOrigin{Kind: "spawn_managed", OwnerSession: "loop1", TerminalName: "t1", Workspace: &ws},
+		},
+		{
+			name:   "job id fallback without spawn_owner",
+			labels: map[string]string{"spawn_job_id": "job-123", "spawn_terminal": "a-job-123", "spawn_workspace": ws},
+			want:   proto.TerminalOrigin{Kind: "spawn_managed", OwnerSession: "spawn", TerminalName: "a-job-123", Workspace: &ws},
+		},
+		{
+			name:   "explicit owner wins over job id fallback",
+			labels: map[string]string{"spawn_owner": "sess-9", "spawn_job_id": "job-123", "spawn_terminal": "a-job-123"},
+			want:   proto.TerminalOrigin{Kind: "spawn_managed", OwnerSession: "sess-9", TerminalName: "a-job-123"},
+		},
+		{
+			name:   "blank job id stays external",
+			labels: map[string]string{"spawn_job_id": "   ", "spawn_terminal": "a-job-123"},
+			want:   proto.TerminalOrigin{Kind: "external"},
+		},
+		{
+			name:   "missing terminal stays external",
+			labels: map[string]string{"spawn_owner": "spawn", "spawn_job_id": "job-123"},
+			want:   proto.TerminalOrigin{Kind: "external"},
+		},
+		{
+			name:   "empty labels stay external",
+			labels: map[string]string{},
+			want:   proto.TerminalOrigin{Kind: "external"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := deriveOrigin(tc.labels)
+			if got.Kind != tc.want.Kind || got.OwnerSession != tc.want.OwnerSession || got.TerminalName != tc.want.TerminalName {
+				t.Fatalf("deriveOrigin(%v) = %+v, want %+v", tc.labels, got, tc.want)
+			}
+			gotWS := ""
+			if got.Workspace != nil {
+				gotWS = *got.Workspace
+			}
+			wantWS := ""
+			if tc.want.Workspace != nil {
+				wantWS = *tc.want.Workspace
+			}
+			if gotWS != wantWS {
+				t.Fatalf("deriveOrigin(%v).Workspace = %q, want %q", tc.labels, gotWS, wantWS)
+			}
+		})
+	}
+}
