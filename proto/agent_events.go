@@ -91,6 +91,22 @@ type AgentGrantInputs struct {
 	// engine, so a same-host restart or cross-host failover resumes from the
 	// checkpoint rather than an empty checkout. Empty: no snapshot.
 	SnapshotDigest string `json:"snapshot_digest,omitempty"`
+	// NativeResume enables orthogonal unattended native-session capture/restore
+	// under an isolated per-job HOME (independent of attended PromptMode
+	// "resume" and legacy ResumeNativeSessionID).
+	NativeResume *NativeResumeSpec `json:"native_resume,omitempty"`
+}
+
+// NativeResumeSpec is signed with Grant.Inputs for unattended native sessions.
+// Scope alone starts a fresh session and requests candidate capture on clean
+// exit; SessionID + ContentSHA256 restores a control-plane-confirmed transcript
+// from the node's local verified cache (failing closed on any mismatch).
+type NativeResumeSpec struct {
+	Scope            string `json:"scope"`
+	SessionID        string `json:"session_id,omitempty"`
+	ContentSHA256    string `json:"content_sha256,omitempty"`
+	SourceJobID      string `json:"source_job_id,omitempty"`
+	SourceLeaseEpoch uint64 `json:"source_lease_epoch,omitempty"`
 }
 
 // AgentWorkspace is a runtime-2 agent's workspace: a repository the node
@@ -104,7 +120,36 @@ var (
 	workspaceRepoRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	commitRE        = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	contextDigestRE = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	nativeScopeRE   = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,128}$`)
+	nativeSessionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	nativeJobIDRE   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 )
+
+// Validate checks a NativeResumeSpec's fields and pairing invariants.
+func (n NativeResumeSpec) Validate() error {
+	if !nativeScopeRE.MatchString(n.Scope) {
+		return errors.New("agent inputs: native_resume.scope invalid")
+	}
+	if (n.SessionID == "") != (n.ContentSHA256 == "") {
+		return errors.New("agent inputs: native_resume session_id and content_sha256 must be paired")
+	}
+	if n.SessionID != "" {
+		if !nativeSessionRE.MatchString(n.SessionID) || strings.Contains(n.SessionID, "..") {
+			return fmt.Errorf("agent inputs: native_resume.session_id %q invalid", n.SessionID)
+		}
+		if !ValidContextDigest(n.ContentSHA256) {
+			return errors.New("agent inputs: native_resume.content_sha256 must be sha256:<64 lowercase hex>")
+		}
+		if n.SourceJobID != "" && (!nativeJobIDRE.MatchString(n.SourceJobID) || n.SourceJobID == "." || n.SourceJobID == "..") {
+			return fmt.Errorf("agent inputs: native_resume.source_job_id %q invalid", n.SourceJobID)
+		}
+		return nil
+	}
+	if n.SourceJobID != "" || n.SourceLeaseEpoch != 0 {
+		return errors.New("agent inputs: native_resume source binding requires session_id and content_sha256")
+	}
+	return nil
+}
 
 // ValidContextDigest reports whether d is a context pack digest:
 // "sha256:" and 64 lowercase hex digits, nothing else.
@@ -257,6 +302,14 @@ func ParseAgentGrantInputs(raw json.RawMessage) (AgentGrantInputs, error) {
 	case "", "interactive", "oneshot", "resume":
 	default:
 		return AgentGrantInputs{}, fmt.Errorf("agent inputs: invalid prompt_mode %q", in.PromptMode)
+	}
+	if in.NativeResume != nil {
+		if in.PromptMode != "oneshot" || in.ResumeNativeSessionID != "" || in.Workspace == nil {
+			return AgentGrantInputs{}, errors.New("agent inputs: native_resume requires oneshot with workspace and no resume_native_session_id")
+		}
+		if err := in.NativeResume.Validate(); err != nil {
+			return AgentGrantInputs{}, err
+		}
 	}
 	if in.Workspace != nil {
 		if err := in.Workspace.Validate(); err != nil {

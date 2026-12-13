@@ -351,7 +351,7 @@ func TestRuntime2Refusals(t *testing.T) {
 func TestRuntime2EngineArgv(t *testing.T) {
 	j := &Job{in: proto.AgentGrantInputs{Engine: "claude", Model: "claude-opus-5-5", InitialPrompt: "do it"},
 		r2: &r2{unattended: true, session: "s-1"}, engineBin: "/bin/claude"}
-	if got := strings.Join(j.r2EngineArgv(), " "); got != "/bin/claude -p --dangerously-skip-permissions --setting-sources user --session-id s-1 --model claude-opus-5-5 do it" {
+	if got := strings.Join(j.r2EngineArgv(), " "); got != "/bin/claude -p --dangerously-skip-permissions --setting-sources user --session-id s-1 --model claude-opus-5-5 -- do it" {
 		t.Fatalf("claude unattended: %s", got)
 	}
 	j.engineBin = ""

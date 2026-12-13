@@ -910,6 +910,7 @@ func Run(ctx context.Context, o Options) error {
 		Logf:                 logf,
 		OnFault:              n.MarkTelemetryDirty,
 		LaunchesPath:         launchesPath,
+		NativeSessionDir:     filepath.Join(st.Dir, "native-sessions"),
 		HandoverPath:         filepath.Join(st.Dir, hotreload.ManifestFile),
 		HandoverGrants:       n.Leases.SignedGrants,
 		SnapshotMaterializer: snapMaterializer,
@@ -1135,7 +1136,7 @@ func prepareEffectiveSpec(
 			verMap[k] = v
 		}
 		for _, kv := range out.Versions {
-			if kv.K == agentexec.AgentJailVersion {
+			if kv.K == agentexec.AgentJailVersion || kv.K == agentexec.NativeResumeClaudeCapability {
 				continue // only the probe says it (never off Linux)
 			}
 			setVer(kv.K, kv.V)
@@ -1192,6 +1193,9 @@ func prepareEffectiveSpec(
 					note("engine "+name+" unavailable; zeroing agent_"+name, ep.Error)
 					setCap("agent_"+eng, 0)
 					continue
+				}
+				if eng == "claude" && jailVersion != "" && capMap["agent_"+eng] > 0 && (c.KeepRoutes[eng] != "" || base.KeepRoutes[eng] != "") {
+					setVer(agentexec.NativeResumeClaudeCapability, agentexec.NativeResumeVersion)
 				}
 				setVer(eng, ep.Version)
 				resolved[eng] = ep.Binary

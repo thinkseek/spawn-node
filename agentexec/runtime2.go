@@ -126,15 +126,18 @@ func newSessionID() (string, error) {
 
 // r2 is a runtime-2 job's own state.
 type r2 struct {
-	ask       tiers.Ask
-	reserved  bool    // the tier lease is held
-	root      string  // the L1 root the job directory is under ("": none)
-	dir       string  // the job directory
-	home      string  // the engine home
-	pin       HomePin // its directory as staged (zero: no check)
-	jail      *Jail   // the jail in force at admission (nil: none)
-	configDir string  // Claude's config directory ("": not a Claude engine)
-	setConfig bool    // CLAUDE_CONFIG_DIR = configDir
+	nativeActive bool
+	restored     int64
+	restoredHex  string
+	ask          tiers.Ask
+	reserved     bool    // the tier lease is held
+	root         string  // the L1 root the job directory is under ("": none)
+	dir          string  // the job directory
+	home         string  // the engine home
+	pin          HomePin // its directory as staged (zero: no check)
+	jail         *Jail   // the jail in force at admission (nil: none)
+	configDir    string  // Claude's config directory ("": not a Claude engine)
+	setConfig    bool    // CLAUDE_CONFIG_DIR = configDir
 	// tailDir is configDir under the home as it resolves (an operator's
 	// symlinked home): the tailer follows no symlink of its own below
 	// the home's parent.
@@ -347,7 +350,9 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	}
 	if claudeEngine(in.Engine) && st.quotaS == "" {
 		st.stageHome(in.Engine, home)
-		st.session = in.ResumeNativeSessionID
+		if !unattended {
+			st.session = in.ResumeNativeSessionID
+		}
 		if st.session == "" {
 			if st.session, err = newSessionID(); err != nil {
 				undo()
@@ -363,6 +368,11 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	}
 	j := e.newJob(g, in, resultDir, ScratchDir(st.dir, ask.Tier), charges, bin)
 	j.r2 = st
+	if err := j.prepareNative(); err != nil {
+		undo()
+		_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
+		return nil, refuse("%v", err)
+	}
 	j.nativeSessID = st.session
 	if e.cfg.Watchdog != nil && hasAsk {
 		var charge int64
@@ -438,7 +448,9 @@ func (j *Job) r2EngineArgv() []string {
 			a = append(a, "-p", "--dangerously-skip-permissions")
 		}
 		a = append(a, "--setting-sources", "user")
-		if in.ResumeNativeSessionID != "" {
+		if st.restored > 0 {
+			a = append(a, "--resume", st.session)
+		} else if !st.unattended && in.ResumeNativeSessionID != "" {
 			a = append(a, "--resume", in.ResumeNativeSessionID)
 		} else {
 			a = append(a, "--session-id", st.session)
@@ -468,6 +480,9 @@ func (j *Job) r2EngineArgv() []string {
 		}
 	}
 	if st.unattended && in.InitialPrompt != "" && in.Engine != "agy" {
+		if claudeEngine(in.Engine) {
+			a = append(a, "--")
+		}
 		a = append(a, in.InitialPrompt)
 	}
 	return a
@@ -566,6 +581,7 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 	}
 	if st.tailer == nil {
 		st.tailer = agentobs.NewSessionTailer(st.tailDir, st.session, j.usageKey)
+		st.tailer.SeekOffset(st.restored)
 	}
 	p := j.e.cfg.Pusher
 	complete, err := false, error(nil)
