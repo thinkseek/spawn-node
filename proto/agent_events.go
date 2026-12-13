@@ -60,6 +60,12 @@ type AgentEventsAnswer struct {
 	Inserted        uint64 `json:"inserted"`
 	Deduplicated    uint64 `json:"deduplicated"`
 	LatestEventID   *int64 `json:"latest_event_id,omitempty"`
+	// ExecutionID is the execution the terminal resolved to (exec_<job>);
+	// UsageInserted/UsageDropped say how the request's cost entries were
+	// booked, so a node can tell dropped usage from delivered usage.
+	ExecutionID   string `json:"execution_id,omitempty"`
+	UsageInserted uint64 `json:"usage_inserted,omitempty"`
+	UsageDropped  uint64 `json:"usage_dropped,omitempty"`
 }
 
 // AgentGrantInputs is the typed `Grant.Inputs` payload for `JobKindAgent`.

@@ -124,3 +124,24 @@ func TestPusherInFlightEvictedUsage(t *testing.T) {
 		})
 	}
 }
+
+// TestPusherUsageReportCapability: the usage-report extension is sent only
+// while the gateway's last signed answer advertised it; a rollback turns it
+// off without touching queued usage.
+func TestPusherUsageReportCapability(t *testing.T) {
+	p, err := NewPusher(PusherConfig{Logf: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.UsageReportEnabled() {
+		t.Fatal("enabled before any signed answer")
+	}
+	p.SetUsageReportEnabled(true)
+	if !p.UsageReportEnabled() {
+		t.Fatal("not enabled after the gateway advertised it")
+	}
+	p.SetUsageReportEnabled(false)
+	if p.UsageReportEnabled() {
+		t.Fatal("still enabled after the gateway rolled back")
+	}
+}

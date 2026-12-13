@@ -791,6 +791,12 @@ func Run(ctx context.Context, o Options) error {
 		},
 		WarmBases: n.Executor.WarmBases,
 		OnAck: func() {
+			// The gateway's capability map gates every extension the node
+			// sends: a gateway that stops advertising one never receives it.
+			if n.AgentPusher != nil {
+				n.AgentPusher.SetUsageReportEnabled(
+					n.Loop.Feature(proto.UsageReportCapability) >= 1)
+			}
 			n.Submitter.Notify()
 			n.AgentPusher.Notify()
 			if o.Upgrade != nil {
@@ -1164,6 +1170,10 @@ func prepareEffectiveSpec(
 				setVer(agentexec.AgentRuntime, agentexec.AgentRuntimeVersion)
 				setVer(agentexec.ContextPackCapability, agentexec.ContextPackVersion)
 				setVer(agentexec.AgentJailVersion, jailVersion)
+				// This node can report an execution's usage source and fault
+				// once the gateway advertises the extension (feed #731). Old
+				// gateways ignore the unknown versions key.
+				setVer(proto.UsageReportCapability, proto.UsageReportVersion)
 			}
 		}
 

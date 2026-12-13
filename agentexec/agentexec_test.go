@@ -856,6 +856,13 @@ func TestAgentExecutorCancelSkipsKillProcessGroupWhenHerdrExited(t *testing.T) {
 			}
 			return "", false
 		},
+		// A unit test must not read this host's process table: on a shared
+		// runner a real pid 515151 (pid wrap) or a concurrent non-dumpable
+		// process can leave gone() unconfirmed, and settle() then retries its
+		// SIGKILL before the assertion below. Stub both seams so a confirmed
+		// exit is deterministic and this test asserts only what Cancel does.
+		ProcessAlive:     func(int) bool { return false },
+		ReapJobProcesses: func(agentexec.ReapQuery) (int, error) { return 0, nil },
 		KillProcessGroup: func(pid int, expectedStartID string, sig syscall.Signal) error {
 			mu.Lock()
 			sigCalls = append(sigCalls, fmt.Sprintf("%d:%s:%v", pid, expectedStartID, sig))

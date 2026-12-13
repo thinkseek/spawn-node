@@ -259,6 +259,12 @@ type Ack struct {
 	// thinkseek/spawn PR #464); nil means no offer. Unknown keys are
 	// ignored by older nodes, and omitempty keeps old answers byte-identical.
 	Release *Release `json:"release,omitempty"`
+	// Features is the gateway's optional capability map: an extension this
+	// answer advertises as supported (key -> version). A node sends an
+	// extension only after it sees the key here, so a gateway rolled back
+	// to a build without it never receives the extension; older nodes
+	// ignore the unknown key and omitempty keeps old answers byte-identical.
+	Features map[string]int64 `json:"features,omitempty"`
 }
 
 // ArtifactURL is one input a grant names.
