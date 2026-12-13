@@ -27,6 +27,7 @@ import (
 
 const (
 	herdrOwnerLabel, herdrTerminalLabel, herdrWorkspaceLabel = "spawn_owner", "spawn_terminal", "spawn_workspace"
+	herdrJobIDLabel                                          = "spawn_job_id"
 	carrierLabelKey, controlLabelKey, tmuxSessionKey         = "spawn.carrier", "spawn.control", "spawn.tmux_session"
 	herdrWireData, herdrWireCredit, herdrWireClose           = byte(0), byte(1), byte(2)
 	herdrWireResize                                          = byte(3)
@@ -382,14 +383,22 @@ func herdrItemToSummary(local string, it herdrListItem) proto.NodeTerminalSummar
 }
 
 func deriveOrigin(labels map[string]string) proto.TerminalOrigin {
-	if owner, term := labels[herdrOwnerLabel], labels[herdrTerminalLabel]; owner != "" && term != "" {
-		var ws *string
-		if v := labels[herdrWorkspaceLabel]; v != "" {
-			ws = &v
-		}
-		return proto.TerminalOrigin{Kind: "spawn_managed", OwnerSession: owner, TerminalName: term, Workspace: ws}
+	term := labels[herdrTerminalLabel]
+	if term == "" {
+		return proto.TerminalOrigin{Kind: "external"}
 	}
-	return proto.TerminalOrigin{Kind: "external"}
+	owner := labels[herdrOwnerLabel]
+	if owner == "" && strings.TrimSpace(labels[herdrJobIDLabel]) != "" {
+		owner = "spawn"
+	}
+	if owner == "" {
+		return proto.TerminalOrigin{Kind: "external"}
+	}
+	var ws *string
+	if v := labels[herdrWorkspaceLabel]; v != "" {
+		ws = &v
+	}
+	return proto.TerminalOrigin{Kind: "spawn_managed", OwnerSession: owner, TerminalName: term, Workspace: ws}
 }
 
 func liveStateFromFields(alive bool, pid int, exit, signal *int, reason string) proto.TerminalLiveState {

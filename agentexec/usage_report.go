@@ -60,12 +60,13 @@ func (j *Job) usageReport(exitCode *int, wrapErr string) proto.UsageReport {
 		RequestedModel: j.in.Model,
 		SampledAtMs:    now,
 	}
+	hasNativeUsage := st != nil && ((claudeEngine(j.in.Engine) && st.configDir != "") || (agyEngine(j.in.Engine) && st.agyHome != ""))
 	switch {
 	case st != nil && st.quotaS != "":
 		r.Source, r.Reason = proto.UsageReportUnavailable, proto.UsageReportNoEngine
-	case j.in.Engine != "claude" || st == nil || st.configDir == "":
-		// No native usage source this node can read (agy, codex, or a
-		// runtime without a transcript): say so rather than omit it.
+	case !hasNativeUsage:
+		// No native usage source this node can read (codex, or a runtime
+		// without a transcript): say so rather than omit it.
 		r.Source, r.Reason = proto.UsageReportUnavailable, proto.UsageReportNoNativeUsage
 	case j.usageFailed:
 		r.Source = proto.UsageReportUnavailable
