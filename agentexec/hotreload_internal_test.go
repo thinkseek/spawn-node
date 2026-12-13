@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -364,5 +365,99 @@ func TestReconstructAdoptedGrantPreservesAgyEngineAndAgyHome(t *testing.T) {
 	tailer.SeekOffset(4096)
 	if tailer.Offset() != 4096 {
 		t.Fatalf("agy tailer Offset() = %d, want 4096", tailer.Offset())
+	}
+}
+
+type stubbornHerdr struct {
+	mu      sync.Mutex
+	alive   bool
+	kills   int
+	removed bool
+}
+
+func (s *stubbornHerdr) ServerStatus(context.Context) (ServerStatus, error) {
+	return ServerStatus{Generation: ExpectedHerdrGeneration}, nil
+}
+func (s *stubbornHerdr) ListTerminals(context.Context) ([]string, error) {
+	return []string{"hc-stubborn"}, nil
+}
+func (s *stubbornHerdr) ReadTerminal(context.Context, string, int) (string, error) {
+	return "", nil
+}
+func (s *stubbornHerdr) SendText(context.Context, string, string) error {
+	return nil
+}
+func (s *stubbornHerdr) RunTerminal(context.Context, RunTerminalReq) (string, error) {
+	return "", errors.New("unused")
+}
+func (s *stubbornHerdr) GetTerminal(context.Context, string) (agentobs.HerdrTerminalInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return agentobs.HerdrTerminalInfo{Address: "hc-stubborn", Alive: s.alive}, nil
+}
+func (s *stubbornHerdr) KillTerminal(context.Context, string) error {
+	s.mu.Lock()
+	s.kills++
+	s.mu.Unlock()
+	return nil
+}
+func (s *stubbornHerdr) RemoveTerminal(context.Context, string) error {
+	s.mu.Lock()
+	s.removed = true
+	s.mu.Unlock()
+	return nil
+}
+
+// Cancelling an adopted job whose surviving pane is still alive must NOT
+// short-circuit settle() to true (which previously released capacity and
+// deleted the workspace while the process was still running).
+func TestAdoptedJobSettleDoesNotReleaseWhilePaneAlive(t *testing.T) {
+	dir := t.TempDir()
+	ws := filepath.Join(dir, "l1", "ws")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stub := &stubbornHerdr{alive: true}
+	e := &Executor{
+		cfg: Config{
+			SettleTimeout:    180 * time.Millisecond,
+			Logf:             func(string, ...any) {},
+			Now:              time.Now,
+			ReapJobProcesses: func(ReapQuery) (int, error) { return 0, nil },
+			ProcessStartID:   func(int) (string, bool) { return "", false },
+			ProcessAlive:     func(int) bool { return false },
+			KillProcessGroup: func(int, string, syscall.Signal) error { return nil },
+		},
+		live: map[proto.JobEpoch]*Job{},
+		used: map[string]int64{"agent_agy": 1},
+		stop: make(chan struct{}),
+	}
+	je := proto.JobEpoch{JobID: "agent-adopt-cancel-1", LeaseEpoch: 1}
+	j := &Job{
+		adopted:   true,
+		e:         e,
+		g:         &proto.Grant{JobID: je.JobID, LeaseEpoch: je.LeaseEpoch},
+		in:        proto.AgentGrantInputs{Engine: "agy"},
+		client:    stub,
+		herdrAddr: "hc-stubborn",
+		charges:   map[string]int64{"agent_agy": 1},
+		r2:        &r2{dir: dir, ask: tiers.Ask{Tier: tiers.L1}},
+	}
+	e.live[je] = j
+
+	if j.ensureSettled() {
+		t.Fatal("ensureSettled returned true while adopted pane was still alive")
+	}
+	stub.mu.Lock()
+	kills, removed := stub.kills, stub.removed
+	stub.mu.Unlock()
+	if kills == 0 {
+		t.Fatal("settle never attempted to kill live adopted pane")
+	}
+	if removed {
+		t.Fatal("settle removed pane that never died")
+	}
+	if _, err := os.Stat(ws); err != nil {
+		t.Fatalf("workspace should remain intact when settle fails: %v", err)
 	}
 }

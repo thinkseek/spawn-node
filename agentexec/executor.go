@@ -1885,7 +1885,7 @@ func (j *Job) ensureSettled() bool {
 // (false) at SettleTimeout or on Close, at once, and cancels a terminal.run
 // still in flight; the caller then withholds the charges.
 func (j *Job) settle() bool {
-	if j.runDone == nil {
+	if !j.adopted && j.runDone == nil {
 		return true // terminal.run never sent: no pane
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), j.e.cfg.SettleTimeout)
@@ -1898,7 +1898,9 @@ func (j *Job) settle() bool {
 		}
 	}()
 	if !j.settleIn(ctx) {
-		j.runCancel()
+		if j.runCancel != nil {
+			j.runCancel()
+		}
 		return false
 	}
 	j.removePane(ctx)
@@ -1956,6 +1958,12 @@ const (
 
 // runOutcome classifies terminal.run's outcome.
 func (j *Job) runOutcome() (runState, string) {
+	if j.adopted {
+		j.mu.Lock()
+		addr := j.herdrAddr
+		j.mu.Unlock()
+		return runStarted, addr
+	}
 	select {
 	case <-j.runDone:
 	default:

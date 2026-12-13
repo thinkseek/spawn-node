@@ -23,8 +23,9 @@ func (j *Job) runAdopted() {
 		if j.r2 != nil && j.r2.tailer != nil {
 			j.r2.tailer.Close()
 		}
-		// runDone is nil for an adopted job, so ensureSettled confirms the
-		// already-observed pane end without waiting on a terminal.run.
+		// For an adopted job, ensureSettled verifies the surviving pane has
+		// actually exited (and terminates it on cancel/revoke) before
+		// releasing capacity charges or deleting the workspace directory.
 		if j.ensureSettled() {
 			j.e.forget(j)
 			j.r2Done()
