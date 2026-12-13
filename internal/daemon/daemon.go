@@ -880,7 +880,7 @@ func Run(ctx context.Context, o Options) error {
 		Backend: obsBackend,
 		OnBeatFirst: func() {
 			if n.Loop != nil {
-				n.Loop.Notify("bridge_beat_first")
+				n.Loop.Notify(proto.EdgeSync)
 			}
 		},
 		Logf: logf,
