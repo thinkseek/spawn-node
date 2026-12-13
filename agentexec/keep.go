@@ -203,8 +203,8 @@ type keepRunState struct {
 	// Retry-After or Keep's own cooling-until), never a default guess. Only
 	// a trusted wait may be reported as a recovery time.
 	retryTrusted bool
-	renewCancel        context.CancelFunc
-	renewWG            sync.WaitGroup
+	renewCancel  context.CancelFunc
+	renewWG      sync.WaitGroup
 }
 
 func (e *Executor) acquireKeepForJob(g *proto.Grant, in proto.AgentGrantInputs, route, jobDir string) (*keepRunState, string, error) {
