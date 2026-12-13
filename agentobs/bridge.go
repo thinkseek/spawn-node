@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ const (
 	defaultBridgePollInterval    = 3 * time.Second
 	defaultBridgeRefreshInterval = 8 * time.Second
 	defaultBridgePingInterval    = 20 * time.Second
+	defaultBridgeInitInvTimeout  = 5 * time.Second
 	maxBridgeStreams             = 32
 	maxBinaryChunkBytes          = 192 * 1024
 )
@@ -52,10 +54,14 @@ type BridgeConfig struct {
 	PollInterval    time.Duration
 	RefreshInterval time.Duration
 	Backoff         transport.BackoffPolicy
+	OnBeatFirst     func()
 	Logf            func(format string, a ...any)
 }
 
-type TerminalBridge struct{ cfg BridgeConfig }
+type TerminalBridge struct {
+	cfg    BridgeConfig
+	wakeCh chan struct{}
+}
 
 func NewTerminalBridge(cfg BridgeConfig) (*TerminalBridge, error) {
 	if cfg.PollInterval <= 0 {
@@ -72,7 +78,20 @@ func NewTerminalBridge(cfg BridgeConfig) (*TerminalBridge, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	return &TerminalBridge{cfg: cfg}, nil
+	return &TerminalBridge{cfg: cfg, wakeCh: make(chan struct{}, 1)}, nil
+}
+
+// Notify breaks an active reconnect backoff immediately (for example after a
+// signed heartbeat ack refreshes the gateway's KeyCache following a 409
+// beat_first refusal). Safe to call on a nil receiver.
+func (b *TerminalBridge) Notify() {
+	if b == nil || b.wakeCh == nil {
+		return
+	}
+	select {
+	case b.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (b *TerminalBridge) Run(ctx context.Context) {
@@ -89,7 +108,15 @@ func (b *TerminalBridge) Run(ctx context.Context) {
 		if time.Since(connectedAt) >= 15*time.Second {
 			failures = 0
 		}
-		failures++
+		if errors.Is(err, errBridgeBeatFirst) {
+			if b.cfg.OnBeatFirst != nil {
+				b.cfg.OnBeatFirst()
+			}
+			// Keep backoff minimal while waiting for Loop.OnAck -> Notify().
+			failures = 1
+		} else {
+			failures++
+		}
 		wait := b.cfg.Backoff.Delay(failures-1, nil)
 		b.cfg.Logf("terminal-bridge disconnected (%v); reconnecting in %s", err, wait.Round(time.Millisecond))
 		t := time.NewTimer(wait)
@@ -97,6 +124,9 @@ func (b *TerminalBridge) Run(ctx context.Context) {
 		case <-ctx.Done():
 			t.Stop()
 			return
+		case <-b.wakeCh:
+			t.Stop()
+			failures = 0
 		case <-t.C:
 		}
 	}
@@ -120,7 +150,9 @@ func (b *TerminalBridge) runOnce(ctx context.Context) error {
 		case <-doneCh:
 		}
 	}()
-	initFrame, err := s.pushInventory(sCtx, 1)
+	initCtx, initCancel := context.WithTimeout(sCtx, defaultBridgeInitInvTimeout)
+	initFrame, err := s.pushInventory(initCtx, 1)
+	initCancel()
 	if err != nil {
 		return err
 	}

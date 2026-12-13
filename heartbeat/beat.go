@@ -284,7 +284,7 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 		}
 	}
 	var zero held
-	ends := make([][2]int64, len(pools)) // base-pos, base-neg
+	ends := make([][2]int64, len(pools)) // base-pos, base-neg (each clamped to [0, max(total, 0)])
 	for i := range pools {
 		hd := holds[pools[i].Name]
 		if hd == nil {
@@ -293,8 +293,13 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 		base := big.NewInt(pools[i].Free)
 		lo := new(big.Int).Sub(base, &hd.pos)
 		hi := new(big.Int).Sub(base, &hd.neg)
-		pools[i].Free = clampInt64(new(big.Int).Sub(lo, &hd.neg))
-		ends[i] = [2]int64{clampInt64(lo), clampInt64(hi)}
+		hiBound := max(pools[i].Total, 0)
+		rawFree := clampInt64(new(big.Int).Sub(lo, &hd.neg))
+		pools[i].Free = min(max(rawFree, 0), hiBound)
+		ends[i] = [2]int64{
+			min(max(clampInt64(lo), 0), hiBound),
+			min(max(clampInt64(hi), 0), hiBound),
+		}
 	}
 	reserved := clampInt64(&declaredTmpfs)
 	free := new(big.Int).Sub(big.NewInt(tmpfsTotal), big.NewInt(max(reserved, in.tmpfsUsed)))

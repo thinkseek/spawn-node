@@ -665,7 +665,14 @@ func (j *Job) tailAgy(drain bool) (bool, error) {
 		if started.IsZero() && j.e.cfg.Now != nil {
 			started = j.e.cfg.Now()
 		}
-		st.agyTailer = agentobs.NewAgyTranscriptTailer(st.agyHome, started, j.in.ResumeNativeSessionID)
+		resumeID := j.in.ResumeNativeSessionID
+		if resumeID == "" {
+			resumeID = st.session
+		}
+		st.agyTailer = agentobs.NewAgyTranscriptTailer(st.agyHome, started, resumeID)
+		if st.restored > 0 {
+			st.agyTailer.SeekOffset(st.restored)
+		}
 	}
 	if len(st.pending) > 0 {
 		if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
