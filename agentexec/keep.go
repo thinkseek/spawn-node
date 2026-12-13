@@ -211,7 +211,11 @@ func (e *Executor) acquireKeepForJob(g *proto.Grant, in proto.AgentGrantInputs, 
 	ttl := cmp.Or(e.cfg.KeepLeaseTTL, DefaultKeepLeaseTTL)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	lease, err := e.keep.Lease(ctx, route, cmp.Or(in.ResumeNativeSessionID, g.JobID), max(int64(ttl/time.Second), 1))
+	var nativeSess string
+	if in.NativeResume != nil {
+		nativeSess = in.NativeResume.SessionID
+	}
+	lease, err := e.keep.Lease(ctx, route, cmp.Or(nativeSess, in.ResumeNativeSessionID, g.JobID), max(int64(ttl/time.Second), 1))
 	if err != nil {
 		return nil, "", err
 	}
@@ -385,7 +389,8 @@ func isKeepExhaustedErr(err error) bool {
 // reports whether the job is re-run; with no other entry, quotaS ends it.
 func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration) bool {
 	st, route := j.r2, j.e.cfg.KeepRoutes[j.in.Engine]
-	if st == nil || st.keep == nil || !st.unattended || route == "" || j.getReason() != "" ||
+	// A backup credential must never inherit the previous entry's transcript.
+	if st == nil || st.nativeActive || st.keep == nil || !st.unattended || route == "" || j.getReason() != "" ||
 		wrapErr != "" || j.ctx.Err() != nil || exitCode == nil || *exitCode == 0 || elapsed > keepFailoverWindow {
 		return false
 	}

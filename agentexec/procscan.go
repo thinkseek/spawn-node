@@ -24,15 +24,17 @@ func vanished(err error) bool {
 // reapJobProcessesAt scans procDir for live processes of uid whose
 // environment holds all of markers (the launch identity set on the pane
 // by terminal.run, inherited by bwrap and its children), kills each and
-// reports how many it found. The scan is complete or an error:
+// reports how many it found:
 //   - a process gone mid-scan (ENOENT, ESRCH) or a zombie is skipped, as
 //     is another user's (neither its real nor its effective uid is uid);
 //   - an environment uid's own process does not let it read (EACCES,
-//     EPERM: not dumpable) is skipped when the process started before
-//     q.MinStartTick (it predates the launch); otherwise it is decided by
-//     undumpable (its ancestry, then for a jailed launch its PID
-//     namespace and name), and one undecided may be the launch, whose
-//     exit cannot be confirmed: an error;
+//     EPERM: not dumpable) proves nothing of its launch, so it is
+//     skipped: never killed, never an error. One that started before
+//     q.MinStartTick predates the launch anyway; after it, the process is
+//     killed only when undumpable (its ancestry, then for a jailed launch
+//     its PID namespace and name) shows it is this launch's. Another
+//     job's sandbox or a login session of the user's, which a shared host
+//     starts at any time, must not fail the reap;
 //   - any other read failure is an error.
 //
 // A process whose start time changed between the reads is a reused pid
@@ -85,11 +87,8 @@ func reapJobProcessesAt(procDir string, uid int, q ReapQuery, kill func(pid int)
 		case errors.Is(err, fs.ErrPermission) && q.MinStartTick > 0 && start < q.MinStartTick:
 			continue // predates the launch (a non-dumpable agent of the user's)
 		case errors.Is(err, fs.ErrPermission):
-			switch undumpable(procDir, pid, start, q, want, selfDepth) {
-			case notOurs:
-				continue
-			case undecided:
-				return n, fmt.Errorf("reap: pid %d environ: %w", pid, err)
+			if undumpable(procDir, pid, start, q, want, selfDepth) != ours {
+				continue // not this launch's, or no proof: never killed
 			}
 		case err != nil:
 			return n, fmt.Errorf("reap: pid %d environ: %w", pid, err)
@@ -113,7 +112,8 @@ func reapJobProcessesAt(procDir string, uid int, q ReapQuery, kill func(pid int)
 	return n, nil
 }
 
-// ownership is what is known of an unreadable process's launch.
+// ownership is what is known of an unreadable process's launch: only ours
+// is killed; undecided is skipped (nothing proves it is this launch's).
 type ownership int
 
 const (
@@ -134,7 +134,7 @@ const maxAncestors = 64
 //     deep as this process's own) nothing of the launch runs but bwrap,
 //     so one under another name is not ours; bwrap itself, or one in a
 //     nested PID namespace, stays undecided;
-//   - else undecided (an unjailed launch, or no NSpid to read).
+//   - else undecided (an unjailed launch, or no NSpid to read): skipped.
 func undumpable(procDir string, pid int, start uint64, q ReapQuery, want [][]byte, selfDepth int) ownership {
 	if o := ancestry(procDir, pid, start, want); o != undecided {
 		return o

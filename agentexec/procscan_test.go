@@ -77,10 +77,11 @@ func fakeProcess(t *testing.T, root string, p fakeP) {
 	}
 }
 
-// P1-3: the scan is complete or an error. A process of the user that may
-// be the launch and whose environment cannot be read fails the scan (its
-// exit cannot be confirmed); one that predates the launch, another user's,
-// a zombie and one gone mid-scan are skipped.
+// P1-3: a process of the user whose environment cannot be read proves
+// nothing of its launch and is skipped, never killed; one that predates the
+// launch, another user's, a zombie and one gone mid-scan are skipped too,
+// and only the launch's own marked processes are killed. A stat or status
+// that cannot be read for another reason is still an error.
 func TestReapJobProcessesAtCompleteness(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads mode-0 files")
@@ -109,9 +110,6 @@ func TestReapJobProcessesAtCompleteness(t *testing.T) {
 		t.Fatalf("scan = %d %v %v; want only pid 100", n, killed, err)
 	}
 	for name, build := range map[string]func(string){
-		"unreadable environ of a process started after the watermark": func(root string) {
-			fakeProc(t, root, 200, "S", min+10, uid, ids, true)
-		},
 		"unreadable stat": func(root string) {
 			fakeProc(t, root, 201, "S", min+10, uid, ids, false)
 			_ = os.Chmod(filepath.Join(root, "201", "stat"), 0)
@@ -126,11 +124,39 @@ func TestReapJobProcessesAtCompleteness(t *testing.T) {
 		}
 	}
 	// No watermark (no /proc clock): an unreadable environ of the user's
-	// is never assumed to predate the launch.
+	// is still skipped, never killed.
 	root := t.TempDir()
 	fakeProc(t, root, 300, "S", 1, uid, ids, true)
-	if _, err := reapJobProcessesAt(root, uid, ReapQuery{Markers: ids}, nil); err == nil {
-		t.Fatal("without a watermark an unreadable process was skipped")
+	var skipped []int
+	if n, err := reapJobProcessesAt(root, uid, ReapQuery{Markers: ids}, func(pid int) { skipped = append(skipped, pid) }); err != nil || n != 0 || len(skipped) != 0 {
+		t.Fatalf("without a watermark: %d %v %v; want a skip", n, skipped, err)
+	}
+}
+
+// A shared host runs other jobs' sandboxes and the user's own login
+// sessions, whose environments this user cannot read: they must not abort
+// the reap, and must never be killed, while the launch's own marked
+// processes still are.
+func TestReapJobProcessesAtSkipsUnreadableProcesses(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-0 files")
+	}
+	uid := os.Getuid()
+	ids := []string{"SPAWN_JOB_ID=agent-a", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}
+	const min = 50_000
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "self"), 0o755)
+	fakeProc(t, root, 100, "S", min+10, uid, ids, false)
+	// Unreadable, started after the watermark, of the user's, and of no
+	// launch the scan can name: another job's sandbox, a login session.
+	fakeProcess(t, root, fakeP{pid: 200, ppid: 1, comm: "bwrap", state: "S", start: min + 10, uid: uid, env: []string{"SECRET=x"}, unreadable: true})
+	fakeProcess(t, root, fakeP{pid: 201, ppid: 1, comm: "sshd", state: "S", start: min + 20, uid: uid, env: []string{"SECRET=y"}, unreadable: true})
+	for round := 1; round <= 2; round++ {
+		var killed []int
+		n, err := reapJobProcessesAt(root, uid, ReapQuery{Markers: ids, MinStartTick: min}, func(pid int) { killed = append(killed, pid) })
+		if err != nil || n != 1 || !slices.Equal(killed, []int{100}) {
+			t.Fatalf("round %d: %d %v %v; want only pid 100", round, n, killed, err)
+		}
 	}
 }
 
@@ -177,7 +203,8 @@ func TestReapJobProcessesAtRecheckError(t *testing.T) {
 // whose parents name another launch, or one in the host's PID namespace
 // under a name other than bwrap's, is not this launch's. bwrap itself, a
 // nested-namespace process of unknown parentage, and any of them for an
-// unjailed launch, still fail the scan (exit unconfirmed).
+// unjailed launch, are skipped: nothing proves them this launch's, and a
+// reap the shared host's other processes must not fail never kills them.
 func TestReapJailedUndumpableOwnership(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads mode-0 files")
@@ -226,43 +253,38 @@ func TestReapJailedUndumpableOwnership(t *testing.T) {
 	if err != nil || n != 3 || !slices.Equal(killed, []int{20, 21, 22}) {
 		t.Fatalf("own jail: n=%d killed=%v %v", n, killed, err)
 	}
-	// 4. bwrap of unknown parentage in the host namespace: fails closed.
-	if _, _, err := scan(q, fakeP{pid: 50, ppid: 1, comm: "bwrap", start: 70_000, env: undumpable, unreadable: true, nspid: host(50)}); err == nil {
-		t.Fatal("an unknown bwrap passed")
+	// 4. bwrap of unknown parentage in the host namespace: skipped.
+	skips := func(name string, q ReapQuery, ps ...fakeP) {
+		t.Helper()
+		if n, killed, err := scan(q, ps...); err != nil || n != 0 || len(killed) != 0 {
+			t.Errorf("%s: n=%d killed=%v %v; want a skip", name, n, killed, err)
+		}
 	}
-	// A nested-namespace process of unknown parentage: fails closed.
-	if _, _, err := scan(q, fakeP{pid: 51, ppid: 1, comm: "claude", start: 70_000, env: undumpable, unreadable: true, nspid: jailed(51, 2)}); err == nil {
-		t.Fatal("an unknown jailed process passed")
-	}
-	// A jail named otherwise (JailComm): its name, not bwrap's, fails closed.
+	skips("an unknown bwrap", q, fakeP{pid: 50, ppid: 1, comm: "bwrap", start: 70_000, env: undumpable, unreadable: true, nspid: host(50)})
+	// A nested-namespace process of unknown parentage: skipped.
+	skips("an unknown jailed process", q, fakeP{pid: 51, ppid: 1, comm: "claude", start: 70_000, env: undumpable, unreadable: true, nspid: jailed(51, 2)})
+	// A jail named otherwise (JailComm): its name, not bwrap's, is skipped.
 	qc := q
 	qc.JailComm = "bwrap-1.9"
-	if _, _, err := scan(qc, fakeP{pid: 52, ppid: 1, comm: "bwrap-1.9", start: 70_000, env: undumpable, unreadable: true, nspid: host(52)}); err == nil {
-		t.Fatal("the configured jail name passed")
-	}
+	skips("the configured jail name", qc, fakeP{pid: 52, ppid: 1, comm: "bwrap-1.9", start: 70_000, env: undumpable, unreadable: true, nspid: host(52)})
 	// This launch's nonce on a parent without all of its markers: not
-	// proof either way (a nested-namespace child of it fails closed).
-	if _, _, err := scan(q,
+	// proof either way (a nested-namespace child of it is skipped).
+	skips("a parent with this nonce but other markers", q,
 		fakeP{pid: 60, ppid: 1, start: 60_000, env: []string{"SPAWN_JOB_ID=agent-z", "SPAWN_JOB_EPOCH=7", "SPAWN_LAUNCH=n1"}, nspid: host(60)},
-		fakeP{pid: 61, ppid: 60, comm: "claude", start: 60_001, env: undumpable, unreadable: true, nspid: jailed(61, 2)}); err == nil {
-		t.Fatal("a parent with this nonce but other markers decided")
-	}
-	// No JailComm: bwrap's own name, which fails closed.
+		fakeP{pid: 61, ppid: 60, comm: "claude", start: 60_001, env: undumpable, unreadable: true, nspid: jailed(61, 2)})
+	// No JailComm: bwrap's own name, which is skipped.
 	qd := q
 	qd.JailComm = ""
-	if _, _, err := scan(qd, fakeP{pid: 53, ppid: 1, comm: "bwrap", start: 70_000, env: undumpable, unreadable: true, nspid: host(53)}); err == nil {
-		t.Fatal("bwrap passed with the default jail name")
-	}
-	// 5. Unjailed: the unrelated host process still fails the scan.
+	skips("bwrap with the default jail name", qd, fakeP{pid: 53, ppid: 1, comm: "bwrap", start: 70_000, env: undumpable, unreadable: true, nspid: host(53)})
+	// 5. Unjailed: the unrelated host process is skipped too.
 	unjailed := ReapQuery{Markers: ids, MinStartTick: min}
-	if _, _, err := scan(unjailed, fakeP{pid: 30, ppid: 1, comm: "spawn", start: 70_000, env: undumpable, unreadable: true, nspid: host(30)}); err == nil {
-		t.Fatal("unjailed: an unreadable process after the watermark passed")
-	}
+	skips("unjailed", unjailed, fakeP{pid: 30, ppid: 1, comm: "spawn", start: 70_000, env: undumpable, unreadable: true, nspid: host(30)})
 	// Jailed but without NSpid (an old kernel, or no self entry): as unjailed.
 	root := t.TempDir()
 	fakeProcess(t, root, fakeP{pid: 30, ppid: 1, comm: "spawn", state: "S", start: 70_000, uid: uid, env: undumpable, unreadable: true})
-	if _, err := reapJobProcessesAt(root, uid, q, nil); err == nil {
-		t.Fatal("no NSpid: an unreadable process after the watermark passed")
+	var skipped []int
+	if n, err := reapJobProcessesAt(root, uid, q, func(pid int) { skipped = append(skipped, pid) }); err != nil || n != 0 || len(skipped) != 0 {
+		t.Fatalf("no NSpid: %d %v %v; want a skip", n, skipped, err)
 	}
 }
 
@@ -342,14 +364,14 @@ func TestReapAncestryRefusesReusedParents(t *testing.T) {
 		t.Fatalf("a zombie parent decided %v", o)
 	}
 	// A reused parent pid (started after its child): undecided either
-	// way, and the scan fails closed (no kill, no skip).
+	// way, and the scan skips it (no kill).
 	for _, env := range [][]string{ids, other} {
 		root := build(env, 70_000)
 		if o := ancestry(root, 22, 60_002, want); o != undecided {
 			t.Fatalf("a reused parent decided %v", o)
 		}
 		var killed []int
-		if _, err := reapJobProcessesAt(root, uid, q, func(pid int) { killed = append(killed, pid) }); err == nil || slices.Contains(killed, 22) {
+		if _, err := reapJobProcessesAt(root, uid, q, func(pid int) { killed = append(killed, pid) }); err != nil || slices.Contains(killed, 22) {
 			t.Fatalf("a reused parent: killed %v, %v", killed, err)
 		}
 	}

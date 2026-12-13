@@ -47,7 +47,63 @@ func TestPrepareEffectiveSpecKeepRoutesWithoutStaticHomes(t *testing.T) {
 	)
 	capClaude, _ := eff.CapacitiesTotal.Get("agent_claude")
 	rt, _ := eff.Versions.Get(agentexec.AgentRuntime)
-	if capClaude != 2 || rt != agentexec.AgentRuntimeVersion || resolved["claude"] != "/usr/local/bin/claude" {
-		t.Fatalf("cap=%d rt=%q resolved=%v", capClaude, rt, resolved)
+	nat, _ := eff.Versions.Get(agentexec.NativeResumeClaudeCapability)
+	if capClaude != 2 || rt != agentexec.AgentRuntimeVersion || nat != agentexec.NativeResumeVersion || resolved["claude"] != "/usr/local/bin/claude" {
+		t.Fatalf("cap=%d rt=%q nat=%q resolved=%v", capClaude, rt, nat, resolved)
+	}
+}
+
+func TestPrepareEffectiveSpecNativeResumeCapabilityGates(t *testing.T) {
+	herdrOK := func(context.Context, string) agentexec.HerdrProbeResult {
+		return agentexec.HerdrProbeResult{OK: true, Version: "herdr-0.9.5"}
+	}
+	engOK := func(_ context.Context, eng, bin string) agentexec.EngineProbeResult {
+		return agentexec.EngineProbeResult{Engine: eng, OK: true, Binary: bin, Version: eng + " 1.0"}
+	}
+	staticHome := t.TempDir()
+	cases := []struct {
+		name    string
+		base    *spec.Spec
+		cfg     *Config
+		jailVer string
+		want    string
+	}{
+		{
+			name:    "no jail",
+			base:    &spec.Spec{V: 1, Name: "n", CellID: "c0", CapacitiesTotal: spec.Ordered[int64]{{K: "agent_claude", V: 1}}, Versions: spec.Ordered[string]{{K: agentexec.NativeResumeClaudeCapability, V: "1"}}},
+			cfg:     &Config{KeepAgentSocket: "/run/keep.sock", KeepRoutes: map[string]string{"claude": "claude-main"}, AgentEngines: map[string]string{"claude": "/usr/local/bin/claude"}},
+			jailVer: "",
+			want:    "",
+		},
+		{
+			name:    "static home without keep",
+			base:    &spec.Spec{V: 1, Name: "n", CellID: "c0", CapacitiesTotal: spec.Ordered[int64]{{K: "agent_claude", V: 1}}},
+			cfg:     &Config{AgentEngineHomes: map[string]string{"claude": staticHome}, AgentEngines: map[string]string{"claude": "/usr/local/bin/claude"}},
+			jailVer: "bwrap 0.9.0",
+			want:    "",
+		},
+		{
+			name:    "non-claude engine with keep and jail",
+			base:    &spec.Spec{V: 1, Name: "n", CellID: "c0", CapacitiesTotal: spec.Ordered[int64]{{K: "agent_codex", V: 1}}},
+			cfg:     &Config{KeepAgentSocket: "/run/keep.sock", KeepRoutes: map[string]string{"codex": "codex-main"}, AgentEngines: map[string]string{"codex": "/usr/local/bin/codex"}},
+			jailVer: "bwrap 0.9.0",
+			want:    "",
+		},
+		{
+			name:    "claude with keep and jail",
+			base:    &spec.Spec{V: 1, Name: "n", CellID: "c0", CapacitiesTotal: spec.Ordered[int64]{{K: "agent_claude", V: 1}}},
+			cfg:     &Config{KeepAgentSocket: "/run/keep.sock", KeepRoutes: map[string]string{"claude": "claude-main"}, AgentEngines: map[string]string{"claude": "/usr/local/bin/claude"}},
+			jailVer: "bwrap 0.9.0",
+			want:    agentexec.NativeResumeVersion,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eff, _ := prepareEffectiveSpec(context.Background(), tc.base, tc.cfg, true, true, tc.jailVer, herdrOK, engOK, func(string, string) {})
+			got, _ := eff.Versions.Get(agentexec.NativeResumeClaudeCapability)
+			if got != tc.want {
+				t.Fatalf("%s = %q, want %q", agentexec.NativeResumeClaudeCapability, got, tc.want)
+			}
+		})
 	}
 }

@@ -119,6 +119,43 @@ func (a *AgentReturn) Validate() error {
 	return nil
 }
 
+// NativeSessionCandidate reports an unverified native session captured from a
+// clean unattended run's isolated HOME. Only the control plane decides whether
+// to accept and confirm it for subsequent grants; the node never auto-trusts it.
+type NativeSessionCandidate struct {
+	SessionID     string `json:"session_id"`
+	ContentSHA256 string `json:"content_sha256"`
+	Bytes         int64  `json:"bytes"`
+	Engine        string `json:"engine"`
+	Model         string `json:"model,omitempty"`
+	Scope         string `json:"scope"`
+	JobID         string `json:"job_id"`
+	LeaseEpoch    uint64 `json:"lease_epoch"`
+}
+
+// Validate checks a NativeSessionCandidate's bounds.
+func (c *NativeSessionCandidate) Validate() error {
+	if c.SessionID == "" || len(c.SessionID) > 128 || strings.ContainsAny(c.SessionID, "/\x00") || strings.Contains(c.SessionID, "..") {
+		return errors.New("native_session: invalid session_id")
+	}
+	if !proto.ValidContextDigest(c.ContentSHA256) {
+		return errors.New("native_session: content_sha256 must be sha256:<64 lowercase hex>")
+	}
+	if c.Bytes <= 0 {
+		return errors.New("native_session: bytes must be positive")
+	}
+	if !proto.ValidEngine(c.Engine) {
+		return errors.New("native_session: invalid engine")
+	}
+	if c.Scope == "" || len(c.Scope) > 128 || strings.IndexByte(c.Scope, 0) >= 0 {
+		return errors.New("native_session: invalid scope")
+	}
+	if !isUpstreamJobID(c.JobID) {
+		return errors.New("native_session: invalid job_id")
+	}
+	return nil
+}
+
 // BundleFile is the agent's bundle in a result directory.
 const BundleFile = "bundle"
 
@@ -126,26 +163,27 @@ const BundleFile = "bundle"
 // golden fixture result.meta.json). The four trailing fields are omitted
 // when empty, which is how the fixture carries them.
 type Meta struct {
-	V            int           `json:"v"`
-	JobID        string        `json:"job_id"`
-	LeaseEpoch   uint64        `json:"lease_epoch"`
-	ExitCode     *int          `json:"exit_code"`
-	Signal       *int          `json:"signal"`
-	TimedOut     bool          `json:"timed_out"`
-	SelfFenced   bool          `json:"self_fenced"`
-	Seconds      int64         `json:"seconds"`
-	VerdictRaw   *string       `json:"verdict_raw"`
-	StdoutBytes  int64         `json:"stdout_bytes"`
-	LogBytes     int64         `json:"log_bytes"`
-	LogSHA256    string        `json:"log_sha256"`
-	Truncated    bool          `json:"truncated,omitempty"`
-	Inputs       *Inputs       `json:"inputs,omitempty"`
-	Env          *Env          `json:"env,omitempty"`
-	WrapperError string        `json:"wrapper_error,omitempty"`
-	Telemetry    *Telemetry    `json:"telemetry,omitempty"`
-	TmpfsPeakMB  int64         `json:"tmpfs_peak_mb,omitempty"`
-	AgentHandoff *AgentHandoff `json:"agent_handoff,omitempty"`
-	AgentReturn  *AgentReturn  `json:"agent_return,omitempty"`
+	V             int                     `json:"v"`
+	JobID         string                  `json:"job_id"`
+	LeaseEpoch    uint64                  `json:"lease_epoch"`
+	ExitCode      *int                    `json:"exit_code"`
+	Signal        *int                    `json:"signal"`
+	TimedOut      bool                    `json:"timed_out"`
+	SelfFenced    bool                    `json:"self_fenced"`
+	Seconds       int64                   `json:"seconds"`
+	VerdictRaw    *string                 `json:"verdict_raw"`
+	StdoutBytes   int64                   `json:"stdout_bytes"`
+	LogBytes      int64                   `json:"log_bytes"`
+	LogSHA256     string                  `json:"log_sha256"`
+	Truncated     bool                    `json:"truncated,omitempty"`
+	Inputs        *Inputs                 `json:"inputs,omitempty"`
+	Env           *Env                    `json:"env,omitempty"`
+	WrapperError  string                  `json:"wrapper_error,omitempty"`
+	Telemetry     *Telemetry              `json:"telemetry,omitempty"`
+	TmpfsPeakMB   int64                   `json:"tmpfs_peak_mb,omitempty"`
+	AgentHandoff  *AgentHandoff           `json:"agent_handoff,omitempty"`
+	NativeSession *NativeSessionCandidate `json:"native_session,omitempty"`
+	AgentReturn   *AgentReturn            `json:"agent_return,omitempty"`
 }
 
 // Validate is upstream's ResultMeta::validate on a metadata line already
@@ -184,6 +222,14 @@ func (m Meta) Validate() error {
 		return errors.New("meta: no outcome")
 	case m.TmpfsPeakMB < 0 || m.TmpfsPeakMB > proto.MaxTmpfsBudgetMB:
 		return errors.New("meta: tmpfs_peak_mb out of bounds")
+	}
+	if m.NativeSession != nil {
+		if err := m.NativeSession.Validate(); err != nil {
+			return err
+		}
+		if m.NativeSession.JobID != m.JobID || m.NativeSession.LeaseEpoch != m.LeaseEpoch {
+			return errors.New("meta: native_session job_id/lease_epoch mismatch")
+		}
 	}
 	if m.AgentReturn != nil {
 		return m.AgentReturn.Validate()
@@ -302,6 +348,14 @@ var errMetaTooBig = errors.New("result: metadata over 256 KiB")
 
 func (m Meta) marshal() ([]byte, error) {
 	m.V = 1
+	if m.NativeSession != nil {
+		if err := m.NativeSession.Validate(); err != nil {
+			return nil, err
+		}
+		if m.NativeSession.JobID != m.JobID || m.NativeSession.LeaseEpoch != m.LeaseEpoch {
+			return nil, errors.New("meta: native_session job_id/lease_epoch mismatch")
+		}
+	}
 	if m.AgentReturn != nil {
 		if err := m.AgentReturn.Validate(); err != nil {
 			return nil, err

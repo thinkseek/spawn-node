@@ -159,6 +159,10 @@ type Config struct {
 	// whose exit is not confirmed (<state>/LaunchesFile), for a restart to
 	// reconcile them (ReconcileDetached).
 	LaunchesPath string
+	// NativeSessionDir, when set, is the private node directory (inside
+	// StateDir, masked from the jail) caching verified unattended native
+	// session transcripts by content sha256.
+	NativeSessionDir string
 	// HandoverPath is the PR-C2 hot-reload manifest
 	// (<state>/hot-reload-handover.json) written before a SIGUSR2/graceful
 	// handover and read by Adopt at the next startup.
@@ -186,7 +190,8 @@ type Config struct {
 
 // Executor launches and supervises `JobKind::Agent` leases via `spawn-hc`.
 type Executor struct {
-	cfg Config
+	cfg    Config
+	native *nativeStore
 
 	mu         sync.Mutex
 	capacities map[string]int64
@@ -279,6 +284,7 @@ func New(cfg Config) (*Executor, error) {
 	}
 	e := &Executor{
 		cfg:        cfg,
+		native:     newNativeStore(cfg.NativeSessionDir, cfg.Now),
 		capacities: caps,
 		used:       map[string]int64{},
 		jail:       cfg.Jail,
@@ -582,7 +588,6 @@ type Job struct {
 	lastScreenDig string
 	lastScreenTxt string
 	latestKey     string
-	transcriptOff int64
 	nativeSessID  string
 	// lastSnapshotDigest is the D6 workspace snapshot the boundary
 	// checkpoint last pushed for this job (PR-C2 resume).
@@ -1631,6 +1636,9 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		WrapperError: wrapErr,
 		AgentHandoff: handoff,
 		AgentReturn:  ret,
+	}
+	if ret != nil && exitCode != nil && *exitCode == 0 && reason == "" && wrapErr == "" {
+		meta.NativeSession = j.saveNative()
 	}
 	line, err := meta.Marshal()
 	if err != nil {
