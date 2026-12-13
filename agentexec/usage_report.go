@@ -1,0 +1,162 @@
+package agentexec
+
+import (
+	"context"
+	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
+)
+
+// usageReportFlush bounds the wait for a usage report's acknowledgement: a
+// diagnostic event never holds a completed result longer than this.
+const usageReportFlush = 3 * time.Second
+
+// emitUsageReport queues one execution attempt's usage-source report when
+// the gateway advertised the extension. It runs after the run ended and
+// its Keep outcome is known, so it can name the source, the missing-usage
+// reason and the fault category beside the attempt, the requested and
+// reported models and the redacted pool entry. The six-member model_usage
+// events are untouched: a reader that does not know this kind skips it.
+//
+// Nothing here is ever fatal: a report that cannot be queued is logged and
+// the result proceeds.
+func (j *Job) emitUsageReport(exitCode *int, wrapErr string) {
+	p := j.e.cfg.Pusher
+	if p == nil || !p.UsageReportEnabled() || j.g.Kind != proto.JobKindAgent {
+		return
+	}
+	r := j.usageReport(exitCode, wrapErr)
+	ev, err := proto.BuildUsageReportEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, j.nativeSessID, r)
+	if err != nil {
+		j.logf("usage report not built: %v", err)
+		return
+	}
+	id, ok, err := p.TryEnqueueUsage(j.localTerm, ev.SourceEventID, ev)
+	if err != nil {
+		j.logf("usage report not queued: %v", err)
+		return
+	}
+	if !ok {
+		j.logf("usage report not queued: the terminal's queue holds its usage cap")
+		return
+	}
+	if st := j.r2; st != nil {
+		st.lastUsageID = id
+	}
+	ctx, cancel := context.WithTimeout(j.ctx, usageReportFlush)
+	defer cancel()
+	if err := p.FlushThrough(ctx, j.localTerm, id); err != nil {
+		j.logf("usage report not acknowledged before the result: %v", err)
+	}
+}
+
+// usageReport builds the report for the run that just ended.
+func (j *Job) usageReport(exitCode *int, wrapErr string) proto.UsageReport {
+	st := j.r2
+	now := j.e.cfg.Now().UnixMilli()
+	r := proto.UsageReport{
+		Attempt:        j.g.Attempt,
+		RequestedModel: j.in.Model,
+		SampledAtMs:    now,
+	}
+	switch {
+	case st != nil && st.quotaS != "":
+		r.Source, r.Reason = proto.UsageReportUnavailable, proto.UsageReportNoEngine
+	case j.in.Engine != "claude" || st == nil || st.configDir == "":
+		// No native usage source this node can read (agy, codex, or a
+		// runtime without a transcript): say so rather than omit it.
+		r.Source, r.Reason = proto.UsageReportUnavailable, proto.UsageReportNoNativeUsage
+	case j.usageFailed:
+		r.Source = proto.UsageReportUnavailable
+		if st.usageLines > 0 {
+			r.Reason = proto.UsageReportNotDelivered
+		} else {
+			r.Reason = proto.UsageReportTranscriptUnreadable
+		}
+	case st.usageLines > 0:
+		r.Source = proto.UsageReportNativeSession
+	default:
+		r.Source, r.Reason = proto.UsageReportUnavailable, proto.UsageReportTranscriptEmpty
+	}
+	if st != nil {
+		r.ReportedModel = st.reportedModel
+		if st.keep != nil && st.keep.lease != nil {
+			r.Account = redactPoolEntry(st.keep.lease.EntryID)
+		}
+	}
+	r.Fault, r.QuotaResetAtMs = j.usageFault(exitCode, wrapErr, r.SampledAtMs)
+	return r
+}
+
+// usageFault classifies how the run ended for the report: only a category
+// the node's own source supports, and a recovery time only when that
+// source named it explicitly. Ordinary throttling, explicit exhaustion,
+// credential refusal and an unexplained exit stay distinct.
+func (j *Job) usageFault(exitCode *int, wrapErr string, sampledAtMs int64) (string, int64) {
+	st := j.r2
+	quotaS := ""
+	if st != nil {
+		quotaS = st.quotaS
+	}
+	var out string
+	var retryS int64
+	trusted := false
+	switch {
+	case quotaS != "":
+		out = proto.FaultQuotaExhausted
+		retryS, trusted = atoi64(quotaS), st.quotaTrusted
+	case st != nil && st.keep != nil:
+		out, retryS = keepFault(st.keep.out), st.keep.retryAfter
+		trusted = st.keep.retryTrusted
+	case wrapErr == result.WrapQuotaExhausted:
+		out = proto.FaultQuotaExhausted
+	}
+	if out == "" && wrapErr == "" && j.getReason() == "" {
+		if (exitCode != nil && *exitCode != 0) || j.signal() != nil {
+			out = proto.FaultUnknownExit
+		}
+	}
+	if out != proto.FaultQuotaExhausted || !trusted || retryS <= 0 {
+		return out, 0
+	}
+	reset := sampledAtMs + retryS*1000
+	if reset <= sampledAtMs {
+		return out, 0
+	}
+	return out, reset
+}
+
+// keepFault maps a Keep run outcome to the report's closed fault set.
+func keepFault(out string) string {
+	switch out {
+	case "rate_limited":
+		return proto.FaultRateLimited
+	case "quota_exhausted":
+		return proto.FaultQuotaExhausted
+	case "auth_broken":
+		return proto.FaultAuthFailure
+	}
+	return ""
+}
+
+// redactPoolEntry is the pool identity a report may carry: a digest of the
+// Keep entry id, never the id itself (which is an account's slot and could
+// hold a credential).
+func redactPoolEntry(entry string) string {
+	if entry == "" {
+		return ""
+	}
+	return "keep:" + proto.SHA256Hex([]byte(entry))[:16]
+}
+
+func atoi64(s string) int64 {
+	var n int64
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		n = n*10 + int64(r-'0')
+	}
+	return n
+}

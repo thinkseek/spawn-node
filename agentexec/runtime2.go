@@ -145,6 +145,11 @@ type r2 struct {
 	herdrSock  string // the spawn-hc socket this job's terminal runs under ("": injected)
 	tailer     *agentobs.SessionTailer
 	usageSent  bool
+	// usageLines is how many native usage entries this job queued, and
+	// reportedModel the last model its transcript named: the usage report
+	// says whether the source was read and which model it reported.
+	usageLines    int
+	reportedModel string
 	// snapshotDir is the materialized snapshot_digest workspace staged
 	// under the job directory for crash-safe resume ("": no snapshot).
 	snapshotDir string
@@ -164,6 +169,10 @@ type r2 struct {
 	// quotaS: the wait the result asks for after the route exhausted ("")
 	// (env.quota_retry_after_s).
 	quotaS string
+	// quotaTrusted: quotaS came from a source that named the wait
+	// explicitly (a reset time, a Retry-After, Keep's cooling-until), so it
+	// is a recovery time the usage report may carry.
+	quotaTrusted bool
 }
 
 func refuse(format string, a ...any) error {
@@ -324,7 +333,10 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		case unattended && isKeepExhaustedErr(err):
 			// No entry can serve: the job is admitted and ends as quota
 			// exhausted, no engine (and no bwrap) launched.
-			st.quotaS = strconv.FormatInt(keepRetryWindow(err.Error(), e.cfg.Now, keepQuotaRetryDefault), 10)
+			st.quotaS, st.quotaTrusted = func() (string, bool) {
+				n, trusted := keepRetryWindowTrusted(err.Error(), e.cfg.Now, keepQuotaRetryDefault)
+				return strconv.FormatInt(n, 10), trusted
+			}()
 		default:
 			undo()
 			_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
@@ -607,8 +619,13 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 		if !ok {
 			continue // try the same line again
 		}
+		line := st.pending[0]
 		st.pending = st.pending[1:]
 		st.lastUsageID = id
+		st.usageLines++
+		if line.Model != "" {
+			st.reportedModel = line.Model
+		}
 		j.mu.Lock()
 		j.latestKey = ev.SourceEventID
 		j.mu.Unlock()

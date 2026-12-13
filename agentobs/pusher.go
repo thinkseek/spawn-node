@@ -109,6 +109,26 @@ type Pusher struct {
 	lostUsage map[string]uint64
 	telemetry transport.Counters
 	wake      chan struct{}
+	// usageReport is the gateway's negotiated capability: a usage report
+	// is queued only while the last signed answer advertised it.
+	usageReport bool
+}
+
+// SetUsageReportEnabled records whether the gateway's last signed answer
+// advertised the usage-report extension. A rolled-back gateway (or none)
+// advertises nothing, so the node stops sending reports at once.
+func (p *Pusher) SetUsageReportEnabled(enabled bool) {
+	p.mu.Lock()
+	p.usageReport = enabled
+	p.mu.Unlock()
+}
+
+// UsageReportEnabled reports whether the gateway advertised the
+// usage-report extension in its last signed answer.
+func (p *Pusher) UsageReportEnabled() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.usageReport
 }
 
 // NewPusher constructs a Pusher with safe defaults.

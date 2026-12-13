@@ -96,6 +96,9 @@ func TestEffectiveSpecAgentRuntime(t *testing.T) {
 	if m["agent-runtime"] != "2" || m["context-pack"] != agentexec.ContextPackVersion || m["agent-jail"] != "" || n != 2 {
 		t.Fatalf("no jail: %v %d", m, n)
 	}
+	if m["usage-report"] != proto.UsageReportVersion {
+		t.Fatalf("no usage-report version with a homed agent: %v", m)
+	}
 	if m, _ = eff(homed, "bwrap built-for-codex"); m["agent-jail"] != "bwrap built-for-codex" || m["agent-runtime"] != "2" || m["context-pack"] != "1" {
 		t.Fatalf("jail: %v", m)
 	}
@@ -103,7 +106,7 @@ func TestEffectiveSpecAgentRuntime(t *testing.T) {
 	// an engine whose home is missing, relative or not a directory is no
 	// pool, and without one homed engine no runtime 2 (nor context-pack)
 	// is advertised.
-	if m, n = eff(&Config{}, "bwrap 0.11.0"); m["agent-runtime"] != "" || m["context-pack"] != "" || m["agent-jail"] != "" || n != 2 {
+	if m, n = eff(&Config{}, "bwrap 0.11.0"); m["agent-runtime"] != "" || m["context-pack"] != "" || m["agent-jail"] != "" || m["usage-report"] != "" || n != 2 {
 		t.Fatalf("no homes: %v %d", m, n)
 	}
 	file := filepath.Join(home, "file")

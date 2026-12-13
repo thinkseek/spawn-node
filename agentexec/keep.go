@@ -199,6 +199,10 @@ type keepRunState struct {
 	ephemeralHome, out string
 	ttl                time.Duration
 	retryAfter         int64
+	// retryTrusted: the source named the wait explicitly (a reset time, a
+	// Retry-After or Keep's own cooling-until), never a default guess. Only
+	// a trusted wait may be reported as a recovery time.
+	retryTrusted bool
 	renewCancel        context.CancelFunc
 	renewWG            sync.WaitGroup
 }
@@ -305,12 +309,12 @@ func (j *Job) noteKeepOutcome(exitCode *int, aborted bool, logText string) {
 		k.out = "auth_broken"
 	case keepQuotaRE.MatchString(logText):
 		k.out = "quota_exhausted"
-		k.retryAfter = keepRetryWindow(logText, j.e.cfg.Now, 3600)
+		k.retryAfter, k.retryTrusted = keepRetryWindowTrusted(logText, j.e.cfg.Now, 3600)
 	case keepRateLimitRE.MatchString(logText):
 		k.out = "rate_limited"
 		if m := keepRetryAfterRE.FindStringSubmatch(logText); len(m) == 2 {
 			if n, _ := strconv.ParseInt(m[1], 10, 64); n > 0 && n <= 86400 {
-				k.retryAfter = n
+				k.retryAfter, k.retryTrusted = n, true
 			}
 		}
 	case keepEndpoint5xxRE.MatchString(logText):
@@ -328,6 +332,15 @@ const (
 // keepRetryWindow is the wait text names ("Resets in 1h2m3s", a retry-after,
 // else the earliest "cooling until" ahead of nowf), clamped to [60, 86400]s; def if none.
 func keepRetryWindow(text string, nowf func() time.Time, def int64) int64 {
+	n, _ := keepRetryWindowTrusted(text, nowf, def)
+	return n
+}
+
+// keepRetryWindowTrusted is keepRetryWindow naming whether the wait came
+// from an explicit source (a reset time, a Retry-After or Keep's own
+// cooling-until) rather than def. Only a trusted wait is a recovery time an
+// event may report.
+func keepRetryWindowTrusted(text string, nowf func() time.Time, def int64) (int64, bool) {
 	now := time.Now()
 	if nowf != nil {
 		now = cmp.Or(nowf(), now)
@@ -350,7 +363,7 @@ func keepRetryWindow(text string, nowf func() time.Time, def int64) int64 {
 			}
 		}
 	}
-	return min(max(cmp.Or(n, def), 60), 86400)
+	return min(max(cmp.Or(n, def), 60), 86400), n > 0
 }
 
 // isKeepExhaustedErr reports a Keep lease refusal naming no entry able to
@@ -398,6 +411,7 @@ func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration)
 	st.keep = nil
 	if st.keepRetried { // the backup entry refused too: no usable entry is left
 		st.quotaS = strconv.FormatInt(cmp.Or(k.retryAfter, keepQuotaRetryDefault), 10)
+		st.quotaTrusted = k.retryTrusted
 		return false
 	}
 	st.keepRetried = true
@@ -410,7 +424,10 @@ func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration)
 	if err != nil {
 		j.logf("keep backup for %s (route %s): %v", j.in.Engine, route, err)
 		if same || isKeepExhaustedErr(err) { // a transient failure leaves the run's own exit
-			st.quotaS = strconv.FormatInt(keepRetryWindow(err.Error(), j.e.cfg.Now, keepQuotaRetryDefault), 10)
+			st.quotaS, st.quotaTrusted = func() (string, bool) {
+				n, trusted := keepRetryWindowTrusted(err.Error(), j.e.cfg.Now, keepQuotaRetryDefault)
+				return strconv.FormatInt(n, 10), trusted
+			}()
 		}
 		return false
 	}

@@ -220,6 +220,9 @@ type Loop struct {
 	refusals          transport.Counters
 	unready           []proto.UnreadyReason
 	storageDropped    bool // logged once: telemetry that failed validation left the beat
+	// features is the last signed answer's capability map: an extension a
+	// node offers only once the gateway advertises it (mu).
+	features map[string]int64
 }
 
 // New builds a loop; Run starts it.
@@ -428,6 +431,14 @@ func (l *Loop) NowMs() uint64 { return l.tsMs() }
 
 // Primary is the pinned primary key.
 func (l *Loop) Primary() ed25519.PublicKey { return l.cfg.Primary }
+
+// Feature reports the version the gateway's last signed answer advertised
+// for capability key (0: absent or the gateway advertises no capability).
+func (l *Loop) Feature(key string) int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.features[key]
+}
 
 // Snapshot returns the loop's state.
 func (l *Loop) Snapshot() Snapshot {
@@ -1050,6 +1061,14 @@ func (l *Loop) applyAck(ack *proto.Ack, sent time.Time) {
 	l.drain = ack.Drain
 	if ack.NeedSpec {
 		l.specPending = true
+	}
+	if len(ack.Features) > 0 {
+		l.features = make(map[string]int64, len(ack.Features))
+		for k, v := range ack.Features {
+			l.features[k] = v
+		}
+	} else {
+		l.features = nil
 	}
 	paused := l.grantsPaused
 	l.mu.Unlock()

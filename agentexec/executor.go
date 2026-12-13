@@ -1599,6 +1599,11 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		wrapErr, ret = result.WrapSandboxFailed, nil
 	}
 	j.noteKeepOutcome(exitCode, reason != "" || wrapErr != "" || sig != nil, logText)
+	// The execution's usage-source report, beside the six-field usage
+	// events and only when the gateway advertised the extension. The Keep
+	// outcome above is what lets it name quota exhaustion or a credential
+	// refusal; a missing report is never a fault of the result.
+	j.emitUsageReport(exitCode, wrapErr)
 	// env: where the job ran, and the wait a route with no entry left asks.
 	env := &result.Env{Host: j.e.cfg.Host, Node: j.e.cfg.Node, Tier: j.e.cfg.Tier}
 	if j.r2 != nil {
