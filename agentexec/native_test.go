@@ -160,7 +160,10 @@ func newUsageCapturePusher(t *testing.T, root string) (*agentobs.Pusher, *[]prot
 
 func newNativeTestExec(t *testing.T, srv *fakeKeepServer, herdr HerdrAPI, eng, route, nativeDir string, pusher *agentobs.Pusher, mutate func(*Config)) *Executor {
 	t.Helper()
-	l1, err := filepath.EvalSymlinks(t.TempDir())
+	l1Raw, err := os.MkdirTemp("/tmp", "nr-")
+	mustOK(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(l1Raw) })
+	l1, err := filepath.EvalSymlinks(l1Raw)
 	mustOK(t, err)
 	emptyDir, empty := filepath.Join(t.TempDir(), "empty"), filepath.Join(t.TempDir(), "empty-file")
 	mustOK(t, os.MkdirAll(emptyDir, 0o700))
@@ -431,8 +434,23 @@ func TestNativeResumeFailClosed(t *testing.T) {
 		Scope: "scope-A", SessionID: "sess-ok", ContentSHA256: dig,
 	}), "sha256 mismatch")
 
-	if ex.used["agent_claude"] != 0 {
-		t.Fatalf("refusals leaked capacity slots: %v", ex.used)
+	// 7. Workspace project key exceeding maxNativeProjectLen fails closed
+	longL1 := filepath.Join(t.TempDir(), strings.Repeat("p", 80), strings.Repeat("q", 80), strings.Repeat("r", 40))
+	mustOK(t, os.MkdirAll(longL1, 0o700))
+	exLong := newNativeTestExec(t, srv, herdr, "claude", "claude-main", nativeDir, nil, func(c *Config) {
+		c.Tiers = tiers.New(tiers.Config{
+			L0: watchdog.NewBudget(4096), NoRAMBound: true, L1CapMB: 1 << 20, L1Roots: []string{longL1}, FloorL1: func() uint64 { return 0 },
+			Statfs: func(string) (hostdisk.Usage, error) {
+				return hostdisk.Usage{TotalBytes: 1 << 40, AvailBytes: 1 << 39}, nil
+			},
+		})
+	})
+	expectRefused("project key exceeds safe bound", exLong, makeNativeGrant("j-long", 1, "claude", "model-a", "spawn", &proto.NativeResumeSpec{
+		Scope: "scope-A",
+	}), "exceeds safe bound")
+
+	if ex.used["agent_claude"] != 0 || exLong.used["agent_claude"] != 0 {
+		t.Fatalf("refusals leaked capacity slots: ex=%v exLong=%v", ex.used, exLong.used)
 	}
 }
 

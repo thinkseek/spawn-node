@@ -588,7 +588,6 @@ type Job struct {
 	lastScreenDig string
 	lastScreenTxt string
 	latestKey     string
-	transcriptOff int64
 	nativeSessID  string
 	// lastSnapshotDigest is the D6 workspace snapshot the boundary
 	// checkpoint last pushed for this job (PR-C2 resume).
