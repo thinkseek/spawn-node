@@ -49,7 +49,7 @@ var (
 
 var strictB64U = base64.RawURLEncoding.Strict()
 
-// RequestEnvelope matches the JSON schema of `docs/spawn-e2e-v2.md` §2.1.
+// RequestEnvelope matches the JSON schema of `docs/node-protocol-v1.md` §4 (`spawn-e2e-v2`).
 type RequestEnvelope struct {
 	V         string `json:"v"`
 	From      string `json:"from"`
@@ -66,7 +66,7 @@ type RequestEnvelope struct {
 	Sig       string `json:"sig"`
 }
 
-// ReplyEnvelope matches the JSON schema of `docs/spawn-e2e-v2.md` §2.2.
+// ReplyEnvelope matches the JSON schema of `docs/node-protocol-v1.md` §4 (`spawn-e2e-v2`).
 type ReplyEnvelope struct {
 	V          string `json:"v"`
 	From       string `json:"from"`
@@ -134,7 +134,7 @@ func DecodeB64U(encoded string, wantLen int) ([]byte, error) {
 }
 
 // FormatRequestHeader builds the exact `\n`-joined request transcript used as
-// both the Ed25519 signing input and the AES-GCM AAD (`docs/spawn-e2e-v2.md` §2.1).
+// both the Ed25519 signing input and the AES-GCM AAD (`docs/node-protocol-v1.md` §4).
 func FormatRequestHeader(env RequestEnvelope) string {
 	return strings.Join([]string{
 		requestHeaderPrefix,

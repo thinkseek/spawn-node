@@ -1,6 +1,6 @@
 // Package e2e implements the pure Go stdlib `spawn-e2e-v2` end-to-end encrypted
 // browser/node channel and the `pkcs8-ed25519-v2` cross-language key parser
-// specified in `docs/spawn-e2e-v2.md`.
+// specified in `docs/node-protocol-v1.md` §4 (`spawn-e2e-v2`).
 package e2e
 
 import (
