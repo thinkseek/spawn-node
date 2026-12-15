@@ -35,29 +35,25 @@ func (h *daemonGuardianHerdr) RunTerminal(_ context.Context, req agentexec.RunTe
 	return addr, nil
 }
 
-func TestConfigRejectsGuardianDBEnv(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "node.json")
-	writeConfig(t, p, `{"guardian":{"enabled":true,"engine":"claude","env":{"DATABASE_URL":"postgres://secret"}}}`)
-	if _, err := LoadConfig(p); !errors.Is(err, ErrInvalidConfig) {
+func TestDaemonGuardianConfigHeartbeatAndHotReload(t *testing.T) {
+	tmp := t.TempDir()
+	badPath, cfgPath, bin := filepath.Join(tmp, "bad.json"), filepath.Join(tmp, "node.json"), filepath.Join(tmp, "fake-guardian")
+	writeConfig(t, badPath, `{"guardian":{"enabled":true,"engine":"claude","env":{"DATABASE_URL":"postgres://secret"}}}`)
+	if _, err := LoadConfig(badPath); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("LoadConfig(guardian DB env) = %v, want ErrInvalidConfig", err)
 	}
-}
-
-func TestDaemonGuardianHeartbeatAndHotReload(t *testing.T) {
-	bin := filepath.Join(t.TempDir(), "fake-guardian")
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	fh := &daemonGuardianHerdr{restartHerdr: restartHerdr{panes: map[string]map[string]string{}}}
-	cfgPath := filepath.Join(t.TempDir(), "node.json")
-	writeConfig(t, cfgPath, fmt.Sprintf(
-		`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"guardian":{"enabled":true,"engine":"claude","command":%q,"model":"opus-4"}}`, bin))
-
-	n := newNode(t)
+	fh, n, liveCh := &daemonGuardianHerdr{restartHerdr: restartHerdr{panes: map[string]map[string]string{}}}, newNode(t), make(chan *proto.GuardianBeat, 1)
+	writeConfig(t, cfgPath, fmt.Sprintf(`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"guardian":{"enabled":true,"engine":"claude","command":%q,"model":"opus-4"}}`, bin))
 	n.gw.OnBeat = func(_ proto.Envelope, hb proto.Heartbeat, _ []byte) fakegw.Reply {
-		n.mu.Lock()
-		n.beats = append(n.beats, hb)
-		n.mu.Unlock()
+		if hb.Guardian != nil && hb.Guardian.State == proto.GuardianStateLive {
+			select {
+			case liveCh <- hb.Guardian:
+			default:
+			}
+		}
 		return n.gw.Ack(proto.Ack{NextBeatMs: 30, LeaseTTLS: 90})
 	}
 	cfg, err := LoadConfig(cfgPath)
@@ -69,34 +65,22 @@ func TestDaemonGuardianHeartbeatAndHotReload(t *testing.T) {
 	d := n.startWith(func(o *Options) {
 		o.ConfigPath, o.HerdrClient, o.GuardianPollInterval = cfgPath, fh, 25*time.Millisecond
 	})
-
-	var liveBeat *proto.GuardianBeat
-	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline) && liveBeat == nil; time.Sleep(25 * time.Millisecond) {
-		n.mu.Lock()
-		for _, hb := range n.beats {
-			if hb.Guardian != nil && hb.Guardian.State == proto.GuardianStateLive {
-				liveBeat = hb.Guardian
-			}
+	select {
+	case live := <-liveCh:
+		if live.TerminalLocal != "dg1" || live.Model != "opus-4" {
+			t.Fatalf("live guardian beat = %+v", live)
 		}
-		n.mu.Unlock()
+	case <-time.After(3 * time.Second):
+		t.Fatal("heartbeat never reported live guardian")
 	}
-	if liveBeat == nil || liveBeat.TerminalLocal != "dg1" || liveBeat.Model != "opus-4" {
-		t.Fatalf("heartbeat never reported live guardian: %+v", liveBeat)
-	}
-
-	writeConfig(t, cfgPath, fmt.Sprintf(
-		`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"herdr_socket":%q,"guardian":{"enabled":true,"engine":"claude","command":%q,"model":"opus-5"}}`,
-		cfg.HerdrSocket, bin))
+	writeConfig(t, cfgPath, fmt.Sprintf(`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"herdr_socket":%q,"guardian":{"enabled":true,"engine":"claude","command":%q,"model":"opus-5"}}`, cfg.HerdrSocket, bin))
 	if res := d.Reload(context.Background(), cfgPath); res.Event != EventReloaded {
 		t.Fatalf("Reload = %+v, want %s", res, EventReloaded)
 	}
 	fh.mu.Lock()
 	killed, spawned := fh.killed, fh.spawned
 	fh.mu.Unlock()
-	if killed != 0 || spawned != 1 {
-		t.Fatalf("hot reload must not kill/respawn healthy guardian: killed=%d spawned=%d", killed, spawned)
-	}
-	if got := d.Guardian.Beat(); got == nil || got.Model != "opus-5" || got.TerminalLocal != "dg1" {
-		t.Fatalf("Guardian.Beat() after reload = %+v", got)
+	if got := d.Guardian.Beat(); killed != 0 || spawned != 1 || got == nil || got.Model != "opus-5" || got.TerminalLocal != "dg1" {
+		t.Fatalf("after reload: killed=%d spawned=%d beat=%+v", killed, spawned, got)
 	}
 }

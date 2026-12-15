@@ -130,11 +130,12 @@ func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
 		opts.ReadClaudeTail = defaultReadClaudeTail
 	}
 	if opts.ReadAgentTail == nil {
-		if customClaudeTail {
+		switch {
+		case customClaudeTail:
 			opts.ReadAgentTail = defaultReadAgentTail(opts.ReadClaudeTail)
-		} else if opts.DisableHostScan {
+		case opts.DisableHostScan:
 			opts.ReadAgentTail = func(string, string) string { return "" }
-		} else {
+		default:
 			opts.ReadAgentTail = defaultReadAgentTail(nil)
 		}
 	}
@@ -282,7 +283,7 @@ func (b *ObserveBackend) Rpc(ctx context.Context, local string, scope proto.Brid
 }
 
 func (b *ObserveBackend) execGuardianEnsureRPC(ctx context.Context, local string, scope proto.BridgeScope) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
-	if local != "" && !proto.IsSafeLocalTerminal(local) {
+	if local != "" && local != proto.GuardianRPCLocal && !proto.IsSafeLocalTerminal(local) {
 		return nil, rpcErr(400, "invalid_params", "invalid local terminal address")
 	}
 	switch scope {
@@ -302,12 +303,11 @@ func (b *ObserveBackend) execGuardianEnsureRPC(ctx context.Context, local string
 		}
 		return nil, rpcErr(503, "guardian_unavailable", agentobs.RedactString(err.Error()))
 	}
+	if beat.TerminalLocal == "" {
+		return nil, rpcErr(503, "guardian_unavailable", cmp.Or(agentobs.RedactString(beat.LastError), "node guardian returned no terminal address"))
+	}
 	state := cmp.Or(beat.State, proto.GuardianStateStarting)
-	return &proto.BridgeRpcResult{
-		Method:   "guardian.ensure",
-		Terminal: beat.TerminalLocal,
-		Status:   &state,
-	}, nil
+	return &proto.BridgeRpcResult{Method: "guardian.ensure", Terminal: beat.TerminalLocal, Status: &state}, nil
 }
 
 func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.BridgeScope, interactive bool, cols, rows uint16, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
@@ -1420,10 +1420,6 @@ func (b *ObserveBackend) procToSummary(p HostProcess, local string, pIdx *procIn
 		Alive: true, PID: p.PID, Cwd: p.Cwd, Title: p.Agent, Argv: p.Argv,
 		KnownAgent: p.Agent, Procs: pIdx, ReadAgentTail: b.opts.ReadAgentTail,
 	})
-	if agent == nil {
-		a := p.Agent
-		agent = &a
-	}
 	return proto.NodeTerminalSummary{
 		Local: local, Origin: proto.TerminalOrigin{Kind: "external"},
 		State: liveStateFromFields(true, int(p.PID), nil, nil, ""), Cwd: p.Cwd, Title: p.Agent,

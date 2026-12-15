@@ -33,6 +33,12 @@ const (
 	BridgeAttachModeObserve     = "observe"
 	BridgeAttachModeInteractive = "interactive"
 
+	// GuardianRPCLocal is the sentinel BridgeFrame.Local value sent by the
+	// gateway for node-scoped guardian.ensure RPCs (lockstep with
+	// spawn-node-proto::GUARDIAN_RPC_LOCAL). It is intentionally NOT a valid
+	// IsSafeLocalTerminal so non-guardian RPCs still reject it with 400.
+	GuardianRPCLocal = "_guardian"
+
 	// MaxBridgeInteractiveDataPayload bounds a single gateway→node WireData
 	// frame written into an interactive attach stream.
 	MaxBridgeInteractiveDataPayload = 64 * 1024
@@ -348,13 +354,10 @@ func VerifyBridgeUpgrade(primary ed25519.PublicKey, req Envelope, status int, h 
 	return st, nil
 }
 
-// SanitizeActivity strips NUL/control characters, collapses whitespace, and
-// clamps to MaxGuardianActivityChars runes. Callers should redact secrets first.
+// SanitizeActivity strips NUL/control runes, collapses whitespace, and clamps
+// to MaxGuardianActivityChars runes. Callers should redact secrets first.
 func SanitizeActivity(s string) string {
-	if s == "" {
-		return ""
-	}
-	clean := strings.Map(func(r rune) rune {
+	clean := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
 		if r == '\r' || r == '\n' || r == '\t' {
 			return ' '
 		}
@@ -362,11 +365,7 @@ func SanitizeActivity(s string) string {
 			return -1
 		}
 		return r
-	}, s)
-	clean = strings.Join(strings.Fields(clean), " ")
-	if clean == "" {
-		return ""
-	}
+	}, s)), " ")
 	n := 0
 	for i := range clean {
 		if n == MaxGuardianActivityChars {

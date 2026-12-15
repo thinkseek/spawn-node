@@ -361,16 +361,14 @@ func ValidateGuardian(g *GuardianBeat) error {
 	default:
 		return fmt.Errorf("guardian.state %q invalid", g.State)
 	}
-	if g.TerminalLocal != "" && !IsSafeLocalTerminal(g.TerminalLocal) {
+	switch {
+	case g.TerminalLocal != "" && !IsSafeLocalTerminal(g.TerminalLocal):
 		return fmt.Errorf("guardian.terminal_local %q invalid", g.TerminalLocal)
-	}
-	if g.UpdatedAtMs < 0 {
+	case g.UpdatedAtMs < 0:
 		return errors.New("guardian.updated_at_ms must be non-negative")
-	}
-	if strings.ContainsRune(g.Activity, 0) || utf8.RuneCountInString(g.Activity) > MaxGuardianActivityChars {
+	case strings.ContainsRune(g.Activity, 0) || utf8.RuneCountInString(g.Activity) > MaxGuardianActivityChars:
 		return errors.New("guardian.activity invalid or too long")
-	}
-	if strings.ContainsRune(g.LastError, 0) || len(g.LastError) > 512 {
+	case strings.ContainsRune(g.LastError, 0) || len(g.LastError) > 512:
 		return errors.New("guardian.last_error invalid or too long")
 	}
 	return nil

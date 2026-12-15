@@ -79,16 +79,10 @@ func NewTerminalBridge(cfg BridgeConfig) (*TerminalBridge, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	return &TerminalBridge{
-		cfg:       cfg,
-		wakeCh:    make(chan struct{}, 1),
-		invWakeCh: make(chan struct{}, 1),
-	}, nil
+	return &TerminalBridge{cfg: cfg, wakeCh: make(chan struct{}, 1), invWakeCh: make(chan struct{}, 1)}, nil
 }
 
-// RefreshInventory wakes the active bridge session to push a fresh inventory
-// frame immediately (for example after the node guardian spawns or recovers).
-// Safe to call on a nil receiver.
+// RefreshInventory wakes the active bridge session to push fresh inventory immediately.
 func (b *TerminalBridge) RefreshInventory() {
 	if b == nil || b.invWakeCh == nil {
 		return
@@ -315,7 +309,7 @@ func (s *bridgeSession) handleFrame(ctx context.Context, f proto.BridgeFrame) {
 	case "rpc_req":
 		go func() {
 			isEnsure := f.Command != nil && f.Command.Method == "guardian.ensure"
-			localOK := proto.IsSafeLocalTerminal(f.Local) || (isEnsure && f.Local == "")
+			localOK := proto.IsSafeLocalTerminal(f.Local) || (isEnsure && (f.Local == "" || f.Local == proto.GuardianRPCLocal))
 			if !proto.IsSafeStreamID(f.ID) || !localOK || f.Command == nil {
 				s.sendJSON(proto.BridgeFrame{Kind: "rpc_resp", ID: f.ID, Error: &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: "invalid rpc request"}})
 				return

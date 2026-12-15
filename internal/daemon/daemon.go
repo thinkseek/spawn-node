@@ -786,23 +786,14 @@ func Run(ctx context.Context, o Options) error {
 	n.baseMu.Unlock()
 
 	n.Guardian = agentexec.NewGuardianManager(agentexec.GuardianOptions{
-		NodeName:     effSpec.Name,
-		Root:         o.Root,
-		Config:       c.Guardian,
-		HerdrSocket:  c.HerdrSocket,
-		Herdr:        o.HerdrClient,
-		AgentEngines: mergeEngineMaps(c.AgentEngines, engines),
-		GatePath:     c.GatePath,
-		PollInterval: o.GuardianPollInterval,
+		NodeName: effSpec.Name, Root: o.Root, Config: c.Guardian, HerdrSocket: c.HerdrSocket, Herdr: o.HerdrClient,
+		AgentEngines: mergeEngineMaps(c.AgentEngines, engines), GatePath: c.GatePath, PollInterval: o.GuardianPollInterval, Logf: logf,
 		OnChange: func() {
-			if n.TerminalBridge != nil {
-				n.TerminalBridge.RefreshInventory()
-			}
+			n.TerminalBridge.RefreshInventory()
 			if n.Loop != nil {
 				n.Loop.Notify(proto.EdgeSync)
 			}
 		},
-		Logf: logf,
 	})
 
 	n.Loop, err = heartbeat.New(heartbeat.Config{
@@ -863,12 +854,7 @@ func Run(ctx context.Context, o Options) error {
 			}
 			return n.AgentExecutor.HotReloadState()
 		},
-		GuardianReport: func() *proto.GuardianBeat {
-			if n.Guardian == nil {
-				return nil
-			}
-			return n.Guardian.Beat()
-		},
+		GuardianReport: n.Guardian.Beat,
 	})
 	if err != nil {
 		return err
@@ -902,11 +888,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	obsBackend := o.ObserveBackend
 	if obsBackend == nil {
-		obsOpts := agentexec.ObserveOptions{
-			HerdrSocket:     c.HerdrSocket,
-			DisableHostScan: o.HerdrClient != nil,
-			EnsureGuardian:  n.Guardian.EnsureNow,
-		}
+		obsOpts := agentexec.ObserveOptions{HerdrSocket: c.HerdrSocket, DisableHostScan: o.HerdrClient != nil, EnsureGuardian: n.Guardian.EnsureNow}
 		if o.HerdrClient != nil {
 			obsOpts.DiscoverHerdr = func() []string { return nil }
 		}
