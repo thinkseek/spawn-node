@@ -49,6 +49,42 @@ func hasAnySubstr(s string, subs []string) bool {
 	return slices.ContainsFunc(subs, func(tok string) bool { return strings.Contains(s, tok) })
 }
 
+func isDefunctOrStub(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" || t == "." || t == "/" || strings.Contains(strings.ToLower(t), "defunct") {
+		return true
+	}
+	if (strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]")) ||
+		(strings.HasPrefix(t, "<") && strings.HasSuffix(t, ">")) {
+		return true
+	}
+	base := filepath.Base(t)
+	return base == "" || base == "." || base == "/" ||
+		(strings.HasPrefix(base, "[") && strings.HasSuffix(base, "]")) ||
+		(strings.HasPrefix(base, "<") && strings.HasSuffix(base, ">"))
+}
+
+func hasDefunctTagArg(argv []string) bool {
+	for _, a := range argv {
+		lo := strings.ToLower(strings.TrimSpace(a))
+		if lo == "<defunct>" || lo == "(defunct)" {
+			return true
+		}
+	}
+	return false
+}
+
+func isDefunctProc(p HostProcess) bool {
+	comm := strings.TrimSpace(p.Comm)
+	if comm != "" && isDefunctOrStub(comm) {
+		return true
+	}
+	if len(p.Argv) > 0 && (isDefunctOrStub(p.Argv[0]) || hasDefunctTagArg(p.Argv[1:])) {
+		return true
+	}
+	return comm == "" && len(p.Argv) == 0 && strings.TrimSpace(p.Agent) == ""
+}
+
 func (idx *procIndex) inspect(rootPID uint32) (descAgent, descCwd, activeCmd string) {
 	if idx == nil || rootPID == 0 {
 		return "", "", ""
@@ -63,6 +99,9 @@ func (idx *procIndex) inspect(rootPID uint32) (descAgent, descCwd, activeCmd str
 			}
 			depth := cur[1] + 1
 			seen[ch.PID], q = true, append(q, [2]uint32{ch.PID, depth})
+			if isDefunctProc(ch) {
+				continue
+			}
 			comm := strings.ToLower(filepath.Base(ch.Comm))
 			sidecar := (skipProcNames[comm] && !isShellComm(comm)) || hasAnySubstr(strings.ToLower(comm+" "+strings.Join(ch.Argv, " ")), sidecarTokens)
 			switch {
@@ -78,7 +117,11 @@ func (idx *procIndex) inspect(rootPID uint32) (descAgent, descCwd, activeCmd str
 					}
 				}
 			case depth >= bestDepth:
-				if cmd := cmp.Or(formatArgvSummary(ch.Argv), strings.TrimSpace(filepath.Base(ch.Comm))); cmd != "" {
+				commFallback := ""
+				if c := strings.TrimSpace(ch.Comm); c != "" && !isDefunctOrStub(c) {
+					commFallback = strings.TrimSpace(filepath.Base(c))
+				}
+				if cmd := cmp.Or(formatArgvSummary(ch.Argv), commFallback); cmd != "" {
 					bestDepth, bestCmd = depth, cmd
 				}
 			}
@@ -88,11 +131,11 @@ func (idx *procIndex) inspect(rootPID uint32) (descAgent, descCwd, activeCmd str
 }
 
 func formatArgvSummary(argv []string) string {
-	if len(argv) == 0 {
+	if len(argv) == 0 || isDefunctOrStub(argv[0]) || hasDefunctTagArg(argv[1:]) {
 		return ""
 	}
 	red := redactArgv(argv)
-	parts := []string{filepath.Base(red[0])}
+	parts := []string{filepath.Base(strings.TrimSpace(red[0]))}
 	for _, a := range red[1:] {
 		if a = strings.TrimSpace(a); a != "" && len(parts) < 6 {
 			parts = append(parts, a)
@@ -161,7 +204,7 @@ func deriveTerminalStatusAndActivity(in statusInput) (*string, string, *string) 
 	if activeCmd != "" {
 		return agentPtr, "working", activityPtr("运行: " + activeCmd)
 	}
-	if fg := strings.TrimSpace(in.FgCommand); fg != "" && !isShellComm(fg) && matchAgentName(fg) == "" && !skipProcNames[strings.ToLower(filepath.Base(fg))] {
+	if fg := strings.TrimSpace(in.FgCommand); fg != "" && !isDefunctOrStub(fg) && !isShellComm(fg) && matchAgentName(fg) == "" && !skipProcNames[strings.ToLower(filepath.Base(fg))] {
 		return agentPtr, "working", activityPtr("运行: " + fg)
 	}
 	if agentName != "" && in.ReadAgentTail != nil {
@@ -181,7 +224,7 @@ func deriveTerminalStatusAndActivity(in statusInput) (*string, string, *string) 
 		return agentPtr, "working", activityPtr(strings.TrimSpace(strings.TrimLeft(in.Title, spinnerRunes+" ")))
 	case agentName != "" || (cmd0 != "" && isShellComm(cmd0)) || (in.FgCommand != "" && isShellComm(in.FgCommand)):
 		return agentPtr, "idle", activityPtr("待命")
-	case len(in.Argv) > 0 && strings.TrimSpace(in.Argv[0]) != "":
+	case formatArgvSummary(in.Argv) != "":
 		return agentPtr, "working", activityPtr("运行: " + formatArgvSummary(in.Argv))
 	default:
 		return agentPtr, "unknown", nil
@@ -251,7 +294,9 @@ func parseTranscriptActivity(agent, tail string) (string, string) {
 				return "idle", "待命"
 			case e.Type == "event_msg" && pt == "exec_command_begin":
 				if arr := []string(nil); json.Unmarshal(e.Payload.Command, &arr) == nil && len(arr) > 0 {
-					return "working", "运行: " + formatArgvSummary(arr)
+					if cmd := formatArgvSummary(arr); cmd != "" {
+						return "working", "运行: " + cmd
+					}
 				} else if s := ""; json.Unmarshal(e.Payload.Command, &s) == nil && strings.TrimSpace(s) != "" {
 					return "working", "运行: " + strings.TrimSpace(s)
 				}

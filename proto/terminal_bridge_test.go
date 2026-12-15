@@ -4,7 +4,10 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
+	"slices"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestTerminalBridgeBinaryAndUpgrade(t *testing.T) {
@@ -123,5 +126,83 @@ func TestCurrentActivityAndGuardianBeatWire(t *testing.T) {
 	}
 	if GuardianRPCLocal != "_guardian" || IsSafeLocalTerminal(GuardianRPCLocal) {
 		t.Fatalf("GuardianRPCLocal=%q must remain outside IsSafeLocalTerminal", GuardianRPCLocal)
+	}
+}
+
+func TestScreenPreviewSanitizeAndWire(t *testing.T) {
+	if got := SanitizeScreenPreview(""); got != nil {
+		t.Fatalf("empty input = %v, want nil", got)
+	}
+	if got := SanitizeScreenPreview("   \n────────\n━━━\n═══\n╌╌╌\n---===___***···\n╭───╮\n"); got != nil {
+		t.Fatalf("divider/blank input = %v, want nil", got)
+	}
+
+	raw := strings.Join([]string{
+		"L1", "L2", "L3", "L4",
+		"──────────",
+		"\x1b[32mL5\x1b[0m   ",
+		"\x1b]0;win-title\x07  L6\tindented\x00\x07  ",
+		"\x1b]777;note\x1b\\L7\r",
+		"--- a/foo.go",
+		"─ running ─",
+		"L10",
+		"L11",
+		strings.Repeat("中", 120),
+	}, "\n")
+	got := SanitizeScreenPreview(raw)
+	want := []string{
+		"L5",
+		"  L6 indented",
+		"L7",
+		"--- a/foo.go",
+		"─ running ─",
+		"L10",
+		"L11",
+		strings.Repeat("中", MaxScreenPreviewLineChars),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("SanitizeScreenPreview = %#v, want %#v", got, want)
+	}
+	if !utf8.ValidString(got[len(got)-1]) || len([]rune(got[len(got)-1])) != MaxScreenPreviewLineChars {
+		t.Fatalf("last line invalid or wrong rune len: %d", len([]rune(got[len(got)-1])))
+	}
+
+	inv, err := EncodeInventoryFrame(2, []NodeTerminalSummary{
+		{
+			Local: "t1", Origin: TerminalOrigin{Kind: "external"}, State: TerminalLiveState{State: "live"},
+			ScreenPreview: []string{"\x1b[31mhi\x00\x1b[0m  ", "────", strings.Repeat("a", 120)},
+		},
+		{
+			Local: "t2", Origin: TerminalOrigin{Kind: "external"}, State: TerminalLiveState{State: "live"},
+			ScreenPreview: []string{"   ", "───"},
+		},
+		{
+			Local: "t3", Origin: TerminalOrigin{Kind: "external"}, State: TerminalLiveState{State: "live"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeInventoryFrame: %v", err)
+	}
+	var rawObj struct {
+		Terminals []map[string]any `json:"terminals"`
+	}
+	if err := json.Unmarshal(inv, &rawObj); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rawObj.Terminals[0]["screen_preview"]; !ok {
+		t.Fatalf("t1 missing screen_preview: %s", inv)
+	}
+	for _, idx := range []int{1, 2} {
+		if _, ok := rawObj.Terminals[idx]["screen_preview"]; ok {
+			t.Fatalf("t%d should omit empty screen_preview: %s", idx+1, inv)
+		}
+	}
+	var dec struct{ Terminals []NodeTerminalSummary }
+	if err := json.Unmarshal(inv, &dec); err != nil {
+		t.Fatal(err)
+	}
+	wantWire := []string{"hi", strings.Repeat("a", MaxScreenPreviewLineChars)}
+	if !slices.Equal(dec.Terminals[0].ScreenPreview, wantWire) {
+		t.Fatalf("decoded screen_preview = %#v, want %#v", dec.Terminals[0].ScreenPreview, wantWire)
 	}
 }

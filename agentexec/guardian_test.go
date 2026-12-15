@@ -225,3 +225,44 @@ func TestLiveAgentStatusAndActivityExtraction(t *testing.T) {
 		})
 	}
 }
+
+func TestDefunctZombieProcessFiltering(t *testing.T) {
+	procs := newProcIndex([]HostProcess{
+		// Only defunct/stub children under PID 500 -> must fall back to clean idle "待命".
+		{PID: 501, PPID: 500, Comm: "<defunct>", Argv: []string{"<defunct>"}},
+		{PID: 502, PPID: 500, Comm: "(DEFUNCT)"},
+		{PID: 503, PPID: 500, Comm: "sh", Argv: []string{"[sh]", "<defunct>"}},
+		{PID: 504, PPID: 500, Comm: "[kworker/0:1]"},
+		{PID: 505, PPID: 500, Comm: "   "},
+		// Defunct sibling alongside a real command under PID 600 -> real command must win.
+		{PID: 601, PPID: 600, Comm: "claude", Agent: "claude", Cwd: "/repo"},
+		{PID: 602, PPID: 601, Comm: "[foo] <defunct>", Argv: []string{"[foo] <defunct>"}},
+		{PID: 603, PPID: 601, Comm: "go", Argv: []string{"go", "test", "-run", "TestDefunct"}},
+		{PID: 604, PPID: 601, Comm: "python3", Argv: []string{"python3", "<defunct>"}},
+	})
+	for _, tc := range []struct {
+		name, wantStatus, wantAct string
+		in                        statusInput
+	}{
+		{"only defunct children idle", "idle", "待命", statusInput{Alive: true, PID: 500, Argv: []string{"zsh"}, Procs: procs}},
+		{"real sibling beats defunct", "working", "运行: go test -run TestDefunct", statusInput{Alive: true, PID: 600, Argv: []string{"zsh"}, Procs: procs}},
+		{"tmux defunct fg falls back idle", "idle", "待命", statusInput{Alive: true, PID: 700, FgCommand: "<defunct>", Argv: []string{"bash"}}},
+		{"bare defunct argv stays unknown", "unknown", "", statusInput{Alive: true, PID: 701, Argv: []string{"<defunct>"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, st, act := deriveTerminalStatusAndActivity(tc.in)
+			gotAct := ""
+			if act != nil {
+				gotAct = *act
+			}
+			if st != tc.wantStatus || gotAct != tc.wantAct {
+				t.Fatalf("got (%q, %q), want (%q, %q)", st, gotAct, tc.wantStatus, tc.wantAct)
+			}
+		})
+	}
+	for _, bad := range [][]string{nil, {""}, {"<defunct>"}, {"(defunct)"}, {"[foo] <defunct>"}, {"[kworker/0:1]"}, {"sh", "<defunct>"}} {
+		if got := formatArgvSummary(bad); got != "" {
+			t.Fatalf("formatArgvSummary(%q) = %q, want empty", bad, got)
+		}
+	}
+}
