@@ -213,3 +213,183 @@ func TestSeedReadOnlyCacheRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvDepCommentNotWorkspace(t *testing.T) {
+	ws, src := fixture(t)
+	put(t, filepath.Join(src, "debug/deps/serde-"+tpHash+".d"), "target: /tmp/cargo-home/registry/serde/src/lib.rs\n# env-dep:CARGO_PKG_NAME=ring\n# env-dep:CARGO_PKG_VERSION=0.17.0\n", 0o644)
+	stage := filepath.Join(t.TempDir(), "stage")
+	fatal(t, Prepare3pRO(src, stage, ws))
+	staged := filepath.Join(stage, "target")
+	for _, p := range []string{
+		"debug/.fingerprint/serde-" + tpHash,
+		"debug/deps/libserde-" + tpHash + ".rlib",
+		"debug/deps/serde-" + tpHash + ".d",
+		"debug/build/serde-" + tpHash + "/build-script-build",
+	} {
+		_, err := os.Stat(filepath.Join(staged, p))
+		check(t, err == nil, "third-party artifact %s stripped: %v", p, err)
+	}
+}
+
+func TestTransitiveWorkspaceDepStripped(t *testing.T) {
+	ws := t.TempDir()
+	put(t, filepath.Join(ws, "Cargo.toml"), "[package]\nname = \"app\"\n[workspace]\nmembers = [\"crates/*\"]\n", 0o644)
+	put(t, filepath.Join(ws, "crates/member/Cargo.toml"), "[package]\nname = \"member\"\n", 0o644)
+	put(t, filepath.Join(ws, "Cargo.lock"), `version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+
+[[package]]
+name = "dep-on-app"
+version = "0.1.0"
+source = "git+https://example.com/x#abc"
+dependencies = [
+ "app",
+]
+
+[[package]]
+name = "dep-on-dep"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["dep-on-app"]
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+`, 0o644)
+	h1, h2, h3 := "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "cccccccccccccccc"
+	src := filepath.Join(ws, "target")
+	for _, f := range []struct {
+		rel, body string
+		mode      os.FileMode
+	}{
+		{".rustc_info.json", "{}", 0o644},
+		{"debug/.fingerprint/dep-on-app-" + h1 + "/lib-dep_on_app", "fp", 0o600},
+		{"debug/.fingerprint/dep-on-dep-" + h2 + "/lib-dep_on_dep", "fp", 0o600},
+		{"debug/.fingerprint/serde-" + h3 + "/lib-serde", "fp", 0o600},
+		{"debug/deps/libdep_on_app-" + h1 + ".rlib", "GIT", 0o644},
+		{"debug/deps/dep_on_app-" + h1 + ".d", "target: /tmp/cargo-home/git/checkouts/x/src/lib.rs\n", 0o644},
+		{"debug/deps/libdep_on_dep-" + h2 + ".rlib", "REG", 0o644},
+		{"debug/deps/dep_on_dep-" + h2 + ".d", "target: /tmp/cargo-home/registry/dep-on-dep/src/lib.rs\n", 0o644},
+		{"debug/deps/libserde-" + h3 + ".rlib", "THIRD", 0o644},
+		{"debug/deps/serde-" + h3 + ".d", "target: /tmp/cargo-home/registry/serde/src/lib.rs\n", 0o644},
+		{"debug/build/dep-on-app-" + h1 + "/x", "x", 0o755},
+		{"debug/build/dep-on-dep-" + h2 + "/x", "x", 0o755},
+		{"debug/build/serde-" + h3 + "/build-script-build", "#!/bin/sh\n", 0o755},
+	} {
+		put(t, filepath.Join(src, f.rel), f.body, f.mode)
+	}
+	stage := filepath.Join(t.TempDir(), "stage")
+	fatal(t, Prepare3pRO(src, stage, ws))
+	staged := filepath.Join(stage, "target")
+	for _, p := range []string{
+		"debug/.fingerprint/dep-on-app-" + h1,
+		"debug/.fingerprint/dep-on-dep-" + h2,
+		"debug/deps/libdep_on_app-" + h1 + ".rlib",
+		"debug/deps/dep_on_app-" + h1 + ".d",
+		"debug/deps/libdep_on_dep-" + h2 + ".rlib",
+		"debug/deps/dep_on_dep-" + h2 + ".d",
+		"debug/build/dep-on-app-" + h1,
+		"debug/build/dep-on-dep-" + h2,
+	} {
+		_, err := os.Stat(filepath.Join(staged, p))
+		check(t, os.IsNotExist(err), "transitive workspace artifact %s kept: %v", p, err)
+	}
+	for _, p := range []string{
+		"debug/.fingerprint/serde-" + h3 + "/lib-serde",
+		"debug/deps/libserde-" + h3 + ".rlib",
+		"debug/deps/serde-" + h3 + ".d",
+		"debug/build/serde-" + h3 + "/build-script-build",
+	} {
+		_, err := os.Stat(filepath.Join(staged, p))
+		check(t, err == nil, "independent third-party artifact %s stripped: %v", p, err)
+	}
+}
+
+func TestPreservesMtimeAndPermissions(t *testing.T) {
+	ws, src := fixture(t)
+	old := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	paths := []string{
+		filepath.Join(src, "debug/.fingerprint/serde-"+tpHash+"/lib-serde"),
+		filepath.Join(src, "debug/deps/libserde-"+tpHash+".rlib"),
+		filepath.Join(src, "debug/deps/serde-"+tpHash+".d"),
+		filepath.Join(src, "debug/build/serde-"+tpHash+"/build-script-build"),
+	}
+	for i, p := range paths {
+		mt := old.Add(time.Duration(i) * time.Second)
+		fatal(t, os.Chtimes(p, mt, mt))
+	}
+	stage := filepath.Join(t.TempDir(), "stage")
+	fatal(t, Prepare3pRO(src, stage, ws))
+	key, _ := Key(ws, "tool-1")
+	cache := t.TempDir()
+	ok, err := CommitStaged(cache, key, stage)
+	check(t, ok && err == nil, "commit %v %v", ok, err)
+	staged := filepath.Join(EntryDir(cache, key))
+	for i, rel := range []string{
+		"debug/.fingerprint/serde-" + tpHash + "/lib-serde",
+		"debug/deps/libserde-" + tpHash + ".rlib",
+		"debug/deps/serde-" + tpHash + ".d",
+		"debug/build/serde-" + tpHash + "/build-script-build",
+	} {
+		fi, err := os.Lstat(filepath.Join(staged, rel))
+		want := old.Add(time.Duration(i) * time.Second)
+		check(t, err == nil && fi.ModTime().Equal(want), "%s cache mtime = %v, want %v (%v)", rel, fi.ModTime(), want, err)
+	}
+
+	dst := filepath.Join(t.TempDir(), "target")
+	st, err := Seed(cache, key, dst)
+	check(t, err == nil && st.Hit, "seed %+v %v", st, err)
+	fi, err := os.Lstat(filepath.Join(dst, "debug/.fingerprint/serde-"+tpHash+"/lib-serde"))
+	check(t, err == nil && fi.ModTime().Equal(old) && fi.Mode().Perm()&0o200 != 0 && fi.Sys().(*syscall.Stat_t).Nlink == 1, "fingerprint %v %v", fi.ModTime(), fi.Mode())
+	rlib := modeIs(t, filepath.Join(dst, "debug/deps/libserde-"+tpHash+".rlib"), 0o444)
+	check(t, st.Hardlinked > 0 && rlib.Sys().(*syscall.Stat_t).Nlink == 2, "rlib hardlink st=%+v", st)
+	dep := modeIs(t, filepath.Join(dst, "debug/deps/serde-"+tpHash+".d"), 0o644)
+	check(t, dep.Sys().(*syscall.Stat_t).Nlink == 1, "d nlink = %d", dep.Sys().(*syscall.Stat_t).Nlink)
+	check(t, dep.ModTime().Equal(old.Add(2*time.Second)), "d mtime = %v", dep.ModTime())
+	bs := modeIs(t, filepath.Join(dst, "debug/build/serde-"+tpHash+"/build-script-build"), 0o555)
+	check(t, bs.ModTime().Equal(old.Add(3*time.Second)), "build mtime = %v", bs.ModTime())
+	cacheDep := modeIs(t, filepath.Join(EntryDir(cache, key), "debug/deps/serde-"+tpHash+".d"), 0o444)
+	check(t, cacheDep.ModTime().Equal(old.Add(2*time.Second)), "cache d mtime = %v", cacheDep.ModTime())
+
+	shm, err := os.MkdirTemp("/dev/shm", "spawn-tc-mtime-")
+	if err != nil {
+		t.Skipf("no /dev/shm: %v", err)
+	}
+	defer RemoveTreeForced(shm)
+	ci, _ := os.Stat(cache)
+	di, _ := os.Stat(shm)
+	if ci != nil && di != nil && ci.Sys().(*syscall.Stat_t).Dev == di.Sys().(*syscall.Stat_t).Dev {
+		t.Skip("same filesystem")
+	}
+	crossDst := filepath.Join(shm, "target")
+	st, err = Seed(cache, key, crossDst)
+	check(t, err == nil && st.Hit && st.Copied > 0 && st.Hardlinked == 0, "cross-fs seed %+v %v", st, err)
+	wantMT := map[string]time.Time{
+		"debug/.fingerprint/serde-" + tpHash + "/lib-serde":   old,
+		"debug/deps/libserde-" + tpHash + ".rlib":             old.Add(time.Second),
+		"debug/deps/serde-" + tpHash + ".d":                   old.Add(2 * time.Second),
+		"debug/build/serde-" + tpHash + "/build-script-build": old.Add(3 * time.Second),
+	}
+	err = filepath.WalkDir(crossDst, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		check(t, fi.Mode().Perm()&0o200 != 0, "cross-fs %s mode = %o", p, fi.Mode().Perm())
+		check(t, fi.Sys().(*syscall.Stat_t).Nlink == 1, "cross-fs %s nlink = %d", p, fi.Sys().(*syscall.Stat_t).Nlink)
+		if rel, _ := filepath.Rel(crossDst, p); wantMT[rel] != (time.Time{}) {
+			check(t, fi.ModTime().Equal(wantMT[rel]), "cross-fs %s mtime = %v, want %v", rel, fi.ModTime(), wantMT[rel])
+		}
+		return nil
+	})
+	fatal(t, err)
+	modeIs(t, filepath.Join(EntryDir(cache, key), "debug/deps/libserde-"+tpHash+".rlib"), 0o444)
+	modeIs(t, filepath.Join(EntryDir(cache, key), "debug/deps/serde-"+tpHash+".d"), 0o444)
+}
