@@ -66,9 +66,14 @@ func (f *fakeAttach) Close() {
 
 type stubBackend struct {
 	attach *fakeAttach
+	listFn func() []proto.NodeTerminalSummary
+	rpcFn  func(proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError)
 }
 
 func (b *stubBackend) List(context.Context) ([]proto.NodeTerminalSummary, error) {
+	if b.listFn != nil {
+		return b.listFn(), nil
+	}
 	return []proto.NodeTerminalSummary{{Local: "t1", Origin: proto.TerminalOrigin{Kind: "external"}, State: proto.TerminalLiveState{State: "live"}, AgentStatus: "unknown"}}, nil
 }
 
@@ -77,7 +82,10 @@ func (b *stubBackend) Snapshot(context.Context, string, proto.BridgeScope) (*pro
 	return &proto.RemoteRawSnapshot{Local: "t1", Origin: proto.TerminalOrigin{Kind: "external"}, State: proto.TerminalLiveState{State: "live"}, Cols: 80, Rows: 24, RawText: &txt, AgentStatus: "unknown"}, nil
 }
 
-func (b *stubBackend) Rpc(context.Context, string, proto.BridgeScope, proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+func (b *stubBackend) Rpc(_ context.Context, _ string, _ proto.BridgeScope, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	if b.rpcFn != nil {
+		return b.rpcFn(cmd)
+	}
 	turn := uint64(1)
 	return &proto.BridgeRpcResult{Method: "terminal.send", Turn: &turn}, nil
 }
@@ -98,36 +106,11 @@ func TestTerminalBridgeSessionFlow(t *testing.T) {
 
 	doneCh := make(chan struct{})
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rawReq := &proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header}
-		env, err := proto.CheckRequest(rawReq, nodePub)
-		if err != nil {
-			t.Errorf("CheckRequest: %v", err)
-			w.WriteHeader(400)
-			return
-		}
-		st := uint64(1795600000123)
-		sig, _ := (proto.RespInput{Status: 101, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: st, BodySHA256Hex: proto.EmptySHA256Hex}).Sign(gwPriv)
-		h := w.Header()
-		h.Set("Upgrade", "websocket")
-		h.Set("Connection", "Upgrade")
-		h.Set("Sec-WebSocket-Accept", proto.WSAcceptKey(r.Header.Get("Sec-WebSocket-Key")))
-		h.Set("Sec-WebSocket-Protocol", proto.BridgeWSSubprotocol)
-		h.Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
-		h.Set(proto.HeaderPrimarySig, sig)
-		h.Set(proto.HeaderServerTimeMs, "1795600000123")
-		hj, ok := w.(http.Hijacker)
+		conn, rw, ok := hijackBridgeWS(t, w, r, nodePub, gwPub, gwPriv)
 		if !ok {
-			t.Fatal("no hijacker")
-		}
-		conn, rw, err := hj.Hijack()
-		if err != nil {
 			return
 		}
 		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
-		_ = h.Write(rw)
-		_, _ = rw.WriteString("\r\n")
-		_ = rw.Flush()
 
 		op, inv, err := readMaskedClientFrame(rw.Reader)
 		if err != nil || op != wsOpText || !strings.Contains(string(inv), `"kind":"inventory"`) {
@@ -224,28 +207,11 @@ func TestTerminalBridge409BeatFirstWakesOnNotify(t *testing.T) {
 			_, _ = w.Write(body)
 			return
 		}
-		sig, _ := (proto.RespInput{Status: 101, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: st, BodySHA256Hex: proto.EmptySHA256Hex}).Sign(gwPriv)
-		h := w.Header()
-		h.Set("Upgrade", "websocket")
-		h.Set("Connection", "Upgrade")
-		h.Set("Sec-WebSocket-Accept", proto.WSAcceptKey(r.Header.Get("Sec-WebSocket-Key")))
-		h.Set("Sec-WebSocket-Protocol", proto.BridgeWSSubprotocol)
-		h.Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
-		h.Set(proto.HeaderPrimarySig, sig)
-		h.Set(proto.HeaderServerTimeMs, "1795600000123")
-		hj, ok := w.(http.Hijacker)
+		conn, rw, ok := hijackBridgeWS(t, w, r, nodePub, gwPub, gwPriv)
 		if !ok {
-			t.Fatal("no hijacker")
-		}
-		conn, rw, err := hj.Hijack()
-		if err != nil {
 			return
 		}
 		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
-		_ = h.Write(rw)
-		_, _ = rw.WriteString("\r\n")
-		_ = rw.Flush()
 		op, inv, err := readMaskedClientFrame(rw.Reader)
 		if err != nil || op != wsOpText || !strings.Contains(string(inv), `"kind":"inventory"`) {
 			t.Errorf("initial frame after 409 recovery = (%d, %q, %v)", op, inv, err)
@@ -291,6 +257,95 @@ func TestTerminalBridge409BeatFirstWakesOnNotify(t *testing.T) {
 	case <-connectedCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("bridge did not reconnect immediately after Notify()")
+	}
+}
+
+func hijackBridgeWS(t *testing.T, w http.ResponseWriter, r *http.Request, nodePub, gwPub ed25519.PublicKey, gwPriv ed25519.PrivateKey) (io.Closer, *bufio.ReadWriter, bool) {
+	t.Helper()
+	env, err := proto.CheckRequest(&proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header}, nodePub)
+	if err != nil {
+		t.Errorf("CheckRequest: %v", err)
+		w.WriteHeader(400)
+		return nil, nil, false
+	}
+	sig, _ := (proto.RespInput{Status: 101, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: 1795600000123, BodySHA256Hex: proto.EmptySHA256Hex}).Sign(gwPriv)
+	h := w.Header()
+	h.Set("Upgrade", "websocket")
+	h.Set("Connection", "Upgrade")
+	h.Set("Sec-WebSocket-Accept", proto.WSAcceptKey(r.Header.Get("Sec-WebSocket-Key")))
+	h.Set("Sec-WebSocket-Protocol", proto.BridgeWSSubprotocol)
+	h.Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
+	h.Set(proto.HeaderPrimarySig, sig)
+	h.Set(proto.HeaderServerTimeMs, "1795600000123")
+	conn, rw, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return nil, nil, false
+	}
+	_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+	_ = h.Write(rw)
+	_, _ = rw.WriteString("\r\n")
+	_ = rw.Flush()
+	return conn, rw, true
+}
+
+func TestTerminalBridgeGuardianEnsureRefreshesInventory(t *testing.T) {
+	nodePub, nodePriv, _ := ed25519.GenerateKey(nil)
+	gwPub, gwPriv, _ := ed25519.GenerateKey(nil)
+	signer := &stubSigner{priv: nodePriv, nodeID: proto.SHA256Hex(nodePub), boot: strings.Repeat("b", 32)}
+	var ensured atomic.Bool
+	backend := &stubBackend{
+		listFn: func() []proto.NodeTerminalSummary {
+			if !ensured.Load() {
+				return []proto.NodeTerminalSummary{}
+			}
+			act := "待命"
+			return []proto.NodeTerminalSummary{{Local: "g1", Origin: proto.TerminalOrigin{Kind: "spawn_managed", OwnerSession: "spawn", TerminalName: "guardian-n1"}, State: proto.TerminalLiveState{State: "live"}, AgentStatus: "idle", CurrentActivity: &act}}
+		},
+		rpcFn: func(cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+			ensured.Store(true)
+			st := proto.GuardianStateLive
+			return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: "g1", Status: &st}, nil
+		},
+	}
+	doneCh := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, ok := hijackBridgeWS(t, w, r, nodePub, gwPub, gwPriv)
+		if !ok {
+			return
+		}
+		defer conn.Close()
+		_, inv1, _ := readMaskedClientFrame(rw.Reader)
+		if !strings.Contains(string(inv1), `"terminals":[]`) {
+			t.Errorf("initial inventory = %s", inv1)
+			return
+		}
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"rpc_req","id":"ge1","local":"","scope":"spawn_managed_only","command":{"method":"guardian.ensure"}}`))
+		_, inv2, err := readMaskedClientFrame(rw.Reader)
+		if err != nil || !strings.Contains(string(inv2), `"kind":"inventory"`) || !strings.Contains(string(inv2), `"local":"g1"`) || !strings.Contains(string(inv2), `"current_activity":"待命"`) {
+			t.Errorf("expected refreshed inventory before rpc_resp, got %q (%v)", inv2, err)
+			return
+		}
+		_, resp, err := readMaskedClientFrame(rw.Reader)
+		if err != nil || !strings.Contains(string(resp), `"rpc_resp"`) || !strings.Contains(string(resp), `"terminal":"g1"`) || !strings.Contains(string(resp), `"status":"live"`) {
+			t.Errorf("guardian.ensure rpc_resp = %q (%v)", resp, err)
+			return
+		}
+		close(doneCh)
+	}))
+	defer srv.Close()
+
+	gw, _ := transport.ParseGateway(srv.URL, srv.Client())
+	br, err := NewTerminalBridge(BridgeConfig{Gateway: gw, Signer: signer, Primary: gwPub, Backend: backend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go br.Run(ctx)
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("guardian.ensure bridge test timed out")
 	}
 }
 

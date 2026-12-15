@@ -71,6 +71,15 @@ func (l *Loop) hotReloadReport() *proto.HotReloadState {
 	return l.cfg.HotReloadReport()
 }
 
+// guardianReport returns the optional per-node Guardian status block, or
+// nil when no reporter is wired.
+func (l *Loop) guardianReport() *proto.GuardianBeat {
+	if l.cfg.GuardianReport == nil {
+		return nil
+	}
+	return l.cfg.GuardianReport()
+}
+
 // BeatFits reports whether the next beat would fit the 4 KiB budget if
 // it named specBody, advertised pools and reported unready (the readiness
 // verdict the caller expects, e.g. under new floors), built and trimmed
@@ -346,6 +355,7 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 		UnreadyReasons: in.unready, Memory: st.Memory, Disks: st.Disks, RootDiskMisuse: st.RootDiskMisuse,
 		Power: in.power, WarmBases: in.warmBases,
 		Upgrade: l.upgradeReport(), HotReload: l.hotReloadReport(),
+		Guardian: l.guardianReport(),
 	}
 	for _, h := range in.running {
 		el := int64(h.Elapsed / time.Second)
@@ -368,8 +378,16 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 		return body, err == nil, err
 	}
 	hb.Disks, hb.RootDiskMisuse = nil, nil
-	if body, err = hb.Marshal(); err != nil {
-		return nil, false, err
+	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
+		return body, err == nil, err
+	}
+	if hb.Guardian != nil && (hb.Guardian.Activity != "" || hb.Guardian.LastError != "") {
+		trimmed := *hb.Guardian
+		trimmed.Activity, trimmed.LastError = "", ""
+		hb.Guardian = &trimmed
+		if body, err = hb.Marshal(); err != nil {
+			return nil, false, err
+		}
 	}
 	return body, len(body) <= proto.MaxHeartbeatBody, nil
 }

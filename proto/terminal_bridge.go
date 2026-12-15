@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -118,20 +119,21 @@ type BridgeOscStatus struct {
 }
 
 type NodeTerminalSummary struct {
-	Local       string            `json:"local"`
-	Name        *string           `json:"name,omitempty"`
-	Origin      TerminalOrigin    `json:"origin"`
-	State       TerminalLiveState `json:"state"`
-	Cwd         string            `json:"cwd"`
-	Title       string            `json:"title"`
-	Argv        []string          `json:"argv"`
-	Labels      map[string]string `json:"labels"`
-	Cols        uint16            `json:"cols"`
-	Rows        uint16            `json:"rows"`
-	Agent       *string           `json:"agent,omitempty"`
-	AgentStatus string            `json:"agent_status"`
-	Turn        uint64            `json:"turn"`
-	Keep        bool              `json:"keep"`
+	Local           string            `json:"local"`
+	Name            *string           `json:"name,omitempty"`
+	Origin          TerminalOrigin    `json:"origin"`
+	State           TerminalLiveState `json:"state"`
+	Cwd             string            `json:"cwd"`
+	Title           string            `json:"title"`
+	Argv            []string          `json:"argv"`
+	Labels          map[string]string `json:"labels"`
+	Cols            uint16            `json:"cols"`
+	Rows            uint16            `json:"rows"`
+	Agent           *string           `json:"agent,omitempty"`
+	AgentStatus     string            `json:"agent_status"`
+	CurrentActivity *string           `json:"current_activity,omitempty"`
+	Turn            uint64            `json:"turn"`
+	Keep            bool              `json:"keep"`
 }
 
 type RemoteRawSnapshot struct {
@@ -223,6 +225,14 @@ func EncodeInventoryFrame(seq uint64, terminals []NodeTerminalSummary) ([]byte, 
 		}
 		if t.AgentStatus == "" {
 			t.AgentStatus = "unknown"
+		}
+		if t.CurrentActivity != nil {
+			clean := SanitizeActivity(*t.CurrentActivity)
+			if clean == "" {
+				t.CurrentActivity = nil
+			} else {
+				t.CurrentActivity = &clean
+			}
 		}
 		norm[i] = t
 	}
@@ -336,6 +346,35 @@ func VerifyBridgeUpgrade(primary ed25519.PublicKey, req Envelope, status int, h 
 		return 0, fmt.Errorf("bridge upgrade: signature: %w", err)
 	}
 	return st, nil
+}
+
+// SanitizeActivity strips NUL/control characters, collapses whitespace, and
+// clamps to MaxGuardianActivityChars runes. Callers should redact secrets first.
+func SanitizeActivity(s string) string {
+	if s == "" {
+		return ""
+	}
+	clean := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r == 0 || unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	clean = strings.Join(strings.Fields(clean), " ")
+	if clean == "" {
+		return ""
+	}
+	n := 0
+	for i := range clean {
+		if n == MaxGuardianActivityChars {
+			return strings.TrimSpace(clean[:i])
+		}
+		n++
+	}
+	return clean
 }
 
 func headerHasToken(vals []string, want string) bool {

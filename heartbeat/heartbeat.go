@@ -106,6 +106,9 @@ type Config struct {
 	// PR-C2 handover/adoption state (nil omits it). Called while building
 	// every beat; must not block.
 	HotReloadReport func() *proto.HotReloadState
+	// GuardianReport fills the beat's optional `guardian` block with the
+	// per-node Guardian agent status (nil omits it). Must not block.
+	GuardianReport func() *proto.GuardianBeat
 	// WarmBases fills the beat's warm_bases (at most four).
 	WarmBases func() []string
 	// OnAck is called after every signed 200 to a beat (it must not

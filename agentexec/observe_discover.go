@@ -72,6 +72,11 @@ type ObserveOptions struct {
 	TmuxBin        string
 	ListProcesses  func(context.Context) []HostProcess
 	ReadClaudeTail func(string) string
+	// ReadAgentTail returns recent JSONL tail for (agent, cwd). Nil uses the
+	// default bounded reader (or a no-op when DisableHostScan is set).
+	ReadAgentTail func(agent, cwd string) string
+	// EnsureGuardian handles the "guardian.ensure" bridge RPC on demand.
+	EnsureGuardian func(context.Context) (proto.GuardianBeat, error)
 }
 
 type ObserveBackend struct {
@@ -120,8 +125,18 @@ func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
 	if opts.ListProcesses == nil {
 		opts.ListProcesses = defaultListHostProcesses
 	}
+	customClaudeTail := opts.ReadClaudeTail != nil
 	if opts.ReadClaudeTail == nil {
 		opts.ReadClaudeTail = defaultReadClaudeTail
+	}
+	if opts.ReadAgentTail == nil {
+		if customClaudeTail {
+			opts.ReadAgentTail = defaultReadAgentTail(opts.ReadClaudeTail)
+		} else if opts.DisableHostScan {
+			opts.ReadAgentTail = func(string, string) string { return "" }
+		} else {
+			opts.ReadAgentTail = defaultReadAgentTail(nil)
+		}
 	}
 	return &ObserveBackend{opts: opts}
 }
@@ -159,7 +174,13 @@ type herdrOscRaw struct {
 }
 
 func (b *ObserveBackend) List(ctx context.Context) ([]proto.NodeTerminalSummary, error) {
-	herdrList, ownerPIDs := b.listHerdr(ctx)
+	var procs []HostProcess
+	var pIdx *procIndex
+	if !b.opts.DisableHostScan {
+		procs = b.opts.ListProcesses(ctx)
+		pIdx = newProcIndex(procs)
+	}
+	herdrList, ownerPIDs := b.listHerdr(ctx, pIdx)
 	out := make([]proto.NodeTerminalSummary, 0, len(herdrList))
 	seen := make(map[string]bool, len(herdrList))
 	addUnique := func(s proto.NodeTerminalSummary) {
@@ -176,9 +197,8 @@ func (b *ObserveBackend) List(ctx context.Context) ([]proto.NodeTerminalSummary,
 			if p.PID > 0 {
 				ownerPIDs[p.PID] = true
 			}
-			addUnique(tmuxToSummary(p))
+			addUnique(b.tmuxToSummary(p, pIdx))
 		}
-		procs := b.opts.ListProcesses(ctx)
 		ppid := make(map[uint32]uint32, len(procs))
 		for _, p := range procs {
 			ppid[p.PID] = p.PPID
@@ -188,7 +208,7 @@ func (b *ObserveBackend) List(ctx context.Context) ([]proto.NodeTerminalSummary,
 				continue
 			}
 			if p.Agent != "" && !hasOwnedAncestor(p.PID, ownerPIDs, ppid) {
-				addUnique(procToSummary(p, fmt.Sprintf("proc-%d", p.PID)))
+				addUnique(b.procToSummary(p, fmt.Sprintf("proc-%d", p.PID), pIdx))
 			}
 		}
 	}
@@ -231,6 +251,9 @@ func (b *ObserveBackend) Snapshot(ctx context.Context, local string, scope proto
 }
 
 func (b *ObserveBackend) Rpc(ctx context.Context, local string, scope proto.BridgeScope, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	if cmd.Method == "guardian.ensure" {
+		return b.execGuardianEnsureRPC(ctx, local, scope)
+	}
 	if !proto.IsSafeLocalTerminal(local) {
 		return nil, rpcErr(400, "invalid_params", "invalid local terminal address")
 	}
@@ -256,6 +279,35 @@ func (b *ObserveBackend) Rpc(ctx context.Context, local string, scope proto.Brid
 		return nil, rpcE
 	}
 	return execHerdrRPC(ctx, c, local, cmd)
+}
+
+func (b *ObserveBackend) execGuardianEnsureRPC(ctx context.Context, local string, scope proto.BridgeScope) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	if local != "" && !proto.IsSafeLocalTerminal(local) {
+		return nil, rpcErr(400, "invalid_params", "invalid local terminal address")
+	}
+	switch scope {
+	case proto.BridgeScopeSpawnManagedOnly, proto.BridgeScopeAll:
+	case "observe_only", "observe", "readonly":
+		return nil, rpcErr(403, "forbidden_readonly", "observe-only scope cannot ensure node guardian")
+	default:
+		return nil, rpcErr(400, "invalid_params", "invalid bridge scope for guardian.ensure")
+	}
+	if b.opts.EnsureGuardian == nil {
+		return nil, rpcErr(409, "guardian_disabled", "node guardian is disabled on this node")
+	}
+	beat, err := b.opts.EnsureGuardian(ctx)
+	if err != nil {
+		if errors.Is(err, ErrGuardianDisabled) {
+			return nil, rpcErr(409, "guardian_disabled", "node guardian is disabled on this node")
+		}
+		return nil, rpcErr(503, "guardian_unavailable", agentobs.RedactString(err.Error()))
+	}
+	state := cmp.Or(beat.State, proto.GuardianStateStarting)
+	return &proto.BridgeRpcResult{
+		Method:   "guardian.ensure",
+		Terminal: beat.TerminalLocal,
+		Status:   &state,
+	}, nil
 }
 
 func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.BridgeScope, interactive bool, cols, rows uint16, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
@@ -317,7 +369,7 @@ func (b *ObserveBackend) herdrForScoped(ctx context.Context, local string, scope
 	return c, item, nil
 }
 
-func (b *ObserveBackend) listHerdr(ctx context.Context) ([]proto.NodeTerminalSummary, map[uint32]bool) {
+func (b *ObserveBackend) listHerdr(ctx context.Context, pIdx *procIndex) ([]proto.NodeTerminalSummary, map[uint32]bool) {
 	owners := map[uint32]bool{}
 	var out []proto.NodeTerminalSummary
 	for _, sock := range b.opts.DiscoverHerdr() {
@@ -341,7 +393,7 @@ func (b *ObserveBackend) listHerdr(ctx context.Context) ([]proto.NodeTerminalSum
 			if it.PID != nil && *it.PID > 0 {
 				owners[*it.PID] = true
 			}
-			out = append(out, herdrItemToSummary(local, it))
+			out = append(out, herdrItemToSummaryWith(local, it, pIdx, b.opts.ReadAgentTail))
 		}
 	}
 	return out, owners
@@ -356,13 +408,22 @@ func (b *ObserveBackend) findHerdrSocketFor(ctx context.Context, local string) s
 	return ""
 }
 
-func herdrItemToSummary(local string, it herdrListItem) proto.NodeTerminalSummary {
+func (b *ObserveBackend) procIdx(ctx context.Context) *procIndex {
+	if b.opts.DisableHostScan {
+		return nil
+	}
+	return newProcIndex(b.opts.ListProcesses(ctx))
+}
+
+func herdrItemToSummaryWith(local string, it herdrListItem, pIdx *procIndex, readTail func(string, string) string) proto.NodeTerminalSummary {
 	alive := it.State != "finished" && it.State != "exited" && it.Signal == nil && it.Exit == nil && it.ExitCode == nil &&
 		(it.Alive == nil || *it.Alive) && (it.Running == nil || *it.Running)
 	exitCode := cmp.Or(it.Exit, it.ExitCode)
 	var pid int
+	var pidU32 uint32
 	if it.PID != nil {
 		pid = int(*it.PID)
+		pidU32 = *it.PID
 	}
 	var reason string
 	if it.Reason != nil {
@@ -374,11 +435,14 @@ func herdrItemToSummary(local string, it herdrListItem) proto.NodeTerminalSummar
 	if labels == nil {
 		labels = map[string]string{}
 	}
-	agent, status := detectHerdrAgent(argv, it.Title, "", it.Status)
+	agent, status, activity := deriveTerminalStatusAndActivity(statusInput{
+		Alive: alive, PID: pidU32, Cwd: it.Cwd, Title: it.Title, Argv: argv,
+		OSC: it.Status, Procs: pIdx, ReadAgentTail: readTail,
+	})
 	return proto.NodeTerminalSummary{
 		Local: local, Name: it.Name, Origin: deriveOrigin(labels), State: liveStateFromFields(alive, pid, exitCode, it.Signal, reason),
 		Cwd: it.Cwd, Title: it.Title, Argv: argv, Labels: labels, Cols: cols, Rows: rows,
-		Agent: agent, AgentStatus: status, Turn: it.Turn, Keep: it.Keep,
+		Agent: agent, AgentStatus: status, CurrentActivity: activity, Turn: it.Turn, Keep: it.Keep,
 	}
 }
 
@@ -429,7 +493,7 @@ func (b *ObserveBackend) snapshotHerdr(ctx context.Context, c *HerdrClient, loca
 	if rpcE != nil {
 		return nil, rpcE
 	}
-	sum := herdrItemToSummary(local, item)
+	sum := herdrItemToSummaryWith(local, item, nil, nil)
 	var rawText, how, why, rawVT *string
 	complete := true
 	if sum.State.State == "live" {
@@ -459,7 +523,14 @@ func (b *ObserveBackend) snapshotHerdr(ctx context.Context, c *HerdrClient, loca
 	if rawText != nil {
 		txtStr = *rawText
 	}
-	agent, status := detectHerdrAgent(item.Argv, item.Title, txtStr, item.Status)
+	var pidU32 uint32
+	if item.PID != nil {
+		pidU32 = *item.PID
+	}
+	agent, status, _ := deriveTerminalStatusAndActivity(statusInput{
+		Alive: sum.State.State == "live", PID: pidU32, Cwd: item.Cwd, Title: item.Title,
+		Argv: item.Argv, OSC: item.Status, ScreenText: txtStr, Procs: b.procIdx(ctx), ReadAgentTail: b.opts.ReadAgentTail,
+	})
 	var titlePtr *string
 	if item.Title != "" {
 		titlePtr = &item.Title
@@ -1058,13 +1129,19 @@ func (b *ObserveBackend) execTmuxRPC(ctx context.Context, p TmuxPane, cmd proto.
 	}
 }
 
-func tmuxToSummary(p TmuxPane) proto.NodeTerminalSummary {
+func (b *ObserveBackend) tmuxToSummary(p TmuxPane, pIdx *procIndex) proto.NodeTerminalSummary {
+	title := cmp.Or(p.Title, p.Session)
+	argv := slices.DeleteFunc([]string{p.Command}, func(s string) bool { return s == "" })
+	agent, status, activity := deriveTerminalStatusAndActivity(statusInput{
+		Alive: p.PID > 0, PID: p.PID, Cwd: p.Cwd, Title: title, Argv: argv,
+		FgCommand: p.Command, Procs: pIdx, ReadAgentTail: b.opts.ReadAgentTail,
+	})
 	return proto.NodeTerminalSummary{
 		Local: p.Local, Origin: proto.TerminalOrigin{Kind: "external"},
-		State: liveStateFromFields(p.PID > 0, int(p.PID), nil, nil, ""), Cwd: p.Cwd, Title: cmp.Or(p.Title, p.Session),
-		Argv:   slices.DeleteFunc([]string{p.Command}, func(s string) bool { return s == "" }),
+		State: liveStateFromFields(p.PID > 0, int(p.PID), nil, nil, ""), Cwd: p.Cwd, Title: title,
+		Argv:   argv,
 		Labels: map[string]string{carrierLabelKey: "tmux", tmuxSessionKey: p.Session},
-		Cols:   p.Cols, Rows: p.Rows, Agent: detectAgentName(p.Command, p.Title), AgentStatus: "unknown",
+		Cols:   p.Cols, Rows: p.Rows, Agent: agent, AgentStatus: status, CurrentActivity: activity,
 	}
 }
 
@@ -1077,11 +1154,15 @@ func (b *ObserveBackend) snapshotTmux(ctx context.Context, p TmuxPane) (*proto.R
 		vt = agentobs.TailUTF8(vt, proto.MaxSnapshotVTBytes)
 	}
 	plain, how, title := stripANSI(vt), "screen", cmp.Or(p.Title, p.Session)
+	agent, status, _ := deriveTerminalStatusAndActivity(statusInput{
+		Alive: p.PID > 0, PID: p.PID, Cwd: p.Cwd, Title: title,
+		FgCommand: p.Command, ScreenText: plain, Procs: b.procIdx(ctx), ReadAgentTail: b.opts.ReadAgentTail,
+	})
 	return &proto.RemoteRawSnapshot{
 		Local: p.Local, Origin: proto.TerminalOrigin{Kind: "external"},
 		State: liveStateFromFields(p.PID > 0, int(p.PID), nil, nil, ""), Cols: p.Cols, Rows: p.Rows,
 		Title: &title, RawVT: &vt, RawText: &plain, How: &how, Complete: true,
-		Agent: detectAgentName(p.Command, title), AgentStatus: "unknown",
+		Agent: agent, AgentStatus: status,
 	}, nil
 }
 
@@ -1334,13 +1415,20 @@ func hasStreamJSONFormatFlag(argv []string) bool {
 	return false
 }
 
-func procToSummary(p HostProcess, local string) proto.NodeTerminalSummary {
-	agent := p.Agent
+func (b *ObserveBackend) procToSummary(p HostProcess, local string, pIdx *procIndex) proto.NodeTerminalSummary {
+	agent, status, activity := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: p.PID, Cwd: p.Cwd, Title: p.Agent, Argv: p.Argv,
+		KnownAgent: p.Agent, Procs: pIdx, ReadAgentTail: b.opts.ReadAgentTail,
+	})
+	if agent == nil {
+		a := p.Agent
+		agent = &a
+	}
 	return proto.NodeTerminalSummary{
 		Local: local, Origin: proto.TerminalOrigin{Kind: "external"},
-		State: liveStateFromFields(true, int(p.PID), nil, nil, ""), Cwd: p.Cwd, Title: agent,
+		State: liveStateFromFields(true, int(p.PID), nil, nil, ""), Cwd: p.Cwd, Title: p.Agent,
 		Argv: p.Argv, Labels: map[string]string{carrierLabelKey: "process", controlLabelKey: "observe_only"},
-		Cols: 80, Rows: 24, Agent: &agent, AgentStatus: "unknown",
+		Cols: 80, Rows: 24, Agent: agent, AgentStatus: status, CurrentActivity: activity,
 	}
 }
 
@@ -1358,15 +1446,23 @@ func (b *ObserveBackend) snapshotProc(p HostProcess) *proto.RemoteRawSnapshot {
 			body.WriteString("\n--- Recent output ---\n" + agentobs.RedactString(tail))
 		}
 	}
+	_, status, _ := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: p.PID, Cwd: p.Cwd, Title: p.Agent, Argv: p.Argv,
+		KnownAgent: p.Agent, Procs: b.procIdx(context.Background()), ReadAgentTail: b.opts.ReadAgentTail,
+	})
 	txt, how, agent := body.String(), "screen", p.Agent
 	return &proto.RemoteRawSnapshot{
 		Local: fmt.Sprintf("proc-%d", p.PID), Origin: proto.TerminalOrigin{Kind: "external"},
 		State: liveStateFromFields(true, int(p.PID), nil, nil, ""), Cols: 80, Rows: 24,
-		Title: &agent, RawText: &txt, How: &how, Complete: true, Agent: &agent, AgentStatus: "unknown",
+		Title: &agent, RawText: &txt, How: &how, Complete: true, Agent: &agent, AgentStatus: status,
 	}
 }
 
 func defaultReadClaudeTail(cwd string) string {
+	return readClaudeTailMaxAge(cwd, 0)
+}
+
+func readClaudeTailMaxAge(cwd string, maxAge time.Duration) string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" || cwd == "" {
 		return ""
@@ -1378,29 +1474,13 @@ func defaultReadClaudeTail(cwd string) string {
 		return '-'
 	}, cwd)
 	dir := filepath.Join(home, ".claude", "projects", slug)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
-	}
-	var newest string
-	var newestT time.Time
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
-			if fi, err := e.Info(); err == nil && fi.ModTime().After(newestT) {
-				newestT, newest = fi.ModTime(), filepath.Join(dir, e.Name())
-			}
+	newest, _ := newestRegularInDir(dir, func(e os.DirEntry) string {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			return ""
 		}
-	}
-	f, err := os.Open(newest)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	if fi, err := f.Stat(); err == nil && fi.Size() > 8192 {
-		_, _ = f.Seek(-8192, io.SeekEnd)
-	}
-	raw, _ := io.ReadAll(io.LimitReader(f, 8192))
-	return string(raw)
+		return filepath.Join(dir, e.Name())
+	})
+	return readFileTailIfFresh(newest, maxAge)
 }
 
 func hasOwnedAncestor(pid uint32, owners map[uint32]bool, ppids map[uint32]uint32) bool {
@@ -1435,31 +1515,6 @@ func redactArgv(argv []string) []string {
 		}
 	}
 	return out
-}
-
-func detectHerdrAgent(argv []string, title, text string, osc *herdrOscRaw) (*string, string) {
-	status, app := "unknown", ""
-	if osc != nil {
-		app = osc.App
-		switch strings.ToLower(strings.TrimSpace(osc.State)) {
-		case "idle", "working", "blocked":
-			status = strings.ToLower(strings.TrimSpace(osc.State))
-		}
-	}
-	var cmd0 string
-	if len(argv) > 0 {
-		cmd0 = filepath.Base(argv[0])
-	}
-	return detectAgentName(cmd0, app, title, text), status
-}
-
-func detectAgentName(hints ...string) *string {
-	for _, h := range hints {
-		if n := matchAgentName(h); n != "" {
-			return &n
-		}
-	}
-	return nil
 }
 
 // matchAgentName returns the runtime name whose token occurs in s with strict

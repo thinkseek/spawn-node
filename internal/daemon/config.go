@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/artifacts"
 	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/executor"
@@ -23,6 +24,9 @@ import (
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/spec"
 )
+
+// GuardianConfig configures the optional per-node Guardian agent lifecycle.
+type GuardianConfig = agentexec.GuardianConfig
 
 // Config is the node's configuration file (JSON). Every field is optional:
 // without one, the enrolled spec says what the node is.
@@ -89,8 +93,10 @@ type Config struct {
 	KeepRoutes map[string]string `json:"keep_routes,omitempty"`
 	// AgentEngineModels: the models each engine accepts here (the spec's
 	// engine_models). Reloadable.
-	AgentEngineModels  map[string][]string `json:"agent_engine_models,omitempty"`
-	parsedDrainTimeout time.Duration       // populated by LoadConfig
+	AgentEngineModels map[string][]string `json:"agent_engine_models,omitempty"`
+	// Guardian configures the optional per-node Guardian agent lifecycle. Reloadable.
+	Guardian           *GuardianConfig `json:"guardian,omitempty"`
+	parsedDrainTimeout time.Duration   // populated by LoadConfig
 	// configuredHomes is the engine homes as configured when
 	// AgentEngineHomes holds them as resolved (withHomes).
 	configuredHomes map[string]string
@@ -395,6 +401,9 @@ func (c *Config) validate() error {
 	}
 	if err := spec.ValidateEngineModels(c.AgentEngineModels); err != nil {
 		return invalidField("agent_engine_models", "%v", err)
+	}
+	if err := agentexec.ValidateGuardianConfig(c.Guardian); err != nil {
+		return invalidField("guardian", "%v", err)
 	}
 	return nil
 }

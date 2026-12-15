@@ -79,6 +79,7 @@ type Options struct {
 	HerdrClient            agentexec.HerdrAPI
 	ObserveBackend         agentobs.BridgeBackend
 	AgentEventPollInterval time.Duration
+	GuardianPollInterval   time.Duration
 	// Storage and gate probes behind readiness, the beat's telemetry and
 	// the GC (tests script them; nil: this host's, and the gate
 	// executor's MissingPrograms).
@@ -117,6 +118,7 @@ type Node struct {
 	Syncer         *nodesync.Syncer
 	Executor       *executor.Executor
 	AgentExecutor  *agentexec.Executor
+	Guardian       *agentexec.GuardianManager
 	AgentPusher    *agentobs.Pusher
 	TerminalBridge *agentobs.TerminalBridge
 	AgentCursors   *agentobs.CursorStore
@@ -737,6 +739,9 @@ func Run(ctx context.Context, o Options) error {
 	n.gcPol = gcPolicy{quotas: c.Quotas(n.effectiveBaseQuotas(gateCap > 0)), floors: c.Floors()}
 	n.agentWork, n.tmpDir = agentWorkRoot, filepath.Clean(os.TempDir())
 	n.keep = []string{o.Root, workRoot, agentWorkRoot}
+	if c.Guardian != nil && c.Guardian.Workdir != "" {
+		n.keep = append(n.keep, c.Guardian.Workdir)
+	}
 	n.placement = []hostdisk.Path{
 		{Name: proto.PathCAS, Dir: store.Root},
 		{Name: proto.PathWorkRoot, Dir: workRoot},
@@ -779,6 +784,26 @@ func Run(ctx context.Context, o Options) error {
 	initTmpfs := n.base.TmpfsBudgetMB
 	initCell := n.base.CellID
 	n.baseMu.Unlock()
+
+	n.Guardian = agentexec.NewGuardianManager(agentexec.GuardianOptions{
+		NodeName:     effSpec.Name,
+		Root:         o.Root,
+		Config:       c.Guardian,
+		HerdrSocket:  c.HerdrSocket,
+		Herdr:        o.HerdrClient,
+		AgentEngines: mergeEngineMaps(c.AgentEngines, engines),
+		GatePath:     c.GatePath,
+		PollInterval: o.GuardianPollInterval,
+		OnChange: func() {
+			if n.TerminalBridge != nil {
+				n.TerminalBridge.RefreshInventory()
+			}
+			if n.Loop != nil {
+				n.Loop.Notify(proto.EdgeSync)
+			}
+		},
+		Logf: logf,
+	})
 
 	n.Loop, err = heartbeat.New(heartbeat.Config{
 		Gateway: o.Gateway, Key: key, BootID: bootID, Primary: primary, CellID: initCell, Spec: enrolled,
@@ -838,6 +863,12 @@ func Run(ctx context.Context, o Options) error {
 			}
 			return n.AgentExecutor.HotReloadState()
 		},
+		GuardianReport: func() *proto.GuardianBeat {
+			if n.Guardian == nil {
+				return nil
+			}
+			return n.Guardian.Beat()
+		},
 	})
 	if err != nil {
 		return err
@@ -871,7 +902,15 @@ func Run(ctx context.Context, o Options) error {
 	}
 	obsBackend := o.ObserveBackend
 	if obsBackend == nil {
-		obsBackend = agentexec.NewObserveBackend(c.HerdrSocket, o.HerdrClient != nil)
+		obsOpts := agentexec.ObserveOptions{
+			HerdrSocket:     c.HerdrSocket,
+			DisableHostScan: o.HerdrClient != nil,
+			EnsureGuardian:  n.Guardian.EnsureNow,
+		}
+		if o.HerdrClient != nil {
+			obsOpts.DiscoverHerdr = func() []string { return nil }
+		}
+		obsBackend = agentexec.NewObserveBackendWithOptions(obsOpts)
 	}
 	n.TerminalBridge, err = agentobs.NewTerminalBridge(agentobs.BridgeConfig{
 		Gateway: o.Gateway,
@@ -1032,12 +1071,13 @@ func Run(ctx context.Context, o Options) error {
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(8)
+	wg.Add(9)
 	go func() { defer wg.Done(); n.reloadLoop(bg, o.Reload, o.ConfigPath) }()
 	go func() { defer wg.Done(); n.handoverLoop(bg, o.Handover, o.OnHandover) }()
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
 	go func() { defer wg.Done(); n.AgentPusher.Run(bg) }()
 	go func() { defer wg.Done(); n.TerminalBridge.Run(bg) }()
+	go func() { defer wg.Done(); n.Guardian.Run(bg) }()
 	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
 	go func() { defer wg.Done(); n.gcLoop(bg, logf) }()
 	go func() { defer wg.Done(); n.telemetryLoop(bg, o.TelemetryFlushInterval) }()
@@ -1288,6 +1328,17 @@ func copyMap(m map[string]string) map[string]string {
 	out := make(map[string]string, len(m))
 	for k, v := range m {
 		out[k] = v
+	}
+	return out
+}
+
+func mergeEngineMaps(configured, resolved map[string]string) map[string]string {
+	out := make(map[string]string, len(configured)+len(resolved))
+	maps.Copy(out, configured)
+	for k, v := range resolved {
+		if v != "" {
+			out[k] = v
+		}
 	}
 	return out
 }

@@ -153,6 +153,31 @@ type PowerTelemetry struct {
 	RemainingMins *uint32 `json:"remaining_mins"`
 }
 
+// GuardianState closed wire values for GuardianBeat.State.
+const (
+	GuardianStateLive       = "live"
+	GuardianStateStarting   = "starting"
+	GuardianStateRestarting = "restarting"
+	GuardianStateDegraded   = "degraded"
+	GuardianStateDisabled   = "disabled"
+)
+
+// GuardianBeat reports the optional per-node Guardian agent status on Heartbeat.
+type GuardianBeat struct {
+	Enabled       bool    `json:"enabled"`
+	State         string  `json:"state"` // "live" | "starting" | "restarting" | "degraded" | "disabled"
+	AgentID       string  `json:"agent_id,omitempty"`
+	SessionID     string  `json:"session_id,omitempty"`
+	TerminalLocal string  `json:"terminal_local,omitempty"`
+	Engine        string  `json:"engine,omitempty"`
+	Model         string  `json:"model,omitempty"`
+	PID           *uint32 `json:"pid,omitempty"`
+	Restarts      uint32  `json:"restarts,omitempty"`
+	LastError     string  `json:"last_error,omitempty"`
+	Activity      string  `json:"activity,omitempty"`
+	UpdatedAtMs   int64   `json:"updated_at_ms,omitempty"`
+}
+
 // Heartbeat is the request body of POST /node/v1/heartbeat, fields in the
 // order of section 3.1.
 type Heartbeat struct {
@@ -196,6 +221,9 @@ type Heartbeat struct {
 	// HotReload reports PR-C2 handover/adoption state (spawn-node#32);
 	// nil omits it so steady beats stay byte-identical to older builds.
 	HotReload *HotReloadState `json:"hot_reload,omitempty"`
+	// Guardian reports the optional per-node Guardian agent lifecycle state;
+	// nil omits it so nodes without Guardian stay byte-identical.
+	Guardian *GuardianBeat `json:"guardian,omitempty"`
 }
 
 // Marshal encodes the beat compactly, without HTML escaping, with empty
