@@ -32,6 +32,12 @@ func readFile(t *testing.T, path string) string {
 	return string(b)
 }
 
+// harvestSlot harvests a slot's gate-times directory as the executor does
+// for a launcher that reports no harvest of its own.
+func harvestSlot(src, dst string) error {
+	return harvestGateTimesMap(sandbox.ReadHarvestDir(src), dst)
+}
+
 func weightLines(keys ...string) string {
 	var b strings.Builder
 	for _, k := range keys {
@@ -134,7 +140,7 @@ func TestHarvestGateTimes(t *testing.T) {
 			}
 			writeFile(t, filepath.Join(src, p), body)
 		}
-		must(t, harvestGateTimes(src, dst))
+		must(t, harvestSlot(src, dst))
 		for p, want := range run.want {
 			got, err := os.ReadFile(filepath.Join(dst, p))
 			switch {
@@ -160,7 +166,7 @@ func TestHarvestGateTimes(t *testing.T) {
 			must(t, os.RemoveAll(filepath.Join(slot, rel)))
 			must(t, os.Symlink(real, filepath.Join(slot, rel)))
 			dst := t.TempDir()
-			if err := harvestGateTimes(filepath.Join(slot, gateTimesSrc), dst); err != nil {
+			if err := harvestSlot(filepath.Join(slot, gateTimesSrc), dst); err != nil {
 				t.Fatal(err)
 			}
 			if ents, _ := os.ReadDir(dst); len(ents) != 0 {
@@ -178,7 +184,7 @@ func TestHarvestGateTimes(t *testing.T) {
 				t.Errorf("root %d harvested", i)
 			}
 		}
-		must(t, harvestGateTimes(src, dst))
+		must(t, harvestSlot(src, dst))
 		ents, _ := os.ReadDir(dst)
 		if len(ents) != gateTimeMaxRoots {
 			t.Fatalf("%d roots harvested, want %d", len(ents), gateTimeMaxRoots)
@@ -194,7 +200,7 @@ func TestHarvestGateTimes(t *testing.T) {
 		writeFile(t, filepath.Join(dst, gateTimesRoot, gateWeightsName), weightLines(kept...))
 		// p000 is measured again, with a new weight.
 		writeFile(t, filepath.Join(src, gateTimesRoot, gateWeightsName), "p000\tlib\told0\t7\nzz\tbin\tnew\t2\n")
-		must(t, harvestGateTimes(src, dst))
+		must(t, harvestSlot(src, dst))
 		lines := strings.Split(strings.TrimSuffix(readFile(t, filepath.Join(dst, gateTimesRoot, gateWeightsName)), "\n"), "\n")
 		if len(lines) != gateWeightsKeys {
 			t.Fatalf("%d lines, want %d", len(lines), gateWeightsKeys)
@@ -212,7 +218,7 @@ func TestHarvestGateTimes(t *testing.T) {
 
 	t.Run("a missing cache harvests nothing", func(t *testing.T) {
 		dst := t.TempDir()
-		must(t, harvestGateTimes(filepath.Join(t.TempDir(), gateTimesSrc), dst))
+		must(t, harvestSlot(filepath.Join(t.TempDir(), gateTimesSrc), dst))
 		if ents, _ := os.ReadDir(dst); len(ents) != 0 {
 			t.Errorf("harvested %v", ents)
 		}
@@ -226,7 +232,7 @@ func TestHarvestGateTimes(t *testing.T) {
 		writeFile(t, filepath.Join(src, gateTimesRoot, "candidate.012.sh"), "1234")
 		must(t, os.Chmod(dst, 0o500))
 		defer os.Chmod(dst, 0o700)
-		if err := harvestGateTimes(src, dst); err == nil {
+		if err := harvestSlot(src, dst); err == nil {
 			t.Error("harvested into a read-only directory")
 		}
 	})

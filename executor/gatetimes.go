@@ -15,17 +15,22 @@ import (
 )
 
 // Gate timing persistence. A gate reads the node's GateTimesDir read-only
-// (gate-times-ro, SPAWN_GATE_TIMES_READ_DIR) and writes what it learns in its
-// own slot; once the gate is accepted the node copies validated facts out
-// of the slot. Candidate code never writes GateTimesDir, and a gate that was
-// not accepted leaves nothing in it. Only a directory-backed slot (L1) still
-// holds them then: an L0 slot is a tmpfs in the gate's own mount namespace.
+// (gate-times-ro, SPAWN_GATE_TIMES_READ_DIR) and writes what it learns under
+// its slot's gateTimesSlotDir; once the gate is accepted the node copies
+// validated facts out of it. The sandbox reads them as the gate ends and
+// reports them with the verdict (sandbox.Outcome.Harvest), before a slot on
+// tmpfs (L0) ends with the gate's mount namespace; a directory slot (L1) goes
+// the same way. Candidate code never writes GateTimesDir, and a gate that
+// was not accepted leaves nothing in it.
 var (
 	gateTimeRoot  = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	gateTimeName  = regexp.MustCompile(`^(candidate|base)\.[A-Za-z0-9._-]+\.sh$`)
 	gateTimeValue = regexp.MustCompile(`^[1-9][0-9]{0,7}$`)
 	gateTimeCost  = regexp.MustCompile(`^([A-Za-z0-9._-]+)\t(lib|bin|test|doc)\t([A-Za-z0-9._-]+)\t([1-9][0-9]{0,8})$`)
 )
+
+// gateTimesSlotDir is where a gate writes what it learns, in its slot.
+const gateTimesSlotDir = "h/.cache/spawn/gate-times"
 
 const (
 	gateTimeMaxMS    = 86400000 // a scenario time, whole milliseconds
@@ -36,7 +41,7 @@ const (
 	gateTimeMaxRoots = 16
 )
 
-// harvestMu holds harvestGateTimes's read-merge-write of a weights file
+// harvestMu holds harvestGateTimesMap's read-merge-write of a weights file
 // against other accepted gates finishing at once.
 var harvestMu sync.Mutex
 
@@ -76,12 +81,6 @@ func (e *Executor) gateTimesRead() string {
 		return ""
 	}
 	return d
-}
-
-// plain reports p as a directory or file that is not a symlink.
-func plain(p string, dir bool) bool {
-	fi, err := os.Lstat(p)
-	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() == dir
 }
 
 // readPlain reads p, a regular file that is not a symlink, of at most max
@@ -150,60 +149,54 @@ func parseWeights(b []byte) map[string]string {
 	return out
 }
 
-// harvestGateTimes copies what an accepted gate left in srcRoot (its
-// <home>/.cache/spawn/gate-times) into dstRoot (the node's GateTimesDir):
-// up to gateTimeMaxRoots <repository root commit> directories, each its
-// candidate|base.<scenario>.sh times and its check-tests-weights.tsv merged
-// over the one kept (the new file's keys win; at most gateWeightsKeys keys,
-// the new file's first). Best effort: a symlink, a malformed entry or an
-// oversized file is skipped; an error is one that stopped the copy.
-func harvestGateTimes(srcRoot, dstRoot string) error {
-	// The gate wrote this path: none of it may lead elsewhere on the host.
-	cache := filepath.Dir(filepath.Dir(srcRoot))
-	if !plain(cache, true) || !plain(filepath.Join(cache, "spawn"), true) || !plain(srcRoot, true) {
-		return nil
-	}
-	ents, err := os.ReadDir(srcRoot)
-	if err != nil {
-		return err
+// harvestGateTimesMap copies what an accepted gate left in files (its
+// slot's harvest, "<repository root commit>/<file>") into dstRoot (the
+// node's GateTimesDir): up to gateTimeMaxRoots <repository root commit>
+// directories, each its candidate|base.<scenario>.sh times and its
+// check-tests-weights.tsv merged over the one kept (the new file's keys win;
+// at most gateWeightsKeys keys, the new file's first). An invalid entry is
+// skipped; an error is one that stopped the copy.
+func harvestGateTimesMap(files map[string][]byte, dstRoot string) error {
+	roots := map[string]bool{}
+	for key := range files {
+		if root, name, _ := strings.Cut(key, "/"); gateTimeRoot.MatchString(root) && (gateTimeName.MatchString(name) || name == gateWeightsName) {
+			roots[root] = true
+		}
 	}
 	harvestMu.Lock()
 	defer harvestMu.Unlock()
-	roots := 0
-	for _, ent := range ents {
-		if !gateTimeRoot.MatchString(ent.Name()) || !plain(filepath.Join(srcRoot, ent.Name()), true) {
-			continue
-		}
-		if roots++; roots > gateTimeMaxRoots {
-			break
-		}
-		if err := harvestRoot(filepath.Join(srcRoot, ent.Name()), filepath.Join(dstRoot, ent.Name())); err != nil {
+	names := sortedKeys(roots)
+	if len(names) > gateTimeMaxRoots {
+		names = names[:gateTimeMaxRoots]
+	}
+	for _, root := range names {
+		if err := harvestRoot(files, filepath.Join(dstRoot, root), root); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func harvestRoot(src, dst string) error {
-	ents, err := os.ReadDir(src)
-	if err != nil {
-		return err
-	}
-	var fresh map[string]string // nil until a valid weights file is read
-	for _, ent := range ents {
-		p, name := filepath.Join(src, ent.Name()), ent.Name()
+// harvestRoot writes one repository root's scenario times and weights file
+// as harvestGateTimesMap says, under dst.
+func harvestRoot(files map[string][]byte, dst, root string) error {
+	var fresh map[string]string // the weights this run measured; none until a valid file is read
+	for _, key := range sortedKeys(files) {
+		prefix, name, _ := strings.Cut(key, "/")
+		if prefix != root {
+			continue
+		}
+		b := files[key]
 		switch {
 		case gateTimeName.MatchString(name):
-			if b, ok := readPlain(p, gateTimeMaxBytes); ok {
-				if ms := scenarioMS(b); ms != "" {
-					if err := writeAtomic(filepath.Join(dst, name), []byte(ms)); err != nil {
-						return err
-					}
+			if ms := scenarioMS(b); ms != "" {
+				if err := writeAtomic(filepath.Join(dst, name), []byte(ms)); err != nil {
+					return err
 				}
 			}
-		case name == gateWeightsName:
-			if b, ok := readPlain(p, gateWeightsBytes); ok {
-				fresh = parseWeights(b)
+		case name == gateWeightsName && len(b) <= gateWeightsBytes:
+			if w := parseWeights(b); w != nil {
+				fresh = w
 			}
 		}
 	}
@@ -212,7 +205,9 @@ func harvestRoot(src, dst string) error {
 	}
 	merged := map[string]string{}
 	if b, ok := readPlain(filepath.Join(dst, gateWeightsName), gateWeightsBytes); ok {
-		merged = parseWeights(b)
+		if kept := parseWeights(b); kept != nil {
+			merged = kept
+		}
 	}
 	for k, v := range fresh {
 		merged[k] = v

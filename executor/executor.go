@@ -1195,6 +1195,9 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		} else {
 			e.cfg.Logf("gate %s: gate times %s is masked or guarded: not bound", g.JobID, src)
 		}
+		// What the accepted gate writes there is reported back by the
+		// sandbox: a slot on tmpfs (L0) ends with the gate's namespace.
+		plan.HarvestDir = gateTimesSlotDir
 	}
 	var envv []string
 	for _, k := range sortedKeys(envm) {
@@ -1347,10 +1350,13 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 	}
 	j.finishWith(meta, code, &o, &info)
 	if e.cfg.GateTimesDir != "" && code == "" && j.getReason() == "" && gateAccepted(&o) {
-		// Before the slot goes with the job: what the accepted gate learned.
-		// Only a directory-backed slot (L1) still holds it; an L0 slot is a
-		// tmpfs in the gate's own mount namespace, gone with it.
-		if err := harvestGateTimes(filepath.Join(p.plan.Slot, "h", ".cache", "spawn", "gate-times"), e.cfg.GateTimesDir); err != nil {
+		// What the accepted gate learned: the sandbox's harvest (read
+		// before a tmpfs slot ended), or the slot's own directory.
+		files := o.Harvest
+		if files == nil && !e.cfg.Launcher.Isolated() {
+			files = sandbox.ReadHarvestDir(filepath.Join(p.plan.Slot, filepath.FromSlash(p.plan.HarvestDir)))
+		}
+		if err := harvestGateTimesMap(files, e.cfg.GateTimesDir); err != nil {
 			j.logf("gate times: %v", err)
 		}
 	}
