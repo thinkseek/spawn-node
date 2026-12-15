@@ -24,7 +24,25 @@ var ErrGuardianDisabled = errors.New("node guardian is disabled")
 const (
 	DefaultGuardianBackoffMin, DefaultGuardianBackoffMax, DefaultGuardianPoll = 10 * time.Second, 300 * time.Second, 10 * time.Second
 	guardianCols, guardianRows                                                = 200, 50
+	claudePromptSuggestionEnv                                                 = "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"
 )
+
+func isClaudeLaunch(engine, bin string) bool {
+	if claudeEngine(engine) {
+		return true
+	}
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(bin)))
+	return base == "claude" || base == "claude.exe"
+}
+
+func applyClaudeEnvDefaults(env map[string]string, engine, bin string) {
+	if !isClaudeLaunch(engine, bin) {
+		return
+	}
+	if _, set := env[claudePromptSuggestionEnv]; !set {
+		env[claudePromptSuggestionEnv] = "false"
+	}
+}
 
 // GuardianConfig configures the optional per-node Guardian agent lifecycle.
 type GuardianConfig struct {
@@ -283,6 +301,7 @@ func (m *GuardianManager) reconcile(ctx context.Context, force bool) (proto.Guar
 	if env == nil {
 		env = map[string]string{}
 	}
+	applyClaudeEnvDefaults(env, cfg.Engine, bin)
 	env["SPAWN_NODE_NAME"], env["SPAWN_GUARDIAN_CHARTER"], env["SPAWN_AGENT_ID"], env["SPAWN_SESSION_ID"] = node, charterPath, agentID, sessionID
 	if cfg.Model != "" {
 		env["SPAWN_GUARDIAN_MODEL"] = cfg.Model

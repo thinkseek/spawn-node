@@ -266,3 +266,80 @@ func TestDefunctZombieProcessFiltering(t *testing.T) {
 		}
 	}
 }
+
+func TestGuardianAndWorkerClaudePromptSuggestionDefault(t *testing.T) {
+	mkBin := func(name string) string {
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	for _, tc := range []struct {
+		name    string
+		engine  string
+		binName string
+		cfgEnv  map[string]string
+		wantSet bool
+		wantVal string
+	}{
+		{"claude engine default", "claude", "my-wrapper", nil, true, "false"},
+		{"claude binary name default", "", "claude", nil, true, "false"},
+		{"claude.exe binary name default", "", "claude.exe", nil, true, "false"},
+		{"claude explicit override true", "claude", "claude", map[string]string{claudePromptSuggestionEnv: "true"}, true, "true"},
+		{"claude explicit override empty", "claude", "claude", map[string]string{claudePromptSuggestionEnv: ""}, true, ""},
+		{"non-claude agy untouched", "agy", "agy", nil, false, ""},
+	} {
+		t.Run("guardian/"+tc.name, func(t *testing.T) {
+			fh := &fakeGuardianHerdr{panes: map[string]*fakeGuardianPane{}}
+			mgr := NewGuardianManager(GuardianOptions{
+				NodeName: "n252",
+				Root:     t.TempDir(),
+				Herdr:    fh,
+				Config:   &GuardianConfig{Enabled: true, Engine: tc.engine, Command: mkBin(tc.binName), Env: tc.cfgEnv},
+			})
+			if _, err := mgr.EnsureNow(context.Background()); err != nil {
+				t.Fatalf("EnsureNow: %v", err)
+			}
+			if len(fh.runReqs) != 1 {
+				t.Fatalf("runReqs = %d, want 1", len(fh.runReqs))
+			}
+			got, ok := fh.runReqs[0].Env[claudePromptSuggestionEnv]
+			if ok != tc.wantSet || got != tc.wantVal {
+				t.Fatalf("env[%s] = (%q, %v), want (%q, %v)", claudePromptSuggestionEnv, got, ok, tc.wantVal, tc.wantSet)
+			}
+		})
+	}
+
+	tmpDir := t.TempDir()
+	for _, tc := range []struct {
+		name      string
+		engine    string
+		engineBin string
+		grantEnv  map[string]string
+		wantSet   bool
+		wantVal   string
+	}{
+		{"claude default", "claude", "/usr/bin/claude", nil, true, "false"},
+		{"claude explicit override", "claude", "/usr/bin/claude", map[string]string{claudePromptSuggestionEnv: "true"}, true, "true"},
+		{"agy untouched", "agy", "/usr/bin/agy", nil, false, ""},
+	} {
+		t.Run("worker/"+tc.name, func(t *testing.T) {
+			j := &Job{
+				e:         &Executor{},
+				g:         &proto.Grant{JobID: "job-1", LeaseEpoch: 1, Env: tc.grantEnv},
+				in:        proto.AgentGrantInputs{Engine: tc.engine},
+				engineBin: tc.engineBin,
+				localTerm: "t1",
+			}
+			_, envMap, err := j.buildWorkerEnv(tmpDir)
+			if err != nil {
+				t.Fatalf("buildWorkerEnv: %v", err)
+			}
+			got, ok := envMap[claudePromptSuggestionEnv]
+			if ok != tc.wantSet || got != tc.wantVal {
+				t.Fatalf("env[%s] = (%q, %v), want (%q, %v)", claudePromptSuggestionEnv, got, ok, tc.wantVal, tc.wantSet)
+			}
+		})
+	}
+}
