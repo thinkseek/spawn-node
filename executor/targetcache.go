@@ -186,8 +186,7 @@ func (p *gatePrewarm) exec(r prewarmReq) error {
 		return err
 	}
 	defer targetcache.RemoveTreeForced(stage)
-	argv := []string{bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-		"--unshare-pid", "--unshare-net", "--die-with-parent", "--new-session", "--clearenv"}
+	argv := []string{bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid", "--unshare-net", "--die-with-parent", "--new-session", "--clearenv"}
 	for _, m := range p.prewarmMasks(work, r.rustup, r.cargoHome) {
 		fi, err := os.Lstat(m)
 		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
@@ -210,25 +209,16 @@ func (p *gatePrewarm) exec(r prewarmReq) error {
 	if fi, err := os.Stat(src); err == nil && fi.Mode().IsRegular() {
 		argv = append(argv, "--ro-bind", src, "/tmp/cargo-home/config.toml")
 	}
-	cores := p.e.cfg.Cores
-	if cores <= 0 {
-		cores = runtime.NumCPU()
+	cores := max(p.e.cfg.Cores, runtime.NumCPU())
+	env := []string{"HOME=" + filepath.Join(work, "home"), "PATH=" + path, "TMPDIR=" + filepath.Join(work, "tmp"), "CARGO_HOME=/tmp/cargo-home", "CARGO_NET_OFFLINE=true", "RUSTUP_HOME=" + r.rustup, "LANG=C.UTF-8", "CARGO_BUILD_JOBS=" + strconv.Itoa(min(max(cores/4, 2), 16))}
+	if sandbox.CheckZeroDatabaseEnv(env) != nil {
+		return errors.New("targetcache: forbidden database environment")
 	}
-	env := []string{
-		"HOME=" + filepath.Join(work, "home"), "PATH=" + path, "TMPDIR=" + filepath.Join(work, "tmp"),
-		"CARGO_HOME=/tmp/cargo-home", "CARGO_NET_OFFLINE=true", "RUSTUP_HOME=" + r.rustup,
-		"LANG=C.UTF-8", "CARGO_BUILD_JOBS=" + strconv.Itoa(min(max(cores/4, 2), 16)),
-	}
-	var envv []string
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
 		if v != "" {
-			envv = append(envv, kv)
 			argv = append(argv, "--setenv", k, v)
 		}
-	}
-	if sandbox.CheckZeroDatabaseEnv(envv) != nil {
-		return errors.New("targetcache: forbidden database environment")
 	}
 	argv = append(argv, "--chdir", ws, "--", "cargo", "test", "--workspace", "--no-run", "--locked")
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
@@ -248,21 +238,11 @@ func (p *gatePrewarm) prewarmMasks(work, rustup, cargoHome string) []string {
 	if cfg.ExtraMasks != nil {
 		extra = cfg.ExtraMasks()
 	}
-	cands := append([]string{cfg.StateDir, cfg.AgentWorkRoot}, cfg.ForbidReadable...)
-	cands = append(cands, gateSensitiveMasks(cfg.Home, os.Environ(), cfg.HerdrSocket, extra)...)
+	cands := append(append([]string{cfg.StateDir, cfg.AgentWorkRoot}, cfg.ForbidReadable...), gateSensitiveMasks(cfg.Home, os.Environ(), cfg.HerdrSocket, extra)...)
 	protects := maskForms([]string{work, rustup, cargoHome})
 	var out []string
 	for _, m := range maskForms(cands) {
 		if m != "/" && !slices.ContainsFunc(protects, func(pr string) bool { return pr != "" && sandbox.WithinDir(m, pr) }) {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-func narrowMasks(masks []string, keep string) []string {
-	out := masks[:0]
-	for _, m := range masks {
-		if !sandbox.WithinDir(m, keep) {
 			out = append(out, m)
 		}
 	}

@@ -1101,9 +1101,6 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		"SPAWN_GATE_VERDICT":     filepath.Join(slotDir, "o", "verdict"),
 		"SPAWN_GATE_MIN_FREE_GB": strconv.FormatInt(j.minFreeGB, 10),
 	}
-	if seedSrc != "" {
-		envm["SPAWN_GATE_TARGET_SEED"] = seedPath
-	}
 	cores := e.cfg.Cores
 	if cores <= 0 {
 		cores = runtime.NumCPU()
@@ -1120,15 +1117,6 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	for k, v := range g.Env {
 		envm[k] = v
 	}
-	var envv []string
-	for _, k := range sortedKeys(envm) {
-		if envm[k] != "" {
-			envv = append(envv, k+"="+envm[k])
-		}
-	}
-	if err := sandbox.CheckZeroDatabaseEnv(envv); err != nil {
-		return nil, wrap(result.WrapSandboxFailed, err)
-	}
 	plan := &sandbox.Plan{
 		Slot: slotDir, TmpfsMB: tmpfsMB,
 		Mask:        append(append([]string(nil), e.cfg.ForbidReadable...), e.cfg.StateDir),
@@ -1136,7 +1124,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		Untar:       untar,
 		Materialize: materialize,
 		Clone:       &sandbox.Clone{Git: e.cfg.Git, Mirror: m.Dir, Dst: "r.git", Heads: map[string]string{"base": in.Base, "candidate": in.Candidate}},
-		Argv:        argv, Env: envv, Verdict: "o/verdict",
+		Argv:        argv, Verdict: "o/verdict",
 	}
 	if e.cfg.StateDir == "" {
 		plan.Mask = plan.Mask[:len(plan.Mask)-1]
@@ -1145,9 +1133,6 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		if nm := filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules"); isDir(nm) {
 			plan.Binds = append(plan.Binds, sandbox.Bind{Src: nm, Dst: "c/web/node_modules"})
 		}
-	}
-	if seedSrc != "" {
-		plan.Binds = append(plan.Binds, sandbox.Bind{Src: seedSrc, Dst: "target-seed"})
 	}
 	// The gate's HOME is its slot. The node's home is shielded whole (what
 	// the gate reads below it bound back: its toolchain, PATH, mirror);
@@ -1159,12 +1144,6 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		extra = e.cfg.ExtraMasks()
 	}
 	plan.SensitiveMasks = gateSensitiveMasks(e.cfg.Home, os.Environ(), e.cfg.HerdrSocket, extra)
-	if seedSrc != "" {
-		// The target cache may live inside a sensitive directory (the node's
-		// own root): drop masks holding it so it can be kept; the home shield
-		// still hides the rest.
-		plan.SensitiveMasks = narrowMasks(plan.SensitiveMasks, seedSrc)
-	}
 	plan.OptionalMasks = gateOptionalMasks(os.Environ())
 	roots := shieldRoots(e.cfg.Home, os.Environ())
 	// Every other gate's slot is hidden: the slot's parent, the tmpfs slots
@@ -1195,6 +1174,22 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		plan.Mask = append(plan.Mask, a)
 	}
+	if seedSrc != "" {
+		if keepFilter(gateGuarded(e.cfg.Home, cargoHome, roots), append(slices.Clone(plan.Mask), plan.SensitiveMasks...))(seedSrc) {
+			plan.Binds = append(plan.Binds, sandbox.Bind{Src: seedSrc, Dst: "target-seed"})
+			envm["SPAWN_GATE_TARGET_SEED"] = seedPath
+		}
+	}
+	var envv []string
+	for _, k := range sortedKeys(envm) {
+		if envm[k] != "" {
+			envv = append(envv, k+"="+envm[k])
+		}
+	}
+	if err := sandbox.CheckZeroDatabaseEnv(envv); err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
+	}
+	plan.Env = envv
 	plan.Keep = gateKeep(plan, e.cfg.Home, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git, roots)
 	plan.Shields = gateShields(roots, plan.Slot)
 	plan.Guarded = gateGuarded(e.cfg.Home, cargoHome, roots)
