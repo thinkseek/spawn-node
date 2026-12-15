@@ -212,7 +212,7 @@ SIGUSR2 流程有 `cmd/spawn-node` 端到端测试（向测试进程发真实信
 | `SPAWN_OUT_SOCK` | `$XDG_RUNTIME_DIR/spawn/out.sock`（out unit 传入 `%t/spawn/out.sock`） | 私有出站一元 RPC 中继的 UDS 路径；`front --serve outbound --out-sock`。 |
 | `SPAWN_OUT_ALLOWLIST` | `https://api.typesafe.ai/v1/systemone`（`spawn-node-out.service`） | `/out/v1/jev/call` 的逗号分隔严格出站 HTTPS URL 白名单；`--jev-allowlist`。 |
 
-授权与子进程环境变量名——`AGENT_GRANT_ENV` 允许列表与八个 `NODE_OWNED_ENV` 名称（`PATH`、`HOME`、`TMPDIR`、`CARGO_HOME`、`RUSTUP_HOME`、`SPAWN_TEST_DATABASE_URL`、`SPAWN_GATE_PG_IMAGE`、`SPAWN_GATE_PG_BIN`）——是由 Rust 核心强制的线协议/契约变量，而非运维 unit 设置；见 `thinkseek/spawn` 中的[节点协议 v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md)与 [AR-5B 远程 agent 契约](https://github.com/thinkseek/spawn/blob/main/docs/ar-5b-remote-agent-contract.md)。
+授权与子进程环境变量名——`AGENT_GRANT_ENV` 允许列表与八个 `NODE_OWNED_ENV` 名称（`PATH`、`HOME`、`TMPDIR`、`CARGO_HOME`、`RUSTUP_HOME`、`SPAWN_TEST_DATABASE_URL`、`SPAWN_GATE_PG_IMAGE`、`SPAWN_GATE_PG_BIN`）——是由 Rust 核心强制的线协议/契约变量，而非运维 unit 设置；见 `thinkseek/spawn` 中的[节点协议 v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md)。
 
 ## 构建与测试
 
@@ -245,5 +245,5 @@ go test ./device -run TestGoldenVectors -update
 
 - `thinkseek/spawn` 中的 [Spawn 权威设计手册（`docs/SPAWN-MANUAL.tree.md`）](https://github.com/thinkseek/spawn/blob/main/docs/SPAWN-MANUAL.tree.md)——跨仓库设计 SSOT
 - [`AGENTS.md`](./AGENTS.md)——编码代理不变量与必跑校验门禁
-- `thinkseek/spawn` 中的[节点协议](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md)与[本地 IPC 契约](https://github.com/thinkseek/spawn/blob/main/docs/spawn-ipc-v1.md)（英文）
+- `thinkseek/spawn` 中的[节点协议](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md)与 [API / 本地 IPC 契约](https://github.com/thinkseek/spawn/blob/main/docs/api.md#local-ipc-v1)（英文）
 - 在主节点上运行 `spawn node --help`：enroll token、列出节点（每个节点的版本与构建 SHA）、drain、吊销

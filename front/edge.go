@@ -70,7 +70,7 @@ func (e edgeCredentialError) Unwrap() error {
 }
 
 // CheckZeroDatabaseEnv enforces that this edge process environment contains zero
-// `*DATABASE_URL*` variables (`docs/spawn-ipc-v1.md` §1).
+// `*DATABASE_URL*` variables (`docs/api.md#local-ipc-v1` §1).
 func CheckZeroDatabaseEnv(environ []string) error {
 	for _, entry := range environ {
 		k, _, _ := strings.Cut(entry, "=")

@@ -212,7 +212,7 @@ The user units in [`deploy/systemd/`](./deploy/systemd/) wire the operator-facin
 | `SPAWN_OUT_SOCK` | `$XDG_RUNTIME_DIR/spawn/out.sock` (the out unit passes `%t/spawn/out.sock`) | UDS path of the private outbound unary-RPC relay; `front --serve outbound --out-sock`. |
 | `SPAWN_OUT_ALLOWLIST` | `https://api.typesafe.ai/v1/systemone` (`spawn-node-out.service`) | Comma-separated strict allowlist of outbound HTTPS URLs for `/out/v1/jev/call`; `--jev-allowlist`. |
 
-Grant and child-process environment names — the `AGENT_GRANT_ENV` allowlist and the eight `NODE_OWNED_ENV` names (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`) — are wire/contract variables enforced by the Rust core rather than operator unit settings; see [Node protocol v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md) and the [AR-5B remote agent contract](https://github.com/thinkseek/spawn/blob/main/docs/ar-5b-remote-agent-contract.md) in `thinkseek/spawn`.
+Grant and child-process environment names — the `AGENT_GRANT_ENV` allowlist and the eight `NODE_OWNED_ENV` names (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME`, `RUSTUP_HOME`, `SPAWN_TEST_DATABASE_URL`, `SPAWN_GATE_PG_IMAGE`, `SPAWN_GATE_PG_BIN`) — are wire/contract variables enforced by the Rust core rather than operator unit settings; see [Node protocol v1](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md) in `thinkseek/spawn`.
 
 ## Build & test
 
@@ -245,5 +245,5 @@ go test ./device -run TestGoldenVectors -update
 
 - [Spawn Canonical Design Manual (`docs/SPAWN-MANUAL.tree.md`)](https://github.com/thinkseek/spawn/blob/main/docs/SPAWN-MANUAL.tree.md) in `thinkseek/spawn` — cross-repo design SSOT
 - [`AGENTS.md`](./AGENTS.md) — coding-agent invariants and mandatory verification gates
-- [Node protocol](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md) and [local IPC contract](https://github.com/thinkseek/spawn/blob/main/docs/spawn-ipc-v1.md) in `thinkseek/spawn`
+- [Node protocol](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md) and [API / local IPC contract](https://github.com/thinkseek/spawn/blob/main/docs/api.md#local-ipc-v1) in `thinkseek/spawn`
 - `spawn node --help` on the primary: enroll tokens, list (version and build SHA per node), drain, revoke

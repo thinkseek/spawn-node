@@ -16,7 +16,7 @@ import (
 
 const (
 	// CoreIdleConnTimeout is strictly less than Rust core's 60s idle timeout
-	// (`docs/spawn-ipc-v1.md` §2) to avoid half-closed keep-alive races.
+	// (`docs/api.md#local-ipc-v1` §2) to avoid half-closed keep-alive races.
 	CoreIdleConnTimeout = 30 * time.Second
 	// CoreDialTimeout bounds each UNIX socket dial attempt.
 	CoreDialTimeout = 5 * time.Second
