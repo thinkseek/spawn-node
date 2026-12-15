@@ -107,6 +107,10 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	defer in.Close()
+	fi, err := in.Stat()
+	if err != nil {
+		return err
+	}
 	_ = os.Remove(dst)
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -120,6 +124,9 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	}
 	if err == nil {
 		err = os.Chmod(dst, mode)
+	}
+	if err == nil {
+		_ = os.Chtimes(dst, fi.ModTime(), fi.ModTime())
 	}
 	if err != nil {
 		_ = os.Remove(dst)
@@ -190,7 +197,14 @@ func stageEntries(src, dst string, kind int, pkgs, hashes map[string]bool, total
 		} else if !e.IsDir() && !e.Type().IsRegular() {
 			return fmt.Errorf("targetcache: special file %s", s)
 		} else if kind == kindDeps && !e.IsDir() {
-			if h, ok := depFilenameHash(e.Name()); ok && !hashes[h] {
+			strip := false
+			if h, ok := depFilenameHash(e.Name()); ok && hashes[h] {
+				strip = true
+			}
+			if pkg, ok := depFilenamePkgHash(e.Name()); ok && (pkgs[pkg] || pkgs[strings.TrimPrefix(pkg, "lib")]) {
+				strip = true
+			}
+			if !strip {
 				fi, err := e.Info()
 				if err != nil {
 					return err
@@ -281,6 +295,10 @@ func depFilenameHash(name string) (string, bool) {
 	_, h, ok := splitPkgHash(strings.SplitN(name, ".", 2)[0])
 	return h, ok
 }
+func depFilenamePkgHash(name string) (string, bool) {
+	pkg, _, ok := splitPkgHash(strings.SplitN(name, ".", 2)[0])
+	return pkg, ok
+}
 func lowerHex(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
@@ -323,7 +341,81 @@ func workspacePackages(wsDir string) map[string]bool {
 			add(dir)
 		}
 	}
+	workspaceTransitiveClosure(wsDir, pkgs)
 	return pkgs
+}
+func workspaceTransitiveClosure(wsDir string, pkgs map[string]bool) {
+	b, err := readLimited(filepath.Join(wsDir, "Cargo.lock"), MaxManifestBytes)
+	if err != nil {
+		return
+	}
+	type lockPkg struct {
+		name string
+		deps []string
+	}
+	var lock []lockPkg
+	inPackage, inDeps := false, false
+	for _, raw := range strings.Split(string(b), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "[[package]]" {
+			lock = append(lock, lockPkg{})
+			inPackage, inDeps = true, false
+			continue
+		}
+		if !inPackage {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && !inDeps {
+			inPackage = false
+			continue
+		}
+		cur := &lock[len(lock)-1]
+		if inDeps {
+			if i := strings.IndexByte(line, ']'); i >= 0 {
+				line, inDeps = line[:i], false
+			}
+			for _, q := range quotedRE.FindAllStringSubmatch(line, -1) {
+				if f := strings.Fields(q[1]); len(f) > 0 {
+					cur.deps = append(cur.deps, f[0])
+				}
+			}
+			continue
+		}
+		key, _, _ := strings.Cut(line, "=")
+		key = strings.TrimSpace(key)
+		if key == "name" {
+			if m := quotedRE.FindStringSubmatch(line); len(m) > 1 {
+				cur.name = m[1]
+			}
+		} else if key == "dependencies" && strings.Contains(line, "[") {
+			rest := line[strings.IndexByte(line, '[')+1:]
+			if i := strings.IndexByte(rest, ']'); i >= 0 {
+				rest = rest[:i]
+			} else {
+				inDeps = true
+			}
+			for _, q := range quotedRE.FindAllStringSubmatch(rest, -1) {
+				if f := strings.Fields(q[1]); len(f) > 0 {
+					cur.deps = append(cur.deps, f[0])
+				}
+			}
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, p := range lock {
+			if p.name == "" || pkgs[p.name] || pkgs[strings.ReplaceAll(p.name, "-", "_")] {
+				continue
+			}
+			for _, d := range p.deps {
+				if pkgs[d] || pkgs[strings.ReplaceAll(d, "-", "_")] {
+					pkgs[p.name], pkgs[strings.ReplaceAll(p.name, "-", "_")] = true, true
+					changed = true
+					break
+				}
+			}
+		}
+	}
 }
 func safeRelDir(wsDir, rel string) (string, bool) {
 	if rel == "" || strings.HasPrefix(rel, "/") {
@@ -366,10 +458,19 @@ func collectWsHashes(depsDir string, prefixes []string, hashes map[string]bool) 
 			continue
 		}
 		for _, line := range strings.Split(string(b), "\n") {
-			if i := strings.IndexByte(line, ':'); i >= 0 {
-				line = line[i+1:]
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
 			}
-			for _, tok := range strings.Fields(line) {
+			var toks []string
+			if _, rhs, ok := strings.Cut(line, ": "); ok {
+				toks = strings.Fields(rhs)
+			} else if strings.HasSuffix(line, ":") {
+				toks = strings.Fields(strings.TrimSuffix(line, ":"))
+			} else {
+				continue
+			}
+			for _, tok := range toks {
 				hit := !strings.HasPrefix(tok, "/")
 				for _, pref := range prefixes {
 					hit = hit || strings.HasPrefix(tok, pref) && !strings.HasPrefix(tok, pref+"target/")
@@ -620,6 +721,14 @@ func seedTree(srcDir, dstDir, kind string, sameDev bool, tasks *[]copyTask, stat
 				return fmt.Errorf("targetcache: %s is writable", p)
 			}
 			mode = frozen(fi)
+			if strings.HasSuffix(p, ".d") {
+				stats.Files++
+				*tasks = append(*tasks, copyTask{p, out, writable(fi)})
+				return nil
+			}
+		}
+		if !sameDev {
+			mode |= 0o200
 		}
 		stats.Files++
 		if sameDev {
@@ -633,6 +742,7 @@ func seedTree(srcDir, dstDir, kind string, sameDev bool, tasks *[]copyTask, stat
 				if err := os.Chmod(out, mode); err != nil {
 					return err
 				}
+				_ = os.Chtimes(out, fi.ModTime(), fi.ModTime())
 				stats.Cloned++
 				return nil
 			}
