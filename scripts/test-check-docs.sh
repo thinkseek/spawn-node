@@ -5,8 +5,9 @@
 # the checker accepts a healthy tree and rejects broken links, broken
 # anchors, bilingual heading drift, unclosed fences, repo-escaping
 # links, unscanned on-demand .md anchors, duplicate-slug collisions and
-# invalid/non-strict registry JSON. Every fixture lives under a mktemp
-# directory that is removed on exit.
+# duplicate-slug collisions, invalid/non-strict registry JSON, AGENTS.md
+# SSOT references, and source-to-README config/RPC parity. Every fixture
+# lives under a mktemp directory that is removed on exit.
 #
 # Run:  bash scripts/test-check-docs.sh
 # Override the interpreter with: PYTHON=python3.11 bash scripts/test-check-docs.sh
@@ -431,6 +432,104 @@ make_happy "$CASE_DIR"
 printf '{"version": "a", "version": "b"}\n' > "$CASE_DIR/docs/feature-map/registry.json"
 run_check "$CASE_DIR"
 assert_case "duplicate registry.json object keys rejected" 1 'duplicate object key .version.'
+
+# Helper to build a source-backed repo fixture exercising AGENTS.md + config/RPC parity.
+make_source_parity() {
+  local dir="$1"
+  mkdir -p "$dir/internal/daemon" "$dir/agentobs"
+  printf 'module example.com/demo\n\ngo 1.26\n' > "$dir/go.mod"
+  cat > "$dir/AGENTS.md" <<'EOF'
+# AGENTS
+
+Canonical manual: [SPAWN-MANUAL.tree.md](https://github.com/thinkseek/spawn/blob/main/docs/SPAWN-MANUAL.tree.md).
+See [README](./README.md).
+EOF
+  cat > "$dir/internal/daemon/config.go" <<'EOF'
+package daemon
+
+type Config struct {
+	HerdrSocket       string              `json:"herdr_socket,omitempty"`
+	KeepRoutes        map[string]string   `json:"keep_routes,omitempty"`
+	AgentEngineModels map[string][]string `json:"agent_engine_models,omitempty"`
+	Guardian          *struct {
+		NestedIgnored bool `json:"nested_ignored"`
+	} `json:"guardian,omitempty"`
+	unexported string
+}
+EOF
+  cat > "$dir/agentobs/bridge.go" <<'EOF'
+package agentobs
+
+const ensureMethod = "guardian.ensure"
+EOF
+  cat > "$dir/README.md" <<'EOF'
+# Demo
+
+## Config
+
+Keys: `herdr_socket`, `keep_routes`, `agent_engine_models`, `guardian`, and RPC `guardian.ensure`.
+EOF
+  cat > "$dir/README.zh-CN.md" <<'EOF'
+# Demo
+
+## 配置
+
+字段：`herdr_socket`、`keep_routes`、`agent_engine_models`、`guardian`，以及 RPC `guardian.ensure`。
+EOF
+}
+
+# 15a. Source-backed repo with AGENTS.md + all Config keys + guardian.ensure passes.
+CASE_DIR="$WORK/source-parity-ok"
+make_source_parity "$CASE_DIR"
+run_check "$CASE_DIR"
+assert_case "AGENTS.md + source config/RPC parity passes (nested fields ignored)" 0 'source parity OK \(5 config/RPC token\(s\)'
+
+# 15b. Missing AGENTS.md in a repo tree fails closed.
+CASE_DIR="$WORK/agents-missing"
+make_source_parity "$CASE_DIR"
+rm -f "$CASE_DIR/AGENTS.md"
+run_check "$CASE_DIR"
+assert_case "missing AGENTS.md in repo tree rejected" 1 'AGENTS\.md: missing at repository root'
+
+# 15c. AGENTS.md without SPAWN-MANUAL.tree.md reference fails closed.
+CASE_DIR="$WORK/agents-no-ssot"
+make_source_parity "$CASE_DIR"
+printf '# AGENTS\n\nNo manual pointer here.\n' > "$CASE_DIR/AGENTS.md"
+run_check "$CASE_DIR"
+assert_case "AGENTS.md missing SPAWN-MANUAL.tree.md rejected" 1 'AGENTS\.md: missing cross-repo design SSOT reference'
+
+# 15d. Missing config key in README.zh-CN.md fails parity.
+CASE_DIR="$WORK/config-key-drift-zh"
+make_source_parity "$CASE_DIR"
+cat > "$CASE_DIR/README.zh-CN.md" <<'EOF'
+# Demo
+
+## 配置
+
+字段：`herdr_socket`、`agent_engine_models`、`guardian`，以及 RPC `guardian.ensure`。
+EOF
+run_check "$CASE_DIR"
+assert_case "missing keep_routes in README.zh-CN.md rejected" 1 'README\.zh-CN\.md: missing documented config/RPC key\(s\): keep_routes'
+
+# 15e. Missing guardian.ensure in README.md fails parity.
+CASE_DIR="$WORK/rpc-drift-en"
+make_source_parity "$CASE_DIR"
+cat > "$CASE_DIR/README.md" <<'EOF'
+# Demo
+
+## Config
+
+Keys: `herdr_socket`, `keep_routes`, `agent_engine_models`, `guardian`.
+EOF
+run_check "$CASE_DIR"
+assert_case "missing guardian.ensure in README.md rejected" 1 'README\.md: missing documented config/RPC key\(s\): guardian\.ensure'
+
+# 15f. Broken relative link inside AGENTS.md is caught.
+CASE_DIR="$WORK/agents-broken-link"
+make_source_parity "$CASE_DIR"
+printf '\nSee [missing](no-such-file.md).\n' >> "$CASE_DIR/AGENTS.md"
+run_check "$CASE_DIR"
+assert_case "broken relative link in AGENTS.md rejected" 1 'AGENTS\.md:.*broken relative link.*no-such-file\.md'
 
 echo "test-check-docs: $((TESTS_RUN - TESTS_FAILED))/$TESTS_RUN checks passed"
 if [ "$TESTS_FAILED" -ne 0 ]; then

@@ -2,7 +2,7 @@
 
 [English](./README.md) · 简体中文
 
-`spawn-node` 是 [Spawn](https://github.com/thinkseek/spawn) 的 Go 部分：一个静态二进制，在 worker 机器上运行门禁任务，并提供不接触数据库的主机前端（网页 edge、节点网关、出站中继）。只用 Go 标准库（`CGO_ENABLED=0`，无外部模块），从不持有数据库凭据。
+`spawn-node` 是 [Spawn](https://github.com/thinkseek/spawn) 的 Go 部分：一个静态二进制，在 worker 机器上运行门禁与 agent 任务（含可选单节点 Guardian）、向网关建立出站终端桥接，并提供不接触数据库的主机前端（网页 edge、节点网关、出站中继）。只用 Go 标准库（`CGO_ENABLED=0`，无外部模块），从不持有数据库凭据。
 
 ## Spawn 生态
 
@@ -12,34 +12,36 @@
 | [`thinkseek/spawn-node`](https://github.com/thinkseek/spawn-node)（本仓库） | Worker 守护进程与主机前端；只经本地 Unix socket 或签名 HTTPS 访问核心 |
 | [`thinkseek/spawn-android`](https://github.com/thinkseek/spawn-android) | Android 客户端，读取经 edge 前端提供的看板 API |
 
+跨仓库权威设计手册 SSOT 位于 `thinkseek/spawn` 的 [`docs/SPAWN-MANUAL.tree.md`](https://github.com/thinkseek/spawn/blob/main/docs/SPAWN-MANUAL.tree.md)。本仓库内的编码代理同时遵循 [`AGENTS.md`](./AGENTS.md)。
+
 ## 架构
 
 ```text
 Browser / app ──HTTP───▶ front --serve edge     (127.0.0.1:8787)  ─┐
 Worker nodes  ──HTTPS──▶ front --serve node     (127.0.0.1:18096) ─┼─▶ core.sock ─▶ spawn serve --ipc ─▶ PostgreSQL
 Rust core     ──UDS────▶ front --serve outbound (out.sock) ─▶ allowlisted HTTPS
-Worker node:  spawn-node run ──signed HTTPS──▶ node gateway   (outbound only, no listener)
+Worker node:  spawn-node run ──signed HTTPS/WSS──▶ node gateway (outbound only, no listener)
 E2E peers     ──TCP────▶ spawn-node coord (127.0.0.1:8792, ciphertext-only relay)
 ```
 
-只有 Rust 核心（`spawn serve --ipc`）连接 PostgreSQL。每个 Go 角色都经 `core.sock` 或签名节点协议访问它。
+只有 Rust 核心（`spawn serve --ipc`）连接 PostgreSQL。每个 Go 角色都经 `core.sock` 或签名节点协议访问它（含出站签名 WebSocket 终端桥接 `GET /node/v1/terminal-bridge` 与 `POST /node/v1/agent-events`）。
 
 ## 子命令
 
 | 命令 | 作用 |
 | --- | --- |
-| `enroll` | 用一次性 token 把本机注册到网关，token 来自 `--token-file <path\|->`（从不作为参数）；写入 `0600` 的 Ed25519 `node.key` 并固定主节点公钥。参数：`--gateway`、`--name`、`--cell`（默认 `c0`）、`--spec-file`、`--root` |
-| `run` | Worker 守护进程：发送心跳（附带版本与构建 SHA），同步网关要求的内容，在 Linux 命名空间沙箱中运行门禁任务（支持 `controller_pack` 与只读 `d6-cas-v1` `controller_tree` 物化）并上传结果；当 "/"、节点数据或内存低于下限，或门禁执行器缺少程序时，心跳为 `draining` 并附带 `unready_reasons`，拒绝新授权；每次心跳上报内存、磁盘与根盘放置建议；若进程环境存在 `*DATABASE_URL*`、`PGPASSWORD` 或 `PGPASSFILE` 则以退出码 `78` Fail-Closed。参数：`--gateway`、`--config`、`--root`。退出码 `78`：已吊销或禁止的数据库环境变量（不要重启）；`76`：另一个进程占用了此身份 |
+| `enroll` | 用一次性 token 把本机注册到网关，token 来自 `--token-file <path\|->`（从不作为参数）；写入 `0600` 的 Ed25519 `node.key` 并固定主节点公钥。参数：`--gateway`、`--name`、`--cell`（默认 `c0`）、`--spec-file`、`--root`、`--replace` |
+| `run` | Worker 守护进程：发送心跳（附带版本、构建 SHA 与可选 `guardian` 状态），同步网关要求的内容，在 Linux 命名空间沙箱中运行门禁任务（支持 `controller_pack` 与只读 `d6-cas-v1` `controller_tree` 物化），经 `spawn-hc` / `herdr-core` 运行 agent 任务与可选单节点 Guardian，建立出站终端桥接（`/node/v1/terminal-bridge`）并上传结果；当 "/"、节点数据或内存低于下限，或门禁执行器缺少程序时，心跳为 `draining` 并附带 `unready_reasons`，拒绝新授权；每次心跳上报内存、磁盘与根盘放置建议；若进程环境存在 `*DATABASE_URL*`、`PGPASSWORD` 或 `PGPASSFILE` 则以退出码 `78` Fail-Closed。参数：`--gateway`、`--config`、`--root`、`--drain-timeout`、`--keep-agent-socket`。退出码 `78`：已吊销或禁止的数据库环境变量（不要重启）；`76`：另一个进程占用了此身份 |
 | `front --serve <roles>` | 主机前端，可用逗号组合 `edge`（HTTP/SSE `/api/*` 代理、读缓存、可选 `--web` 静态文件；支持读取 `$CREDENTIALS_DIRECTORY/spawn-serve.token` 或过渡回退 `SPAWN_SERVE_TOKEN`，可配 `--require-serve-token-credential`）、`node`（签名 `/node/v1/*` 网关与 CAS 制品）和 `outbound`（`out.sock` 上的 `/out/v1/health`、`/out/v1/jev/call`） |
 | `coord` | `spawn-e2e-v2` 加密信封的盲中继（`--listen`，默认 `127.0.0.1:8792`）；从不解密，从不接触数据库 |
-| `status`、`doctor` | 只读节点诊断：输出 `buildinfo` 版本与 SHA、Go 运行时信息、零 DB 环境边界检查、命名空间 / `bwrap` 能力探测、`d6-cas-v1` 存储状态、存储（内存、磁盘、根盘放置建议、就绪下限），以及可选 `--config <file>` M2 门禁就绪度检查（`--root`、`--cas`、`--config`、`--json`；`doctor --strict` 在不健康时退出码 `1`）；严禁读取或打印凭据 |
+| `status`、`doctor` | 只读节点诊断：输出 `buildinfo` 版本与 SHA、Go 运行时信息、零 DB 环境边界检查、命名空间 / `bwrap` 能力探测、`d6-cas-v1` 存储状态、存储（内存、磁盘、根盘放置建议、就绪下限），以及可选 `--config <file>` M2 门禁就绪度检查（`--root`、`--cas`、`--config`、`--keep-agent-socket`、`--json`；`doctor --strict` 在不健康时退出码 `1`）；严禁读取或打印凭据 |
 | `protect` | 写入（`--undo` 撤销）`systemd --user` drop-in `50-spawn-oom.conf`，为 `spawn-node.service` 与 `spawn-hc.service` 固定 `OOMScoreAdjust=-500`；先预览并询问（`--dry-run` 不落盘，`--yes` 跳过确认），拒绝改动非本命令写入的 drop-in，绝不重启单元。另外，每个命名空间沙箱门禁都会把自身 `oom_score_adj` 抬到 500，即使非特权 user manager 忽略负分，内核也先杀门禁再杀守护进程；`doctor` 以 `oom_protection`（`protected`、`exposed` 或 `unsupported_platform`；仅提示，不影响 healthy）报告实际梯度 |
 | `trace summary` | 零外部依赖的热点汇总：从文件或 stdin 读取 JSON 行 span `{"ts","op","dur_ms","status"}`，按 op 输出次数、失败、中断、p50/p95/max/total 毫秒并按总耗时降序（`--since 30m`、`--limit 25`、`--json`）；容忍 `{` 前的日志前缀与半截行 |
 | `cas <subcommand>` | 只读 `d6-cas-v1` CAS 工具（`inspect`、`verify [--digest <sha256:...> \| --all]`、`project-oid --tree <sha256:...>`、`materialize --tree <sha256:...> --dest <empty-dir>`）；支持 `--cas`、`--root`、`--json`；严格以只读方式打开 CAS |
 | `selftest` | 离线回环确定性自检核心 Network Agent Runtime 不变量（CAS singleflight 去重、批量下载与心跳传输隔离、`*artifacts.Error` 错误包装保留、多仓库 `warm_bases`）；支持 `--json`、`--timeout <dur>`；全通过退出 `0`，失败退出 `1` |
 | `version`、`help` | `version` 输出 `spawn-node <版本> <构建 SHA>`；`help` 输出用法 |
 
-另有 `sandbox-init`：守护进程在任务命名空间内重新执行的内部辅助命令，不要直接调用。
+另有 `sandbox-init` 与 `agent-wrap`：守护进程在任务命名空间或 agent jail 内重新执行的内部辅助命令，不要直接调用。
 
 ## 快速开始
 
@@ -77,16 +79,18 @@ CGO_ENABLED=0 go build -trimpath \
 
 `root_min_free_gb`、`work_min_free_gb` 与 `mem_min_free_gb` 分别设定 "/"、每个存放节点数据的文件系统和可用内存的就绪下限，单位 GiB（默认 4、16 与 max(2, RAM/16)）。低于下限时节点心跳为 `draining` 并附带 `unready_reasons`，不接受授权；回到下限的 5/4 时重新就绪。低于两倍下限时，GC 先清扫遗弃的 agent 工作目录（`agent_work_root` 下的 `<job_id>.<epoch>`）、TMPDIR 残留（`spawn-*`、`pr<数字>*`）以及 Spawn 自有的 Tier-0 tmpfs 目录（`spawn-*`）。GC 以 Fail-Closed 方式运行：凡是租约指名、活进程使用（包括内存映射的文件）或被锁持有的条目都会保留；内含挂载点、其他文件系统或其他用户文件的条目也会保留；无法证明未被使用（无 `/proc`）的条目同样保留。删除时从不跟随符号链接，也不会越出条目所在的文件系统。空闲时 GC 每十分钟清扫一次超过一天未改动的条目。
 
-`gc_quotas` 覆盖存储按命名空间的字节配额（`artifacts`、`base-cache`）。`peer_mirrors` 可选配置至多 8 个 `http://` 或 `https://` 对等镜像基址（禁止 userinfo、query 与 fragment，并去除末尾 `/`），在 CAS 未命中时按序请求 `<mirror>/artifacts/<algo>/<2-hex>/<hex>`，具备快速故障切换（2 秒建连 / 5 秒响应头超时）、不发送任何网关/认证/Cookie 请求头、写入 CAS 前严格校验 SHA-256 并在失败或校验不匹配时自动回落主源站的特性。SIGHUP（`systemctl --user reload spawn-node`）把 `--config` 作为一个事务重新读取，并在两次心跳之间应用：`labels`、`resources_total`、`capacities_total`、`tmpfs_budget_mb`、`versions`、`agent_engines`、`gate_cap_mb`、`min_free_gb`、就绪下限、`gc_quotas`、`peer_mirrors` 与 `agent_engine_models` 就地生效（`config.reloaded`）；调低 `tmpfs_budget_mb` 时，运行中作业的预留保持不变，新的授权要等到足够的预留释放后才能放入。其他任何键被改动，或文件含有未知的顶层键，整个重载被拒绝（`config.reload_refused`）。以下情况重载失败（`config.reload_failed`）：文件不是恰好一个合法 JSON 对象；某个值类型错误或超出范围；`resources_total` 这类有类型的嵌套对象含有未知字段；`min_free_gb` 超过 `gate_cap_mb`；新配置（新的容量，或新下限会带来的未就绪原因）会让下一次心跳超出 4 KiB 预算。两种情况都保留运行中的配置。这些事件只记录键名，从不记录值。
+`gc_quotas` 覆盖存储按命名空间的字节配额（`artifacts`、`base-cache`）。`peer_mirrors` 可选配置至多 8 个 `http://` 或 `https://` 对等镜像基址（禁止 userinfo、query 与 fragment，并去除末尾 `/`），在 CAS 未命中时按序请求 `<mirror>/artifacts/<algo>/<2-hex>/<hex>`，具备快速故障切换（2 秒建连 / 5 秒响应头超时）、不发送任何网关/认证/Cookie 请求头、写入 CAS 前严格校验 SHA-256 并在失败或校验不匹配时自动回落主源站的特性。`--config`（`internal/daemon/config.go`）中启动期固定的执行、存储分层与 Keep 凭据键包括 `name`、`cell_id`、`tier`、`work_root`、`agent_work_root`、`forbid_readable_paths`、`holds`、`gate_pg_bin`、`gate_path`、`rustup_home`、`web_install`、`pnpm_web_install`、`toolchain_install`、`git`、`drain_timeout`、`herdr_socket`、`sandbox`（默认 `namespace`，或仅限测试的 `direct-unsafe`）、L1 NVMe 暂存分层（`l1_cap_mb`、`l1_roots`）以及可选本地 Keep 凭据租约（`keep_agent_socket`、`keep_routes`）。
 
-`sandbox` 取 `namespace`（默认）或 `direct-unsafe`（无隔离，仅用于测试）。可通过 `./scripts/build-release.sh` 一键编译带完整 `SHA256SUMS` 校验文件的 `linux/amd64` + `linux/arm64` 静态二进制；已发布的构建通过 `thinkseek/spawn` 中的 `scripts/fleet-build-manifest.sh` 与 `scripts/fleet-sync-node.sh` 分发到节点。
+SIGHUP（`systemctl --user reload spawn-node`）把 `--config` 作为一个事务重新读取，并在两次心跳之间应用：全部 16 个可热重载键——`labels`、`resources_total`、`capacities_total`、`tmpfs_budget_mb`、`versions`、`agent_engines`、`agent_engine_homes`、`agent_engine_models`、`gate_cap_mb`、`min_free_gb`、`root_min_free_gb`、`work_min_free_gb`、`mem_min_free_gb`、`gc_quotas`、`peer_mirrors` 与 `guardian`——就地生效（`config.reloaded`）；调低 `tmpfs_budget_mb` 时，运行中作业的预留保持不变，新的授权要等到足够的预留释放后才能放入。其他任何键被改动，或文件含有未知的顶层键，整个重载被拒绝（`config.reload_refused`）。以下情况重载失败（`config.reload_failed`）：文件不是恰好一个合法 JSON 对象；某个值类型错误或超出范围；`resources_total` 这类有类型的嵌套对象含有未知字段；`min_free_gb` 超过 `gate_cap_mb`；`agent_engine_homes` 与受保护路径重叠或在有活跃作业时变更；新配置（新的容量，或新下限会带来的未就绪原因）会让下一次心跳超出 4 KiB 预算。两种情况都保留运行中的配置。这些事件只记录键名，从不记录值。
+
+可通过 `./scripts/build-release.sh` 一键编译带完整 `SHA256SUMS` 校验文件的 `linux/amd64` + `linux/arm64` 静态二进制；已发布的构建通过 `thinkseek/spawn` 中的 `scripts/fleet-build-manifest.sh` 与 `scripts/fleet-sync-node.sh` 分发到节点。
 
 ## 安全与隔离
 
 每条规则都由 `internal/guard` 或所属包中的测试强制执行。
 
 - **只用标准库。** `go.mod` 没有依赖，也没有 `go.sum`。在 Linux 上，cgo 构建在编译期即被拒绝，因为沙箱的权能丢弃需要不含 cgo 的运行时。
-- **不访问数据库。** 没有包导入 `database/*` 或 PostgreSQL 驱动；没有 unit 引用 `spawn.env` 或 `DATABASE_URL`；只要设置了任何 `*DATABASE_URL*` 变量，`front` 和 `coord` 就拒绝启动。Worker 包不得导入 `front/` 或 `coord/`。
+- **不访问数据库。** 没有包导入 `database/*` 或 PostgreSQL 驱动；没有 unit 引用 `spawn.env` 或 `DATABASE_URL`；只要设置了任何 `*DATABASE_URL*` 变量（`run` 同时检查 `PGPASSWORD` 与 `PGPASSFILE`），`run`、`front` 和 `coord` 立即 Fail-Closed；`guardian.env` 与 agent grant 同样拒绝 `*DATABASE_URL*`、`PGPASSWORD` 与 `PGPASSFILE`。Worker 包不得导入 `front/` 或 `coord/`。
 - **`core.sock`。** 核心在 `0700` 目录中以 `0600` 绑定它并检查 `SO_PEERCRED`。Go 端每次拨号都重新检查属主、类型与权限，并拒绝符号链接。
 - **`out.sock`。** 同样遵循 `0600` + `SO_PEERCRED`。API key 加载前 `/out/v1/health` 返回 `503`。`/out/v1/jev/call` 只接受发往白名单 URL、大小受限的 JSON `POST`，并在错误中隐去 bearer token。
 - **Edge 凭据与 Fail-Closed 边界。** `spawn-node front --serve edge` 支持从 `$CREDENTIALS_DIRECTORY/spawn-serve.token`（Keep `LoadCredential=spawn-serve.token`，剥除至多 1 个末尾 `\n` 并校验 `1..=256` 可见 ASCII）读取 Bearer Token；只要该凭据文件存在却不可读/空/非法，或启用了 `--require-serve-token-credential` 时缺失/无效，立即以退出码 `78` Fail-Closed 且绝不回显 Secret 或回退到 `SPAWN_SERVE_TOKEN`（仅当未启用 `--require-serve-token-credential` 且文件不存在时保留环境变量过渡兼容）。
@@ -100,9 +104,9 @@ CGO_ENABLED=0 go build -trimpath \
 | --- | --- |
 | 入口 | `cmd/spawn-node`、`internal/daemon` |
 | 协议与身份 | `proto`、`identity`、`enroll`、`heartbeat`、`power`、`internal/buildinfo`、`internal/transport` |
-| 任务 | `leases`、`spec`、`executor`、`sandbox`、`watchdog`、`result` |
-| 主机存储与就绪 | `internal/hostdisk`、`internal/hostmem`、`internal/readiness`、`internal/nodegc` |
-| 缓存与同步 | `cas`、`internal/cas`、`artifacts`、`mirror`、`sync`、`internal/untar` |
+| 任务与 Agent 运行时 | `leases`、`spec`、`executor`、`sandbox`、`watchdog`、`result`、`agentexec`、`agentobs`、`tiers`、`internal/hotreload`、`internal/upgrade` |
+| 主机存储与就绪 | `internal/hostdisk`、`internal/hostload`、`internal/hostmem`、`internal/readiness`、`internal/nodegc`、`internal/safedir` |
+| 缓存与同步 | `cas`、`internal/cas`、`cassync`、`artifacts`、`mirror`、`sync`、`internal/untar` |
 | 前端与加密中继 | `front`、`coord`、`e2e` |
 | 设备操控 | `device`（`android_gui` 协议 v1） |
 | 测试与守卫 | `internal/guard`、`internal/fakegw`、`internal/fakehost`、`internal/testrepo`、`cmd/gwstub` |
@@ -128,7 +132,7 @@ worker 会跟随控制面在签名心跳应答中下发的舰队发布（`releas
 
 试验与回滚位于 [`internal/upgrade`](./internal/upgrade/)：`spawn-node run` 的最开头在 `spawn-node.trial` 指名当前运行构建时把 `starts` 加一；第 4 次启动回滚（`crash_loop`）；试验构建 120 秒内没有签名 200 则回滚（`no_beat`）；首次签名 beat 之前的任何非零退出也回滚，而退出码 76（stale boot）与 78（revoked）按 `RestartPreventExitStatus` 原样保留。手工安装永远优先：trial 指名的构建与实际运行的不同即删除 trial。良好试验的第一个签名 200 会删除 trial。回滚标记（`{"seq","rolled_back","reason"}`）会保留，并在每条 beat 的 `upgrade` 块中上报，使控制面的按 seq 熔断与本节点的 offer 过滤都不再重试该发布；关闭的原因词为 `fetch_failed`、`verify_failed`、`crash_loop`、`no_beat`。跟随期间 beat 携带 `upgrade: {"seq","state":"upgrading","build_sha"}`。
 
-仅在 systemd 下（设置了 `$INVOCATION_ID`）才启用跟随，因为替换依赖 `Restart=always` 把新镜像拉起来；若某节点不得跟随发布，可在 `~/.config/spawn/node.env` 中设置 `SPAWN_NODE_AUTO_UPGRADE=off`（同样接受 `0`、`false`、`no`、`disabled`），或用 `=on`（`1`/`true`/`yes`/`enabled`）为手工运行的守护进程强制开启。舰队级 kill switch 是 owner 命令 `spawn node release off`，此后应答不再携带 `release`。发布构建由 tag 盖戳 `buildinfo.Version`：`scripts/build-release.sh --tag v0.1.7`（或 `RELEASE_TAG`，否则取最新 git tag）传入 `-X ...buildinfo.Version=0.1.7`，使 `spawn-node version` 与 beat 的 `node_version` 在提交 SHA 之外报告发布版本。
+仅在 systemd 下（设置了 `$INVOCATION_ID`）才启用跟随，因为替换依赖 `Restart=always` 把新镜像拉起来；若某节点不得跟随发布，可在 `~/.config/spawn/node.env` 中设置 `SPAWN_NODE_AUTO_UPGRADE=off`（同样接受 `0`、`false`、`no`、`disabled`），或用 `=on`（`1`/`true`/`yes`/`enabled`）为手工运行的守护进程强制开启。舰队级 kill switch 是 owner 命令 `spawn node release off`，此后应答不再携带 `release`。发布构建由 tag 盖戳 `buildinfo.Version`：`scripts/build-release.sh --tag v0.1.30`（或 `RELEASE_TAG`，否则取最新 git tag）传入 `-X ...buildinfo.Version=0.1.30`，使 `spawn-node version` 与 beat 的 `node_version` 在提交 SHA 之外报告发布版本。
 ## 热重载与分离 agent 租约接管（PR-C2）
 
 `spawn-node#32` PR-C2 让活跃 agent 回合在 worker 交接期间保持存活。agent 面板运行在常驻 `spawn-hc` 自己的长生命周期 `hc-*` cgroup unit 中，因此能在 worker 进程退出后存活；新进程在启动时重新连接它们，而不是杀掉并重启回合。
@@ -138,6 +142,39 @@ worker 会跟随控制面在签名心跳应答中下发的舰队发布（`releas
 - **崩溃安全恢复 / 检查点**：agent grant 接受 `inputs.snapshot_digest`（`sha256:<64hex>`）；引擎启动前执行器调用注入的 `SnapshotMaterializer` 接缝，守护进程将其接到 `cassync`（从节点 D6 CAS `PullSnapshot` + `Materialize`），把快照解包到作业的 `snapshot/` 目录，且该目录真正成为引擎工作目录：运行时 2 向 `agent-wrap` 传 `--snapshot-dir <job>/snapshot`（jail 以读写绑定），wrap 以该物化树作为 `cmd.Dir` 运行引擎，跳过 git clone/checkout（CAS 树捕获不含 `.git`），同时仍解包上下文包并写出结果 handoff。普通工作区 grant 仍走 `<tier>/ws` 的 git 镜像检出与 bundle 回交。`prompt_mode:"resume"` 配合 `resume_native_session_id` 在同机重启时通过 Claude 的 `--resume <id>` 继续同一原生会话。检查点在**真实回合边界**触发：每个入队的 `model_usage` 事件都向每作业串行检查点 worker 投递一个单调、跨交接续号的 `TurnSeq` 与该事件的 `source_event_id`；`CheckpointPusher` 接缝对解析出的工作区树（快照模式为 snapshot 目录，否则 `<tier>/ws`）调用 `cassync.CaptureAndPushDelta`；`r2Done` 排空 worker 并在清理前推送最后一个静止边界（尽力而为、有超时、记日志——绝不是唯一检查点，也绝不硬编码序号）。`PrepareHandover` 把 `checkpoint_turn_seq`、`last_checkpoint_event_id`、`checkpoint_at_ms`、最近 `snapshot_digest`、tail 游标/配置/目录与已签名 grant 持久化进清单；`Adopt` 恢复序号与摘要。这些支撑同机续跑与跨主机故障转移（`thinkseek/spawn#392-393`）。
 
 SIGUSR2 流程有 `cmd/spawn-node` 端到端测试（向测试进程发真实信号并断言清单）。r2 返工新增了真实集成测试：用真实转录与签名假网关接管存活面板（CursorOffset 定位只恢复后续行进入真实 Pusher/e.live、偏移持久化、追加回合继续跟随、清单获得实时检查点状态、面板结束后接管作业完成且不杀面板），以及断言引擎 cwd 为物化 `--snapshot-dir` 的 wrap 测试，还有回合序号检查点、worker 排空与清单检查点/grant 持久化的单元测试。
+
+## 单节点 Guardian 与终端桥接
+
+### 单节点 Guardian
+
+自 `v0.1.30`（`2d99ba31`，PR [#80](https://github.com/thinkseek/spawn-node/pull/80)）起，`--config` JSON 中新增可选的 `guardian` 配置块（`internal/daemon/config.go`、`agentexec/guardian.go`），在 `herdr-core` 内托管单个常驻节点 Guardian agent：
+
+```json
+{"guardian": {
+  "enabled": true,
+  "engine": "claude",
+  "command": "",
+  "args": [],
+  "model": "claude-sonnet-4-6",
+  "workdir": "/data/spawn-node/guardian",
+  "charter_file": "/etc/spawn/guardian-charter.md",
+  "env": {},
+  "adopt_session_id": "",
+  "backoff_min_ms": 10000,
+  "backoff_max_ms": 300000
+}}
+```
+
+- **校验与 DB 边界**：`enabled: true` 时至少需提供 `engine`、`command` 或 `adopt_session_id` 之一；`workdir`、`charter_file` 以及带路径的 `command` 必须是 `/` 之下的规范绝对路径；`backoff_min_ms` 与 `backoff_max_ms` 须非负且满足 `backoff_max_ms >= backoff_min_ms`（默认 `10000` / `300000` ms，每 10 秒轮询）；`env` 严禁任何 `*DATABASE_URL*`、`PGPASSWORD` 或 `PGPASSFILE` 键（以及空键、`=` 或 NUL 字节）。`workdir` 默认 `<root>/guardian` 并受节点 GC 保护；若 `<workdir>/CHARTER.md` 不存在，`GuardianManager` 会以 `0600`（目录 `0700`）从 `charter_file` 或内置章程自动生成，并注入 `SPAWN_GUARDIAN_CHARTER`、`SPAWN_NODE_NAME`、`SPAWN_AGENT_ID`、`SPAWN_SESSION_ID`（配置 `model` 时一并注入 `SPAWN_GUARDIAN_MODEL`）。
+- **标准化标签与接管**：拉起的面板使用 `200×50` PTY，并写入 `spawn_owner=spawn`、`spawn_role=node_guardian`、`spawn_node=<node>`、`spawn_agent_id=agent_guardian_<node>`、`spawn_session_id=session_guardian_<node>`、`spawn_terminal=guardian-<sanitized_node>` 与 `spawn_workspace=agent_guardian_<node>:<workdir>` 标签。重启时 `GuardianManager` 优先按 `adopt_session_id` 匹配现有存活本地面板（比对 `spawn_workspace`、`spawn_session_id` 或 `spawn_agent_id`），再回落匹配 `spawn_role=node_guardian` + `spawn_node=<node>`；仅在无存活面板时按指数退避拉起。
+- **SIGHUP 热重载**：`guardian` 属于可热重载键（`config.reloaded`）。当 `enabled: true` 且面板处于 `live` 时，重载仅就地刷新元数据（`engine`、`model`、`updated_at_ms`），不会杀掉或重启健康面板；状态或终端变更时立即触发桥接 `inventory` 刷新与 `EdgeSync` 心跳。
+- **`Heartbeat.guardian`（`GuardianBeat`）**：`POST /node/v1/heartbeat` 上的可选 `guardian` 对象（`proto/messages.go`，为 `nil` 时省略以保持无 Guardian 节点字节一致），包含 `enabled`、封闭 `state`（`live` | `starting` | `restarting` | `degraded` | `disabled`）、`agent_id`、`session_id`、`terminal_local`、`engine`、`model`、`pid`、`restarts`、`last_error`（脱敏且上报截断 `<= 240` 字节，校验上限 `512` 字节）、`activity`（清洗脱敏 `<= 120` 字符）与 `updated_at_ms`。超出 4 KiB 心跳预算时（`heartbeat/beat.go`），依次裁去租约的 `phase`/`elapsed_s`、磁盘遥测 `disks`/`root_disk_misuse`，最后才裁去 `guardian.activity`/`guardian.last_error`，保留核心 `guardian` 状态与终端标识。
+
+### 出站终端桥接与实时状态
+
+- **签名出站 WebSocket**：`spawn-node run` 主动外连 `GET /node/v1/terminal-bridge`（子协议 `spawn-node-bridge.v1`，`proto/terminal_bridge.go`、`agentobs/bridge.go`），使用固定主公钥验签（`VerifyBridgeUpgrade`）。遇 `409 beat_first` 时主动触发 `EdgeSync` 心跳，收到签名心跳确认（`OnAck`）后立即打断重连退避。桥接推送 `inventory` 帧（单次最多 `256` 条 `NodeTerminalSummary`），并响应 `snapshot_req`（`RemoteRawSnapshot`）、`attach_open`（默认只读 `observe` 或双向交互 PTY `interactive`，载荷 `WireData`/`WireCredit`/`WireClose`/`WireResize`；`spawn_managed_only` 视角拒绝交互挂载返回 `403 forbidden_readonly`，拒绝外部终端返回 `403 forbidden_external`）以及 `rpc_req`（`terminal.send`、`terminal.keys`、`terminal.interrupt`、`terminal.wait`、`guardian.ensure`）。
+- **实时 `agent_status` 与 `NodeTerminalSummary.current_activity`**：`agentexec/observe_status.go` 与 `agentexec/observe_discover.go` 横跨 `herdr-core` 面板、`tmux` 面板（`tmux-*`）及可操作的独立主机 agent 进程（`proc-*`，过滤系统基础设施及无头 `agy acp` / `claude --*-format stream-json` 子进程），综合终端 OSC 状态、后代进程树检查（忽略 `mcp-server`、`language-server`、`keep-agent` 等旁路进程）、新鲜（`<= 10m`、尾部 `8 KiB`）的 `claude` / `agy`（`antigravity`）/ `codex` JSONL 转录以及屏幕/标题审批与旋转提示，实时提取封闭的 `agent_status`（`working` | `idle` | `blocked` | `unknown`）与脱敏去 ANSI 控制符的 `current_activity`（`<= 120` 字符）。
+- **`guardian.ensure` 桥接 RPC**：节点级 `rpc_req`（`command.method = "guardian.ensure"`）接受 `local` 为哨兵 `"_guardian"`（`proto.GuardianRPCLocal`）、空字符串 `""` 或合法本地终端标识（非 guardian RPC 仍对 `"_guardian"` 与 `""` 返回 `400 invalid_params`）。作用域校验允许 `spawn_managed_only` 与 `all`，拒绝只读作用域（`observe_only`、`observe`、`readonly`，返回 `403 forbidden_readonly`）；调用 `GuardianManager.EnsureNow`（绕过退避即时接管或拉起），成功后立刻刷新桥接 `inventory` 并返回 `{"method":"guardian.ensure","terminal":"<local>","status":"<state>"}`（禁用时返回 `409 guardian_disabled`，不可用时返回 `503 guardian_unavailable`）。
 
 ## 环境变量
 
@@ -156,6 +193,7 @@ SIGUSR2 流程有 `cmd/spawn-node` 端到端测试（向测试进程发真实信
 | `SPAWN_NODE_GATEWAY_KEY_FILE` | `%h/.config/spawn/node-gateway.pk8`（`spawn-node-gw.service`） | `front --serve node` 的主 Ed25519 PKCS#8 密钥（权限 `0600`，缺失时首次启动生成）；`--node-key-file`；node 角色必填。 |
 | `SPAWN_NODE_GATEWAY_CELLS` | `c0`（`spawn-node-gw.service`；代码默认 `c0`） | 节点网关服务的逗号分隔 cell ID 列表；`--cells`；与 enroll 的 `--cell` 不同。 |
 | `SPAWN_HERDR_SOCKET` | 自动发现于 `$XDG_RUNTIME_DIR/herdr-core` 及同类路径 | 终端 RPC（`agentexec`）使用的显式 herdr-core UDS 端点；优先级高于 `HERDR_SOCKET` 与文件系统扫描；也可通过 `node.json` 的 `herdr_socket` 键设置。 |
+| `SPAWN_KEEP_AGENT_SOCKET` | 未设置 | 可选本地 `keep-agent` UDS 路径，配合 `keep_routes` 为每作业租用凭据；覆盖 `node.json` 中的 `keep_agent_socket`，并可被 `--keep-agent-socket` 覆盖。 |
 
 **存储与制品。**
 
@@ -180,10 +218,12 @@ SIGUSR2 流程有 `cmd/spawn-node` 端到端测试（向测试进程发真实信
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # 34 个含测试的包（共 37 个），pin 4e11212b
+CGO_ENABLED=0 go test -count=1 ./...     # 42 个 Go 包，39 个含测试（v0.1.30，2d99ba31）
+python3 -I scripts/check-docs.py
+python3 -I scripts/check-code-health.py --enforce --diff-base origin/main
 ```
 
-普查说明（2026-12-02，Stage 3 仲裁工单 `node-doc-1`）：计数依据受版本控制的 `.go` 文件用 `git ls-tree -r` 重新统计（排除 `testdata/` 与点/下划线路径段；目录内含 `_test.go` 即计为含测试包）：在 pin `4e11212b9ea8ce39b27e97212259d3008273749e` 上，树共有 **37 个 Go 包，其中 34 个含测试**（没有 `_test.go` 的三个是测试辅助包 `internal/fakegw`、`internal/fakehost` 与 `internal/testrepo`）。尚未合并的 `feat/ar5c-agent-runtime` PR [#35](https://github.com/thinkseek/spawn-node/pull/35)（`fb11f61dad45938102508772181388789decbb88`）达到 **38 个包 / 35 个含测试**；该 PR 合并后将再次刷新 README 计数（跟踪为延期项 D4）。
+不含 `_test.go` 的三个包为测试辅助包 `internal/fakegw`、`internal/fakehost` 与 `internal/testrepo`。CI 遵循 ADR-012 在 `umask 0077` 与 `>= 90` 字节 `TMPDIR` 下运行 `go test`（覆盖 108 字节 `sun_path` 上限）。测试必须隔离 `herdr_socket`，绝不触碰宿主机在线 `spawn-hc` 面板（`#71`）。
 
 竞态检测：macOS 上运行 `go test -race -count=1 ./...`。Linux 上 `-race` 需要 cgo，而沙箱拒绝 cgo，因此排除 `sandbox` 及导入它的包：
 
@@ -203,5 +243,7 @@ go test ./device -run TestGoldenVectors -update
 
 ## 延伸阅读
 
+- `thinkseek/spawn` 中的 [Spawn 权威设计手册（`docs/SPAWN-MANUAL.tree.md`）](https://github.com/thinkseek/spawn/blob/main/docs/SPAWN-MANUAL.tree.md)——跨仓库设计 SSOT
+- [`AGENTS.md`](./AGENTS.md)——编码代理不变量与必跑校验门禁
 - `thinkseek/spawn` 中的[节点协议](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md)与[本地 IPC 契约](https://github.com/thinkseek/spawn/blob/main/docs/spawn-ipc-v1.md)（英文）
 - 在主节点上运行 `spawn node --help`：enroll token、列出节点（每个节点的版本与构建 SHA）、drain、吊销

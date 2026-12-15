@@ -29,6 +29,15 @@ Checks Markdown documentation in a repository root:
      it exists: the top-level value must be an object, duplicate object
      keys are rejected and non-standard constants (``NaN``/``Infinity``)
      are rejected.  A missing registry is skipped gracefully.
+  5. ``AGENTS.md`` at the repository root must exist (whenever ``go.mod``
+     or ``internal/daemon/config.go`` is present) and reference the
+     cross-repo design SSOT ``SPAWN-MANUAL.tree.md``; its relative links
+     are also scanned.
+  6. When ``internal/daemon/config.go`` exists, every top-level JSON
+     config key in ``type Config struct`` (plus ``guardian.ensure`` when
+     the Guardian config or terminal bridge RPC is present) must appear
+     as a backticked or JSON-quoted token in both ``README.md`` and
+     ``README.zh-CN.md`` (zero silent drift).
 
 Usage:
     python3 -I scripts/check-docs.py [ROOT]
@@ -67,6 +76,12 @@ SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 # Markdown link/image syntax used inside a heading (keep the label).
 HEADING_LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
+# Go struct field with a json tag at top level of Config.
+CONFIG_STRUCT_RE = re.compile(r"^type\s+Config\s+struct\s*\{")
+CONFIG_EXPORTED_RE = re.compile(r"^\s+[A-Z][A-Za-z0-9_]*\b")
+JSON_TAG_RE = re.compile(r'`[^`]*\bjson:"([^",`]+)(?:,[^"`]*)?"')
+MANUAL_SSOT_MARKER = "SPAWN-MANUAL.tree.md"
+GUARDIAN_ENSURE_RPC = "guardian.ensure"
 
 
 @dataclass
@@ -228,7 +243,7 @@ def parse_markdown(path: Path, root: Path) -> DocFile:
 
 
 def discover_markdown(root: Path) -> list[Path]:
-    """Return README*.md at the root plus every docs/**/*.md, sorted."""
+    """Return README*.md, AGENTS.md (if present), and docs/**/*.md, sorted."""
     found: list[Path] = []
     seen: set[Path] = set()
 
@@ -240,6 +255,7 @@ def discover_markdown(root: Path) -> list[Path]:
 
     for path in sorted(root.glob("README*.md")):
         add(path)
+    add(root / "AGENTS.md")
     docs_dir = root / "docs"
     if docs_dir.is_dir():
         for path in sorted(docs_dir.rglob("*.md")):
@@ -410,6 +426,112 @@ def check_registry(root: Path) -> list[str]:
     return []
 
 
+def check_agents_doc(root: Path) -> list[str]:
+    """Verify root AGENTS.md exists in repo trees and cites SPAWN-MANUAL.tree.md."""
+    agents_path = root / "AGENTS.md"
+    repo_present = (root / "go.mod").is_file() or (root / "internal" / "daemon" / "config.go").is_file()
+    if not repo_present and not agents_path.is_file():
+        print("check-docs: AGENTS.md check skipped (minimal fixture without repo root)")
+        return []
+    if not agents_path.is_file():
+        return [f"AGENTS.md: missing at repository root (must reference {MANUAL_SSOT_MARKER})"]
+    text = agents_path.read_text(encoding="utf-8")
+    if MANUAL_SSOT_MARKER not in text:
+        return [f"AGENTS.md: missing cross-repo design SSOT reference to {MANUAL_SSOT_MARKER}"]
+    print(f"check-docs: AGENTS.md present and references {MANUAL_SSOT_MARKER}")
+    return []
+
+
+def extract_config_keys(config_go: Path) -> tuple[list[str], str | None]:
+    """Extract top-level exported JSON keys from `type Config struct` in config.go."""
+    lines = config_go.read_text(encoding="utf-8").splitlines()
+    in_struct = False
+    depth = 0
+    inline_exported = False
+    keys: list[str] = []
+    seen: set[str] = set()
+
+    def record(tag_match: re.Match[str] | None) -> None:
+        if tag_match:
+            key = tag_match.group(1)
+            if key and key != "-" and key not in seen:
+                seen.add(key)
+                keys.append(key)
+
+    for raw in lines:
+        code = raw.split("//", 1)[0]
+        if not in_struct:
+            if CONFIG_STRUCT_RE.match(code):
+                in_struct = True
+                depth = code.count("{") - code.count("}")
+                if depth <= 0:
+                    break
+            continue
+        next_depth = depth + code.count("{") - code.count("}")
+        if depth == 1:
+            if CONFIG_EXPORTED_RE.match(code):
+                if next_depth > 1:
+                    inline_exported = True
+                else:
+                    record(JSON_TAG_RE.search(code))
+        elif depth > 1 and next_depth == 1 and inline_exported:
+            inline_exported = False
+            record(JSON_TAG_RE.search(code))
+        depth = next_depth
+        if depth <= 0:
+            break
+
+    if not in_struct or not keys:
+        return [], f"{config_go.name}: failed to parse top-level JSON keys from `type Config struct`"
+    return keys, None
+
+
+def _has_doc_token(text: str, token: str) -> bool:
+    escaped = re.escape(token)
+    return re.search(rf'(?:`{escaped}`|"{escaped}")', text) is not None
+
+
+def check_source_doc_parity(root: Path) -> list[str]:
+    """Verify internal/daemon/config.go keys and guardian.ensure appear in both READMEs."""
+    config_go = root / "internal" / "daemon" / "config.go"
+    if not config_go.is_file():
+        print("check-docs: internal/daemon/config.go absent; source parity check skipped")
+        return []
+
+    keys, err = extract_config_keys(config_go)
+    if err is not None:
+        return [err]
+
+    required = list(keys)
+    bridge_paths = [root / "agentobs" / "bridge.go", root / "agentexec" / "observe_discover.go"]
+    has_ensure = "guardian" in keys or any(
+        p.is_file() and f'"{GUARDIAN_ENSURE_RPC}"' in p.read_text(encoding="utf-8")
+        for p in bridge_paths
+    )
+    if has_ensure and GUARDIAN_ENSURE_RPC not in required:
+        required.append(GUARDIAN_ENSURE_RPC)
+
+    problems: list[str] = []
+    for rel_name in ("README.md", "README.zh-CN.md"):
+        doc_path = root / rel_name
+        if not doc_path.is_file():
+            problems.append(f"{rel_name}: missing for source parity check")
+            continue
+        text = doc_path.read_text(encoding="utf-8")
+        missing = [tok for tok in required if not _has_doc_token(text, tok)]
+        if missing:
+            problems.append(
+                f"{rel_name}: missing documented config/RPC key(s): {', '.join(missing)}"
+            )
+
+    if not problems:
+        print(
+            f"check-docs: source parity OK ({len(required)} config/RPC token(s) "
+            f"verified in README.md and README.zh-CN.md)"
+        )
+    return problems
+
+
 def main(argv: list[str]) -> int:
     if len(argv) > 1:
         root = Path(argv[1]).resolve()
@@ -434,6 +556,8 @@ def main(argv: list[str]) -> int:
     problems.extend(check_links(docs, root))
     problems.extend(check_heading_parity(root))
     problems.extend(check_registry(root))
+    problems.extend(check_agents_doc(root))
+    problems.extend(check_source_doc_parity(root))
 
     if problems:
         for problem in problems:

@@ -2,7 +2,7 @@
 
 English · [简体中文](./README.zh-CN.md)
 
-`spawn-node` is the Go side of [Spawn](https://github.com/thinkseek/spawn): one static binary that runs gate jobs on worker machines and serves the database-free host fronts (web edge, node gateway, outbound relay). It uses only the Go standard library (`CGO_ENABLED=0`, no external modules) and never holds a database credential.
+`spawn-node` is the Go side of [Spawn](https://github.com/thinkseek/spawn): one static binary that runs gate and agent jobs (including the optional per-node Guardian) on worker machines, bridges local terminals outbound to the gateway, and serves the database-free host fronts (web edge, node gateway, outbound relay). It uses only the Go standard library (`CGO_ENABLED=0`, no external modules) and never holds a database credential.
 
 ## The Spawn ecosystem
 
@@ -12,34 +12,36 @@ English · [简体中文](./README.zh-CN.md)
 | [`thinkseek/spawn-node`](https://github.com/thinkseek/spawn-node) (this repo) | Worker daemon and host fronts; reach the core only over a local Unix socket or signed HTTPS |
 | [`thinkseek/spawn-android`](https://github.com/thinkseek/spawn-android) | Android client for the dashboard API served through the edge front |
 
+The cross-repo canonical design manual SSOT lives in `thinkseek/spawn` at [`docs/SPAWN-MANUAL.tree.md`](https://github.com/thinkseek/spawn/blob/main/docs/SPAWN-MANUAL.tree.md). Coding agents working in this repo should also follow [`AGENTS.md`](./AGENTS.md).
+
 ## Architecture
 
 ```text
 Browser / app ──HTTP───▶ front --serve edge     (127.0.0.1:8787)  ─┐
 Worker nodes  ──HTTPS──▶ front --serve node     (127.0.0.1:18096) ─┼─▶ core.sock ─▶ spawn serve --ipc ─▶ PostgreSQL
 Rust core     ──UDS────▶ front --serve outbound (out.sock) ─▶ allowlisted HTTPS
-Worker node:  spawn-node run ──signed HTTPS──▶ node gateway   (outbound only, no listener)
+Worker node:  spawn-node run ──signed HTTPS/WSS──▶ node gateway (outbound only, no listener)
 E2E peers     ──TCP────▶ spawn-node coord (127.0.0.1:8792, ciphertext-only relay)
 ```
 
-Only the Rust core (`spawn serve --ipc`) connects to PostgreSQL. Every Go role reaches it through `core.sock` or the signed node protocol.
+Only the Rust core (`spawn serve --ipc`) connects to PostgreSQL. Every Go role reaches it through `core.sock` or the signed node protocol (including the outbound signed WebSocket terminal bridge `GET /node/v1/terminal-bridge` and `POST /node/v1/agent-events`).
 
 ## Subcommands
 
 | Command | What it does |
 | --- | --- |
-| `enroll` | Registers this machine with a gateway using a one-time token from `--token-file <path\|->` (never an argument); writes a `0600` Ed25519 `node.key` and pins the primary's public key. Flags: `--gateway`, `--name`, `--cell` (default `c0`), `--spec-file`, `--root` |
-| `run` | Worker daemon: heartbeats (with its version and build SHA), syncs what the gateway asks for, runs gate jobs (`controller_pack` or `d6-cas-v1` `controller_tree`) in a Linux namespace sandbox and uploads results; beats `draining` with `unready_reasons` and refuses grants while "/", node data or memory is under its floor or the gate executor lacks a program; reports memory, disks and a root-disk placement advisory in each beat; fails closed with exit `78` if `*DATABASE_URL*`, `PGPASSWORD`, or `PGPASSFILE` is present. Flags: `--gateway`, `--config`, `--root`. Exit `78`: revoked or forbidden DB env (do not restart); exit `76`: another process owns this identity |
+| `enroll` | Registers this machine with a gateway using a one-time token from `--token-file <path\|->` (never an argument); writes a `0600` Ed25519 `node.key` and pins the primary's public key. Flags: `--gateway`, `--name`, `--cell` (default `c0`), `--spec-file`, `--root`, `--replace` |
+| `run` | Worker daemon: heartbeats (with version, build SHA, and optional `guardian` status), syncs what the gateway asks for, runs gate jobs (`controller_pack` or `d6-cas-v1` `controller_tree`) in a Linux namespace sandbox and agent jobs in `spawn-hc` / `herdr-core`, supervises the optional per-node Guardian, runs the outbound terminal bridge (`/node/v1/terminal-bridge`), and uploads results; beats `draining` with `unready_reasons` and refuses grants while "/", node data or memory is under its floor or the gate executor lacks a program; reports memory, disks and a root-disk placement advisory in each beat; fails closed with exit `78` if `*DATABASE_URL*`, `PGPASSWORD`, or `PGPASSFILE` is present. Flags: `--gateway`, `--config`, `--root`, `--drain-timeout`, `--keep-agent-socket`. Exit `78`: revoked or forbidden DB env (do not restart); exit `76`: another process owns this identity |
 | `front --serve <roles>` | Host fronts, any comma-separated mix of `edge` (HTTP/SSE `/api/*` proxy, read cache, optional `--web` static files; reads bearer token from `$CREDENTIALS_DIRECTORY/spawn-serve.token` or transitions via `SPAWN_SERVE_TOKEN`, `--require-serve-token-credential`), `node` (signed `/node/v1/*` gateway and CAS artifacts) and `outbound` (`/out/v1/health`, `/out/v1/jev/call` on `out.sock`) |
 | `coord` | Blind relay for `spawn-e2e-v2` encrypted envelopes (`--listen`, default `127.0.0.1:8792`); never decrypts, never touches a database |
-| `status`, `doctor` | Read-only node diagnostics (`doctor` adds the Linux OOM order, `oom_protection`) reporting `buildinfo` version/SHA, Go runtime info, zero-DB env audit, namespace/`bwrap` probe, `d6-cas-v1` state, storage (memory, disks, root-disk advisory, readiness floors), and optional `--config <file>` M2 gate readiness (`--root`, `--cas`, `--config`, `--json`; `doctor --strict` exits `1` when unhealthy); never reads or prints credentials |
+| `status`, `doctor` | Read-only node diagnostics (`doctor` adds the Linux OOM order, `oom_protection`) reporting `buildinfo` version/SHA, Go runtime info, zero-DB env audit, namespace/`bwrap` probe, `d6-cas-v1` state, storage (memory, disks, root-disk advisory, readiness floors), and optional `--config <file>` M2 gate readiness (`--root`, `--cas`, `--config`, `--keep-agent-socket`, `--json`; `doctor --strict` exits `1` when unhealthy); never reads or prints credentials |
 | `protect` | Writes (`--undo` removes) a `systemd --user` drop-in `50-spawn-oom.conf` pinning `OOMScoreAdjust=-500` on `spawn-node.service` and `spawn-hc.service`; previews and asks first (`--dry-run` writes nothing, `--yes` skips the prompt), refuses to touch a drop-in it did not write, and never restarts units. Independently, every namespace-sandboxed gate raises itself to `oom_score_adj` 500, so the kernel kills a gate before the daemon even where an unprivileged user manager ignores the negative score; `doctor` reports the effective order as `oom_protection` (`protected`, `exposed` or `unsupported_platform`; advisory, never unhealthy) |
 | `trace summary` | Zero-dependency hotspot summary of JSON-lines spans `{"ts","op","dur_ms","status"}` from files or stdin: per-op count, errors, interruptions, p50/p95/max/total ms sorted by total (`--since 30m`, `--limit 25`, `--json`); log prefixes before `{` and truncated lines are tolerated |
 | `cas <subcommand>` | Read-only `d6-cas-v1` CAS tooling (`inspect`, `verify [--digest <sha256:...> \| --all]`, `project-oid --tree <sha256:...>`, `materialize --tree <sha256:...> --dest <empty-dir>`); flags `--cas`, `--root`, `--json`; opens CAS strictly read-only |
 | `selftest` | Deterministic offline loopback verification of core Network Agent Runtime invariants (CAS singleflight dedup, bulk/heartbeat transport isolation, `*artifacts.Error` wrapping fidelity, multi-repo `warm_bases`); flags `--json`, `--timeout <dur>`; exits `0` when all pass or `1` on failure |
 | `version`, `help` | `version` prints `spawn-node <version> <build SHA>`; `help` prints usage |
 
-`sandbox-init` also exists: an internal helper the daemon re-executes inside the job namespace. Do not call it directly.
+`sandbox-init` and `agent-wrap` also exist as internal helpers re-executed inside the job namespace or agent jail. Do not call them directly.
 
 ## Quick start
 
@@ -77,16 +79,18 @@ Without `-ldflags`, `version` falls back to the VCS revision Go embeds, if any. 
 
 `root_min_free_gb`, `work_min_free_gb` and `mem_min_free_gb` set the readiness floors in GiB for "/", each filesystem holding node data, and available memory (defaults 4, 16 and max(2, RAM/16)). Under a floor the node beats `draining` with `unready_reasons` and takes no grant; at 5/4 of it the node is ready again. Under twice a floor the GC first sweeps abandoned agent scratch (`<job_id>.<epoch>` under `agent_work_root`), TMPDIR leftovers (`spawn-*`, `pr<digit>*`) and Spawn-owned Tier-0 tmpfs directories (`spawn-*`). It fails closed: it keeps anything a lease names, a live process uses (including mapped files) or a lock holds, anything holding a mount point, another filesystem or another user's file, and anything not provably unused (no `/proc`). Removal never follows a symlink or leaves the entry's filesystem. Every ten idle minutes the GC sweeps what has stood untouched for a day.
 
-`gc_quotas` overrides the store's per-namespace byte quotas (`artifacts`, `base-cache`). `peer_mirrors` configures up to 8 opt-in `http://` or `https://` peer mirror base URLs (no userinfo, query, or fragment; normalized without a trailing slash) tried in order on CAS cache misses at `<mirror>/artifacts/<algo>/<2-hex>/<hex>` with fast failover (2 s dial / 5 s response header timeouts), zero gateway/auth/cookie headers, strict SHA-256 verification before CAS commit, and automatic fallback to the primary URL on error or mismatch. SIGHUP (`systemctl --user reload spawn-node`) re-reads `--config` as one transaction, applied between two beats: `labels`, `resources_total`, `capacities_total`, `tmpfs_budget_mb`, `versions`, `agent_engines`, `gate_cap_mb`, `min_free_gb`, the readiness floors, `gc_quotas`, `peer_mirrors` and `agent_engine_models` apply in place (`config.reloaded`); a lower `tmpfs_budget_mb` keeps the reservations of running jobs whole, and new grants fit once enough are released. Any other key changed, or an unknown top-level key, refuses the whole reload (`config.reload_refused`). The reload fails instead (`config.reload_failed`) when the file is not exactly one valid JSON object, when a value has the wrong type or is out of range, when a typed nested object such as `resources_total` has an unknown field, when `min_free_gb` is over `gate_cap_mb`, or when the next heartbeat would pass its 4 KiB budget with the new configuration (new capacities, or the unready reasons new floors would bring). In both cases the running configuration is kept. These events name keys only, never values.
+`gc_quotas` overrides the store's per-namespace byte quotas (`artifacts`, `base-cache`). `peer_mirrors` configures up to 8 opt-in `http://` or `https://` peer mirror base URLs (no userinfo, query, or fragment; normalized without a trailing slash) tried in order on CAS cache misses at `<mirror>/artifacts/<algo>/<2-hex>/<hex>` with fast failover (2 s dial / 5 s response header timeouts), zero gateway/auth/cookie headers, strict SHA-256 verification before CAS commit, and automatic fallback to the primary URL on error or mismatch. Boot-fixed execution, storage-tier, and Keep credential keys in `--config` (`internal/daemon/config.go`) include `name`, `cell_id`, `tier`, `work_root`, `agent_work_root`, `forbid_readable_paths`, `holds`, `gate_pg_bin`, `gate_path`, `rustup_home`, `web_install`, `pnpm_web_install`, `toolchain_install`, `git`, `drain_timeout`, `herdr_socket`, `sandbox` (`namespace` default or `direct-unsafe` for tests only), L1 NVMe scratch tiers (`l1_cap_mb`, `l1_roots`), and optional local Keep leasing (`keep_agent_socket`, `keep_routes`).
 
-`sandbox` is `namespace` (default) or `direct-unsafe` (no isolation; tests only). Static `linux/amd64` + `linux/arm64` release binaries with verified `SHA256SUMS` can be built via `./scripts/build-release.sh`; published builds are rolled out to nodes with `scripts/fleet-build-manifest.sh` and `scripts/fleet-sync-node.sh` in `thinkseek/spawn`.
+SIGHUP (`systemctl --user reload spawn-node`) re-reads `--config` as one transaction, applied between two beats: all 16 reloadable keys — `labels`, `resources_total`, `capacities_total`, `tmpfs_budget_mb`, `versions`, `agent_engines`, `agent_engine_homes`, `agent_engine_models`, `gate_cap_mb`, `min_free_gb`, `root_min_free_gb`, `work_min_free_gb`, `mem_min_free_gb`, `gc_quotas`, `peer_mirrors`, and `guardian` — apply in place (`config.reloaded`); a lower `tmpfs_budget_mb` keeps the reservations of running jobs whole, and new grants fit once enough are released. Any other key changed, or an unknown top-level key, refuses the whole reload (`config.reload_refused`). The reload fails instead (`config.reload_failed`) when the file is not exactly one valid JSON object, when a value has the wrong type or is out of range, when a typed nested object such as `resources_total` has an unknown field, when `min_free_gb` is over `gate_cap_mb`, when `agent_engine_homes` overlaps protected paths or changes while a job is active, or when the next heartbeat would pass its 4 KiB budget with the new configuration (new capacities, or the unready reasons new floors would bring). In both cases the running configuration is kept. These events name keys only, never values.
+
+Static `linux/amd64` + `linux/arm64` release binaries with verified `SHA256SUMS` can be built via `./scripts/build-release.sh`; published builds are rolled out to nodes with `scripts/fleet-build-manifest.sh` and `scripts/fleet-sync-node.sh` in `thinkseek/spawn`.
 
 ## Security & isolation
 
 Each rule is enforced by a test in `internal/guard` or the package that owns it.
 
 - **Standard library only.** `go.mod` has no requirements and there is no `go.sum`. On Linux, cgo builds are refused at compile time because the sandbox's capability drop needs a cgo-free runtime.
-- **No database access.** No package imports `database/*` or a PostgreSQL driver; no unit references `spawn.env` or `DATABASE_URL`; `front` and `coord` refuse to start if any `*DATABASE_URL*` variable is set. Worker packages may not import `front/` or `coord/`.
+- **No database access.** No package imports `database/*` or a PostgreSQL driver; no unit references `spawn.env` or `DATABASE_URL`; `run`, `front`, and `coord` fail closed if any `*DATABASE_URL*` variable (and `PGPASSWORD` / `PGPASSFILE` for `run`) is set; `guardian.env` and agent grants also reject `*DATABASE_URL*`, `PGPASSWORD`, and `PGPASSFILE`. Worker packages may not import `front/` or `coord/`.
 - **`core.sock`.** The core binds it `0600` in a `0700` directory and checks `SO_PEERCRED`. The Go dialer re-checks owner, type and mode on every dial and refuses symlinks.
 - **`out.sock`.** Same `0600` + `SO_PEERCRED` rules. `/out/v1/health` returns `503` until an API key is loaded. `/out/v1/jev/call` accepts bounded JSON `POST`s to allowlisted URLs only and redacts bearer tokens from errors.
 - **Edge credential & fail-closed boundaries.** `spawn-node front --serve edge` reads `$CREDENTIALS_DIRECTORY/spawn-serve.token` (Keep `LoadCredential=spawn-serve.token`, stripping at most one trailing `\n` and requiring `1..=256` visible ASCII bytes); when that file is present/unreadable/invalid—or when `--require-serve-token-credential` is passed—it fails closed with exit `78` without printing any secret or falling back to `SPAWN_SERVE_TOKEN` (transitional env fallback remains active only when `$CREDENTIALS_DIRECTORY/spawn-serve.token` is absent and `--require-serve-token-credential` is unset).
@@ -100,9 +104,9 @@ Each rule is enforced by a test in `internal/guard` or the package that owns it.
 | --- | --- |
 | Entry point | `cmd/spawn-node`, `internal/daemon` |
 | Protocol & identity | `proto`, `identity`, `enroll`, `heartbeat`, `power`, `internal/buildinfo`, `internal/transport` |
-| Jobs | `leases`, `spec`, `executor`, `sandbox`, `watchdog`, `result` |
-| Host storage & readiness | `internal/hostdisk`, `internal/hostmem`, `internal/readiness`, `internal/nodegc` |
-| Caches & sync | `cas`, `internal/cas`, `artifacts`, `mirror`, `sync`, `internal/untar` |
+| Jobs & agent runtime | `leases`, `spec`, `executor`, `sandbox`, `watchdog`, `result`, `agentexec`, `agentobs`, `tiers`, `internal/hotreload`, `internal/upgrade` |
+| Host storage & readiness | `internal/hostdisk`, `internal/hostload`, `internal/hostmem`, `internal/readiness`, `internal/nodegc`, `internal/safedir` |
+| Caches & sync | `cas`, `internal/cas`, `cassync`, `artifacts`, `mirror`, `sync`, `internal/untar` |
 | Fronts & encrypted relay | `front`, `coord`, `e2e` |
 | Device tool-use | `device` (`android_gui` protocol v1) |
 | Tests & guards | `internal/guard`, `internal/fakegw`, `internal/fakehost`, `internal/testrepo`, `cmd/gwstub` |
@@ -128,7 +132,7 @@ The worker follows the fleet release the control plane offers in the signed hear
 
 Trial and rollback live in [`internal/upgrade`](./internal/upgrade/): the first lines of `spawn-node run` add one to `starts` in `spawn-node.trial` when it names the running build; the 4th start rolls back (`crash_loop`); a trial build with no signed 200 within 120 s rolls back (`no_beat`); and any non-zero exit before the first signed beat rolls back, while exit codes 76 (stale boot) and 78 (revoked) are preserved for `RestartPreventExitStatus`. A hand install always wins: a trial naming a build other than the running one is deleted. The first signed 200 of a good trial deletes the trial. A rolled-back record (`{"seq","rolled_back","reason"}`) is kept and reported as the beat's `upgrade` block on every beat, so the control plane's per-seq circuit breaker and this node's offer filter never retry that publication; the closed reason words are `fetch_failed`, `verify_failed`, `crash_loop`, `no_beat`. While following, the beat carries `upgrade: {"seq","state":"upgrading","build_sha"}`.
 
-Following is enabled only under systemd (`$INVOCATION_ID` set), because the swap relies on `Restart=always` to come back; set `SPAWN_NODE_AUTO_UPGRADE=off` (also `0`, `false`, `no`, `disabled`) in `~/.config/spawn/node.env` for a node that must not follow releases, or `=on` (`1`/`true`/`yes`/`enabled`) to force it for a hand-run daemon. The fleet-wide kill switch is the owner command `spawn node release off`, after which answers stop carrying `release`. Release builds stamp `buildinfo.Version` from the tag: `scripts/build-release.sh --tag v0.1.7` (or `RELEASE_TAG`, else the latest git tag) passes `-X ...buildinfo.Version=0.1.7`, so `spawn-node version` and the beat's `node_version` report the release version alongside the stamped commit SHA.
+Following is enabled only under systemd (`$INVOCATION_ID` set), because the swap relies on `Restart=always` to come back; set `SPAWN_NODE_AUTO_UPGRADE=off` (also `0`, `false`, `no`, `disabled`) in `~/.config/spawn/node.env` for a node that must not follow releases, or `=on` (`1`/`true`/`yes`/`enabled`) to force it for a hand-run daemon. The fleet-wide kill switch is the owner command `spawn node release off`, after which answers stop carrying `release`. Release builds stamp `buildinfo.Version` from the tag: `scripts/build-release.sh --tag v0.1.30` (or `RELEASE_TAG`, else the latest git tag) passes `-X ...buildinfo.Version=0.1.30`, so `spawn-node version` and the beat's `node_version` report the release version alongside the stamped commit SHA.
 ## Hot reload and detached agent adoption (PR-C2)
 
 `spawn-node#32` PR-C2 keeps live agent turns alive across a worker handover. Agent panes run under the resident `spawn-hc` in their own long-lived `hc-*` cgroup units, so they survive the worker process exiting; the worker reconnects to them on the next boot instead of killing and restarting the turn.
@@ -138,6 +142,39 @@ Following is enabled only under systemd (`$INVOCATION_ID` set), because the swap
 - **Crash-safe resume / checkpoints**: agent grants accept `inputs.snapshot_digest` (`sha256:<64hex>`); before the engine starts the executor calls the injected `SnapshotMaterializer` seam, wired in the daemon to `cassync` (`PullSnapshot` + `Materialize` from the node's D6 CAS) into the job's `snapshot/` directory, and that directory is genuinely the engine's working directory: runtime-2 passes `--snapshot-dir <job>/snapshot` to `agent-wrap` (the jail binds it read-write), and wrap runs the engine with `cmd.Dir` equal to the materialized tree, skipping the git clone/checkout (CAS tree capture excludes `.git`) while still unpacking the context pack and writing an outcome handoff. Ordinary workspace grants keep the `<tier>/ws` git mirror checkout and bundle hand-back. `prompt_mode:"resume"` with `resume_native_session_id` continues the same native Claude session via `--resume <id>` on a same-host restart. Checkpoints fire at **real turn boundaries**: every queued `model_usage` event enqueues the per-job serial checkpoint worker with a monotonic, manifest-continuing `TurnSeq` and the event's `source_event_id`; the `CheckpointPusher` seam calls `cassync.CaptureAndPushDelta` for the resolved workspace tree (the snapshot dir in snapshot mode, else `<tier>/ws`), and `r2Done` drains the worker and pushes one final quiesced boundary before cleanup (best-effort, bounded, logged — never the only checkpoint and never a hardcoded sequence). `PrepareHandover` persists `checkpoint_turn_seq`, `last_checkpoint_event_id`, `checkpoint_at_ms`, the latest `snapshot_digest`, the tail cursor/config/dirs and the signed grant in the manifest; `Adopt` restores the sequence and digest. These support same-host continuation and cross-host failover (`thinkseek/spawn#392-393`).
 
 The SIGUSR2 flow is covered by an end-to-end `cmd/spawn-node` test (real signal to the test process, manifest asserted). The r2 rework adds live integration tests that adopt a surviving pane over a real transcript and a signed fake gateway (CursorOffset seek resumes only the later lines into the live Pusher/e.live, offsets persist, appended turns follow, the manifest gains the live checkpoint state and the adopted job completes on pane end without a kill), a wrap test asserting the engine cwd is the materialized `--snapshot-dir`, and unit tests for turn-sequenced checkpoints, worker drain and manifest checkpoint/grant persistence.
+
+## Per-node Guardian & terminal bridge
+
+### Per-node Guardian
+
+Added in `v0.1.30` (`2d99ba31`, PR [#80](https://github.com/thinkseek/spawn-node/pull/80)): an optional `guardian` block in `--config` JSON (`internal/daemon/config.go`, `agentexec/guardian.go`) supervises one resident per-node Guardian agent inside `herdr-core`:
+
+```json
+{"guardian": {
+  "enabled": true,
+  "engine": "claude",
+  "command": "",
+  "args": [],
+  "model": "claude-sonnet-4-6",
+  "workdir": "/data/spawn-node/guardian",
+  "charter_file": "/etc/spawn/guardian-charter.md",
+  "env": {},
+  "adopt_session_id": "",
+  "backoff_min_ms": 10000,
+  "backoff_max_ms": 300000
+}}
+```
+
+- **Validation & DB boundary**: when `enabled: true`, at least one of `engine`, `command`, or `adopt_session_id` is required; `workdir`, `charter_file`, and path-bearing `command` must be clean absolute paths below `/`; `backoff_min_ms` and `backoff_max_ms` must be non-negative with `backoff_max_ms >= backoff_min_ms` (defaults `10000` / `300000` ms, 10 s poll); `env` rejects any `*DATABASE_URL*`, `PGPASSWORD`, or `PGPASSFILE` key (plus empty keys or `=` / NUL bytes). `workdir` defaults to `<root>/guardian` and is protected from node GC; if `<workdir>/CHARTER.md` is absent, `GuardianManager` creates it (`0600` in a `0700` dir) from `charter_file` or a built-in charter and exports `SPAWN_GUARDIAN_CHARTER`, `SPAWN_NODE_NAME`, `SPAWN_AGENT_ID`, `SPAWN_SESSION_ID` (and `SPAWN_GUARDIAN_MODEL` when set).
+- **Labels & adoption**: launched panes run in a `200×50` PTY stamped with `spawn_owner=spawn`, `spawn_role=node_guardian`, `spawn_node=<node>`, `spawn_agent_id=agent_guardian_<node>`, `spawn_session_id=session_guardian_<node>`, `spawn_terminal=guardian-<sanitized_node>`, and `spawn_workspace=agent_guardian_<node>:<workdir>`. On restart, `GuardianManager` adopts an existing live local pane matching `adopt_session_id` (against `spawn_workspace`, `spawn_session_id`, or `spawn_agent_id`) before matching `spawn_role=node_guardian` + `spawn_node=<node>`, and respawns with exponential backoff only if none is alive.
+- **SIGHUP hot reload**: `guardian` is reloadable (`config.reloaded`). Reloading while `enabled: true` and the pane is already `live` updates metadata (`engine`, `model`, `updated_at_ms`) in place without killing or restarting the healthy pane; state or terminal changes trigger an immediate bridge inventory refresh and `EdgeSync` heartbeat.
+- **`Heartbeat.guardian` (`GuardianBeat`)**: optional `guardian` object on `POST /node/v1/heartbeat` (`proto/messages.go`, omitted when `nil` so nodes without Guardian stay byte-identical) carrying `enabled`, closed `state` (`live` | `starting` | `restarting` | `degraded` | `disabled`), `agent_id`, `session_id`, `terminal_local`, `engine`, `model`, `pid`, `restarts`, `last_error` (redacted, `<= 240` bytes when emitted, validated `<= 512`), `activity` (sanitized/redacted, `<= 120` runes), and `updated_at_ms`. Under the 4 KiB heartbeat budget (`heartbeat/beat.go`), trimming drops lease `phase`/`elapsed_s` first, then `disks`/`root_disk_misuse`, and finally `guardian.activity`/`guardian.last_error` while preserving core `guardian` state and terminal identity.
+
+### Outbound terminal bridge & live status
+
+- **Signed outbound WebSocket**: `spawn-node run` dials `GET /node/v1/terminal-bridge` (subprotocol `spawn-node-bridge.v1`, `proto/terminal_bridge.go`, `agentobs/bridge.go`) using the pinned primary key (`VerifyBridgeUpgrade`). On `409 beat_first` it triggers an `EdgeSync` beat, and signed heartbeat acks (`OnAck`) wake reconnect backoff immediately. The bridge pushes `inventory` frames (`<= 256` `NodeTerminalSummary` entries) and serves `snapshot_req` (`RemoteRawSnapshot`), `attach_open` (`observe` read-only default or `interactive` bidirectional PTY with `WireData`/`WireCredit`/`WireClose`/`WireResize`; `spawn_managed_only` viewer scope refuses interactive attach with `403 forbidden_readonly` and external terminals with `403 forbidden_external`), and `rpc_req` (`terminal.send`, `terminal.keys`, `terminal.interrupt`, `terminal.wait`, `guardian.ensure`).
+- **Real-time `agent_status` & `NodeTerminalSummary.current_activity`**: `agentexec/observe_status.go` and `agentexec/observe_discover.go` extract live `agent_status` (closed enum `working` | `idle` | `blocked` | `unknown`) and optional `current_activity` (ANSI-stripped, secret-redacted, control-char-free, `<= 120` runes) across `herdr-core` panes, `tmux` panes (`tmux-*`), and actionable standalone host agent processes (`proc-*`, filtering out host plumbing and headless `agy acp` / `claude --*-format stream-json` workers) by combining terminal OSC status, descendant process-tree inspection (skipping sidecars like `mcp-server`, `language-server`, `keep-agent`), fresh (`<= 10m`, last `8 KiB`) JSONL transcript tails for `claude`, `agy`/`antigravity`, and `codex`, and screen/title approval/spinner cues.
+- **`guardian.ensure` bridge RPC**: node-scoped `rpc_req` with `command.method = "guardian.ensure"` accepts `local` equal to the sentinel `"_guardian"` (`proto.GuardianRPCLocal`), empty `""`, or a safe local terminal ID (non-guardian RPCs still reject `"_guardian"` and `""` with `400 invalid_params`). It allows `spawn_managed_only` and `all` scopes, rejects read-only scopes (`observe_only`, `observe`, `readonly`) with `403 forbidden_readonly`, calls `GuardianManager.EnsureNow` (bypassing backoff), forces an immediate bridge `inventory` refresh on success, and returns `{"method":"guardian.ensure","terminal":"<local>","status":"<state>"}` (or `409 guardian_disabled` / `503 guardian_unavailable`).
 
 ## Environment variables
 
@@ -156,6 +193,7 @@ The user units in [`deploy/systemd/`](./deploy/systemd/) wire the operator-facin
 | `SPAWN_NODE_GATEWAY_KEY_FILE` | `%h/.config/spawn/node-gateway.pk8` (`spawn-node-gw.service`) | Primary Ed25519 PKCS#8 key (mode `0600`, generated on first start if absent) for `front --serve node`; `--node-key-file`; required by the node role. |
 | `SPAWN_NODE_GATEWAY_CELLS` | `c0` (`spawn-node-gw.service`; code default `c0`) | Comma-separated cell IDs served by the node gateway; `--cells`; distinct from the enroll `--cell`. |
 | `SPAWN_HERDR_SOCKET` | Auto-discovered under `$XDG_RUNTIME_DIR/herdr-core` and sibling paths | Explicit herdr-core UDS endpoint for terminal RPC (`agentexec`); takes precedence over `HERDR_SOCKET` and the filesystem scan; also settable via the `herdr_socket` key in `node.json`. |
+| `SPAWN_KEEP_AGENT_SOCKET` | unset | Optional local `keep-agent` UDS path for per-job credential leasing (`keep_routes`); overrides `keep_agent_socket` in `node.json` and is overridden by `--keep-agent-socket`. |
 
 **Storage and artifacts.**
 
@@ -180,10 +218,12 @@ Grant and child-process environment names — the `AGENT_GRANT_ENV` allowlist an
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # 34 packages with tests (37 in all) at pin 4e11212b
+CGO_ENABLED=0 go test -count=1 ./...     # 42 Go packages, 39 with tests (v0.1.30, 2d99ba31)
+python3 -I scripts/check-docs.py
+python3 -I scripts/check-code-health.py --enforce --diff-base origin/main
 ```
 
-Census note (2026-12-02, Stage 3 arbitration ticket `node-doc-1`): the count is recomputed from tracked `.go` files with `git ls-tree -r` (excluding `testdata/` and dot/underscore path parts; a package counts as tested when its directory contains a `_test.go`): at pin `4e11212b9ea8ce39b27e97212259d3008273749e` the tree has **37 Go packages total, 34 with tests** (the three without `_test.go` are the test-helper packages `internal/fakegw`, `internal/fakehost` and `internal/testrepo`). The unmerged `feat/ar5c-agent-runtime` PR [#35](https://github.com/thinkseek/spawn-node/pull/35) at `fb11f61dad45938102508772181388789decbb88` reaches **38 packages / 35 with tests**; the README count will be refreshed again after that merge (tracked as deferred item D4).
+The three packages without `_test.go` are the test-helper packages `internal/fakegw`, `internal/fakehost`, and `internal/testrepo`. CI runs `go test` under ADR-012 (`umask 0077` with a `>= 90`-byte `TMPDIR` to exercise the 108-byte `sun_path` limit). Tests must isolate `herdr_socket` (never touch a host's live `spawn-hc` panes, `#71`).
 
 Race detector: `go test -race -count=1 ./...` on macOS. On Linux `-race` needs cgo, which the sandbox refuses, so leave out `sandbox` and the packages that import it:
 
@@ -203,5 +243,7 @@ go test ./device -run TestGoldenVectors -update
 
 ## Further reading
 
+- [Spawn Canonical Design Manual (`docs/SPAWN-MANUAL.tree.md`)](https://github.com/thinkseek/spawn/blob/main/docs/SPAWN-MANUAL.tree.md) in `thinkseek/spawn` — cross-repo design SSOT
+- [`AGENTS.md`](./AGENTS.md) — coding-agent invariants and mandatory verification gates
 - [Node protocol](https://github.com/thinkseek/spawn/blob/main/docs/node-protocol-v1.md) and [local IPC contract](https://github.com/thinkseek/spawn/blob/main/docs/spawn-ipc-v1.md) in `thinkseek/spawn`
 - `spawn node --help` on the primary: enroll tokens, list (version and build SHA per node), drain, revoke
