@@ -23,10 +23,12 @@ const (
 	WireClose          byte = 2
 	WireResize         byte = 3
 
-	MaxTerminalsPerPush = 256
-	MaxBridgeWSPayload  = 256 * 1024
-	MaxStreamIDLen      = 64
-	MaxSnapshotVTBytes  = 192 * 1024
+	MaxTerminalsPerPush       = 256
+	MaxBridgeWSPayload        = 256 * 1024
+	MaxStreamIDLen            = 64
+	MaxSnapshotVTBytes        = 192 * 1024
+	MaxScreenPreviewLines     = 8
+	MaxScreenPreviewLineChars = 96
 
 	// Bridge attach modes carried by BridgeFrame.Mode on attach_open. An
 	// empty Mode is treated as observe so older gateways keep working.
@@ -138,6 +140,7 @@ type NodeTerminalSummary struct {
 	Agent           *string           `json:"agent,omitempty"`
 	AgentStatus     string            `json:"agent_status"`
 	CurrentActivity *string           `json:"current_activity,omitempty"`
+	ScreenPreview   []string          `json:"screen_preview,omitempty"`
 	Turn            uint64            `json:"turn"`
 	Keep            bool              `json:"keep"`
 }
@@ -239,6 +242,11 @@ func EncodeInventoryFrame(seq uint64, terminals []NodeTerminalSummary) ([]byte, 
 			} else {
 				t.CurrentActivity = &clean
 			}
+		}
+		if len(t.ScreenPreview) > 0 {
+			t.ScreenPreview = SanitizeScreenPreviewLines(t.ScreenPreview)
+		} else {
+			t.ScreenPreview = nil
 		}
 		norm[i] = t
 	}
@@ -374,6 +382,125 @@ func SanitizeActivity(s string) string {
 		n++
 	}
 	return clean
+}
+
+// SanitizeScreenPreview cleans raw terminal text into at most
+// MaxScreenPreviewLines bottommost meaningful lines, each clamped to
+// MaxScreenPreviewLineChars runes. Callers should redact secrets first.
+func SanitizeScreenPreview(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	return SanitizeScreenPreviewLines(strings.Split(stripANSI(raw), "\n"))
+}
+
+// SanitizeScreenPreviewLines normalizes pre-split screen preview lines with
+// ANSI/control-rune stripping, divider filtering, bottom-N truncation, and
+// per-line rune clamping. Returns nil when no meaningful lines remain.
+func SanitizeScreenPreviewLines(lines []string) []string {
+	if len(lines) == 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(lines), MaxScreenPreviewLines))
+	for _, entry := range lines {
+		for _, seg := range strings.Split(stripANSI(entry), "\n") {
+			clean := strings.Map(func(r rune) rune {
+				if r == '\t' {
+					return ' '
+				}
+				if r == 0 || unicode.IsControl(r) {
+					return -1
+				}
+				return r
+			}, seg)
+			clean = strings.TrimRightFunc(clean, unicode.IsSpace)
+			if clean == "" || isScreenDividerLine(clean) {
+				continue
+			}
+			clean = strings.TrimRightFunc(clampRunes(clean, MaxScreenPreviewLineChars), unicode.IsSpace)
+			if clean == "" || isScreenDividerLine(clean) {
+				continue
+			}
+			out = append(out, clean)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	if len(out) > MaxScreenPreviewLines {
+		out = append([]string(nil), out[len(out)-MaxScreenPreviewLines:]...)
+	}
+	return out
+}
+
+func stripANSI(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0x1b && i+1 < len(s) {
+			switch s[i+1] {
+			case '[':
+				j := i + 2
+				for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
+					j++
+				}
+				for j < len(s) && s[j] >= 0x20 && s[j] <= 0x2f {
+					j++
+				}
+				if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+					i = j
+					continue
+				}
+			case ']':
+				j := i + 2
+				for j < len(s) && s[j] != 0x07 && s[j] != 0x1b {
+					j++
+				}
+				if j < len(s) && s[j] == 0x07 {
+					i = j
+					continue
+				}
+				if j+1 < len(s) && s[j] == 0x1b && s[j+1] == '\\' {
+					i = j + 1
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func clampRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i]
+		}
+		n++
+	}
+	return s
+}
+
+func isScreenDividerLine(s string) bool {
+	for _, r := range s {
+		if unicode.IsSpace(r) || (r >= '\u2500' && r <= '\u257f') {
+			continue
+		}
+		switch r {
+		case '-', '_', '=', '*', '·':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func headerHasToken(vals []string, want string) bool {

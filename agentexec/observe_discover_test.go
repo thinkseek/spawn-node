@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -507,5 +509,121 @@ func TestDeriveOriginSpawnManagedParity(t *testing.T) {
 				t.Fatalf("deriveOrigin(%v).Workspace = %q, want %q", tc.labels, gotWS, wantWS)
 			}
 		})
+	}
+}
+
+func TestHerdrListScreenPreviewRedactionAndTimeout(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "sp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "hc.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stopCh := make(chan struct{})
+	t.Cleanup(func() {
+		close(stopCh)
+		_ = ln.Close()
+	})
+
+	var deadReads atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				line, err := bufio.NewReader(conn).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+					Params map[string]any  `json:"params"`
+				}
+				if json.Unmarshal(line, &req) != nil {
+					return
+				}
+				switch req.Method {
+				case "terminal.list":
+					out, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"terminals": []map[string]any{
+						{"address": "live1", "pid": 101, "state": "live", "argv": []string{"claude"}},
+						{"address": "slow1", "pid": 102, "state": "live", "argv": []string{"codex"}},
+						{"address": "err1", "pid": 103, "argv": []string{"zsh"}},
+						{"address": "dead1", "pid": 104, "state": "finished", "exit_code": 0, "argv": []string{"zsh"}},
+					}}})
+					_, _ = conn.Write(append(out, '\n'))
+				case "terminal.read":
+					term, _ := req.Params["terminal"].(string)
+					switch term {
+					case "live1":
+						screen := strings.Join([]string{
+							"old1", "old2", "old3",
+							"────────────",
+							"line1", "line2", "line3", "line4", "line5", "line6",
+							"\x1b[31msk-ant-api03-coloredsecret987654\x1b[0m\x00",
+							strings.Repeat("x", 85) + " sk-ant-api03-tailsecret1234567890",
+						}, "\n")
+						out, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"text": screen}})
+						_, _ = conn.Write(append(out, '\n'))
+					case "slow1":
+						select {
+						case <-time.After(600 * time.Millisecond):
+						case <-stopCh:
+						}
+					case "err1":
+						_, _ = conn.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"error":{"code":-32000,"message":"boom","data":{"kind":"internal"}}}` + "\n"))
+					case "dead1":
+						deadReads.Add(1)
+					}
+				}
+			}(c)
+		}
+	}()
+
+	be := NewObserveBackendWithOptions(ObserveOptions{
+		DisableHostScan: true,
+		DiscoverHerdr:   func() []string { return []string{sock} },
+	})
+	start := time.Now()
+	list, err := be.List(context.Background())
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if elapsed >= 550*time.Millisecond {
+		t.Fatalf("slow pane blocked List for %s, expected ~150ms bound", elapsed)
+	}
+	if deadReads.Load() != 0 {
+		t.Fatalf("exited pane must not trigger ReadTerminal, got %d reads", deadReads.Load())
+	}
+	byLocal := map[string]proto.NodeTerminalSummary{}
+	for _, s := range list {
+		byLocal[s.Local] = s
+	}
+	prev := byLocal["live1"].ScreenPreview
+	if len(prev) != proto.MaxScreenPreviewLines {
+		t.Fatalf("live1 preview lines = %d (%#v), want %d", len(prev), prev, proto.MaxScreenPreviewLines)
+	}
+	joined := strings.Join(prev, "\n")
+	if strings.Contains(joined, "coloredsecret") || strings.Contains(joined, "tailsecret") || strings.Contains(joined, "sk-ant") || strings.Contains(joined, "\x1b") || strings.ContainsRune(joined, 0) {
+		t.Fatalf("live1 preview leaked secret/control: %q", joined)
+	}
+	if prev[6] != "[REDACTED]" || !strings.HasSuffix(prev[7], "[REDACTED]") || len([]rune(prev[7])) != proto.MaxScreenPreviewLineChars {
+		t.Fatalf("live1 redacted lines = (%q, %q, len=%d)", prev[6], prev[7], len([]rune(prev[7])))
+	}
+	for _, local := range []string{"slow1", "err1", "dead1"} {
+		if byLocal[local].ScreenPreview != nil {
+			t.Fatalf("%s ScreenPreview = %#v, want nil", local, byLocal[local].ScreenPreview)
+		}
 	}
 }

@@ -31,6 +31,8 @@ const (
 	carrierLabelKey, controlLabelKey, tmuxSessionKey         = "spawn.carrier", "spawn.control", "spawn.tmux_session"
 	herdrWireData, herdrWireCredit, herdrWireClose           = byte(0), byte(1), byte(2)
 	herdrWireResize                                          = byte(3)
+	herdrScreenPreviewTimeout                                = 150 * time.Millisecond
+	herdrScreenPreviewReadLines                              = 24
 )
 
 var (
@@ -373,7 +375,8 @@ func (b *ObserveBackend) listHerdr(ctx context.Context, pIdx *procIndex) ([]prot
 	owners := map[uint32]bool{}
 	var out []proto.NodeTerminalSummary
 	for _, sock := range b.opts.DiscoverHerdr() {
-		res, err := NewHerdrClient(sock).call(ctx, "terminal.list", map[string]any{"all": true})
+		c := NewHerdrClient(sock)
+		res, err := c.call(ctx, "terminal.list", map[string]any{"all": true})
 		if err != nil {
 			continue
 		}
@@ -393,7 +396,16 @@ func (b *ObserveBackend) listHerdr(ctx context.Context, pIdx *procIndex) ([]prot
 			if it.PID != nil && *it.PID > 0 {
 				owners[*it.PID] = true
 			}
-			out = append(out, herdrItemToSummaryWith(local, it, pIdx, b.opts.ReadAgentTail))
+			summary := herdrItemToSummaryWith(local, it, pIdx, b.opts.ReadAgentTail)
+			if summary.State.State == "live" && ctx.Err() == nil {
+				readCtx, cancel := context.WithTimeout(ctx, herdrScreenPreviewTimeout)
+				raw, err := c.ReadTerminal(readCtx, local, herdrScreenPreviewReadLines)
+				cancel()
+				if err == nil && raw != "" {
+					summary.ScreenPreview = proto.SanitizeScreenPreview(agentobs.RedactString(stripANSI(raw)))
+				}
+			}
+			out = append(out, summary)
 		}
 	}
 	return out, owners

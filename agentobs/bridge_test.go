@@ -332,6 +332,59 @@ func TestTerminalBridgeGuardianEnsureRefreshesInventory(t *testing.T) {
 	})
 }
 
+func TestTerminalBridgeScreenPreviewInventoryFlow(t *testing.T) {
+	var step atomic.Int32
+	backend := &stubBackend{
+		listFn: func() []proto.NodeTerminalSummary {
+			preview := []string{"\x1b[32mbuild ok\x1b[0m  ", "────"}
+			if step.Load() > 0 {
+				preview = []string{"tests passed"}
+			}
+			return []proto.NodeTerminalSummary{
+				{Local: "t1", Origin: proto.TerminalOrigin{Kind: "external"}, State: proto.TerminalLiveState{State: "live"}, AgentStatus: "working", ScreenPreview: preview},
+				{Local: "t2", Origin: proto.TerminalOrigin{Kind: "external"}, State: proto.TerminalLiveState{State: "live"}, AgentStatus: "idle", ScreenPreview: []string{"   "}},
+			}
+		},
+	}
+	nodePub, nodePriv, _ := ed25519.GenerateKey(nil)
+	gwPub, gwPriv, _ := ed25519.GenerateKey(nil)
+	signer := &stubSigner{priv: nodePriv, nodeID: proto.SHA256Hex(nodePub), boot: strings.Repeat("b", 32)}
+	doneCh := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, ok := hijackBridgeWS(t, w, r, nodePub, gwPub, gwPriv)
+		if !ok {
+			return
+		}
+		defer conn.Close()
+		op, raw, err := readMaskedClientFrame(rw.Reader)
+		if err != nil || op != wsOpText || !strings.Contains(string(raw), `"screen_preview":["build ok"]`) || strings.Count(string(raw), `"screen_preview"`) != 1 {
+			t.Errorf("init inventory = (%d, %q, %v)", op, raw, err)
+			close(doneCh)
+			return
+		}
+		step.Store(1)
+		expectTextFrame(t, rw.Reader, "updated preview", `"kind":"inventory"`, `"screen_preview":["tests passed"]`)
+		close(doneCh)
+	}))
+	defer srv.Close()
+	gw, err := transport.ParseGateway(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, err := NewTerminalBridge(BridgeConfig{Gateway: gw, Signer: signer, Primary: gwPub, Backend: backend, PollInterval: 20 * time.Millisecond, RefreshInterval: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go br.Run(ctx)
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("screen_preview bridge test timed out")
+	}
+}
+
 func readMaskedClientFrame(br *bufio.Reader) (byte, []byte, error) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil {
