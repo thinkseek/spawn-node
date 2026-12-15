@@ -765,6 +765,7 @@ func (j *Job) buildWorkerEnv(tmpDir string) ([]string, map[string]string, error)
 	for k, v := range j.g.Env {
 		envMap[k] = v
 	}
+	applyClaudeEnvDefaults(envMap, j.in.Engine, j.engineBin)
 	if err := j.applyKeepEnv(envMap); err != nil {
 		return nil, nil, err
 	}
