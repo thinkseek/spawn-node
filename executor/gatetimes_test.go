@@ -318,7 +318,8 @@ func TestGateTimesReadOnlyBindAndShards(t *testing.T) {
 		h.exec.cfg.GateTimesDir = dir
 		spy := &planSpy{}
 		h.exec.cfg.Launcher = spy
-		h.exec.SetGateSlots(8) // 192 cores, 8 slots: 24 jobs
+		h.exec.cfg.Cores = 192 // not the host's: 8 slots below give 24 jobs on any machine
+		h.exec.SetGateSlots(8)
 		writeFile(t, filepath.Join(dir, gateTimesRoot, "candidate.012.sh"), "1234")
 		ctl := h.controller(fakeGate{Verdict: ptr(`{"v":1,"verdict":"accepted"}`)}, map[string]testrepo.File{"scripts/rsi/gate.sh": {Body: gateTimesGate, Exec: true}})
 		g := h.grant(1, ctl, 60, func(g *proto.Grant) { delete(g.Env, "SPAWN_GATE_JOBS") })
