@@ -688,7 +688,8 @@ func Run(ctx context.Context, o Options) error {
 	holds := n.Syncer.Holds()
 	agentTargetCache := filepath.Join(o.Root, "target-cache", "agent")
 	gateTargetCache := filepath.Join(o.Root, "target-cache", "gate")
-	for _, d := range []string{agentTargetCache, gateTargetCache} {
+	gateTimesDir := filepath.Join(o.Root, "gate-times")
+	for _, d := range []string{agentTargetCache, gateTargetCache, gateTimesDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return err
 		}
@@ -700,6 +701,7 @@ func Run(ctx context.Context, o Options) error {
 		Path: c.GatePath, Home: home, RustupHome: rustupHome, GatePGBin: c.GatePGBin,
 		GateCapMB: c.GateCapMB, TmpfsBudgetMB: base.TmpfsBudgetMB, MinFreeGB: c.MinFreeGB,
 		GateTargetCache:        gateTargetCache,
+		GateTimesDir:           gateTimesDir,
 		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
 		Logf:                   logf,
 		IncludeTelemetryInMeta: true,

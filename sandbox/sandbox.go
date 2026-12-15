@@ -24,8 +24,8 @@
 //     sets PR_SET_NO_NEW_PRIVS, verifies both from /proc/self/status, and
 //     asserts the masks again without capabilities;
 //  6. runs the gate as its child (inheriting nothing), waits, and reads the
-//     verdict file before the namespace — and with it the tmpfs — ends; it
-//     reports the facts on a status pipe.
+//     verdict file (and the plan's HarvestDir) before the namespace — and
+//     with it the tmpfs — ends; it reports them on a status pipe.
 //
 // Everywhere else (and in tests) the Direct launcher runs the same plan on
 // a plain directory with no isolation at all; the daemon refuses it unless
@@ -135,6 +135,10 @@ type Plan struct {
 	Env         []string      `json:"env"`
 	Dir         string        `json:"dir"`     // relative to the slot; "" is the slot
 	Verdict     string        `json:"verdict"` // relative to the slot
+	// HarvestDir is a directory in the slot (relative to it; "" none) whose
+	// files the helper reports in Outcome.Harvest as the gate ends, before
+	// the slot's tmpfs ends with the namespace (ReadHarvestDir's limits).
+	HarvestDir string `json:"harvest_dir,omitempty"`
 }
 
 // Validate checks the plan's shape (all relative paths stay in the slot).
@@ -170,6 +174,9 @@ func (p *Plan) Validate() error {
 	}
 	if p.Dir != "" {
 		rel = append(rel, p.Dir)
+	}
+	if p.HarvestDir != "" {
+		rel = append(rel, p.HarvestDir)
 	}
 	for _, r := range rel {
 		if !mirror.ValidRelDir(r) {
@@ -223,6 +230,9 @@ type Outcome struct {
 	HasVerdict   bool   `json:"has_verdict"`
 	WrapperError string `json:"wrapper_error,omitempty"`
 	Detail       string `json:"detail,omitempty"`
+	// Harvest is what the helper read of the plan's HarvestDir as the gate
+	// ended (see ReadHarvestDir); nil when it held nothing to report.
+	Harvest map[string][]byte `json:"harvest,omitempty"`
 }
 
 // Launcher starts plans.

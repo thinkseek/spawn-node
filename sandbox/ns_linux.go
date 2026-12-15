@@ -37,7 +37,7 @@ const (
 	statusFD, planFD        = 4, 3
 	defaultCapLastCap       = 40
 	maxPlanBytes            = 1 << 20
-	maxStatusBytes          = 256 << 10
+	maxStatusBytes          = 512 << 10 // one status: a verdict (64 KiB) and a harvest (96 KiB), both base64
 	helperSubcommand        = "sandbox-init"
 	helperExecutable        = "/proc/self/exe"
 	stRelatime              = 4096
@@ -401,6 +401,11 @@ func RunInit() int {
 	// verdict and dissolving tmpfs.
 	ReapDescendants(os.Getpid(), 2*time.Second)
 	o.Verdict, o.HasVerdict = readVerdict(plan.at(plan.Verdict))
+	// A slot on tmpfs (L0) ends with this namespace: what the node asked of
+	// it goes with the verdict, over the same pipe.
+	if o.ExitCode != nil && *o.ExitCode == 0 && o.HasVerdict && plan.HarvestDir != "" {
+		o.Harvest = ReadHarvestDir(plan.at(plan.HarvestDir))
+	}
 	report(o)
 	return 0
 }
