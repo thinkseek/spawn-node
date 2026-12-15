@@ -348,6 +348,32 @@ func ValidatePower(p *PowerTelemetry) error {
 // in bytes (mb << 20) fits int64: 2^43-1 MB, under MaxWireSize.
 const MaxTmpfsBudgetMB = math.MaxInt64 >> 20
 
+// MaxGuardianActivityChars bounds GuardianBeat.Activity and NodeTerminalSummary.CurrentActivity.
+const MaxGuardianActivityChars = 120
+
+// ValidateGuardian enforces closed state vocabulary and bounds on GuardianBeat.
+func ValidateGuardian(g *GuardianBeat) error {
+	if g == nil {
+		return nil
+	}
+	switch g.State {
+	case GuardianStateLive, GuardianStateStarting, GuardianStateRestarting, GuardianStateDegraded, GuardianStateDisabled:
+	default:
+		return fmt.Errorf("guardian.state %q invalid", g.State)
+	}
+	switch {
+	case g.TerminalLocal != "" && !IsSafeLocalTerminal(g.TerminalLocal):
+		return fmt.Errorf("guardian.terminal_local %q invalid", g.TerminalLocal)
+	case g.UpdatedAtMs < 0:
+		return errors.New("guardian.updated_at_ms must be non-negative")
+	case strings.ContainsRune(g.Activity, 0) || utf8.RuneCountInString(g.Activity) > MaxGuardianActivityChars:
+		return errors.New("guardian.activity invalid or too long")
+	case strings.ContainsRune(g.LastError, 0) || len(g.LastError) > 512:
+		return errors.New("guardian.last_error invalid or too long")
+	}
+	return nil
+}
+
 // ValidateHeartbeat validates required fields, digests, job IDs, power
 // bounds, the optional build_sha/node_version, and the optional readiness
 // and storage telemetry.
@@ -391,6 +417,9 @@ func ValidateHeartbeat(hb Heartbeat) error {
 		return fmt.Errorf("heartbeat: %w", err)
 	}
 	if err := ValidateHotReload(hb.HotReload); err != nil {
+		return fmt.Errorf("heartbeat: %w", err)
+	}
+	if err := ValidateGuardian(hb.Guardian); err != nil {
 		return fmt.Errorf("heartbeat: %w", err)
 	}
 	if err := ValidateUnready(hb.State, hb.UnreadyReasons); err != nil {

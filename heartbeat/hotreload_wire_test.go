@@ -61,3 +61,28 @@ func TestHotReloadReportNilOmitsBlock(t *testing.T) {
 		t.Fatal("decoded beat unexpectedly carried hot_reload")
 	}
 }
+
+func TestGuardianBeatWireAndOmission(t *testing.T) {
+	pid := uint32(4242)
+	gb := &proto.GuardianBeat{Enabled: true, State: proto.GuardianStateLive, AgentID: "agent_guardian_n1", SessionID: "session_guardian_n1", TerminalLocal: "t9", Engine: "claude", Model: "opus", PID: &pid, Activity: "待命", UpdatedAtMs: 1795600000000}
+	for _, want := range []*proto.GuardianBeat{gb, nil} {
+		var saw atomic.Bool
+		h := newHarness(t, opts{cfg: func(c *Config) {
+			if want != nil {
+				c.GuardianReport = func() *proto.GuardianBeat { return want }
+			}
+		}})
+		h.gw.OnBeat = func(_ proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
+			hasKey := strings.Contains(string(raw), `"guardian"`)
+			if want != nil && hb.Guardian != nil && hb.Guardian.State == proto.GuardianStateLive && hb.Guardian.TerminalLocal == "t9" && hb.Guardian.PID != nil && *hb.Guardian.PID == 4242 && hasKey {
+				saw.Store(true)
+			} else if want == nil && hb.Guardian == nil && !hasKey {
+				saw.Store(true)
+			}
+			return h.gw.Ack(proto.Ack{NextBeatMs: 1000, LeaseTTLS: 90})
+		}
+		if out := h.loop.cycle(context.Background(), proto.EdgeBoot); out.kind != beatOK || !saw.Load() {
+			t.Fatalf("guardian=%v cycle=%+v saw=%v", want != nil, out, saw.Load())
+		}
+	}
+}

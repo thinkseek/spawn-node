@@ -59,8 +59,9 @@ type BridgeConfig struct {
 }
 
 type TerminalBridge struct {
-	cfg    BridgeConfig
-	wakeCh chan struct{}
+	cfg       BridgeConfig
+	wakeCh    chan struct{}
+	invWakeCh chan struct{}
 }
 
 func NewTerminalBridge(cfg BridgeConfig) (*TerminalBridge, error) {
@@ -78,7 +79,18 @@ func NewTerminalBridge(cfg BridgeConfig) (*TerminalBridge, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	return &TerminalBridge{cfg: cfg, wakeCh: make(chan struct{}, 1)}, nil
+	return &TerminalBridge{cfg: cfg, wakeCh: make(chan struct{}, 1), invWakeCh: make(chan struct{}, 1)}, nil
+}
+
+// RefreshInventory wakes the active bridge session to push fresh inventory immediately.
+func (b *TerminalBridge) RefreshInventory() {
+	if b == nil || b.invWakeCh == nil {
+		return
+	}
+	select {
+	case b.invWakeCh <- struct{}{}:
+	default:
+	}
 }
 
 // Notify breaks an active reconnect backoff immediately (for example after a
@@ -151,12 +163,12 @@ func (b *TerminalBridge) runOnce(ctx context.Context) error {
 		}
 	}()
 	initCtx, initCancel := context.WithTimeout(sCtx, defaultBridgeInitInvTimeout)
-	initFrame, err := s.pushInventory(initCtx, 1)
+	err = s.refreshInventory(initCtx, true, true)
 	initCancel()
 	if err != nil {
 		return err
 	}
-	go s.inventoryAndPingLoop(sCtx, initFrame)
+	go s.inventoryAndPingLoop(sCtx)
 	for {
 		op, pl, err := ws.ReadMessage(proto.MaxBridgeWSPayload)
 		if err != nil {
@@ -186,10 +198,14 @@ type bridgeStreamEntry struct {
 }
 
 type bridgeSession struct {
-	b        *TerminalBridge
-	ws       *wsConn
-	streamMu sync.Mutex
-	streams  map[string]*bridgeStreamEntry
+	b         *TerminalBridge
+	ws        *wsConn
+	streamMu  sync.Mutex
+	streams   map[string]*bridgeStreamEntry
+	invMu     sync.Mutex
+	invSeq    uint64
+	lastTerms []byte
+	lastPush  time.Time
 }
 
 func (s *bridgeSession) closeAllStreams() {
@@ -213,36 +229,22 @@ func (s *bridgeSession) removeStream(id string) {
 	}
 }
 
-func (s *bridgeSession) inventoryAndPingLoop(ctx context.Context, lastRaw []byte) {
+func (s *bridgeSession) inventoryAndPingLoop(ctx context.Context) {
 	pollT, pingT := time.NewTicker(s.b.cfg.PollInterval), time.NewTicker(defaultBridgePingInterval)
 	defer pollT.Stop()
 	defer pingT.Stop()
-	var seq uint64 = 1
-	lastTerms := termsBody(lastRaw)
-	lastPush := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-pollT.C:
-			list, err := s.b.cfg.Backend.List(ctx)
-			if err != nil {
-				continue
-			}
-			seq++
-			next, err := proto.EncodeInventoryFrame(seq, list)
-			if err != nil {
-				continue
-			}
-			nextTerms := termsBody(next)
-			if time.Since(lastPush) < s.b.cfg.RefreshInterval && bytes.Equal(lastTerms, nextTerms) {
-				seq--
-				continue
-			}
-			if s.ws.WriteText(next) != nil {
+			if s.refreshInventory(ctx, false, false) != nil {
 				return
 			}
-			lastTerms, lastPush = nextTerms, time.Now()
+		case <-s.b.invWakeCh:
+			if s.refreshInventory(ctx, true, false) != nil {
+				return
+			}
 		case <-pingT.C:
 			ts := uint64(time.Now().UnixMilli())
 			s.sendJSON(proto.BridgeFrame{Kind: "ping", TsMs: &ts})
@@ -258,16 +260,33 @@ func termsBody(raw []byte) []byte {
 	return v.Terminals
 }
 
-func (s *bridgeSession) pushInventory(ctx context.Context, seq uint64) ([]byte, error) {
+func (s *bridgeSession) refreshInventory(ctx context.Context, force, init bool) error {
 	list, err := s.b.cfg.Backend.List(ctx)
 	if err != nil {
+		if !init {
+			return nil
+		}
 		list = []proto.NodeTerminalSummary{}
 	}
-	raw, err := proto.EncodeInventoryFrame(seq, list)
+	s.invMu.Lock()
+	defer s.invMu.Unlock()
+	nextSeq := s.invSeq + 1
+	next, err := proto.EncodeInventoryFrame(nextSeq, list)
 	if err != nil {
-		return nil, err
+		if init {
+			return err
+		}
+		return nil
 	}
-	return raw, s.ws.WriteText(raw)
+	nextTerms := termsBody(next)
+	if !force && time.Since(s.lastPush) < s.b.cfg.RefreshInterval && bytes.Equal(s.lastTerms, nextTerms) {
+		return nil
+	}
+	if err := s.ws.WriteText(next); err != nil {
+		return err
+	}
+	s.invSeq, s.lastTerms, s.lastPush = nextSeq, nextTerms, time.Now()
+	return nil
 }
 
 func (s *bridgeSession) sendJSON(frame proto.BridgeFrame) {
@@ -289,11 +308,18 @@ func (s *bridgeSession) handleFrame(ctx context.Context, f proto.BridgeFrame) {
 		}()
 	case "rpc_req":
 		go func() {
-			if !proto.IsSafeStreamID(f.ID) || !proto.IsSafeLocalTerminal(f.Local) || f.Command == nil {
+			isEnsure := f.Command != nil && f.Command.Method == "guardian.ensure"
+			localOK := proto.IsSafeLocalTerminal(f.Local) || (isEnsure && (f.Local == "" || f.Local == proto.GuardianRPCLocal))
+			if !proto.IsSafeStreamID(f.ID) || !localOK || f.Command == nil {
 				s.sendJSON(proto.BridgeFrame{Kind: "rpc_resp", ID: f.ID, Error: &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: "invalid rpc request"}})
 				return
 			}
 			res, rpcErr := s.b.cfg.Backend.Rpc(ctx, f.Local, f.Scope, *f.Command)
+			if isEnsure && rpcErr == nil {
+				invCtx, cancel := context.WithTimeout(ctx, defaultBridgeInitInvTimeout)
+				_ = s.refreshInventory(invCtx, true, false)
+				cancel()
+			}
 			s.sendJSON(proto.BridgeFrame{Kind: "rpc_resp", ID: f.ID, Result: res, Error: rpcErr})
 		}()
 	case "attach_open":

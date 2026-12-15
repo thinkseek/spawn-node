@@ -35,7 +35,7 @@ var reloadableKeys = map[string]bool{
 	"agent_engines": true, "gate_cap_mb": true, "min_free_gb": true,
 	"root_min_free_gb": true, "work_min_free_gb": true, "mem_min_free_gb": true,
 	"gc_quotas": true, "tmpfs_budget_mb": true, "agent_engine_homes": true,
-	"peer_mirrors": true, "agent_engine_models": true,
+	"peer_mirrors": true, "agent_engine_models": true, "guardian": true,
 }
 
 // specKeys rebuild the advertised spec (BaseSpec, agent probes) and are
@@ -342,6 +342,9 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	n.policyMu.Unlock()
 	if n.Fetcher != nil {
 		n.Fetcher.SetPeerMirrors(next.PeerMirrors)
+	}
+	if n.Guardian != nil {
+		n.Guardian.UpdateConfig(next.Guardian, mergeEngineMaps(next.AgentEngines, st.engines))
 	}
 	if st.eff != nil {
 		// The rebuilt spec carries the reloaded labels (a labels change is a

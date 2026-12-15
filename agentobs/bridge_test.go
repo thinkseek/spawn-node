@@ -66,9 +66,14 @@ func (f *fakeAttach) Close() {
 
 type stubBackend struct {
 	attach *fakeAttach
+	listFn func() []proto.NodeTerminalSummary
+	rpcFn  func(proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError)
 }
 
 func (b *stubBackend) List(context.Context) ([]proto.NodeTerminalSummary, error) {
+	if b.listFn != nil {
+		return b.listFn(), nil
+	}
 	return []proto.NodeTerminalSummary{{Local: "t1", Origin: proto.TerminalOrigin{Kind: "external"}, State: proto.TerminalLiveState{State: "live"}, AgentStatus: "unknown"}}, nil
 }
 
@@ -77,7 +82,10 @@ func (b *stubBackend) Snapshot(context.Context, string, proto.BridgeScope) (*pro
 	return &proto.RemoteRawSnapshot{Local: "t1", Origin: proto.TerminalOrigin{Kind: "external"}, State: proto.TerminalLiveState{State: "live"}, Cols: 80, Rows: 24, RawText: &txt, AgentStatus: "unknown"}, nil
 }
 
-func (b *stubBackend) Rpc(context.Context, string, proto.BridgeScope, proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+func (b *stubBackend) Rpc(_ context.Context, _ string, _ proto.BridgeScope, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	if b.rpcFn != nil {
+		return b.rpcFn(cmd)
+	}
 	turn := uint64(1)
 	return &proto.BridgeRpcResult{Method: "terminal.send", Turn: &turn}, nil
 }
@@ -91,72 +99,25 @@ func (b *stubBackend) Attach(_ context.Context, _ string, _ proto.BridgeScope, _
 }
 
 func TestTerminalBridgeSessionFlow(t *testing.T) {
-	nodePub, nodePriv, _ := ed25519.GenerateKey(nil)
-	gwPub, gwPriv, _ := ed25519.GenerateKey(nil)
-	signer := &stubSigner{priv: nodePriv, nodeID: proto.SHA256Hex(nodePub), boot: strings.Repeat("b", 32)}
 	backend := &stubBackend{attach: &fakeAttach{}}
-
-	doneCh := make(chan struct{})
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rawReq := &proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header}
-		env, err := proto.CheckRequest(rawReq, nodePub)
-		if err != nil {
-			t.Errorf("CheckRequest: %v", err)
-			w.WriteHeader(400)
-			return
-		}
-		st := uint64(1795600000123)
-		sig, _ := (proto.RespInput{Status: 101, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: st, BodySHA256Hex: proto.EmptySHA256Hex}).Sign(gwPriv)
-		h := w.Header()
-		h.Set("Upgrade", "websocket")
-		h.Set("Connection", "Upgrade")
-		h.Set("Sec-WebSocket-Accept", proto.WSAcceptKey(r.Header.Get("Sec-WebSocket-Key")))
-		h.Set("Sec-WebSocket-Protocol", proto.BridgeWSSubprotocol)
-		h.Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
-		h.Set(proto.HeaderPrimarySig, sig)
-		h.Set(proto.HeaderServerTimeMs, "1795600000123")
-		hj, ok := w.(http.Hijacker)
-		if !ok {
-			t.Fatal("no hijacker")
-		}
-		conn, rw, err := hj.Hijack()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
-		_ = h.Write(rw)
-		_, _ = rw.WriteString("\r\n")
-		_ = rw.Flush()
-
-		op, inv, err := readMaskedClientFrame(rw.Reader)
-		if err != nil || op != wsOpText || !strings.Contains(string(inv), `"kind":"inventory"`) {
-			t.Errorf("initial frame = (%d, %q, %v)", op, inv, err)
+	runBridgeSessionTest(t, backend, func(rw *bufio.ReadWriter) {
+		if !expectTextFrame(t, rw.Reader, "init", `"kind":"inventory"`) {
 			return
 		}
 		writeServerFrame(rw, wsOpText, []byte(`{"kind":"snapshot_req","id":"r1","local":"t1","scope":"all"}`))
-		op, snapResp, err := readMaskedClientFrame(rw.Reader)
-		if err != nil || op != wsOpText || !strings.Contains(string(snapResp), `"snapshot"`) {
-			t.Errorf("snapshot resp = (%d, %q, %v)", op, snapResp, err)
+		if !expectTextFrame(t, rw.Reader, "snapshot", `"snapshot"`) {
 			return
 		}
 		writeServerFrame(rw, wsOpText, []byte(`{"kind":"rpc_req","id":"rpc1","local":"t1","scope":"all","command":{"method":"terminal.send","text":"hi"}}`))
-		op, rpcResp, err := readMaskedClientFrame(rw.Reader)
-		if err != nil || op != wsOpText || !strings.Contains(string(rpcResp), `"rpc_resp"`) || !strings.Contains(string(rpcResp), `"turn":1`) {
-			t.Errorf("rpc resp = (%d, %q, %v)", op, rpcResp, err)
+		if !expectTextFrame(t, rw.Reader, "rpc", `"rpc_resp"`, `"turn":1`) {
 			return
 		}
 		writeServerFrame(rw, wsOpText, []byte(`{"kind":"ping","ts_ms":42}`))
-		op, pongResp, err := readMaskedClientFrame(rw.Reader)
-		if err != nil || op != wsOpText || !strings.Contains(string(pongResp), `"pong"`) || !strings.Contains(string(pongResp), `"ts_ms":42`) {
-			t.Errorf("pong resp = (%d, %q, %v)", op, pongResp, err)
+		if !expectTextFrame(t, rw.Reader, "pong", `"pong"`, `"ts_ms":42`) {
 			return
 		}
 		writeServerFrame(rw, wsOpText, []byte(`{"kind":"attach_open","stream_id":"s1","local":"t1","scope":"all","cols":80,"rows":24}`))
-		_, readyRaw, _ := readMaskedClientFrame(rw.Reader)
-		if !strings.Contains(string(readyRaw), `"attach_ready"`) {
-			t.Errorf("expected attach_ready, got %q", readyRaw)
-		}
+		expectTextFrame(t, rw.Reader, "attach_ready", `"attach_ready"`)
 		op, binRaw, _ := readMaskedClientFrame(rw.Reader)
 		sid, wt, pl, err := proto.DecodeBridgeBinaryFrame(binRaw)
 		if op != wsOpBinary || err != nil || sid != "s1" || wt != proto.WireData || string(pl) != "stream-bytes" {
@@ -165,27 +126,7 @@ func TestTerminalBridgeSessionFlow(t *testing.T) {
 		writeServerFrame(rw, wsOpText, []byte(`{"kind":"attach_credit","stream_id":"s1","bytes":64}`))
 		writeServerFrame(rw, wsOpText, []byte(`{"kind":"attach_close","stream_id":"s1","reason":"done"}`))
 		time.Sleep(30 * time.Millisecond)
-		close(doneCh)
-	}))
-	defer srv.Close()
-
-	gw, err := transport.ParseGateway(srv.URL, srv.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	br, err := NewTerminalBridge(BridgeConfig{Gateway: gw, Signer: signer, Primary: gwPub, Backend: backend})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	go br.Run(ctx)
-	select {
-	case <-doneCh:
-	case <-time.After(3 * time.Second):
-		cancel()
-		t.Fatal("bridge test timed out")
-	}
-	cancel()
+	})
 	backend.attach.mu.Lock()
 	defer backend.attach.mu.Unlock()
 	if len(backend.attach.credits) != 1 || backend.attach.credits[0] != 64 || !backend.attach.closed {
@@ -224,28 +165,11 @@ func TestTerminalBridge409BeatFirstWakesOnNotify(t *testing.T) {
 			_, _ = w.Write(body)
 			return
 		}
-		sig, _ := (proto.RespInput{Status: 101, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: st, BodySHA256Hex: proto.EmptySHA256Hex}).Sign(gwPriv)
-		h := w.Header()
-		h.Set("Upgrade", "websocket")
-		h.Set("Connection", "Upgrade")
-		h.Set("Sec-WebSocket-Accept", proto.WSAcceptKey(r.Header.Get("Sec-WebSocket-Key")))
-		h.Set("Sec-WebSocket-Protocol", proto.BridgeWSSubprotocol)
-		h.Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
-		h.Set(proto.HeaderPrimarySig, sig)
-		h.Set(proto.HeaderServerTimeMs, "1795600000123")
-		hj, ok := w.(http.Hijacker)
+		conn, rw, ok := hijackBridgeWS(t, w, r, nodePub, gwPub, gwPriv)
 		if !ok {
-			t.Fatal("no hijacker")
-		}
-		conn, rw, err := hj.Hijack()
-		if err != nil {
 			return
 		}
 		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
-		_ = h.Write(rw)
-		_, _ = rw.WriteString("\r\n")
-		_ = rw.Flush()
 		op, inv, err := readMaskedClientFrame(rw.Reader)
 		if err != nil || op != wsOpText || !strings.Contains(string(inv), `"kind":"inventory"`) {
 			t.Errorf("initial frame after 409 recovery = (%d, %q, %v)", op, inv, err)
@@ -292,6 +216,120 @@ func TestTerminalBridge409BeatFirstWakesOnNotify(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("bridge did not reconnect immediately after Notify()")
 	}
+}
+
+func hijackBridgeWS(t *testing.T, w http.ResponseWriter, r *http.Request, nodePub, gwPub ed25519.PublicKey, gwPriv ed25519.PrivateKey) (io.Closer, *bufio.ReadWriter, bool) {
+	t.Helper()
+	env, err := proto.CheckRequest(&proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header}, nodePub)
+	if err != nil {
+		t.Errorf("CheckRequest: %v", err)
+		w.WriteHeader(400)
+		return nil, nil, false
+	}
+	sig, _ := (proto.RespInput{Status: 101, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: 1795600000123, BodySHA256Hex: proto.EmptySHA256Hex}).Sign(gwPriv)
+	h := w.Header()
+	h.Set("Upgrade", "websocket")
+	h.Set("Connection", "Upgrade")
+	h.Set("Sec-WebSocket-Accept", proto.WSAcceptKey(r.Header.Get("Sec-WebSocket-Key")))
+	h.Set("Sec-WebSocket-Protocol", proto.BridgeWSSubprotocol)
+	h.Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
+	h.Set(proto.HeaderPrimarySig, sig)
+	h.Set(proto.HeaderServerTimeMs, "1795600000123")
+	conn, rw, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return nil, nil, false
+	}
+	_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+	_ = h.Write(rw)
+	_, _ = rw.WriteString("\r\n")
+	_ = rw.Flush()
+	return conn, rw, true
+}
+
+func runBridgeSessionTest(t *testing.T, backend BridgeBackend, handle func(*bufio.ReadWriter)) {
+	t.Helper()
+	nodePub, nodePriv, _ := ed25519.GenerateKey(nil)
+	gwPub, gwPriv, _ := ed25519.GenerateKey(nil)
+	signer := &stubSigner{priv: nodePriv, nodeID: proto.SHA256Hex(nodePub), boot: strings.Repeat("b", 32)}
+	doneCh := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, ok := hijackBridgeWS(t, w, r, nodePub, gwPub, gwPriv)
+		if !ok {
+			return
+		}
+		defer conn.Close()
+		handle(rw)
+		close(doneCh)
+	}))
+	defer srv.Close()
+	gw, err := transport.ParseGateway(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, err := NewTerminalBridge(BridgeConfig{Gateway: gw, Signer: signer, Primary: gwPub, Backend: backend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go br.Run(ctx)
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("bridge test timed out")
+	}
+}
+
+func expectTextFrame(t *testing.T, br *bufio.Reader, label string, wants ...string) bool {
+	t.Helper()
+	op, raw, err := readMaskedClientFrame(br)
+	for _, sub := range wants {
+		if err != nil || op != wsOpText || !strings.Contains(string(raw), sub) {
+			t.Errorf("%s: got (%d, %q, %v), missing %q", label, op, raw, err, sub)
+			return false
+		}
+	}
+	return true
+}
+
+func TestTerminalBridgeGuardianEnsureRefreshesInventory(t *testing.T) {
+	var ensured atomic.Bool
+	var rpcCalls atomic.Int32
+	backend := &stubBackend{
+		listFn: func() []proto.NodeTerminalSummary {
+			if !ensured.Load() {
+				return []proto.NodeTerminalSummary{}
+			}
+			act := "待命"
+			return []proto.NodeTerminalSummary{{Local: "g1", Origin: proto.TerminalOrigin{Kind: "spawn_managed", OwnerSession: "spawn", TerminalName: "guardian-n1"}, State: proto.TerminalLiveState{State: "live"}, AgentStatus: "idle", CurrentActivity: &act}}
+		},
+		rpcFn: func(cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+			rpcCalls.Add(1)
+			ensured.Store(true)
+			st := proto.GuardianStateLive
+			return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: "g1", Status: &st}, nil
+		},
+	}
+	runBridgeSessionTest(t, backend, func(rw *bufio.ReadWriter) {
+		if !expectTextFrame(t, rw.Reader, "init", `"terminals":[]`) {
+			return
+		}
+		// Non-guardian RPCs MUST still reject sentinel "_guardian" with HTTP 400.
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"rpc_req","id":"bad1","local":"_guardian","scope":"all","command":{"method":"terminal.send","text":"hi"}}`))
+		if !expectTextFrame(t, rw.Reader, "bad _guardian", `"id":"bad1"`, `"status":400`, `"invalid_params"`) || rpcCalls.Load() != 0 {
+			t.Errorf("unexpected rpcCalls=%d", rpcCalls.Load())
+			return
+		}
+		// Gateway sends local "_guardian" for guardian.ensure; empty local stays accepted.
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"rpc_req","id":"ge1","local":"_guardian","scope":"spawn_managed_only","command":{"method":"guardian.ensure"}}`))
+		if !expectTextFrame(t, rw.Reader, "inv(_guardian)", `"kind":"inventory"`, `"local":"g1"`, `"current_activity":"待命"`) ||
+			!expectTextFrame(t, rw.Reader, "resp(_guardian)", `"rpc_resp"`, `"terminal":"g1"`, `"status":"live"`) {
+			return
+		}
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"rpc_req","id":"ge2","local":"","scope":"all","command":{"method":"guardian.ensure"}}`))
+		expectTextFrame(t, rw.Reader, "inv(empty)", `"kind":"inventory"`)
+		expectTextFrame(t, rw.Reader, "resp(empty)", `"id":"ge2"`, `"terminal":"g1"`)
+	})
 }
 
 func readMaskedClientFrame(br *bufio.Reader) (byte, []byte, error) {

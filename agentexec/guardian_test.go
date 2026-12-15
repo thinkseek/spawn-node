@@ -1,0 +1,227 @@
+package agentexec
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/proto"
+)
+
+type fakeGuardianPane struct {
+	addr   string
+	labels map[string]string
+	pid    int
+	alive  bool
+}
+
+type fakeGuardianHerdr struct {
+	HerdrAPI
+	mu      sync.Mutex
+	panes   map[string]*fakeGuardianPane
+	nextID  int
+	runReqs []RunTerminalReq
+	killed  []string
+}
+
+func (f *fakeGuardianHerdr) KillTerminal(_ context.Context, addr string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.killed = append(f.killed, addr)
+	if p := f.panes[addr]; p != nil {
+		p.alive = false
+	}
+	return nil
+}
+
+func (f *fakeGuardianHerdr) ListTerminalLabels(context.Context) ([]LabeledTerminal, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]LabeledTerminal, 0, len(f.panes))
+	for _, p := range f.panes {
+		out = append(out, LabeledTerminal{Address: p.addr, Labels: p.labels})
+	}
+	return out, nil
+}
+
+func (f *fakeGuardianHerdr) GetTerminal(_ context.Context, addr string) (agentobs.HerdrTerminalInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p := f.panes[addr]; p != nil {
+		return agentobs.HerdrTerminalInfo{Address: p.addr, Alive: p.alive, PID: p.pid}, nil
+	}
+	return agentobs.HerdrTerminalInfo{}, &HerdrRefusedError{Method: "terminal.get", Kind: "not_found", Message: "missing"}
+}
+
+func (f *fakeGuardianHerdr) RunTerminal(_ context.Context, req RunTerminalReq) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runReqs = append(f.runReqs, req)
+	f.nextID++
+	addr := fmt.Sprintf("g%d", f.nextID)
+	f.panes[addr] = &fakeGuardianPane{addr: addr, labels: req.Labels, pid: 2000 + f.nextID, alive: true}
+	return addr, nil
+}
+
+func TestGuardianLifecycleAdoptAndEnsureRPC(t *testing.T) {
+	mkBin := func(name string) string {
+		p := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	root, bin, fh := t.TempDir(), mkBin("claude"), &fakeGuardianHerdr{panes: map[string]*fakeGuardianPane{}}
+	mgr := NewGuardianManager(GuardianOptions{NodeName: "n252", Root: root, Herdr: fh, Config: &GuardianConfig{Enabled: true, Engine: "claude", Command: bin, Args: []string{"--chat"}, Model: "opus-4"}})
+	beat, err := mgr.EnsureNow(context.Background())
+	if err != nil || beat.State != proto.GuardianStateLive || beat.TerminalLocal != "g1" || beat.PID == nil || *beat.PID != 2001 || beat.Restarts != 0 {
+		t.Fatalf("EnsureNow = (%+v, %v)", beat, err)
+	}
+	req, workdir := fh.runReqs[0], filepath.Join(root, "guardian")
+	if len(fh.runReqs) != 1 || req.Cols != 200 || req.Rows != 50 || req.Cwd != workdir || !slices.Equal(req.Argv, []string{bin, "--chat"}) {
+		t.Fatalf("unexpected RunTerminalReq: %+v", req)
+	}
+	for k, want := range map[string]string{
+		"spawn_owner": "spawn", "spawn_role": "node_guardian", "spawn_node": "n252",
+		"spawn_agent_id": "agent_guardian_n252", "spawn_session_id": "session_guardian_n252",
+		"spawn_terminal": "guardian-n252", "spawn_workspace": "agent_guardian_n252:" + workdir,
+	} {
+		if req.Labels[k] != want {
+			t.Fatalf("label[%s] = %q, want %q", k, req.Labels[k], want)
+		}
+	}
+	if charter, err := os.ReadFile(filepath.Join(workdir, "CHARTER.md")); err != nil || !strings.Contains(string(charter), "n252") || !strings.Contains(string(charter), "spawn-hc") {
+		t.Fatalf("CHARTER.md err=%v body=%q", err, charter)
+	}
+	// Restart adopts live guardian; AdoptSessionID adopts resident workspace (e.g. orb's agent_resident_ops) without spawning.
+	mgr2 := NewGuardianManager(GuardianOptions{NodeName: "n252", Root: root, Herdr: fh, Config: &GuardianConfig{Enabled: true, Engine: "claude", Command: bin}})
+	if adopted, err := mgr2.EnsureNow(context.Background()); err != nil || adopted.State != proto.GuardianStateLive || adopted.TerminalLocal != "g1" || len(fh.runReqs) != 1 {
+		t.Fatalf("restart adopt = (%+v, %v), runReqs=%d", adopted, err, len(fh.runReqs))
+	}
+	fhOrb := &fakeGuardianHerdr{panes: map[string]*fakeGuardianPane{"ops1": {addr: "ops1", pid: 999, alive: true, labels: map[string]string{"spawn_owner": "spawn", "spawn_terminal": "ops", "spawn_workspace": "agent_resident_ops:/home/orb"}}}}
+	orbMgr := NewGuardianManager(GuardianOptions{NodeName: "orb", Root: t.TempDir(), Herdr: fhOrb, Config: &GuardianConfig{Enabled: true, Engine: "agy", AdoptSessionID: "agent_resident_ops"}})
+	if ob, err := orbMgr.EnsureNow(context.Background()); err != nil || ob.State != proto.GuardianStateLive || ob.TerminalLocal != "ops1" || ob.SessionID != "agent_resident_ops" || len(fhOrb.runReqs) != 0 {
+		t.Fatalf("orb AdoptSessionID = (%+v, %v), runReqs=%d", ob, err, len(fhOrb.runReqs))
+	}
+
+	// Backoff, recovery, hot reload, self-heal respawn, and guardian.ensure RPC wire contract.
+	root2, bin2, fh2, curTime := t.TempDir(), mkBin("codex"), &fakeGuardianHerdr{panes: map[string]*fakeGuardianPane{}}, time.Unix(1795600000, 0)
+	bmgr := NewGuardianManager(GuardianOptions{NodeName: "n1", Root: root2, Herdr: fh2, Now: func() time.Time { return curTime }, Config: &GuardianConfig{Enabled: true, Engine: "codex", Command: filepath.Join(root2, "missing"), BackoffMinMs: 10000, BackoffMaxMs: 60000}})
+	if b1, err := bmgr.reconcile(context.Background(), false); err == nil || b1.State != proto.GuardianStateDegraded || b1.LastError == "" {
+		t.Fatalf("missing bin = (%+v, %v)", b1, err)
+	}
+	curTime = curTime.Add(5 * time.Second)
+	if b2, err := bmgr.reconcile(context.Background(), false); err != nil || b2.State != proto.GuardianStateDegraded || len(fh2.runReqs) != 0 {
+		t.Fatalf("backoff should skip spawn: (%+v, %v)", b2, err)
+	}
+	bmgr.UpdateConfig(&GuardianConfig{Enabled: true, Engine: "codex", Command: bin2, Model: "gpt-5"}, nil)
+	if b3, err := bmgr.EnsureNow(context.Background()); err != nil || b3.State != proto.GuardianStateLive || b3.TerminalLocal != "g1" {
+		t.Fatalf("EnsureNow after fix = (%+v, %v)", b3, err)
+	}
+	bmgr.UpdateConfig(&GuardianConfig{Enabled: true, Engine: "codex", Command: bin2, Model: "gpt-5.2"}, nil)
+	if got := bmgr.Beat(); got == nil || got.State != proto.GuardianStateLive || got.Model != "gpt-5.2" || len(fh2.killed) != 0 {
+		t.Fatalf("hot-reload disturbed healthy guardian: beat=%+v killed=%v", got, fh2.killed)
+	}
+	fh2.mu.Lock()
+	fh2.panes["g1"].alive = false
+	fh2.mu.Unlock()
+	if b4, err := bmgr.reconcile(context.Background(), false); err != nil || b4.State != proto.GuardianStateLive || b4.TerminalLocal != "g2" || b4.Restarts != 1 {
+		t.Fatalf("self-heal respawn = (%+v, %v)", b4, err)
+	}
+
+	be := NewObserveBackendWithOptions(ObserveOptions{DisableHostScan: true, EnsureGuardian: bmgr.EnsureNow})
+	for _, local := range []string{proto.GuardianRPCLocal, "", "g2"} {
+		for _, scope := range []proto.BridgeScope{proto.BridgeScopeSpawnManagedOnly, proto.BridgeScopeAll} {
+			if res, rpcE := be.Rpc(context.Background(), local, scope, proto.BridgeRpcCommand{Method: "guardian.ensure"}); rpcE != nil || res == nil || res.Method != "guardian.ensure" || res.Terminal != "g2" || res.Status == nil || *res.Status != "live" {
+				t.Fatalf("Rpc(guardian.ensure, %q, %q) = (%+v, %+v)", local, scope, res, rpcE)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		local, method, wantKind string
+		scope                   proto.BridgeScope
+		wantStatus              uint16
+	}{
+		{proto.GuardianRPCLocal, "terminal.send", "invalid_params", proto.BridgeScopeAll, 400},
+		{"../bad", "guardian.ensure", "invalid_params", proto.BridgeScopeAll, 400},
+		{proto.GuardianRPCLocal, "guardian.ensure", "forbidden_readonly", "observe_only", 403},
+		{proto.GuardianRPCLocal, "guardian.ensure", "invalid_params", "", 400},
+	} {
+		if _, rpcE := be.Rpc(context.Background(), tc.local, tc.scope, proto.BridgeRpcCommand{Method: tc.method, Text: "hi"}); rpcE == nil || rpcE.Status != tc.wantStatus || rpcE.Kind != tc.wantKind {
+			t.Fatalf("Rpc(%+v) = %+v", tc, rpcE)
+		}
+	}
+	noTermBE := NewObserveBackendWithOptions(ObserveOptions{DisableHostScan: true, EnsureGuardian: func(context.Context) (proto.GuardianBeat, error) {
+		return proto.GuardianBeat{Enabled: true, State: proto.GuardianStateStarting}, nil
+	}})
+	if res, rpcE := noTermBE.Rpc(context.Background(), proto.GuardianRPCLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{Method: "guardian.ensure"}); res != nil || rpcE == nil || rpcE.Status != 503 || rpcE.Kind != "guardian_unavailable" {
+		t.Fatalf("empty TerminalLocal want 503 guardian_unavailable, got (%+v, %+v)", res, rpcE)
+	}
+	bmgr.UpdateConfig(&GuardianConfig{Enabled: false, Engine: "codex"}, nil)
+	if _, rpcE := be.Rpc(context.Background(), proto.GuardianRPCLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{Method: "guardian.ensure"}); rpcE == nil || rpcE.Kind != "guardian_disabled" {
+		t.Fatalf("disabled guardian want guardian_disabled, got %+v", rpcE)
+	}
+	for _, cfg := range []*GuardianConfig{
+		{Enabled: true, Engine: "claude", Env: map[string]string{"DATABASE_URL": "x"}},
+		{Enabled: true, Engine: "claude", Env: map[string]string{"SPAWN_TEST_DATABASE_URL": "x"}},
+		{Enabled: true, Engine: "claude", Env: map[string]string{"PGPASSWORD": "x"}},
+		{Enabled: true, Engine: "claude", Env: map[string]string{"PGPASSFILE": "x"}},
+		{Enabled: true, Engine: "claude", BackoffMinMs: 20000, BackoffMaxMs: 5000},
+	} {
+		if ValidateGuardianConfig(cfg) == nil {
+			t.Fatalf("expected ValidateGuardianConfig(%+v) error", cfg)
+		}
+	}
+}
+
+func TestLiveAgentStatusAndActivityExtraction(t *testing.T) {
+	procs := newProcIndex([]HostProcess{
+		{PID: 101, PPID: 100, Comm: "claude", Agent: "claude", Cwd: "/repo-work"},
+		{PID: 102, PPID: 101, Comm: "cargo", Argv: []string{"cargo", "test", "--token", "sk-ant-api03-supersecret123456"}},
+		{PID: 201, PPID: 200, Comm: "claude", Agent: "claude", Cwd: "/repo-idle"},
+		{PID: 301, PPID: 300, Comm: "node", Argv: []string{"node", "mcp-server.js"}},
+	})
+	tails := map[string]string{
+		"claude:/repo-idle": `{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}`,
+		"claude:/repo-tool": `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/repo/agentexec/guardian.go"}}]}}`,
+		"claude:/repo-ask":  `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","input":{}}]}}`,
+		"agy:/repo-agy":     `{"type":"PLANNER_RESPONSE","status":"RUNNING","tool_calls":[{"name":"run_command","args":{"toolSummary":"Run go test"}}]}`,
+		"codex:/repo-cdx":   `{"type":"event_msg","payload":{"type":"exec_approval_request"}}`,
+	}
+	readTail := func(agent, cwd string) string { return tails[agent+":"+cwd] }
+	for _, tc := range []struct {
+		name, wantStatus, wantSub string
+		in                        statusInput
+	}{
+		{"herdr child cmd redacted", "working", "运行: cargo test", statusInput{Alive: true, PID: 100, Argv: []string{"zsh"}, Procs: procs, ReadAgentTail: readTail}},
+		{"herdr claude idle", "idle", "待命", statusInput{Alive: true, PID: 200, Argv: []string{"bash"}, Procs: procs, ReadAgentTail: readTail}},
+		{"herdr claude tool_use", "working", "Edit: guardian.go", statusInput{Alive: true, PID: 300, Cwd: "/repo-tool", Argv: []string{"claude"}, Procs: procs, ReadAgentTail: readTail}},
+		{"herdr claude approval", "blocked", "等待确认", statusInput{Alive: true, PID: 400, Cwd: "/repo-ask", Argv: []string{"claude"}, ReadAgentTail: readTail}},
+		{"herdr agy running tool", "working", "run_command: Run go test", statusInput{Alive: true, PID: 401, Cwd: "/repo-agy", Argv: []string{"agy"}, ReadAgentTail: readTail}},
+		{"herdr codex approval", "blocked", "等待确认", statusInput{Alive: true, PID: 402, Cwd: "/repo-cdx", Argv: []string{"codex"}, ReadAgentTail: readTail}},
+		{"herdr osc blocked", "blocked", "Approve deploy", statusInput{Alive: true, PID: 403, Argv: []string{"claude"}, OSC: &herdrOscRaw{State: "blocked", Msg: "Approve\x00 deploy"}}},
+		{"herdr shell idle", "idle", "待命", statusInput{Alive: true, PID: 404, Argv: []string{"zsh"}}},
+		{"herdr exited", "unknown", "", statusInput{Alive: false, PID: 405, Argv: []string{"claude"}}},
+		{"tmux fg command", "working", "运行: cargo", statusInput{Alive: true, PID: 406, FgCommand: "cargo"}},
+		{"tmux idle shell", "idle", "待命", statusInput{Alive: true, PID: 407, FgCommand: "bash"}},
+		{"host proc claude idle", "idle", "待命", statusInput{Alive: true, PID: 408, Cwd: "/repo-idle", KnownAgent: "claude", ReadAgentTail: readTail}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, st, act := deriveTerminalStatusAndActivity(tc.in)
+			gotAct := ""
+			if act != nil {
+				gotAct = *act
+			}
+			if st != tc.wantStatus || strings.Contains(gotAct, "supersecret") || strings.ContainsRune(gotAct, 0) || len([]rune(gotAct)) > proto.MaxGuardianActivityChars || (tc.wantSub != "" && !strings.Contains(gotAct, tc.wantSub)) || (tc.wantSub == "" && gotAct != "") {
+				t.Fatalf("got (%q, %q), want (%q, %q)", st, gotAct, tc.wantStatus, tc.wantSub)
+			}
+		})
+	}
+}

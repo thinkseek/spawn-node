@@ -88,3 +88,40 @@ func TestTerminalBridgeExactWireJSON(t *testing.T) {
 		t.Fatalf("exited state must not serialize pid: %s", invRaw)
 	}
 }
+
+func TestCurrentActivityAndGuardianBeatWire(t *testing.T) {
+	rawAct, longAct := "  运行:\x00\x1b 测", "运行: "+string(make([]byte, 0))+
+		"abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"
+	inv, err := EncodeInventoryFrame(1, []NodeTerminalSummary{
+		{Local: "t1", Origin: TerminalOrigin{Kind: "external"}, State: TerminalLiveState{State: "live"}, CurrentActivity: &rawAct},
+		{Local: "t2", Origin: TerminalOrigin{Kind: "external"}, State: TerminalLiveState{State: "live"}, CurrentActivity: &longAct},
+	})
+	var dec struct{ Terminals []NodeTerminalSummary }
+	if err != nil || json.Unmarshal(inv, &dec) != nil {
+		t.Fatalf("inventory encode/decode err=%v", err)
+	}
+	if got := *dec.Terminals[0].CurrentActivity; got != "运行: 测" {
+		t.Fatalf("sanitized activity = %q, want %q", got, "运行: 测")
+	}
+	if n := len([]rune(*dec.Terminals[1].CurrentActivity)); n != MaxGuardianActivityChars {
+		t.Fatalf("truncated rune count = %d, want %d", n, MaxGuardianActivityChars)
+	}
+	pid := uint32(777)
+	valid := &GuardianBeat{Enabled: true, State: GuardianStateLive, AgentID: "agent_guardian_n1", SessionID: "session_guardian_n1", TerminalLocal: "t1", Engine: "claude", Model: "opus", PID: &pid, Restarts: 1, Activity: "待命", UpdatedAtMs: 1795600000000}
+	if err := ValidateGuardian(valid); err != nil {
+		t.Fatalf("ValidateGuardian(valid): %v", err)
+	}
+	for _, bad := range []*GuardianBeat{
+		{Enabled: true, State: "bogus"},
+		{Enabled: true, State: GuardianStateLive, TerminalLocal: "bad/slash"},
+		{Enabled: true, State: GuardianStateLive, Activity: "a\x00b"},
+		{Enabled: true, State: GuardianStateLive, UpdatedAtMs: -1},
+	} {
+		if ValidateGuardian(bad) == nil {
+			t.Fatalf("expected ValidateGuardian(%+v) error", bad)
+		}
+	}
+	if GuardianRPCLocal != "_guardian" || IsSafeLocalTerminal(GuardianRPCLocal) {
+		t.Fatalf("GuardianRPCLocal=%q must remain outside IsSafeLocalTerminal", GuardianRPCLocal)
+	}
+}
