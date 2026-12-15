@@ -88,7 +88,7 @@ func (c *Client) installFile(path string, id cas.Digest, size uint64, mode os.Fi
 			return err
 		}
 		defer src.Close()
-		if cloneFile(src, path) {
+		if CloneFile(src, path) {
 			return verifyClone(path, id, size, mode)
 		}
 	} else {

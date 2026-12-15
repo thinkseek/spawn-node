@@ -81,6 +81,9 @@ type WrapOptions struct {
 	// plain tar, read-only) and its digest ("sha256:<hex>"); both or
 	// neither.
 	Context, ContextDigest string
+	// TargetCache and ToolchainID select the warm Rust target/ cache.
+	TargetCache string
+	ToolchainID string
 	// SnapshotDir, when set, is the materialized snapshot_digest workspace
 	// the engine runs in directly (PR-C2 crash-safe resume): Wrap skips the
 	// git clone/checkout and the git bundle hand-back (cassync
@@ -113,6 +116,8 @@ func ParseWrapArgs(args []string) (WrapOptions, error) {
 	fs.StringVar(&o.Context, "context", "", "")
 	fs.StringVar(&o.ContextDigest, "context-digest", "", "")
 	fs.StringVar(&o.SnapshotDir, "snapshot-dir", "", "")
+	fs.StringVar(&o.TargetCache, "target-cache", "", "")
+	fs.StringVar(&o.ToolchainID, "toolchain-id", "", "")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
@@ -123,6 +128,9 @@ func ParseWrapArgs(args []string) (WrapOptions, error) {
 		return o, errors.New("agent-wrap: --context (absolute) goes with --context-digest sha256:<64 hex>")
 	}
 	o.Engine = fs.Args()
+	if o.TargetCache != "" && !filepath.IsAbs(o.TargetCache) {
+		return o, errors.New("agent-wrap: --target-cache must be absolute")
+	}
 	for _, p := range []string{o.Dir, o.Out} {
 		if !filepath.IsAbs(p) {
 			return o, fmt.Errorf("agent-wrap: --dir and --out must be absolute")
@@ -231,6 +239,7 @@ func Wrap(o WrapOptions) int {
 	if _, err := o.git(ctx, ws, "checkout", "--quiet", "--detach", o.Base); err != nil {
 		return fail("%v", err)
 	}
+	o.seedTarget(ws)
 	if o.Context != "" {
 		if err := unpackContext(ws, o.Context, o.ContextDigest); err != nil {
 			return fail("context pack: %v", err)
@@ -254,6 +263,7 @@ func Wrap(o WrapOptions) int {
 	if err := quiesceChildren(); err != nil {
 		return fail("%v", err)
 	}
+	o.harvestTarget(ws, exit, sig)
 	if err := o.handBack(ctx, exit, sig, held); err != nil {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: hand back: %v\n", err)
 		return WrapFailedExit
@@ -277,6 +287,7 @@ func (o WrapOptions) wrapSnapshot(fail func(string, ...any) int) int {
 	if err != nil || !fi.IsDir() {
 		return fail("snapshot-dir %s is not a directory: %v", ws, err)
 	}
+	o.seedTarget(ws)
 	if o.Context != "" {
 		if err := unpackContext(ws, o.Context, o.ContextDigest); err != nil {
 			return fail("context pack: %v", err)
@@ -297,6 +308,7 @@ func (o WrapOptions) wrapSnapshot(fail func(string, ...any) int) int {
 	if err := quiesceChildren(); err != nil {
 		return fail("%v", err)
 	}
+	o.harvestTarget(ws, exit, sig)
 	if err := o.snapshotHandBack(exit, sig, held); err != nil {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: snapshot hand back: %v\n", err)
 		return WrapFailedExit

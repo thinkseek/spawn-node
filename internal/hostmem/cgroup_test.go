@@ -60,3 +60,31 @@ func TestParseCgroup(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCgroupInactiveFile(t *testing.T) {
+	if got := ParseCgroupInactiveFile([]byte("anon 100\nfile 8192\ninactive_file 4096\nactive_file 4096\n")); got != 4096 {
+		t.Fatalf("inactive_file = %d", got)
+	}
+	for _, bad := range [][]byte{nil, []byte("anon 100\n"), []byte("inactive_file x\n"), []byte("inactive_file -1\n")} {
+		if got := ParseCgroupInactiveFile(bad); got != 0 {
+			t.Errorf("ParseCgroupInactiveFile(%q) = %d, want 0", bad, got)
+		}
+	}
+}
+
+func TestBoundSubtractsInactiveFile(t *testing.T) {
+	host := Sample{TotalBytes: 2048 * gib, AvailBytes: 2000 * gib}
+	for _, c := range []struct {
+		cg   Cgroup
+		want Sample
+	}{
+		{Cgroup{Max: 64 * gib, Current: 30 * gib, InactiveFile: 20 * gib}, Sample{64 * gib, 54 * gib}},
+		{Cgroup{Max: 64 * gib, Current: 10 * gib, InactiveFile: 20 * gib}, Sample{64 * gib, 64 * gib}},
+		{Cgroup{Max: 64 * gib, Current: 30 * gib}, Sample{64 * gib, 34 * gib}},
+		{Cgroup{Max: 64 * gib, Current: 70 * gib, InactiveFile: 2 * gib}, Sample{64 * gib, 0}},
+	} {
+		if got := host.Bound(c.cg); got != c.want {
+			t.Errorf("Bound(%+v) = %+v, want %+v", c.cg, got, c.want)
+		}
+	}
+}

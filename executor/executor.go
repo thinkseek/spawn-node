@@ -115,6 +115,8 @@ type Config struct {
 	// AgentWorkRoot is the agent jobs' directory off L1 (agent_work_root,
 	// or its <work_root>/agent-work fallback): every gate masks it.
 	AgentWorkRoot string
+	// GateTargetCache is the gate-only warm Rust target/ cache directory.
+	GateTargetCache string
 }
 
 // ExecutorTelemetry aggregates work-time and CAS dedup metrics across finished jobs.
@@ -143,6 +145,7 @@ type Executor struct {
 	// beforeRelease (tests) runs just before a job's budget and slot
 	// return.
 	beforeRelease func(j *Job)
+	prewarm       *gatePrewarm
 }
 
 // TelemetrySnapshot returns a snapshot of finished-job telemetry accumulated by Executor.
@@ -189,9 +192,11 @@ func New(cfg Config) (*Executor, error) {
 	if err := os.MkdirAll(filepath.Join(cfg.WorkRoot, "w"), 0o700); err != nil {
 		return nil, err
 	}
-	return &Executor{cfg: cfg, slots: map[string]bool{}, mirrors: map[string]*mirror.Mirror{},
+	e := &Executor{cfg: cfg, slots: map[string]bool{}, mirrors: map[string]*mirror.Mirror{},
 		inUseR: map[string]int{}, inUseW: map[string]int{},
-		explicitGateCapMB: max(cfg.GateCapMB, 0), tmpfsBudgetMB: max(cfg.TmpfsBudgetMB, 0), minFreeGB: cfg.MinFreeGB}, nil
+		explicitGateCapMB: max(cfg.GateCapMB, 0), tmpfsBudgetMB: max(cfg.TmpfsBudgetMB, 0), minFreeGB: cfg.MinFreeGB}
+	e.prewarm = newGatePrewarm(e)
+	return e, nil
 }
 
 // What a gate needs on its node besides git. In the gate's PATH: sh, which
@@ -1077,6 +1082,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if cargoHome == "" && e.cfg.Home != "" {
 		cargoHome = filepath.Join(e.cfg.Home, ".cargo")
 	}
+	seedSrc, seedPath := e.gateTargetSeed(ctx, m, in.Base, cargoHome, rustup, slotDir)
 	// The gate writes only its slot: HOME and the XDG directories (the
 	// controller's caches) live in it; cargo and rustup still read the
 	// host's toolchains and registries.
@@ -1111,15 +1117,6 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	for k, v := range g.Env {
 		envm[k] = v
 	}
-	var envv []string
-	for _, k := range sortedKeys(envm) {
-		if envm[k] != "" {
-			envv = append(envv, k+"="+envm[k])
-		}
-	}
-	if err := sandbox.CheckZeroDatabaseEnv(envv); err != nil {
-		return nil, wrap(result.WrapSandboxFailed, err)
-	}
 	plan := &sandbox.Plan{
 		Slot: slotDir, TmpfsMB: tmpfsMB,
 		Mask:        append(append([]string(nil), e.cfg.ForbidReadable...), e.cfg.StateDir),
@@ -1127,7 +1124,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		Untar:       untar,
 		Materialize: materialize,
 		Clone:       &sandbox.Clone{Git: e.cfg.Git, Mirror: m.Dir, Dst: "r.git", Heads: map[string]string{"base": in.Base, "candidate": in.Candidate}},
-		Argv:        argv, Env: envv, Verdict: "o/verdict",
+		Argv:        argv, Verdict: "o/verdict",
 	}
 	if e.cfg.StateDir == "" {
 		plan.Mask = plan.Mask[:len(plan.Mask)-1]
@@ -1177,6 +1174,22 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		plan.Mask = append(plan.Mask, a)
 	}
+	if seedSrc != "" {
+		if keepFilter(gateGuarded(e.cfg.Home, cargoHome, roots), append(slices.Clone(plan.Mask), plan.SensitiveMasks...))(seedSrc) {
+			plan.Binds = append(plan.Binds, sandbox.Bind{Src: seedSrc, Dst: "target-seed"})
+			envm["SPAWN_GATE_TARGET_SEED"] = seedPath
+		}
+	}
+	var envv []string
+	for _, k := range sortedKeys(envm) {
+		if envm[k] != "" {
+			envv = append(envv, k+"="+envm[k])
+		}
+	}
+	if err := sandbox.CheckZeroDatabaseEnv(envv); err != nil {
+		return nil, wrap(result.WrapSandboxFailed, err)
+	}
+	plan.Env = envv
 	plan.Keep = gateKeep(plan, e.cfg.Home, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git, roots)
 	plan.Shields = gateShields(roots, plan.Slot)
 	plan.Guarded = gateGuarded(e.cfg.Home, cargoHome, roots)

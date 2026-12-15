@@ -646,6 +646,9 @@ func Run(ctx context.Context, o Options) error {
 	// settling stop waiting at once (their charges withheld), so a lease
 	// kill waiting on a settling job's Done never holds up shutdown.
 	defer func() {
+		if n.Executor != nil {
+			n.Executor.Close()
+		}
 		if n.AgentExecutor != nil {
 			n.AgentExecutor.Close()
 		}
@@ -683,12 +686,20 @@ func Run(ctx context.Context, o Options) error {
 	}
 	host, _ := os.Hostname()
 	holds := n.Syncer.Holds()
+	agentTargetCache := filepath.Join(o.Root, "target-cache", "agent")
+	gateTargetCache := filepath.Join(o.Root, "target-cache", "gate")
+	for _, d := range []string{agentTargetCache, gateTargetCache} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return err
+		}
+	}
 	n.Executor, err = executor.New(executor.Config{
 		Root: o.Root, WorkRoot: workRoot, AgentWorkRoot: agentWorkRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
 		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, EnsureL1JobDirs: n.ensureConfiguredJobDirs, Watchdog: n.Watchdog, Git: c.Git,
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen, HerdrSocket: c.HerdrSocket,
 		Path: c.GatePath, Home: home, RustupHome: rustupHome, GatePGBin: c.GatePGBin,
 		GateCapMB: c.GateCapMB, TmpfsBudgetMB: base.TmpfsBudgetMB, MinFreeGB: c.MinFreeGB,
+		GateTargetCache:        gateTargetCache,
 		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
 		Logf:                   logf,
 		IncludeTelemetryInMeta: true,
@@ -939,6 +950,8 @@ func Run(ctx context.Context, o Options) error {
 		EngineHomes:          canon,
 		HomePins:             bootPins,
 		Tiers:                n.Tiers,
+		TargetCache:          agentTargetCache,
+		ToolchainID:          func() string { return n.Syncer.Holds()["toolchain"] },
 		Mirrors:              n.Executor,
 		Artifacts:            n.Executor,
 		Watchdog:             n.Watchdog,

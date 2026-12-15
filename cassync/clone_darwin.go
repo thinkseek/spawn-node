@@ -6,7 +6,8 @@ import (
 	"unsafe"
 )
 
-func cloneFile(src *os.File, path string) bool {
+// CloneFile CoW-clones src to path when the filesystem supports it.
+func CloneFile(src *os.File, path string) bool {
 	name, err := syscall.BytePtrFromString(path)
 	if err != nil {
 		return false
