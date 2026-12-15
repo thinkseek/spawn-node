@@ -115,6 +115,10 @@ type Config struct {
 	Artifacts Artifacts
 	// Watchdog kills a tier's newest job under W3 or D2.
 	Watchdog TierWatchdog
+	// TargetCache is the agent-only warm Rust target/ cache directory.
+	TargetCache string
+	// ToolchainID reports the live synced toolchain channel.
+	ToolchainID func() string
 
 	Pusher  *agentobs.Pusher
 	Cursors *agentobs.CursorStore
@@ -901,7 +905,11 @@ func (j *Job) run() {
 		if j.r2 != nil && j.r2.tailer != nil {
 			j.r2.tailer.Close() // no poll after the run's last
 		}
-		if j.ensureSettled() {
+		settled := j.ensureSettled()
+		if j.r2 != nil {
+			j.e.commitTargetSeed(OutDir(j.r2.dir))
+		}
+		if settled {
 			j.e.forget(j)
 			j.r2Done()
 		} else {
@@ -1672,6 +1680,7 @@ func (j *Job) resetAttempt() {
 		st.release() // the next attempt holds its own
 		st.release = nil
 	}
+	removeTargetSeed(out)
 	for _, p := range []string{filepath.Join(ScratchDir(st.dir, st.ask.Tier), "ws"), ContextDir(st.dir),
 		filepath.Join(out, HandoffFile), filepath.Join(out, ReportFile), filepath.Join(out, BundleFile)} {
 		if err := safedir.RemovePath(p, j.e.cfg.fsOf); err != nil {

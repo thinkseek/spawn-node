@@ -95,6 +95,9 @@ type Launch struct {
 	// runs in (PR-C2 resume): agent-wrap uses it directly as its cwd and
 	// skips the mirror clone; the jail binds it read-write.
 	SnapshotDir string
+	// TargetCache is the read-only warm Rust target/ cache directory.
+	TargetCache string
+	ToolchainID string
 	// Env is the whole environment inside the jail: bwrap clears what it
 	// inherited (spawn-hc's own environment) and sets these, sorted;
 	// TMPDIR is always the scratch's.
@@ -134,6 +137,12 @@ func WrapArgv(l Launch) []string {
 	}
 	if l.ContextDigest != "" {
 		a = append(a, "--context", ContextPackFile(l.Dir), "--context-digest", l.ContextDigest)
+	}
+	if l.TargetCache != "" {
+		a = append(a, "--target-cache", l.TargetCache)
+	}
+	if l.ToolchainID != "" {
+		a = append(a, "--toolchain-id", l.ToolchainID)
 	}
 	return append(append(a, "--"), l.Engine...)
 }
@@ -215,6 +224,9 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	if err := checkEmptyDir(j.EmptyDir); err != nil {
 		return nil, err
 	}
+	if l.TargetCache != "" && !filepath.IsAbs(l.TargetCache) {
+		return nil, fmt.Errorf("agent jail: %q is not absolute", l.TargetCache)
+	}
 	for _, p := range append([]string{l.Dir, l.Home, l.Self, l.Mirror, l.SnapshotDir}, l.Extra...) {
 		if p == "" {
 			continue // Mirror is empty in snapshot-resume mode
@@ -251,7 +263,7 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	if err := sandbox.CheckJailMaskAliases(maskPaths, writable); err != nil {
 		return nil, fmt.Errorf("agent jail: %w", err)
 	}
-	for _, need := range append([]string{l.Self, l.Mirror}, l.Visible...) {
+	for _, need := range append([]string{l.Self, l.Mirror, l.TargetCache}, l.Visible...) {
 		if need == "" {
 			continue // no mirror in snapshot mode
 		}
@@ -281,6 +293,11 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	}
 	// Read-only binds of the job's own (node-written, never jail-writable).
 	var roBinds []string
+	if l.TargetCache != "" {
+		if fi, err := os.Lstat(l.TargetCache); err == nil && fi.IsDir() {
+			roBinds = append(roBinds, filepath.Clean(l.TargetCache))
+		}
+	}
 	if l.ContextDigest != "" {
 		ctx := ContextDir(l.Dir)
 		if fi, err := os.Lstat(ctx); err != nil || !fi.IsDir() {
@@ -359,7 +376,7 @@ func formerRootMasks(roots []string, l Launch) ([]mask, error) {
 		}
 		return filepath.Clean(p)
 	}
-	for _, p := range append([]string{l.Self, l.Mirror}, l.Visible...) {
+	for _, p := range append([]string{l.Self, l.Mirror, l.TargetCache}, l.Visible...) {
 		if p != "" {
 			needs = append(needs, real(p))
 		}

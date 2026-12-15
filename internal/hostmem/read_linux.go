@@ -39,6 +39,9 @@ func Read() (Sample, error) {
 				cur = nil // absent: the limit still binds
 			}
 			if cg, err := ParseCgroupMax(mx, cur); err == nil {
+				if stat, err := os.ReadFile(filepath.Join(dir, "memory.stat")); err == nil {
+					cg.InactiveFile = ParseCgroupInactiveFile(stat)
+				}
 				s = s.Bound(cg)
 			}
 		}

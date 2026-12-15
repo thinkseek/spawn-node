@@ -573,8 +573,13 @@ func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 			return nil, err
 		}
 	}
+	tcID := ""
+	if j.e.cfg.ToolchainID != nil {
+		tcID = j.e.cfg.ToolchainID()
+	}
 	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, HomeDev: st.pin.Dev, HomeIno: st.pin.Ino, Self: self, Mirror: mirror,
-		Base: base, Engine: j.r2EngineArgv(), Env: env, ContextDigest: contextDigest, SnapshotDir: st.snapshotDir}
+		Base: base, Engine: j.r2EngineArgv(), Env: env, ContextDigest: contextDigest, SnapshotDir: st.snapshotDir,
+		TargetCache: j.e.cfg.TargetCache, ToolchainID: tcID}
 	if st.jail == nil {
 		return WrapArgv(l), nil
 	}

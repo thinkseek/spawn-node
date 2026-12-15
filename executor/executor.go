@@ -115,6 +115,8 @@ type Config struct {
 	// AgentWorkRoot is the agent jobs' directory off L1 (agent_work_root,
 	// or its <work_root>/agent-work fallback): every gate masks it.
 	AgentWorkRoot string
+	// GateTargetCache is the gate-only warm Rust target/ cache directory.
+	GateTargetCache string
 }
 
 // ExecutorTelemetry aggregates work-time and CAS dedup metrics across finished jobs.
@@ -143,6 +145,7 @@ type Executor struct {
 	// beforeRelease (tests) runs just before a job's budget and slot
 	// return.
 	beforeRelease func(j *Job)
+	prewarm       *gatePrewarm
 }
 
 // TelemetrySnapshot returns a snapshot of finished-job telemetry accumulated by Executor.
@@ -189,9 +192,11 @@ func New(cfg Config) (*Executor, error) {
 	if err := os.MkdirAll(filepath.Join(cfg.WorkRoot, "w"), 0o700); err != nil {
 		return nil, err
 	}
-	return &Executor{cfg: cfg, slots: map[string]bool{}, mirrors: map[string]*mirror.Mirror{},
+	e := &Executor{cfg: cfg, slots: map[string]bool{}, mirrors: map[string]*mirror.Mirror{},
 		inUseR: map[string]int{}, inUseW: map[string]int{},
-		explicitGateCapMB: max(cfg.GateCapMB, 0), tmpfsBudgetMB: max(cfg.TmpfsBudgetMB, 0), minFreeGB: cfg.MinFreeGB}, nil
+		explicitGateCapMB: max(cfg.GateCapMB, 0), tmpfsBudgetMB: max(cfg.TmpfsBudgetMB, 0), minFreeGB: cfg.MinFreeGB}
+	e.prewarm = newGatePrewarm(e)
+	return e, nil
 }
 
 // What a gate needs on its node besides git. In the gate's PATH: sh, which
@@ -1077,6 +1082,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if cargoHome == "" && e.cfg.Home != "" {
 		cargoHome = filepath.Join(e.cfg.Home, ".cargo")
 	}
+	seedSrc, seedPath := e.gateTargetSeed(ctx, m, in.Base, cargoHome, rustup, slotDir)
 	// The gate writes only its slot: HOME and the XDG directories (the
 	// controller's caches) live in it; cargo and rustup still read the
 	// host's toolchains and registries.
@@ -1094,6 +1100,9 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		"SPAWN_GATE_PG_BIN":      e.cfg.GatePGBin,
 		"SPAWN_GATE_VERDICT":     filepath.Join(slotDir, "o", "verdict"),
 		"SPAWN_GATE_MIN_FREE_GB": strconv.FormatInt(j.minFreeGB, 10),
+	}
+	if seedSrc != "" {
+		envm["SPAWN_GATE_TARGET_SEED"] = seedPath
 	}
 	cores := e.cfg.Cores
 	if cores <= 0 {
@@ -1136,6 +1145,9 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		if nm := filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules"); isDir(nm) {
 			plan.Binds = append(plan.Binds, sandbox.Bind{Src: nm, Dst: "c/web/node_modules"})
 		}
+	}
+	if seedSrc != "" {
+		plan.Binds = append(plan.Binds, sandbox.Bind{Src: seedSrc, Dst: "target-seed"})
 	}
 	// The gate's HOME is its slot. The node's home is shielded whole (what
 	// the gate reads below it bound back: its toolchain, PATH, mirror);

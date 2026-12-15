@@ -14,10 +14,11 @@ import (
 // (Unlimited for "max") and memory.current, in bytes; NoCurrent when
 // memory.current is absent or unreadable (the limit still binds).
 type Cgroup struct {
-	Max       uint64
-	Current   uint64
-	Unlimited bool
-	NoCurrent bool
+	Max          uint64
+	Current      uint64
+	InactiveFile uint64
+	Unlimited    bool
+	NoCurrent    bool
 }
 
 // Bound is s as the daemon's cgroup sees it (§1.2):
@@ -35,10 +36,16 @@ func (s Sample) Bound(cg Cgroup) Sample {
 	left := cg.Max
 	switch {
 	case cg.NoCurrent:
-	case cg.Max > cg.Current:
-		left = cg.Max - cg.Current
+	case cg.Current > cg.InactiveFile:
+		// Reclaimable page cache (inactive_file) is not working set.
+		if cg.Max > cg.Current-cg.InactiveFile {
+			left = cg.Max - (cg.Current - cg.InactiveFile)
+		} else {
+			left = 0
+		}
 	default:
-		left = 0
+		// inactive_file >= current: the whole working set is reclaimable.
+		left = cg.Max
 	}
 	return Sample{TotalBytes: min(s.TotalBytes, cg.Max), AvailBytes: min(s.AvailBytes, left)}
 }
@@ -84,4 +91,20 @@ func ParseCgroupMax(maxText, currentText []byte) (Cgroup, error) {
 		cg.Current = cur
 	}
 	return cg, nil
+}
+
+// ParseCgroupInactiveFile reads the reclaimable file cache (inactive_file)
+// from a cgroup v2 memory.stat text; absent, unreadable or malformed is 0.
+func ParseCgroupInactiveFile(statText []byte) uint64 {
+	sc := bufio.NewScanner(bytes.NewReader(statText))
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 2 && f[0] == "inactive_file" {
+			if v, err := strconv.ParseUint(f[1], 10, 64); err == nil {
+				return v
+			}
+			return 0
+		}
+	}
+	return 0
 }
