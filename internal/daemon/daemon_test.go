@@ -306,7 +306,9 @@ func (n *node) grantFor(job string, epoch uint64, gateSh string) proto.SignedGra
 	return n.gw.SignGrant(b)
 }
 
-const okGate = "#!/bin/sh\necho '| gate ok'\necho '! warn' >&2\nprintf '{\"v\":1,\"verdict\":\"accepted\"}\\n' > \"$SPAWN_GATE_VERDICT\"\nexit 0\n"
+// okGate is an accepted gate that notes one scenario time, as gate.sh's
+// job_time_note does.
+const okGate = "#!/bin/sh\necho '| gate ok'\necho '! warn' >&2\nt=\"$XDG_CACHE_HOME/spawn/gate-times/1111111111111111111111111111111111111111\"\nmkdir -p \"$t\"\necho 4321 >\"$t/candidate.012.sh\"\nprintf '{\"v\":1,\"verdict\":\"accepted\"}\\n' > \"$SPAWN_GATE_VERDICT\"\nexit 0\n"
 
 // beatScript drives a fake ledger for one job: grant it once, renew it
 // while it is listed, acknowledge its result once one was accepted.
@@ -368,6 +370,10 @@ func TestGateGrantEndToEnd(t *testing.T) {
 	}
 	if res.Env.BodySHA256Hex != proto.SHA256Hex(res.Meta) {
 		t.Fatal("the signature does not cover exactly the metadata line")
+	}
+	// The daemon wires <root>/gate-times: an accepted gate's time is kept there.
+	if b, err := os.ReadFile(filepath.Join(n.root, "gate-times", "1111111111111111111111111111111111111111", "candidate.012.sh")); err != nil || string(b) != "4321" {
+		t.Errorf("the accepted gate's time was not harvested: %q, %v", b, err)
 	}
 	eventually(t, 10*time.Second, "nothing pending after the ack", func() bool {
 		n.mu.Lock()

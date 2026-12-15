@@ -117,6 +117,10 @@ type Config struct {
 	AgentWorkRoot string
 	// GateTargetCache is the gate-only warm Rust target/ cache directory.
 	GateTargetCache string
+	// GateTimesDir is the node's persistent gate timing and LPT weights
+	// directory: read-only in each gate (gate-times-ro), harvested from an
+	// accepted gate's slot.
+	GateTimesDir string
 }
 
 // ExecutorTelemetry aggregates work-time and CAS dedup metrics across finished jobs.
@@ -1111,6 +1115,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	for k, v := range SizedEnv(cores, slots) {
 		envm[k] = v
 	}
+	setCheckTestsShards(envm, g.Env)
 	if err := proto.CheckGrantEnv(g.Env); err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
@@ -1174,10 +1179,21 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		}
 		plan.Mask = append(plan.Mask, a)
 	}
+	keep := keepFilter(gateGuarded(e.cfg.Home, cargoHome, roots), append(slices.Clone(plan.Mask), plan.SensitiveMasks...))
 	if seedSrc != "" {
-		if keepFilter(gateGuarded(e.cfg.Home, cargoHome, roots), append(slices.Clone(plan.Mask), plan.SensitiveMasks...))(seedSrc) {
+		if keep(seedSrc) {
 			plan.Binds = append(plan.Binds, sandbox.Bind{Src: seedSrc, Dst: "target-seed"})
 			envm["SPAWN_GATE_TARGET_SEED"] = seedPath
+		}
+	}
+	if src := e.gateTimesRead(); src != "" {
+		// Masked or guarded (a root below the node's home, which it shields):
+		// not bound, the same as a target seed there.
+		if keep(src) {
+			plan.Binds = append(plan.Binds, sandbox.Bind{Src: src, Dst: "gate-times-ro"})
+			envm["SPAWN_GATE_TIMES_READ_DIR"] = filepath.Join(slotDir, "gate-times-ro")
+		} else {
+			e.cfg.Logf("gate %s: gate times %s is masked or guarded: not bound", g.JobID, src)
 		}
 	}
 	var envv []string
@@ -1330,6 +1346,14 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 		j.logf("sandbox: %s %s", code, o.Detail)
 	}
 	j.finishWith(meta, code, &o, &info)
+	if e.cfg.GateTimesDir != "" && code == "" && j.getReason() == "" && gateAccepted(&o) {
+		// Before the slot goes with the job: what the accepted gate learned.
+		// Only a directory-backed slot (L1) still holds it; an L0 slot is a
+		// tmpfs in the gate's own mount namespace, gone with it.
+		if err := harvestGateTimes(filepath.Join(p.plan.Slot, "h", ".cache", "spawn", "gate-times"), e.cfg.GateTimesDir); err != nil {
+			j.logf("gate times: %v", err)
+		}
+	}
 }
 
 // OverflowPct is how full a gate's tmpfs is, at least, when a failure
