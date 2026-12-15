@@ -1159,6 +1159,12 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		extra = e.cfg.ExtraMasks()
 	}
 	plan.SensitiveMasks = gateSensitiveMasks(e.cfg.Home, os.Environ(), e.cfg.HerdrSocket, extra)
+	if seedSrc != "" {
+		// The target cache may live inside a sensitive directory (the node's
+		// own root): drop masks holding it so it can be kept; the home shield
+		// still hides the rest.
+		plan.SensitiveMasks = narrowMasks(plan.SensitiveMasks, seedSrc)
+	}
 	plan.OptionalMasks = gateOptionalMasks(os.Environ())
 	roots := shieldRoots(e.cfg.Home, os.Environ())
 	// Every other gate's slot is hidden: the slot's parent, the tmpfs slots

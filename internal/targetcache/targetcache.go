@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/thinkseek/spawn-node/cassync"
 	"io"
 	"io/fs"
 	"os"
@@ -13,10 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
-
-	"github.com/thinkseek/spawn-node/cassync"
 )
 
 const (
@@ -27,23 +25,6 @@ const (
 	Mode3pRO         = "3p-ro"
 )
 
-func must(err error) {
-	if err != nil {
-		panic(err)
-	}
-}
-
-func catch(err *error) {
-	if r := recover(); r != nil {
-		if e, ok := r.(error); ok {
-			*err = e
-		} else {
-			panic(r)
-		}
-	}
-}
-
-// Key is the cache key of wsDir under toolchainID.
 func Key(wsDir, toolchainID string) (string, bool) {
 	lock, err := readLimited(filepath.Join(wsDir, "Cargo.lock"), MaxManifestBytes)
 	if err != nil {
@@ -55,8 +36,6 @@ func Key(wsDir, toolchainID string) (string, bool) {
 	}
 	return KeyFromBytes(lock, toml, toolchainID)
 }
-
-// KeyFromBytes hashes Cargo.lock and Cargo.toml with platform and toolchain.
 func KeyFromBytes(lock, toml []byte, toolchainID string) (string, bool) {
 	if lock == nil || toml == nil || len(lock) > MaxManifestBytes || len(toml) > MaxManifestBytes {
 		return "", false
@@ -68,16 +47,12 @@ func KeyFromBytes(lock, toml []byte, toolchainID string) (string, bool) {
 	h.Write(toml)
 	return hex.EncodeToString(h.Sum(nil))[:32], true
 }
-
-// EntryDir is the seeded target/ directory of cache entry key.
 func EntryDir(cacheRoot, key string) string {
 	if cacheRoot == "" || !validKey(key) {
 		return ""
 	}
 	return filepath.Join(cacheRoot, key, "target")
 }
-
-// Has reports whether key has a complete 3p-ro entry.
 func Has(cacheRoot, key string) bool {
 	if cacheRoot == "" || !validKey(key) {
 		return false
@@ -86,20 +61,14 @@ func Has(cacheRoot, key string) bool {
 	b, err := readLimited(filepath.Join(entry, ".mode"), 64)
 	return err == nil && strings.TrimSpace(string(b)) == Mode3pRO && realDir(entry) && realDir(filepath.Join(entry, "target"))
 }
-
 func validKey(k string) bool {
 	return k != "" && len(k) <= 128 && k[0] != '.' && !strings.ContainsAny(k, "/\x00")
 }
-
 func realDir(p string) bool {
 	fi, err := os.Lstat(p)
 	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir()
 }
-
-func regular(fi os.FileInfo) bool {
-	return fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular()
-}
-
+func regular(fi os.FileInfo) bool { return fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() }
 func readLimited(path string, max int64) ([]byte, error) {
 	fi, err := os.Lstat(path)
 	if err != nil || !regular(fi) || fi.Size() > max {
@@ -116,207 +85,209 @@ func readLimited(path string, max int64) ([]byte, error) {
 	}
 	return b, nil
 }
-
-func addBytes(total *int64, n int64) {
+func addBytes(total *int64, n int64) error {
 	if n < 0 || *total > MaxCacheBytes-n {
-		panic(fmt.Errorf("targetcache: exceeds %d bytes", MaxCacheBytes))
+		return fmt.Errorf("targetcache: exceeds %d bytes", MaxCacheBytes)
 	}
 	*total += n
+	return nil
 }
-
 func frozen(fi os.FileInfo) os.FileMode {
 	if fi.Mode()&0o111 != 0 {
 		return 0o555
 	}
 	return 0o444
 }
-
 func writable(fi os.FileInfo) os.FileMode { return fi.Mode().Perm() | 0o200 }
-
-func mkdir(p string) {
-	must(os.MkdirAll(p, 0o755))
-	must(os.Chmod(p, 0o755))
+func mkdir(p string) error {
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		return err
+	}
+	return os.Chmod(p, 0o755)
 }
-
-func copyFile(src, dst string, mode os.FileMode) {
+func copyFile(src, dst string, mode os.FileMode) error {
 	in, err := openNoFollowRead(src)
-	must(err)
+	if err != nil {
+		return err
+	}
 	defer in.Close()
 	_ = os.Remove(dst)
-	if cassync.CloneFile(in, dst) {
-		must(os.Chmod(dst, mode))
-		return
-	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	must(err)
-	_, err = io.Copy(out, in)
+	if err != nil {
+		return err
+	}
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	_, err = io.CopyBuffer(out, in, *bp)
 	if ce := out.Close(); err == nil {
 		err = ce
 	}
+	if err == nil {
+		err = os.Chmod(dst, mode)
+	}
 	if err != nil {
 		_ = os.Remove(dst)
-		panic(err)
 	}
-	must(os.Chmod(dst, mode))
+	return err
 }
 
-func copyTree(src, dst string, total *int64, modeOf func(os.FileInfo) os.FileMode) {
+var copyBufPool = sync.Pool{New: func() any { b := make([]byte, 128<<10); return &b }}
+
+func walkTree(src, dst string, fn func(p, out string, fi os.FileInfo) error) error {
 	if !realDir(src) {
-		panic(fmt.Errorf("targetcache: %s is not a directory", src))
+		return fmt.Errorf("targetcache: %s is not a directory", src)
 	}
-	mkdir(dst)
-	ents, err := os.ReadDir(src)
-	must(err)
-	for _, e := range ents {
-		s, d := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
-		if e.Type()&os.ModeSymlink != 0 {
-			panic(fmt.Errorf("targetcache: symlink %s", s))
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
-		if e.IsDir() {
-			copyTree(s, d, total, modeOf)
-			continue
+		rel, _ := filepath.Rel(src, p)
+		out := filepath.Join(dst, rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("targetcache: symlink %s", p)
 		}
-		if !e.Type().IsRegular() {
-			panic(fmt.Errorf("targetcache: special file %s", s))
+		if d.IsDir() {
+			return mkdir(out)
 		}
-		fi, err := e.Info()
-		must(err)
-		addBytes(total, fi.Size())
-		copyFile(s, d, modeOf(fi))
-	}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("targetcache: special file %s", p)
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return fn(p, out, fi)
+	})
+}
+func copyTree(src, dst string, total *int64, modeOf func(os.FileInfo) os.FileMode) error {
+	return walkTree(src, dst, func(p, out string, fi os.FileInfo) error {
+		if err := addBytes(total, fi.Size()); err != nil {
+			return err
+		}
+		return copyFile(p, out, modeOf(fi))
+	})
 }
 
 const (
 	kindFingerprint = iota
 	kindDeps
-	kindBuild
 )
 
-func stageEntries(src, dst string, kind int, pkgs, hashes map[string]bool, total *int64) {
+func stageEntries(src, dst string, kind int, hashes map[string]bool, total *int64) error {
 	if !realDir(src) {
-		panic(fmt.Errorf("targetcache: %s is not a directory", src))
+		return fmt.Errorf("targetcache: %s is not a directory", src)
 	}
-	mkdir(dst)
+	if err := mkdir(dst); err != nil {
+		return err
+	}
 	ents, err := os.ReadDir(src)
-	must(err)
+	if err != nil {
+		return err
+	}
 	for _, e := range ents {
 		s, d := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
 		if e.Type()&os.ModeSymlink != 0 {
-			panic(fmt.Errorf("targetcache: symlink %s", s))
+			return fmt.Errorf("targetcache: symlink %s", s)
 		}
-		if kind == kindDeps {
-			if e.IsDir() {
+		if !e.IsDir() && !e.Type().IsRegular() {
+			return fmt.Errorf("targetcache: special file %s", s)
+		}
+		if e.IsDir() {
+			if kind == kindDeps {
 				continue
 			}
-			if !e.Type().IsRegular() {
-				panic(fmt.Errorf("targetcache: special file %s", s))
-			}
-			if h, ok := depFilenameHash(e.Name()); !ok || hashes[h] {
+			if hash, ok := nameHash(e.Name()); !ok || hashes[hash] {
+				if kind == kindFingerprint {
+					hashes[hash] = true
+				}
 				continue
 			}
-			fi, err := e.Info()
-			must(err)
-			addBytes(total, fi.Size())
-			copyFile(s, d, frozen(fi))
-			continue
-		}
-		if !e.IsDir() {
-			if e.Type().IsRegular() {
-				continue
-			}
-			panic(fmt.Errorf("targetcache: special file %s", s))
-		}
-		pkg, hash, ok := splitPkgHash(e.Name())
-		if !ok || pkgs[pkg] || hashes[hash] {
-			if kind == kindFingerprint {
-				hashes[hash] = true
+			if err := copyTree(s, d, total, writable); err != nil {
+				return err
 			}
 			continue
 		}
-		mode := writable
-		if kind == kindBuild {
-			mode = frozen
+		if kind != kindDeps {
+			continue
 		}
-		copyTree(s, d, total, mode)
+		h, ok := depFilenameHash(e.Name())
+		if !ok || hashes[h] {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			return err
+		}
+		if err := addBytes(total, fi.Size()); err != nil {
+			return err
+		}
+		if err := copyFile(s, d, frozen(fi)); err != nil {
+			return err
+		}
 	}
+	return nil
 }
-
-// Prepare3pRO stages third-party artifacts, stripping workspace crates/hashes.
-func Prepare3pRO(srcTarget, stageDir, wsDir string) (err error) {
-	defer catch(&err)
-	prepStageDir(stageDir)
+func Prepare3pRO(srcTarget, stageDir, wsDir string) error {
+	if _, err := os.Lstat(stageDir); err == nil {
+		if !realDir(stageDir) {
+			return fmt.Errorf("targetcache: stage %s is not a directory", stageDir)
+		}
+		if ents, err := os.ReadDir(stageDir); err != nil {
+			return err
+		} else if len(ents) != 0 {
+			return fmt.Errorf("targetcache: stage %s is not empty", stageDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := mkdir(stageDir); err != nil {
+		return err
+	}
 	debug, deps := filepath.Join(srcTarget, "debug"), filepath.Join(srcTarget, "debug", "deps")
 	for _, d := range []string{srcTarget, debug, deps} {
 		if !realDir(d) {
 			return fmt.Errorf("targetcache: %s is not a directory", d)
 		}
 	}
-	pkgs := workspacePackages(wsDir)
 	hashes := map[string]bool{}
 	prefixes := []string{filepath.Clean(wsDir) + "/"}
 	if r, err := filepath.EvalSymlinks(wsDir); err == nil && filepath.Clean(r)+"/" != prefixes[0] {
 		prefixes = append(prefixes, filepath.Clean(r)+"/")
 	}
-	collectWsHashes(deps, prefixes, hashes)
-	dst := filepath.Join(stageDir, "target")
-	dstDebug := filepath.Join(dst, "debug")
-	mkdir(dstDebug)
+	if err := collectWsHashes(deps, prefixes, hashes); err != nil {
+		return err
+	}
+	dstDebug := filepath.Join(stageDir, "target", "debug")
+	if err := mkdir(dstDebug); err != nil {
+		return err
+	}
 	var total int64
-	for _, n := range []string{".rustc_info.json", "CACHEDIR.TAG"} {
-		p := filepath.Join(srcTarget, n)
-		fi, err := os.Lstat(p)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+	for _, sub := range []struct {
+		name string
+		kind int
+	}{{".fingerprint", kindFingerprint}, {"deps", kindDeps}} {
+		src := filepath.Join(debug, sub.name)
+		if sub.kind != kindDeps {
+			if _, err := os.Lstat(src); err != nil {
+				continue
+			}
 		}
-		if err != nil || !regular(fi) {
-			return fmt.Errorf("targetcache: marker %s is not regular", p)
+		if err := stageEntries(src, filepath.Join(dstDebug, sub.name), sub.kind, hashes, &total); err != nil {
+			return err
 		}
-		copyFile(p, filepath.Join(dst, n), 0o644)
 	}
-	if fp := filepath.Join(debug, ".fingerprint"); exists(fp) {
-		stageEntries(fp, filepath.Join(dstDebug, ".fingerprint"), kindFingerprint, pkgs, hashes, &total)
-	}
-	stageEntries(deps, filepath.Join(dstDebug, "deps"), kindDeps, pkgs, hashes, &total)
-	if build := filepath.Join(debug, "build"); exists(build) {
-		stageEntries(build, filepath.Join(dstDebug, "build"), kindBuild, pkgs, hashes, &total)
-	}
-	must(os.WriteFile(filepath.Join(stageDir, ".mode"), []byte(Mode3pRO+"\n"), 0o644))
-	key, _ := Key(wsDir, "")
-	must(os.WriteFile(filepath.Join(stageDir, ".manifest-key"), []byte(key+"\n"), 0o644))
-	return nil
+	return os.WriteFile(filepath.Join(stageDir, ".mode"), []byte(Mode3pRO+"\n"), 0o644)
 }
-
-func exists(p string) bool { _, err := os.Lstat(p); return err == nil }
-
-func prepStageDir(stageDir string) {
-	if _, err := os.Lstat(stageDir); err == nil {
-		if !realDir(stageDir) {
-			panic(fmt.Errorf("targetcache: stage %s is not a directory", stageDir))
-		}
-		ents, err := os.ReadDir(stageDir)
-		must(err)
-		if len(ents) != 0 {
-			panic(fmt.Errorf("targetcache: stage %s is not empty", stageDir))
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		panic(err)
-	}
-	mkdir(stageDir)
-}
-
-func splitPkgHash(name string) (string, string, bool) {
+func nameHash(name string) (string, bool) {
 	i := strings.LastIndexByte(name, '-')
 	if i <= 0 || len(name)-i-1 != 16 || !lowerHex(name[i+1:]) {
-		return "", "", false
+		return "", false
 	}
-	return name[:i], name[i+1:], true
+	return name[i+1:], true
 }
-
 func depFilenameHash(name string) (string, bool) {
-	_, h, ok := splitPkgHash(strings.SplitN(name, ".", 2)[0])
-	return h, ok
+	return nameHash(strings.SplitN(name, ".", 2)[0])
 }
-
 func lowerHex(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if c := s[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
@@ -325,178 +296,51 @@ func lowerHex(s string) bool {
 	}
 	return true
 }
-
-func touchesWorkspace(text string, prefixes []string) bool {
-	for _, raw := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		rhs := line
-		if _, rest, ok := strings.Cut(line, ": "); ok {
-			rhs = rest
-		} else if strings.HasSuffix(line, ":") {
-			rhs = strings.TrimSuffix(line, ":")
-		}
-		for _, tok := range strings.Fields(rhs) {
-			if tok != "" && !strings.HasPrefix(tok, "/") {
-				return true
-			}
-			for _, p := range prefixes {
-				if strings.HasPrefix(tok, p) && !strings.HasPrefix(tok, p+"target/") {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func collectWsHashes(depsDir string, prefixes []string, hashes map[string]bool) {
+func collectWsHashes(depsDir string, prefixes []string, hashes map[string]bool) error {
 	ents, err := os.ReadDir(depsDir)
-	must(err)
+	if err != nil {
+		return err
+	}
 	for _, e := range ents {
-		p := filepath.Join(depsDir, e.Name())
-		fi, err := os.Lstat(p)
-		if !strings.HasSuffix(e.Name(), ".d") || err != nil || !regular(fi) || fi.Size() > MaxDepinfoBytes {
+		h, ok := depFilenameHash(e.Name())
+		if !ok || !strings.HasSuffix(e.Name(), ".d") {
 			continue
 		}
-		b, err := readLimited(p, MaxDepinfoBytes)
-		if err == nil && touchesWorkspace(string(b), prefixes) {
-			if h, ok := depFilenameHash(e.Name()); ok {
-				hashes[h] = true
-			}
-		}
-	}
-}
-
-func workspacePackages(wsDir string) map[string]bool {
-	pkgs := map[string]bool{}
-	add := func(dir string) string {
-		b, err := readLimited(filepath.Join(dir, "Cargo.toml"), MaxManifestBytes)
+		b, err := readLimited(filepath.Join(depsDir, e.Name()), MaxDepinfoBytes)
 		if err != nil {
-			return ""
+			continue
 		}
-		pkg, _ := parseManifest(string(b))
-		if pkg != "" {
-			pkgs[pkg], pkgs[strings.ReplaceAll(pkg, "-", "_")] = true, true
-		}
-		return pkg
-	}
-	add(wsDir)
-	root, err := readLimited(filepath.Join(wsDir, "Cargo.toml"), MaxManifestBytes)
-	if err != nil {
-		return pkgs
-	}
-	_, members := parseManifest(string(root))
-	for _, m := range members {
-		if pre, ok := strings.CutSuffix(m, "/*"); ok {
-			dir, ok := safeRelDir(wsDir, pre)
-			if !ok {
-				continue
+		for _, line := range strings.Split(string(b), "\n") {
+			if i := strings.IndexByte(line, ':'); i >= 0 {
+				line = line[i+1:]
 			}
-			ents, _ := os.ReadDir(dir)
-			for _, e := range ents {
-				if p := filepath.Join(dir, e.Name()); realDir(p) {
-					add(p)
+			for _, tok := range strings.Fields(line) {
+				if !strings.HasPrefix(tok, "/") {
+					hashes[h] = true
+					continue
+				}
+				for _, pref := range prefixes {
+					if strings.HasPrefix(tok, pref) && !strings.HasPrefix(tok, pref+"target/") {
+						hashes[h] = true
+					}
 				}
 			}
-		} else if dir, ok := safeRelDir(wsDir, m); ok && realDir(dir) {
-			add(dir)
 		}
 	}
-	return pkgs
+	return nil
 }
-
-func safeRelDir(wsDir, rel string) (string, bool) {
-	if rel == "" || strings.HasPrefix(rel, "/") {
-		return "", false
-	}
-	out := wsDir
-	for _, seg := range strings.Split(rel, "/") {
-		if seg == "" || seg == "." || seg == ".." || seg == ".git" {
-			return "", false
-		}
-		out = filepath.Join(out, seg)
-		if fi, err := os.Lstat(out); err != nil || fi.Mode()&os.ModeSymlink != 0 {
-			return "", false
-		}
-	}
-	return out, true
-}
-
-func parseManifest(toml string) (pkg string, members []string) {
-	section, in, buf := "", false, ""
-	for _, raw := range strings.Split(toml, "\n") {
-		line := tomlLine(raw)
-		if !in && strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = strings.TrimSpace(line[1 : len(line)-1])
-			continue
-		}
-		if in {
-			buf += " " + line
-			in = !strings.Contains(line, "]")
-			continue
-		}
-		key, val, isKV := strings.Cut(line, "=")
-		key = strings.TrimSpace(key)
-		if !isKV {
-			continue
-		}
-		if section == "package" && pkg == "" && key == "name" {
-			if q := quotes(val); len(q) > 0 {
-				pkg = q[0]
-			}
-		} else if section == "workspace" && key == "members" {
-			buf, in = val, !strings.Contains(val, "]")
-		}
-	}
-	return pkg, quotes(buf)
-}
-
-func tomlLine(raw string) string {
-	var q byte
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if q != 0 {
-			if c == q && !(q == '"' && i > 0 && raw[i-1] == '\\') {
-				q = 0
-			}
-		} else if c == '"' || c == '\'' {
-			q = c
-		} else if c == '#' {
-			raw = raw[:i]
-			break
-		}
-	}
-	return strings.TrimSpace(raw)
-}
-
-func quotes(s string) []string {
-	var out []string
-	for {
-		i := strings.IndexAny(s, "\"'")
-		if i < 0 {
-			return out
-		}
-		rest := s[i+1:]
-		j := strings.IndexByte(rest, s[i])
-		if j < 0 {
-			return out
-		}
-		out, s = append(out, rest[:j]), rest[j+1:]
-	}
-}
-
-// CommitStaged re-verifies and publishes stageDir as cacheRoot/key.
-func CommitStaged(cacheRoot, key, stageDir string) (ok bool, err error) {
+func CommitStaged(cacheRoot, key, stageDir string) (bool, error) {
 	defer RemoveTreeForced(stageDir)
-	defer catch(&err)
 	if cacheRoot == "" || !validKey(key) {
 		return false, errors.New("targetcache: invalid cache root or key")
 	}
-	must(os.MkdirAll(cacheRoot, 0o755))
-	lock, locked := lockKey(cacheRoot, key, true, true)
+	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
+		return false, err
+	}
+	lock, locked, err := lockKey(cacheRoot, key, true)
+	if err != nil {
+		return false, err
+	}
 	if !locked {
 		return false, nil
 	}
@@ -507,102 +351,121 @@ func CommitStaged(cacheRoot, key, stageDir string) (ok bool, err error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	verifyStaged(stageDir)
-	must(os.Rename(stageDir, dest))
+	if err := verifyStaged(stageDir); err != nil {
+		return false, err
+	}
+	if err := os.WriteFile(filepath.Join(stageDir, ".manifest-key"), []byte(key+"\n"), 0o644); err != nil {
+		return false, err
+	}
+	err = os.Rename(stageDir, dest)
+	if isCrossDevice(err) {
+		err = commitCopy(cacheRoot, stageDir, dest)
+	}
+	if err != nil {
+		return false, err
+	}
 	pruneEntries(cacheRoot, key)
 	return true, nil
 }
-
-func lockKey(cacheRoot, key string, exclusive, create bool) (*os.File, bool) {
-	path := filepath.Join(cacheRoot, ".locks", key+".lock")
-	if create {
-		must(os.MkdirAll(filepath.Dir(path), 0o755))
-	}
-	f, err := openLockNoFollow(path)
-	if errors.Is(err, os.ErrNotExist) && !create {
-		return nil, false
-	}
-	must(err)
-	ok, ferr := tryFlock(f, exclusive)
-	must(ferr)
-	if !ok {
-		f.Close()
-		return nil, false
-	}
-	return f, true
-}
-
-func verifyStaged(stageDir string) {
-	if !realDir(stageDir) || !realDir(filepath.Join(stageDir, "target")) {
-		panic(fmt.Errorf("targetcache: invalid stage %s", stageDir))
-	}
-	if mode, err := readLimited(filepath.Join(stageDir, ".mode"), 64); err != nil || strings.TrimSpace(string(mode)) != Mode3pRO {
-		panic(fmt.Errorf("targetcache: stage %s lacks %s mode", stageDir, Mode3pRO))
+func commitCopy(cacheRoot, stageDir, dest string) error {
+	local, err := os.MkdirTemp(cacheRoot, ".stage-")
+	if err != nil {
+		return err
 	}
 	var total int64
-	must(filepath.WalkDir(stageDir, func(p string, d fs.DirEntry, err error) error {
+	err = copyTree(stageDir, local, &total, func(fi os.FileInfo) os.FileMode { return fi.Mode().Perm() })
+	if err == nil {
+		err = os.Rename(local, dest)
+	}
+	if err != nil {
+		_ = RemoveTreeForced(local)
+	}
+	return err
+}
+func lockKey(cacheRoot, key string, exclusive bool) (*os.File, bool, error) {
+	path := filepath.Join(cacheRoot, ".locks", key+".lock")
+	if exclusive {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return nil, false, err
+		}
+	}
+	f, err := openLockNoFollow(path, exclusive)
+	var ok bool
+	if err == nil {
+		ok, err = tryFlock(f, exclusive)
+		if err == nil && ok {
+			return f, true, nil
+		}
+		f.Close()
+		if err == nil {
+			return nil, false, nil
+		}
+	}
+	if !exclusive && (errors.Is(err, os.ErrNotExist) || lockIgnored(err)) {
+		return nil, true, nil
+	}
+	return nil, false, err
+}
+func verifyStaged(stageDir string) error {
+	if !realDir(stageDir) || !realDir(filepath.Join(stageDir, "target")) {
+		return fmt.Errorf("targetcache: invalid stage %s", stageDir)
+	}
+	if mode, err := readLimited(filepath.Join(stageDir, ".mode"), 64); err != nil || strings.TrimSpace(string(mode)) != Mode3pRO {
+		return fmt.Errorf("targetcache: stage %s lacks %s mode", stageDir, Mode3pRO)
+	}
+	return filepath.WalkDir(stageDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("targetcache: non-regular %s", p)
 		}
-		fi, err := d.Info()
+		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		addBytes(&total, fi.Size())
-		if rel, _ := filepath.Rel(stageDir, p); (strings.HasPrefix(rel, "target/debug/deps/") || strings.HasPrefix(rel, "target/debug/build/")) && fi.Mode().Perm()&0o222 != 0 {
+		rel, _ := filepath.Rel(stageDir, p)
+		if (strings.HasPrefix(rel, "target/debug/deps/") || strings.HasPrefix(rel, "target/debug/build/")) && info.Mode().Perm()&0o222 != 0 {
 			return fmt.Errorf("targetcache: %s is writable", rel)
 		}
 		return nil
-	}))
+	})
 }
-
 func pruneEntries(cacheRoot, currentKey string) {
-	ents, err := os.ReadDir(cacheRoot)
-	if err != nil {
-		return
-	}
-	type live struct {
-		name string
-		mod  time.Time
-	}
-	var liveEnts []live
+	ents, _ := os.ReadDir(cacheRoot)
+	mods := map[string]time.Time{}
+	var live []string
 	for _, e := range ents {
 		name, p := e.Name(), filepath.Join(cacheRoot, e.Name())
-		fi, err := os.Lstat(p)
-		if err != nil {
+		if fi, err := os.Lstat(p); err != nil {
 			continue
-		}
-		if strings.HasPrefix(name, ".stage-") {
+		} else if strings.HasPrefix(name, ".stage-") || strings.HasPrefix(name, ".prewarm-") {
 			if time.Since(fi.ModTime()) > time.Hour {
 				_ = RemoveTreeForced(p)
 			}
-			continue
-		}
-		if !strings.HasPrefix(name, ".") && realDir(p) {
-			liveEnts = append(liveEnts, live{name, fi.ModTime()})
+		} else if !strings.HasPrefix(name, ".") && realDir(p) {
+			live, mods[name] = append(live, name), fi.ModTime()
 		}
 	}
-	sort.Slice(liveEnts, func(i, j int) bool {
-		if c := liveEnts[i].mod.Compare(liveEnts[j].mod); c != 0 {
-			return c > 0
+	sort.Slice(live, func(i, j int) bool {
+		if a, b := mods[live[i]], mods[live[j]]; !a.Equal(b) {
+			return a.After(b)
 		}
-		return liveEnts[i].name > liveEnts[j].name
+		return live[i] > live[j]
 	})
-	for _, l := range liveEnts[min(MaxEntries, len(liveEnts)):] {
-		if l.name == currentKey {
+	for _, name := range live[min(MaxEntries, len(live)):] {
+		if name == currentKey {
 			continue
 		}
-		if f, ok := lockKey(cacheRoot, l.name, true, true); ok {
-			_ = RemoveTreeForced(filepath.Join(cacheRoot, l.name))
-			f.Close()
+		if f, ok, err := lockKey(cacheRoot, name, true); err == nil && ok {
+			_ = RemoveTreeForced(filepath.Join(cacheRoot, name))
+			if f != nil {
+				f.Close()
+			}
 		}
 	}
 }
 
-// SeedStats reports what Seed materialized.
 type SeedStats struct {
 	Hit        bool
 	Files      int
@@ -611,19 +474,7 @@ type SeedStats struct {
 	Copied     int
 }
 
-// Seed materializes cacheRoot/key into an absent dstTarget.
 func Seed(cacheRoot, key, dstTarget string) (stats SeedStats, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			_ = RemoveTreeForced(dstTarget)
-			stats = SeedStats{}
-			if e, ok := r.(error); ok {
-				err = e
-			} else {
-				panic(r)
-			}
-		}
-	}()
 	if cacheRoot == "" || !validKey(key) || dstTarget == "" {
 		return stats, nil
 	}
@@ -637,41 +488,38 @@ func Seed(cacheRoot, key, dstTarget string) (stats SeedStats, err error) {
 	if !realDir(entry) || !realDir(cached) {
 		return stats, nil
 	}
-	lock, ok := lockKey(cacheRoot, key, false, true)
-	if !ok {
-		return stats, errors.New("targetcache: entry busy")
+	lock, ok, err := lockKey(cacheRoot, key, false)
+	if err != nil {
+		return SeedStats{}, err
 	}
-	defer lock.Close()
-	if _, err := os.Lstat(dstTarget); err == nil {
-		return stats, nil
+	if !ok {
+		return SeedStats{}, errors.New("targetcache: entry busy")
+	}
+	if lock != nil {
+		defer lock.Close()
 	}
 	if mode, err := readLimited(filepath.Join(entry, ".mode"), 64); err != nil || strings.TrimSpace(string(mode)) != Mode3pRO {
-		return stats, fmt.Errorf("targetcache: entry %s lacks %s mode", key, Mode3pRO)
+		return SeedStats{}, fmt.Errorf("targetcache: entry %s lacks %s mode", key, Mode3pRO)
 	}
-	seedInto(cached, dstTarget, &stats)
-	stats.Hit = true
-	return stats, nil
-}
-
-func seedInto(cached, dst string, stats *SeedStats) {
-	must(os.MkdirAll(filepath.Dir(dst), 0o755))
-	mkdir(dst)
-	dfi, _ := os.Lstat(dst)
+	if err := os.MkdirAll(filepath.Dir(dstTarget), 0o755); err != nil {
+		return SeedStats{}, err
+	}
+	if err := mkdir(dstTarget); err != nil {
+		return SeedStats{}, err
+	}
+	defer func() {
+		if err != nil {
+			_ = RemoveTreeForced(dstTarget)
+			stats = SeedStats{}
+		}
+	}()
+	dfi, _ := os.Lstat(dstTarget)
 	cfi, _ := os.Lstat(cached)
 	dd, dok := devOf(dfi)
 	cd, cok := devOf(cfi)
 	sameDev := dok && cok && dd == cd
-	mkdir(filepath.Join(dst, "debug"))
-	for _, n := range []string{".rustc_info.json", "CACHEDIR.TAG"} {
-		s := filepath.Join(cached, n)
-		fi, err := os.Lstat(s)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil || !regular(fi) {
-			panic(fmt.Errorf("targetcache: marker %s is not regular", s))
-		}
-		copyFile(s, filepath.Join(dst, n), 0o644)
+	if err := mkdir(filepath.Join(dstTarget, "debug")); err != nil {
+		return SeedStats{}, err
 	}
 	var tasks []copyTask
 	for _, sub := range []struct{ name, kind string }{{".fingerprint", "w"}, {"deps", "r"}, {"build", "r"}} {
@@ -681,11 +529,20 @@ func seedInto(cached, dst string, stats *SeedStats) {
 			continue
 		}
 		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-			panic(fmt.Errorf("targetcache: %s is not a directory", src))
+			return SeedStats{}, fmt.Errorf("targetcache: %s is not a directory", src)
 		}
-		seedTree(src, filepath.Join(dst, "debug", sub.name), sub.kind, sameDev, &tasks, stats)
+		if err := seedTree(src, filepath.Join(dstTarget, "debug", sub.name), sub.kind, sameDev, &tasks, &stats); err != nil {
+			return SeedStats{}, err
+		}
 	}
-	must(runCopyTasks(tasks, stats))
+	for _, t := range tasks {
+		if err := copyFile(t.src, t.dst, t.mode); err != nil {
+			return SeedStats{}, err
+		}
+		stats.Copied++
+	}
+	stats.Hit = true
+	return stats, nil
 }
 
 type copyTask struct {
@@ -693,116 +550,41 @@ type copyTask struct {
 	mode     os.FileMode
 }
 
-func seedTree(srcDir, dstDir, kind string, sameDev bool, tasks *[]copyTask, stats *SeedStats) {
-	mkdir(dstDir)
-	ents, err := os.ReadDir(srcDir)
-	must(err)
-	for _, e := range ents {
-		s, d := filepath.Join(srcDir, e.Name()), filepath.Join(dstDir, e.Name())
-		fi, err := os.Lstat(s)
-		must(err)
-		if fi.Mode()&os.ModeSymlink != 0 {
-			panic(fmt.Errorf("targetcache: symlink %s", s))
-		}
-		if fi.IsDir() {
-			seedTree(s, d, kind, sameDev, tasks, stats)
-			continue
-		}
-		if !fi.Mode().IsRegular() {
-			panic(fmt.Errorf("targetcache: special file %s", s))
-		}
+func seedTree(srcDir, dstDir, kind string, sameDev bool, tasks *[]copyTask, stats *SeedStats) error {
+	return walkTree(srcDir, dstDir, func(p, out string, fi os.FileInfo) error {
 		mode := writable(fi)
 		if kind == "r" {
 			if fi.Mode().Perm()&0o222 != 0 {
-				panic(fmt.Errorf("targetcache: %s is writable", s))
+				return fmt.Errorf("targetcache: %s is writable", p)
 			}
 			mode = frozen(fi)
 		}
 		stats.Files++
 		if sameDev {
-			in, err := openNoFollowRead(s)
-			must(err)
-			cloned := cassync.CloneFile(in, d)
+			in, err := openNoFollowRead(p)
+			if err != nil {
+				return err
+			}
+			cloned := cassync.CloneFile(in, out)
 			in.Close()
 			if cloned {
-				must(os.Chmod(d, mode))
+				if err := os.Chmod(out, mode); err != nil {
+					return err
+				}
 				stats.Cloned++
-				continue
+				return nil
 			}
-			if err := os.Link(s, d); err == nil {
-				stats.Hardlinked++
-				continue
-			}
-		}
-		*tasks = append(*tasks, copyTask{s, d, mode})
-	}
-}
-
-var copyBufPool = sync.Pool{New: func() any {
-	b := make([]byte, 128<<10)
-	return &b
-}}
-
-func runCopyTasks(tasks []copyTask, stats *SeedStats) error {
-	if len(tasks) == 0 {
-		return nil
-	}
-	jobs := make(chan copyTask)
-	errs := make(chan error, len(tasks))
-	var wg sync.WaitGroup
-	var copied atomic.Int64
-	for range min(max(runtime.NumCPU(), 1), 8) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for t := range jobs {
-				if err := copyBuffered(t); err != nil {
-					errs <- err
-				} else {
-					copied.Add(1)
+			if kind == "r" {
+				if err := os.Link(p, out); err == nil {
+					stats.Hardlinked++
+					return nil
 				}
 			}
-		}()
-	}
-	for _, t := range tasks {
-		jobs <- t
-	}
-	close(jobs)
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		return err
-	}
-	stats.Copied += int(copied.Load())
-	return nil
+		}
+		*tasks = append(*tasks, copyTask{p, out, mode})
+		return nil
+	})
 }
-
-func copyBuffered(t copyTask) error {
-	in, err := openNoFollowRead(t.src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(t.dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	bp := copyBufPool.Get().(*[]byte)
-	_, err = io.CopyBuffer(out, in, *bp)
-	copyBufPool.Put(bp)
-	if ce := out.Close(); err == nil {
-		err = ce
-	}
-	if err == nil {
-		err = os.Chmod(t.dst, t.mode)
-	}
-	if err != nil {
-		_ = os.Remove(t.dst)
-	}
-	return err
-}
-
-// SeedForWorkspace seeds wsDir/target from its cache entry.
 func SeedForWorkspace(cacheRoot, wsDir, toolchainID string) (SeedStats, error) {
 	key, ok := Key(wsDir, toolchainID)
 	if !ok || cacheRoot == "" {
@@ -810,20 +592,10 @@ func SeedForWorkspace(cacheRoot, wsDir, toolchainID string) (SeedStats, error) {
 	}
 	return Seed(cacheRoot, key, filepath.Join(wsDir, "target"))
 }
-
-// RemoveTreeForced removes root chmod-ing only non-symlink dirs/files.
-func RemoveTreeForced(root string) (err error) {
-	defer catch(&err)
+func RemoveTreeForced(root string) error {
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() {
+		if err == nil && d.Type()&os.ModeSymlink == 0 {
 			_ = os.Chmod(p, 0o700)
-		} else if d.Type().IsRegular() {
-			if fi, err := d.Info(); err == nil && fi.Mode().Perm()&0o222 == 0 {
-				_ = os.Chmod(p, 0o600)
-			}
 		}
 		return nil
 	})

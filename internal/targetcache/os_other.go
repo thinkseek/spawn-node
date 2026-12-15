@@ -7,21 +7,20 @@ import (
 	"os"
 )
 
-func openNoFollowRead(path string) (*os.File, error) {
-	f, err := os.Open(path)
+func openNoFollowRead(path string) (*os.File, error) { return os.Open(path) }
+func openLockNoFollow(path string, exclusive bool) (*os.File, error) {
+	if !exclusive {
+		return os.Open(path)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-		f.Close()
-		return nil, errors.New("targetcache: not a regular file")
-	}
-	return f, nil
+	return f, f.Chmod(0o644)
 }
-func openLockNoFollow(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
-}
+func lockIgnored(error) bool { return true }
 func tryFlock(*os.File, bool) (bool, error) {
 	return false, errors.New("targetcache: flock unsupported")
 }
+func isCrossDevice(error) bool         { return false }
 func devOf(os.FileInfo) (uint64, bool) { return 0, false }

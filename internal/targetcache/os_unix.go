@@ -19,8 +19,19 @@ func openNoFollowRead(path string) (*os.File, error) {
 	}
 	return f, nil
 }
-func openLockNoFollow(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+func openLockNoFollow(path string, exclusive bool) (*os.File, error) {
+	if !exclusive {
+		return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Chmod(0o644)
+	return f, nil
+}
+func lockIgnored(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EBADF)
 }
 func tryFlock(f *os.File, exclusive bool) (bool, error) {
 	how := syscall.LOCK_SH | syscall.LOCK_NB
@@ -36,6 +47,7 @@ func tryFlock(f *os.File, exclusive bool) (bool, error) {
 	}
 	return false, err
 }
+func isCrossDevice(err error) bool { return errors.Is(err, syscall.EXDEV) }
 func devOf(fi os.FileInfo) (uint64, bool) {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
