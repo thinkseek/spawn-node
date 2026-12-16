@@ -27,6 +27,7 @@ import (
 	"github.com/thinkseek/spawn-node/heartbeat"
 	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
+	"github.com/thinkseek/spawn-node/internal/gatetoolchain"
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/internal/hostload"
 	"github.com/thinkseek/spawn-node/internal/hostmem"
@@ -107,6 +108,8 @@ type Options struct {
 	// which adopts the live hc-* sessions.
 	Handover   <-chan struct{}
 	OnHandover func()
+	// EnsureGateToolchain overrides gatetoolchain.Ensure in tests.
+	EnsureGateToolchain func(context.Context, gatetoolchain.Spec, gatetoolchain.Options) (gatetoolchain.Status, error)
 }
 
 // Node is the assembled daemon (exposed for tests).
@@ -411,6 +414,19 @@ func Run(ctx context.Context, o Options) error {
 			return err
 		}
 	}
+	if c.GateToolchain != nil {
+		ensureFn := o.EnsureGateToolchain
+		if ensureFn == nil {
+			ensureFn = gatetoolchain.Ensure
+		}
+		tcStatus, err := ensureFn(ctx, *c.GateToolchain, gatetoolchain.Options{Root: o.Root, HTTP: o.HTTPS, Logf: logf})
+		if err != nil {
+			return fmt.Errorf("gate_toolchain: %w", err)
+		}
+		logf("gate_toolchain: ready version=%s dir=%s downloaded=%v adopted=%v",
+			tcStatus.Version, tcStatus.Dir, tcStatus.Downloaded, tcStatus.Adopted)
+	}
+	gatePath, gatePGBin, cfgRustupHome, gitBin := c.EffectiveGatePaths(o.Root)
 	// Engine homes never overlap node data, the spawn-hc sockets, a
 	// forbid_readable_paths entry or each other, nor contain a masked
 	// credential (boot and every reload).
@@ -483,7 +499,7 @@ func Run(ctx context.Context, o Options) error {
 	if probeEngineFn == nil {
 		// Resolved once in the workers' PATH (gate_path): the probe and
 		// every launch run the same binary.
-		workerPath := agentexec.WorkerPath(c.GatePath)
+		workerPath := agentexec.WorkerPath(gatePath)
 		probeEngineFn = func(ctx context.Context, engine, bin string) agentexec.EngineProbeResult {
 			return agentexec.ProbeEngineIn(ctx, engine, bin, workerPath)
 		}
@@ -672,7 +688,7 @@ func Run(ctx context.Context, o Options) error {
 	n.Fetcher = fetcher
 	// One effective RUSTUP_HOME for both the toolchain sync and the gate
 	// executor, so the channel nodesync installs is the home the jobs use.
-	rustupHome := resolveRustupHome(c.RustupHome, os.Getenv("RUSTUP_HOME"), home)
+	rustupHome := resolveRustupHome(cfgRustupHome, os.Getenv("RUSTUP_HOME"), home)
 	n.Syncer, err = nodesync.New(nodesync.Config{
 		Root: o.Root, Store: store, Fetcher: fetcher, Static: base.HoldsMap(),
 		// Platform holds derived from the enrolled spec's labels satisfy
@@ -694,15 +710,19 @@ func Run(ctx context.Context, o Options) error {
 			return err
 		}
 	}
+	toolchainID := holds["toolchain"]
+	if toolchainID == "" && c.GateToolchain != nil {
+		toolchainID = c.GateToolchain.Version
+	}
 	n.Executor, err = executor.New(executor.Config{
 		Root: o.Root, WorkRoot: workRoot, AgentWorkRoot: agentWorkRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
-		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, EnsureL1JobDirs: n.ensureConfiguredJobDirs, Watchdog: n.Watchdog, Git: c.Git,
+		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, EnsureL1JobDirs: n.ensureConfiguredJobDirs, Watchdog: n.Watchdog, Git: gitBin,
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen, HerdrSocket: c.HerdrSocket,
-		Path: c.GatePath, Home: home, RustupHome: rustupHome, GatePGBin: c.GatePGBin,
+		Path: gatePath, Home: home, RustupHome: rustupHome, GatePGBin: gatePGBin,
 		GateCapMB: c.GateCapMB, TmpfsBudgetMB: base.TmpfsBudgetMB, MinFreeGB: c.MinFreeGB,
 		GateTargetCache:        gateTargetCache,
 		GateTimesDir:           gateTimesDir,
-		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: holds["toolchain"], Node: base.Name, Tier: tierOf(base, c)},
+		Env:                    result.Env{Host: strings.SplitN(host, ".", 2)[0], Toolchain: toolchainID, Node: base.Name, Tier: tierOf(base, c)},
 		Logf:                   logf,
 		IncludeTelemetryInMeta: true,
 		OnFinished: func(proto.JobEpoch) {
@@ -800,7 +820,7 @@ func Run(ctx context.Context, o Options) error {
 
 	n.Guardian = agentexec.NewGuardianManager(agentexec.GuardianOptions{
 		NodeName: effSpec.Name, Root: o.Root, Config: c.Guardian, HerdrSocket: c.HerdrSocket, Herdr: o.HerdrClient,
-		AgentEngines: mergeEngineMaps(c.AgentEngines, engines), GatePath: c.GatePath, PollInterval: o.GuardianPollInterval, Logf: logf,
+		AgentEngines: mergeEngineMaps(c.AgentEngines, engines), GatePath: gatePath, PollInterval: o.GuardianPollInterval, Logf: logf,
 		OnChange: func() {
 			n.TerminalBridge.RefreshInventory()
 			if n.Loop != nil {
@@ -930,30 +950,38 @@ func Run(ctx context.Context, o Options) error {
 	_, lerr := os.Stat(launchesPath)
 	detached := len(c.AgentEngines) > 0 || c.HerdrSocket != "" || o.HerdrClient != nil || !os.IsNotExist(lerr)
 	n.AgentExecutor, err = agentexec.New(agentexec.Config{
-		WorkRoot:             agentWorkRoot,
-		ForbiddenRoots:       []string{st.Dir, filepath.Join(o.Root, "cas")},
-		Host:                 strings.SplitN(host, ".", 2)[0],
-		Node:                 effSpec.Name,
-		Tier:                 tierOf(effSpec, c),
-		BootID:               bootID,
-		NodeID:               n.nodeID,
-		Capacities:           agentCaps,
-		Engines:              engines,
-		Path:                 c.GatePath,
-		Home:                 home,
-		PollInterval:         o.AgentEventPollInterval,
-		HerdrSocket:          c.HerdrSocket,
-		Herdr:                o.HerdrClient,
-		KeepAgentSocket:      keepSocket,
-		KeepRoutes:           keepRoutes,
-		Pusher:               n.AgentPusher,
-		Cursors:              n.AgentCursors,
-		Jail:                 jail,
-		EngineHomes:          canon,
-		HomePins:             bootPins,
-		Tiers:                n.Tiers,
-		TargetCache:          agentTargetCache,
-		ToolchainID:          func() string { return n.Syncer.Holds()["toolchain"] },
+		WorkRoot:        agentWorkRoot,
+		ForbiddenRoots:  []string{st.Dir, filepath.Join(o.Root, "cas")},
+		Host:            strings.SplitN(host, ".", 2)[0],
+		Node:            effSpec.Name,
+		Tier:            tierOf(effSpec, c),
+		BootID:          bootID,
+		NodeID:          n.nodeID,
+		Capacities:      agentCaps,
+		Engines:         engines,
+		Path:            gatePath,
+		Home:            home,
+		PollInterval:    o.AgentEventPollInterval,
+		HerdrSocket:     c.HerdrSocket,
+		Herdr:           o.HerdrClient,
+		KeepAgentSocket: keepSocket,
+		KeepRoutes:      keepRoutes,
+		Pusher:          n.AgentPusher,
+		Cursors:         n.AgentCursors,
+		Jail:            jail,
+		EngineHomes:     canon,
+		HomePins:        bootPins,
+		Tiers:           n.Tiers,
+		TargetCache:     agentTargetCache,
+		ToolchainID: func() string {
+			if tc := n.Syncer.Holds()["toolchain"]; tc != "" {
+				return tc
+			}
+			if c.GateToolchain != nil {
+				return c.GateToolchain.Version
+			}
+			return ""
+		},
 		Mirrors:              n.Executor,
 		Artifacts:            n.Executor,
 		Watchdog:             n.Watchdog,

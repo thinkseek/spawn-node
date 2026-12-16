@@ -77,6 +77,11 @@ func rootWritePaths(stateDir, root string, c *Config) []string {
 	for _, h := range c.AgentEngineHomes {
 		paths = append(paths, h)
 	}
+	if c.GateToolchain != nil {
+		if dir := c.GateToolchain.ResolveDir(root); dir != "" {
+			paths = append(paths, dir)
+		}
+	}
 	return paths
 }
 
@@ -212,7 +217,7 @@ func jailSetup(ctx context.Context, c *Config, nsSupported, defaultLauncher bool
 	if runtime.GOOS != "linux" || !nsSupported || !defaultLauncher || c.Sandbox == "direct-unsafe" || (len(c.AgentEngineHomes) == 0 && len(c.KeepRoutes) == 0 && masks.KeepAgentSocket == "") {
 		return nil, ""
 	}
-	path := c.GatePath
+	path, _, _, _ := c.EffectiveGatePaths(filepath.Dir(stateDir))
 	if path == "" {
 		path = os.Getenv("PATH")
 	}
