@@ -86,3 +86,71 @@ func TestGuardianBeatWireAndOmission(t *testing.T) {
 		}
 	}
 }
+
+func TestGateToolchainWireOfferWhileSelfDrainedAndPreservedOnTrim(t *testing.T) {
+	const sha = "e0076ff19ecf8c98659784ca06346e84dbf2007f4be5e9eba61f8bb04a8085ec"
+	wantBeat := &proto.GateToolchainBeat{
+		Version: "v1", SHA256: sha, State: proto.GateToolchainStateFailed,
+		Seq: 4, Reason: proto.GateToolchainReasonDriftDetected, Attempts: 1,
+	}
+	wantOffer := proto.GateToolchainOffer{
+		Seq: 5, Version: "v2", URL: "https://example.test/v2.tar.gz", SHA256: sha, Size: 4096,
+	}
+	var gotOffer atomic.Pointer[proto.GateToolchainOffer]
+	var sawBeat atomic.Bool
+
+	h := newHarness(t, opts{cfg: func(c *Config) {
+		// Self-draining due to gate_toolchain_unhealthy MUST STILL deliver Ack.GateToolchain!
+		c.Readiness = func() []proto.UnreadyReason { return []proto.UnreadyReason{proto.UnreadyGateToolchainUnhealthy} }
+		c.GateToolchainReport = func() *proto.GateToolchainBeat { return wantBeat }
+		c.OnGateToolchainOffer = func(o proto.GateToolchainOffer) { gotOffer.Store(&o) }
+		// Push the untrimmed beat over 4 KiB so beat trimming drops disks while preserving gate_toolchain.
+		c.GuardianReport = func() *proto.GuardianBeat {
+			return &proto.GuardianBeat{
+				Enabled: true, State: proto.GuardianStateDegraded,
+				Activity:  strings.Repeat("a", proto.MaxGuardianActivityChars),
+				LastError: strings.Repeat("e", 500),
+			}
+		}
+		c.WarmBases = func() []string {
+			return []string{strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40)}
+		}
+		c.Storage = func() Storage {
+			var ds []proto.Disk
+			for i := range proto.MaxBeatDisks {
+				ds = append(ds, proto.Disk{
+					MountPoint: "/data-" + strings.Repeat("x", 240) + string(rune('a'+i)),
+					FSType:     "ext4", Role: proto.DiskData, TotalBytes: 1 << 40, AvailBytes: 1 << 39, UsedPct: 50,
+				})
+			}
+			return Storage{Disks: ds}
+		}
+	}})
+	h.gw.OnBeat = func(_ proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
+		if hb.State == "draining" && len(hb.UnreadyReasons) == 1 && hb.UnreadyReasons[0] == proto.UnreadyGateToolchainUnhealthy &&
+			hb.GateToolchain != nil && hb.GateToolchain.Reason == proto.GateToolchainReasonDriftDetected &&
+			len(hb.Disks) == 0 && len(raw) <= proto.MaxHeartbeatBody {
+			sawBeat.Store(true)
+		}
+		return h.gw.Ack(proto.Ack{NextBeatMs: 1000, LeaseTTLS: 90, GateToolchain: &wantOffer})
+	}
+	if out := h.loop.cycle(context.Background(), proto.EdgeBoot); out.kind != beatOK {
+		t.Fatalf("cycle = %+v", out)
+	}
+	if !sawBeat.Load() {
+		t.Fatal("trimmed self-draining beat lost gate_toolchain or unready_reasons")
+	}
+	if o := gotOffer.Load(); o == nil || *o != wantOffer {
+		t.Fatalf("OnGateToolchainOffer got %+v, want %+v", o, wantOffer)
+	}
+
+	// Graceful shutdown drain MUST suppress OnGateToolchainOffer.
+	gotOffer.Store(nil)
+	h.loop.Drain("shutdown")
+	if out := h.loop.cycle(context.Background(), proto.EdgeTimer); out.kind != beatOK {
+		t.Fatalf("drain cycle = %+v", out)
+	}
+	if gotOffer.Load() != nil {
+		t.Fatal("OnGateToolchainOffer must be suppressed during graceful shutdown drain")
+	}
+}

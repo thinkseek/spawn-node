@@ -27,12 +27,15 @@ const (
 	// UnreadyMemLow: available memory is under its floor; a new job would
 	// bring the OOM killer to the running ones.
 	UnreadyMemLow UnreadyReason = "mem_low"
+	// UnreadyGateToolchainUnhealthy: the managed Gate Toolchain failed fast
+	// inspection, live probe, or sync and must be repaired before taking gates.
+	UnreadyGateToolchainUnhealthy UnreadyReason = "gate_toolchain_unhealthy"
 )
 
 // ValidUnreadyReason reports whether r is one of the closed values.
 func ValidUnreadyReason(r UnreadyReason) bool {
 	switch r {
-	case UnreadyDiskLowRoot, UnreadyDiskLowWorkdir, UnreadyExecutorMissing, UnreadyMemLow:
+	case UnreadyDiskLowRoot, UnreadyDiskLowWorkdir, UnreadyExecutorMissing, UnreadyMemLow, UnreadyGateToolchainUnhealthy:
 		return true
 	}
 	return false

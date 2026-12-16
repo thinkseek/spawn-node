@@ -25,15 +25,16 @@ func (e *Executor) gateTargetSeed(ctx context.Context, m *mirror.Mirror, base, c
 	if e.cfg.GateTargetCache == "" || m == nil || m.Dir == "" {
 		return "", ""
 	}
+	path, _, _, git := e.GatePaths()
 	parts := make([][]byte, 2)
 	for i, name := range []string{"Cargo.lock", "Cargo.toml"} {
-		b, err := gitShowBounded(ctx, e.cfg.Git, e.cfg.Path, m.Dir, base+":"+name)
+		b, err := gitShowBounded(ctx, git, path, m.Dir, base+":"+name)
 		if err != nil {
 			return "", ""
 		}
 		parts[i] = b
 	}
-	tc := e.cfg.Env.Toolchain
+	tc := e.toolchainVersion()
 	if e.cfg.Syncer != nil {
 		if t := e.cfg.Syncer.Holds()["toolchain"]; t != "" {
 			tc = t
@@ -143,7 +144,7 @@ func (p *gatePrewarm) exec(r prewarmReq) error {
 	if root == "" || targetcache.Has(root, r.key) {
 		return nil
 	}
-	path := p.e.cfg.Path
+	path, _, _, git := p.e.GatePaths()
 	bwrap, err := sandbox.LookPath("bwrap", []string{"PATH=" + path})
 	if err != nil {
 		return err
@@ -175,10 +176,10 @@ func (p *gatePrewarm) exec(r prewarmReq) error {
 	}
 	_ = os.Chmod(empty, 0o444)
 	ws := filepath.Join(work, "ws")
-	if err := gitCmd(ctx, p.e.cfg.Git, path, work, "clone", "--quiet", "--shared", "--no-checkout", r.m.Dir, ws).Run(); err != nil {
+	if err := gitCmd(ctx, git, path, work, "clone", "--quiet", "--shared", "--no-checkout", r.m.Dir, ws).Run(); err != nil {
 		return fmt.Errorf("git clone: %w", err)
 	}
-	if err := gitCmd(ctx, p.e.cfg.Git, path, ws, "checkout", "--quiet", "--detach", r.base).Run(); err != nil {
+	if err := gitCmd(ctx, git, path, ws, "checkout", "--quiet", "--detach", r.base).Run(); err != nil {
 		return fmt.Errorf("git checkout: %w", err)
 	}
 	stage, err := os.MkdirTemp(root, ".stage-")

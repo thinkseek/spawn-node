@@ -62,7 +62,7 @@ func cmdToolchain(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "spawn-node toolchain %s: %v\n", sub, err)
 		return exitFailure
 	}
-	spec := *cfg.GateToolchain
+	spec := *cfg.GateToolchainSpec()
 	emitJSON := func(v any) int {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")

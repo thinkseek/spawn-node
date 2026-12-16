@@ -109,6 +109,14 @@ type Config struct {
 	// GuardianReport fills the beat's optional `guardian` block with the
 	// per-node Guardian agent status (nil omits it). Must not block.
 	GuardianReport func() *proto.GuardianBeat
+	// OnGateToolchainOffer receives a signed 200 answer's optional
+	// `gate_toolchain` push offer. It is called even while the node is
+	// self-draining for unready_reasons (only suppressed on graceful shutdown
+	// drain), so a broken toolchain can always receive its repair push.
+	OnGateToolchainOffer func(offer proto.GateToolchainOffer)
+	// GateToolchainReport fills the beat's optional `gate_toolchain` block
+	// (nil omits it). Preserved across beat trimming; must not block.
+	GateToolchainReport func() *proto.GateToolchainBeat
 	// WarmBases fills the beat's warm_bases (at most four).
 	WarmBases func() []string
 	// OnAck is called after every signed 200 to a beat (it must not
@@ -1043,6 +1051,9 @@ func (l *Loop) beat(ctx context.Context, edge string) outcome {
 	// whether to act and never blocks the loop.
 	if l.cfg.OnRelease != nil {
 		l.cfg.OnRelease(ack.Release)
+	}
+	if ack.GateToolchain != nil && l.cfg.OnGateToolchainOffer != nil && !l.isDraining() {
+		l.cfg.OnGateToolchainOffer(*ack.GateToolchain)
 	}
 	if l.cfg.OnAck != nil {
 		l.cfg.OnAck()

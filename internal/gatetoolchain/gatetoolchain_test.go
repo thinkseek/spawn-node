@@ -240,17 +240,17 @@ func TestEnsureFailClosedSecurity(t *testing.T) {
 		}
 	}
 
-	// HTTP 500, size mismatch, SHA mismatch.
+	// HTTP 500, size mismatch, SHA mismatch + typed ReasonOf classification.
 	statusCode = http.StatusInternalServerError
-	if _, err := Ensure(context.Background(), Spec{Version: "v2", URL: srv.URL, SHA256: goodSHA, Dir: dir}, Options{HTTP: srv.Client(), Probe: okProbe}); err == nil {
-		t.Fatal("expected HTTP 500 error")
+	if _, err := Ensure(context.Background(), Spec{Version: "v2", URL: srv.URL, SHA256: goodSHA, Dir: dir}, Options{HTTP: srv.Client(), Probe: okProbe}); err == nil || ReasonOf(err) != ReasonDownloadFailed {
+		t.Fatalf("expected HTTP 500 download_failed, got err=%v reason=%q", err, ReasonOf(err))
 	}
 	statusCode = http.StatusOK
-	if _, err := Ensure(context.Background(), Spec{Version: "v2", URL: srv.URL, SHA256: goodSHA, Size: int64(len(goodTar)) + 1, Dir: dir}, Options{HTTP: srv.Client(), Probe: okProbe}); err == nil {
-		t.Fatal("expected size mismatch error")
+	if _, err := Ensure(context.Background(), Spec{Version: "v2", URL: srv.URL, SHA256: goodSHA, Size: int64(len(goodTar)) + 1, Dir: dir}, Options{HTTP: srv.Client(), Probe: okProbe}); err == nil || ReasonOf(err) != ReasonHashMismatch {
+		t.Fatalf("expected size mismatch hash_mismatch, got err=%v reason=%q", err, ReasonOf(err))
 	}
-	if _, err := Ensure(context.Background(), Spec{Version: "v2", URL: srv.URL, SHA256: testSHA, Dir: dir}, Options{HTTP: srv.Client(), Probe: okProbe}); err == nil {
-		t.Fatal("expected sha256 mismatch error")
+	if _, err := Ensure(context.Background(), Spec{Version: "v2", URL: srv.URL, SHA256: testSHA, Dir: dir}, Options{HTTP: srv.Client(), Probe: okProbe}); err == nil || ReasonOf(err) != ReasonHashMismatch {
+		t.Fatalf("expected sha256 mismatch hash_mismatch, got err=%v reason=%q", err, ReasonOf(err))
 	}
 	assertPreserved(t)
 
@@ -279,20 +279,33 @@ func TestEnsureFailClosedSecurity(t *testing.T) {
 			badTar, badSHA := makeTarGz(t, tc.entries)
 			payload = badTar
 			_, err := Ensure(context.Background(), Spec{Version: "v2", URL: srv.URL, SHA256: badSHA, Dir: dir}, Options{HTTP: srv.Client(), Probe: okProbe})
-			if err == nil {
-				t.Fatalf("%s: expected extraction error", tc.name)
+			if err == nil || ReasonOf(err) != ReasonExtractFailed {
+				t.Fatalf("%s: expected extract_failed, got err=%v reason=%q", tc.name, err, ReasonOf(err))
 			}
 			assertPreserved(t)
 		})
 	}
 
-	// Failed probe must clean staging and preserve v1.
+	// Failed probe must clean staging, classify probe_failed, and preserve v1.
 	payload = goodTar
 	failProbe := func(context.Context, string) (ProbeResult, error) { return ProbeResult{}, errors.New("probe boom") }
-	if _, err := Ensure(context.Background(), Spec{Version: "v2", URL: srv.URL, SHA256: goodSHA, Dir: dir}, Options{HTTP: srv.Client(), Probe: failProbe}); err == nil {
-		t.Fatal("expected probe failure")
+	if _, err := Ensure(context.Background(), Spec{Version: "v2", URL: srv.URL, SHA256: goodSHA, Dir: dir}, Options{HTTP: srv.Client(), Probe: failProbe}); err == nil || ReasonOf(err) != ReasonProbeFailed {
+		t.Fatalf("expected probe_failed, got err=%v reason=%q", err, ReasonOf(err))
 	}
 	assertPreserved(t)
+
+	// InvalidateVerifiedMarker removes .verified-<sha> and ForceRedownload repairs even with stub probe.
+	if err := InvalidateVerifiedMarker(baseSpec, ""); err != nil {
+		t.Fatalf("InvalidateVerifiedMarker: %v", err)
+	}
+	if insp := QuickInspect(baseSpec, ""); insp.Ready || insp.Verified {
+		t.Fatalf("expected unverified after InvalidateVerifiedMarker, got %+v", insp)
+	}
+	_ = os.Remove(filepath.Join(dir, "releases", "v1", "bin", "jq"))
+	st, err := Ensure(context.Background(), baseSpec, Options{HTTP: srv.Client(), Probe: okProbe, ForceRedownload: true})
+	if err != nil || !st.Downloaded || !QuickInspect(baseSpec, "").Ready {
+		t.Fatalf("ForceRedownload repair failed: st=%+v err=%v", st, err)
+	}
 }
 
 func TestQuickInspectDetectsFaults(t *testing.T) {

@@ -80,6 +80,15 @@ func (l *Loop) guardianReport() *proto.GuardianBeat {
 	return l.cfg.GuardianReport()
 }
 
+// gateToolchainReport returns the optional Gate Toolchain status block, or
+// nil when no reporter is wired.
+func (l *Loop) gateToolchainReport() *proto.GateToolchainBeat {
+	if l.cfg.GateToolchainReport == nil {
+		return nil
+	}
+	return l.cfg.GateToolchainReport()
+}
+
 // BeatFits reports whether the next beat would fit the 4 KiB budget if
 // it named specBody, advertised pools and reported unready (the readiness
 // verdict the caller expects, e.g. under new floors), built and trimmed
@@ -355,7 +364,8 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 		UnreadyReasons: in.unready, Memory: st.Memory, Disks: st.Disks, RootDiskMisuse: st.RootDiskMisuse,
 		Power: in.power, WarmBases: in.warmBases,
 		Upgrade: l.upgradeReport(), HotReload: l.hotReloadReport(),
-		Guardian: l.guardianReport(),
+		Guardian:      l.guardianReport(),
+		GateToolchain: l.gateToolchainReport(),
 	}
 	for _, h := range in.running {
 		el := int64(h.Elapsed / time.Second)
