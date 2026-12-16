@@ -12,6 +12,16 @@ func init() {
       (internal: run inside the agent jail by the agent executor)
 `)
 	commands["agent-wrap"] = cmdAgentWrap
+	commands["agent-mcp"] = func(args []string, in io.Reader, out, stderr io.Writer) int {
+		if len(args) != 1 {
+			return exitUsage
+		}
+		if err := agentexec.MCPStdio(args[0], in, out); err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitFailure
+		}
+		return exitOK
+	}
 }
 
 // cmdAgentWrap is the in-jail wrapper of an agent job (AR-5C §4.2): clone

@@ -2,6 +2,7 @@ package agentexec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf8"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -68,11 +70,12 @@ type Handoff struct {
 
 // WrapOptions is agent-wrap's command line.
 type WrapOptions struct {
-	Dir    string // D: the job's scratch (L0 tmpfs or L1)
-	Out    string // O: the job's out directory
-	Mirror string // the bare mirror
-	Base   string // the commit the workspace starts at
-	Git    string // git ("": git on PATH)
+	Runtime string
+	Dir     string // D: the job's scratch (L0 tmpfs or L1)
+	Out     string // O: the job's out directory
+	Mirror  string // the bare mirror
+	Base    string // the commit the workspace starts at
+	Git     string // git ("": git on PATH)
 	// Home, HomeDev, HomeIno: the engine home and its directory as staged;
 	// checked (CheckHome) before the workspace is touched ("": none).
 	Home             string
@@ -105,6 +108,7 @@ func ParseWrapArgs(args []string) (WrapOptions, error) {
 	fs := flag.NewFlagSet("agent-wrap", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var o WrapOptions
+	fs.StringVar(&o.Runtime, "runtime", "", "")
 	fs.StringVar(&o.Dir, "dir", "", "")
 	fs.StringVar(&o.Out, "out", "", "")
 	fs.StringVar(&o.Mirror, "mirror", "", "")
@@ -205,15 +209,9 @@ func (o WrapOptions) runGit(ctx context.Context, dir string, ws *workspace, args
 
 // Wrap runs the wrapper and returns the process status.
 func Wrap(o WrapOptions) int {
-	if o.Stdin == nil {
-		o.Stdin = os.Stdin
-	}
-	if o.Stdout == nil {
-		o.Stdout = os.Stdout
-	}
-	if o.Stderr == nil {
-		o.Stderr = os.Stderr
-	}
+	o.Stdin = cmp.Or[io.Reader](o.Stdin, os.Stdin)
+	o.Stdout = cmp.Or[io.Writer](o.Stdout, os.Stdout)
+	o.Stderr = cmp.Or[io.Writer](o.Stderr, os.Stderr)
 	fail := func(format string, a ...any) int {
 		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: "+format+"\n", a...)
 		return WrapFailedExit
@@ -229,15 +227,19 @@ func Wrap(o WrapOptions) int {
 	if err := os.MkdirAll(filepath.Join(o.Dir, "tmp"), 0o700); err != nil {
 		return fail("%v", err)
 	}
-	if o.SnapshotDir != "" {
-		return o.wrapSnapshot(fail)
-	}
-	ws := o.Workspace()
-	if _, err := o.git(ctx, o.Dir, "clone", "--quiet", "--shared", "--no-checkout", o.Mirror, ws); err != nil {
-		return fail("%v", err)
-	}
-	if _, err := o.git(ctx, ws, "checkout", "--quiet", "--detach", o.Base); err != nil {
-		return fail("%v", err)
+	// Both launch modes pin the exact workspace before connecting stdio.
+	ws, pin := o.SnapshotDir, pinDir
+	if ws == "" {
+		ws = o.Workspace()
+		pin = func(string) (*workspace, error) { return pinWorkspace(o.Dir) }
+		if _, err := o.git(ctx, o.Dir, "clone", "--quiet", "--shared", "--no-checkout", o.Mirror, ws); err != nil {
+			return fail("%v", err)
+		}
+		if _, err := o.git(ctx, ws, "checkout", "--quiet", "--detach", o.Base); err != nil {
+			return fail("%v", err)
+		}
+	} else if fi, err := os.Stat(ws); err != nil || !fi.IsDir() {
+		return fail("snapshot-dir %s is not a directory: %v", ws, err)
 	}
 	o.seedTarget(ws)
 	if o.Context != "" {
@@ -247,7 +249,7 @@ func Wrap(o WrapOptions) int {
 	}
 	// The workspace as checked out, held: the report is read from this
 	// very directory, whatever takes its name while the engine runs.
-	held, err := pinWorkspace(o.Dir)
+	held, err := pin(ws)
 	if err != nil {
 		return fail("workspace: %v", err)
 	}
@@ -265,92 +267,12 @@ func Wrap(o WrapOptions) int {
 	}
 	o.harvestTarget(ws, exit, sig)
 	if err := o.handBack(ctx, exit, sig, held); err != nil {
-		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: hand back: %v\n", err)
-		return WrapFailedExit
+		return fail("hand back: %v", err)
 	}
 	if sig != nil {
 		return 128 + *sig // the process status; handoff.json keeps the signal
 	}
 	return *exit
-}
-
-// wrapSnapshot runs the engine directly in the materialized snapshot
-// workspace (--snapshot-dir): no git clone/checkout and no git bundle
-// hand-back (the cassync turn checkpoints persist the tree). The context
-// pack is unpacked into the snapshot tree when the grant carried one, and
-// a minimal handoff.json records the engine outcome for the executor's
-// result path. The engine's working directory IS the snapshot directory —
-// the wiring PR-C2 finding #3 requires.
-func (o WrapOptions) wrapSnapshot(fail func(string, ...any) int) int {
-	ws := o.SnapshotDir
-	fi, err := os.Stat(ws)
-	if err != nil || !fi.IsDir() {
-		return fail("snapshot-dir %s is not a directory: %v", ws, err)
-	}
-	o.seedTarget(ws)
-	if o.Context != "" {
-		if err := unpackContext(ws, o.Context, o.ContextDigest); err != nil {
-			return fail("context pack: %v", err)
-		}
-	}
-	// Hold the snapshot directory itself (no .git is captured by CAS):
-	// the report is read from this very descriptor while the engine runs.
-	held, err := pinDir(ws)
-	if err != nil {
-		return fail("snapshot workspace: %v", err)
-	}
-	defer held.Close()
-	exit, sig, err := runEngine(o, ws)
-	if err != nil {
-		// The engine never ran (or was never waited for): no hand-back.
-		return fail("%v", err)
-	}
-	if err := quiesceChildren(); err != nil {
-		return fail("%v", err)
-	}
-	o.harvestTarget(ws, exit, sig)
-	if err := o.snapshotHandBack(exit, sig, held); err != nil {
-		fmt.Fprintf(o.Stderr, "spawn-node agent-wrap: snapshot hand back: %v\n", err)
-		return WrapFailedExit
-	}
-	if sig != nil {
-		return 128 + *sig // the process status; handoff.json keeps the signal
-	}
-	return *exit
-}
-
-// snapshotHandBack writes O/report (when the engine left .spawn/report.md)
-// and O/handoff.json for a snapshot-mode run. With a workspace base the
-// handoff names Base=Head=base and an empty bundle (the checkpoint tree is
-// the resume state); without a base Head is empty, which the executor
-// reader treats as "no git agent_return" rather than a validation failure.
-func (o WrapOptions) snapshotHandBack(exit, sig *int, held *workspace) error {
-	report, err := held.report()
-	if err != nil {
-		return err
-	}
-	if err := saveReport(report, filepath.Join(o.Out, ReportFile)); err != nil {
-		return err
-	}
-	h := Handoff{
-		Base:         o.Base,
-		Head:         o.Base,
-		BundleSHA256: proto.EmptySHA256Hex,
-		EngineExit:   exit,
-		EngineSignal: sig,
-	}
-	if o.Base == "" {
-		h.Head = ""
-	}
-	b, err := json.Marshal(h)
-	if err != nil {
-		return err
-	}
-	tmp := filepath.Join(o.Out, HandoffFile+".part")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(o.Out, HandoffFile))
 }
 
 // runEngine runs the engine in this process group with the PTY as its
@@ -362,6 +284,48 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int, err error) {
 	cmd := exec.Command(o.Engine[0], o.Engine[1:]...)
 	cmd.Dir = ws
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = o.Stdin, o.Stdout, o.Stderr
+	if o.Runtime != "" {
+		conn, err := dialJob(o.Runtime)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer conn.Close()
+		// Probe only before sending a prompt. Replaying after a failed
+		// turn could run a tool twice.
+		if len(o.Engine) > 1 && o.Engine[1] == "app-server" {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := exec.CommandContext(ctx, o.Engine[0], "app-server", "--help").Run()
+			cancel()
+			if err != nil {
+				if _, err := conn.Write([]byte{0}); err != nil {
+					return nil, nil, err
+				}
+				if err := json.NewDecoder(conn).Decode(&o.Engine); err != nil || len(o.Engine) == 0 {
+					return nil, nil, errors.New("missing fallback argv")
+				}
+				o.Runtime = ""
+				return runEngine(o, ws)
+			}
+		}
+		if _, err := conn.Write([]byte{1}); err != nil {
+			return nil, nil, err
+		}
+		// Keep human attach line-oriented and separate from engine JSONL.
+		tty, err := dialJob(o.Runtime)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer tty.Close()
+		go io.Copy(tty, o.Stdin)
+		go io.Copy(o.Stdout, tty)
+		cmd.Stdin = nil
+		in, err := cmd.StdinPipe()
+		if err != nil {
+			return nil, nil, err
+		}
+		go func() { io.Copy(in, conn); in.Close() }()
+		cmd.Stdout = conn
+	}
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigs)
@@ -401,6 +365,10 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int, err error) {
 // one the engine renamed, or replaced by another at its path, is still
 // the one handed back, its commits with its report.
 func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace) error {
+	// CAS persists snapshots, so they only need a report and exit status.
+	if o.SnapshotDir != "" {
+		return o.saveHandoff(ws, Handoff{Base: o.Base, Head: o.Base, BundleSHA256: proto.EmptySHA256Hex, EngineExit: exit, EngineSignal: sig})
+	}
 	git := func(args ...string) ([]byte, error) { return o.gitIn(ctx, ws, args...) }
 	// Before any git: .git as checked out (its config, no attributes of
 	// its own), so nothing the engine configured runs.
@@ -477,6 +445,9 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 	if err := ws.check(git, head); err != nil { // the bundle is that workspace's
 		return fmt.Errorf("workspace: %w", err)
 	}
+	return o.saveHandoff(ws, h)
+}
+func (o WrapOptions) saveHandoff(ws *workspace, h Handoff) error {
 	report, err := ws.report()
 	if err != nil {
 		return err

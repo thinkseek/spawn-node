@@ -73,9 +73,10 @@ type Jail struct {
 
 // Launch is one jailed engine start.
 type Launch struct {
-	Ask  tiers.Ask // L0 (its own tmpfs of Ask.MB MiB) or L1
-	Dir  string    // the job directory <L1>/spawn-node/agent/<job>.<epoch>
-	Home string    // the engine's home (read-write)
+	Runtime string    // private job IPC directory, read-only in the jail
+	Ask     tiers.Ask // L0 (its own tmpfs of Ask.MB MiB) or L1
+	Dir     string    // the job directory <L1>/spawn-node/agent/<job>.<epoch>
+	Home    string    // the engine's home (read-write)
 	// HomeDev, HomeIno are the home's directory as staged (HomePin): when
 	// set, agent-wrap checks the home is still it before the engine runs.
 	HomeDev, HomeIno uint64
@@ -118,6 +119,9 @@ func OutDir(dir string) string { return filepath.Join(dir, "out") }
 func WrapArgv(l Launch) []string {
 	scratch := l.Scratch()
 	a := []string{l.Self, "agent-wrap", "--dir", scratch, "--out", OutDir(l.Dir)}
+	if l.Runtime != "" {
+		a = append(a, "--runtime", l.Runtime)
+	}
 	if l.SnapshotDir != "" {
 		// Snapshot resume: the materialized tree is the workspace; the
 		// mirror/base clone flags are omitted (base is carried only when
@@ -293,6 +297,12 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	}
 	// Read-only binds of the job's own (node-written, never jail-writable).
 	var roBinds []string
+	if l.Runtime != "" {
+		if !filepath.IsAbs(l.Runtime) || filepath.Dir(l.Runtime) != l.Dir || !strings.HasPrefix(filepath.Base(l.Runtime), "runtime-") {
+			return nil, errors.New("invalid job runtime directory")
+		}
+		roBinds = append(roBinds, l.Runtime)
+	}
 	if l.TargetCache != "" {
 		if fi, err := os.Lstat(l.TargetCache); err == nil && fi.IsDir() {
 			roBinds = append(roBinds, filepath.Clean(l.TargetCache))

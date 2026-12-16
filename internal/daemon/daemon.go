@@ -1007,6 +1007,7 @@ func Run(ctx context.Context, o Options) error {
 		KeepAgentSocket: keepSocket,
 		KeepRoutes:      keepRoutes,
 		Pusher:          n.AgentPusher,
+		Bridge:          n.TerminalBridge,
 		Cursors:         n.AgentCursors,
 		Jail:            jail,
 		EngineHomes:     canon,
@@ -1261,7 +1262,7 @@ func prepareEffectiveSpec(
 			verMap[k] = v
 		}
 		for _, kv := range out.Versions {
-			if kv.K == agentexec.AgentJailVersion || kv.K == agentexec.NativeResumeClaudeCapability {
+			if kv.K == "structured-driver" || kv.K == agentexec.AgentJailVersion || kv.K == agentexec.NativeResumeClaudeCapability {
 				continue // only the probe says it (never off Linux)
 			}
 			setVer(kv.K, kv.V)
@@ -1325,6 +1326,9 @@ func prepareEffectiveSpec(
 				}
 				if eng == "claude" && jailVersion != "" && capMap["agent_"+eng] > 0 && (c.KeepRoutes[eng] != "" || base.KeepRoutes[eng] != "") {
 					setVer(agentexec.NativeResumeClaudeCapability, agentexec.NativeResumeVersion)
+				}
+				if verMap[agentexec.AgentJailVersion] != "" && capMap["agent_"+eng] > 0 && proto.StructuredDriverKind(eng) != "" {
+					setVer("structured-driver", "1")
 				}
 				setVer(eng, ep.Version)
 				resolved[eng] = ep.Binary

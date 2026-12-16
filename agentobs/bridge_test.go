@@ -246,7 +246,7 @@ func hijackBridgeWS(t *testing.T, w http.ResponseWriter, r *http.Request, nodePu
 	return conn, rw, true
 }
 
-func runBridgeSessionTest(t *testing.T, backend BridgeBackend, handle func(*bufio.ReadWriter)) {
+func runBridgeSessionTest(t *testing.T, backend BridgeBackend, handle func(*bufio.ReadWriter), setup ...func(*TerminalBridge)) {
 	t.Helper()
 	nodePub, nodePriv, _ := ed25519.GenerateKey(nil)
 	gwPub, gwPriv, _ := ed25519.GenerateKey(nil)
@@ -272,6 +272,9 @@ func runBridgeSessionTest(t *testing.T, backend BridgeBackend, handle func(*bufi
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	for _, fn := range setup {
+		fn(br)
+	}
 	go br.Run(ctx)
 	select {
 	case <-doneCh:

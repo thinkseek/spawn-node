@@ -74,7 +74,7 @@ func TestSweepJobDirs(t *testing.T) {
 func TestEffectiveSpecAgentRuntime(t *testing.T) {
 	base := &spec.Spec{V: 1, Name: "n", CellID: "c0",
 		CapacitiesTotal: spec.Ordered[int64]{{K: "gate_sandbox", V: 0}, {K: "agent_claude", V: 2}},
-		Versions:        spec.Ordered[string]{{K: "agent-jail", V: "bwrap forged"}}}
+		Versions:        spec.Ordered[string]{{K: "agent-jail", V: "bwrap forged"}, {K: "structured-driver", V: "1"}}}
 	herdr := func(context.Context, string) agentexec.HerdrProbeResult {
 		return agentexec.HerdrProbeResult{OK: true, Version: "herdr-0.9.5"}
 	}
@@ -93,13 +93,13 @@ func TestEffectiveSpecAgentRuntime(t *testing.T) {
 		return m, n
 	}
 	m, n := eff(homed, "")
-	if m["agent-runtime"] != "2" || m["context-pack"] != agentexec.ContextPackVersion || m["agent-jail"] != "" || n != 2 {
+	if m["agent-runtime"] != "2" || m["context-pack"] != agentexec.ContextPackVersion || m["agent-jail"] != "" || m["structured-driver"] != "" || n != 2 {
 		t.Fatalf("no jail: %v %d", m, n)
 	}
 	if m["usage-report"] != proto.UsageReportVersion {
 		t.Fatalf("no usage-report version with a homed agent: %v", m)
 	}
-	if m, _ = eff(homed, "bwrap built-for-codex"); m["agent-jail"] != "bwrap built-for-codex" || m["agent-runtime"] != "2" || m["context-pack"] != "1" {
+	if m, _ = eff(homed, "bwrap built-for-codex"); m["structured-driver"] != "1" || m["agent-jail"] != "bwrap built-for-codex" || m["agent-runtime"] != "2" || m["context-pack"] != "1" {
 		t.Fatalf("jail: %v", m)
 	}
 	// M4: no engine homes is runtime 1 only (its pools stay); with homes,

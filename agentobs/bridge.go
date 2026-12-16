@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thinkseek/spawn-node/internal/transport"
@@ -59,6 +61,8 @@ type BridgeConfig struct {
 }
 
 type TerminalBridge struct {
+	active    atomic.Pointer[bridgeSession]
+	sessions  sync.Map // session id -> *TurnSession
 	cfg       BridgeConfig
 	wakeCh    chan struct{}
 	invWakeCh chan struct{}
@@ -153,15 +157,10 @@ func (b *TerminalBridge) runOnce(ctx context.Context) error {
 	defer s.closeAllStreams()
 	sCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	doneCh := make(chan struct{})
-	defer close(doneCh)
-	go func() {
-		select {
-		case <-sCtx.Done():
-			ws.Close()
-		case <-doneCh:
-		}
-	}()
+	context.AfterFunc(sCtx, ws.Close)
+	s.ctx = sCtx
+	b.active.Store(s)
+	defer b.active.Store(nil)
 	initCtx, initCancel := context.WithTimeout(sCtx, defaultBridgeInitInvTimeout)
 	err = s.refreshInventory(initCtx, true, true)
 	initCancel()
@@ -176,6 +175,9 @@ func (b *TerminalBridge) runOnce(ctx context.Context) error {
 		}
 		switch op {
 		case wsOpText:
+			if s.receive(pl) {
+				continue
+			}
 			var frame proto.BridgeFrame
 			if err := json.Unmarshal(pl, &frame); err != nil {
 				return err
@@ -198,6 +200,8 @@ type bridgeStreamEntry struct {
 }
 
 type bridgeSession struct {
+	ctx       context.Context
+	calls     sync.Map // (session, call) -> chan mcpResponse
 	b         *TerminalBridge
 	ws        *wsConn
 	streamMu  sync.Mutex
@@ -270,6 +274,16 @@ func (s *bridgeSession) refreshInventory(ctx context.Context, force, init bool) 
 	}
 	s.invMu.Lock()
 	defer s.invMu.Unlock()
+	var ready []*TurnSession
+	for i, t := range list {
+		if v, ok := s.b.sessions.Load(t.Labels["spawn_owner"]); ok && t.State.State == "live" {
+			job := v.(*TurnSession)
+			if job.launch == t.Labels["spawn_launch"] {
+				list[i].StructuredDriver, list[i].DriverKind = true, job.driver
+				ready = append(ready, job)
+			}
+		}
+	}
 	nextSeq := s.invSeq + 1
 	next, err := proto.EncodeInventoryFrame(nextSeq, list)
 	if err != nil {
@@ -285,14 +299,22 @@ func (s *bridgeSession) refreshInventory(ctx context.Context, force, init bool) 
 	if err := s.ws.WriteText(next); err != nil {
 		return err
 	}
+	for _, session := range ready {
+		session.once.Do(func() { close(session.ready) })
+	}
 	s.invSeq, s.lastTerms, s.lastPush = nextSeq, nextTerms, time.Now()
 	return nil
 }
 
-func (s *bridgeSession) sendJSON(frame proto.BridgeFrame) {
-	if raw, err := json.Marshal(frame); err == nil && len(raw) <= proto.MaxBridgeWSPayload {
-		_ = s.ws.WriteText(raw)
+func (s *bridgeSession) sendJSON(frame any) error {
+	if s == nil {
+		return net.ErrClosed
 	}
+	raw, err := json.Marshal(frame)
+	if err != nil {
+		return err
+	}
+	return s.ws.WriteText(raw)
 }
 
 func (s *bridgeSession) handleFrame(ctx context.Context, f proto.BridgeFrame) {

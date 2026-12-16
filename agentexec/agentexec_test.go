@@ -556,12 +556,13 @@ func TestAgentExecutorBoundedLogTruncatedAndUTF8Safe(t *testing.T) {
 	}
 
 	exec, err := agentexec.New(agentexec.Config{
-		WorkRoot:     t.TempDir(),
-		Capacities:   map[string]int64{"agent_claude": 1},
-		Engines:      map[string]string{"claude": "claude"},
-		Herdr:        api,
-		MaxLogBytes:  90,
-		PollInterval: 15 * time.Millisecond,
+		WorkRoot:       t.TempDir(),
+		Capacities:     map[string]int64{"agent_claude": 1},
+		Engines:        map[string]string{"claude": "claude"},
+		Herdr:          api,
+		MaxLogBytes:    90,
+		ProcessStartID: func(int) (string, bool) { return "", false }, // scripted pane, never a host PID
+		PollInterval:   15 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
