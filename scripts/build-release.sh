@@ -65,11 +65,16 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/.." && pwd)"
 cd "${repo_root}"
 
+head_sha="$(git rev-parse HEAD 2>/dev/null || true)"
 if [ -z "${build_sha}" ]; then
-  build_sha="$(git rev-parse HEAD)"
+  build_sha="${head_sha}"
 fi
 if ! [[ "${build_sha}" =~ ^[0-9a-f]{40}$ ]]; then
   echo "build-release: --sha must be 40 lowercase hex characters, got '${build_sha}'" >&2
+  exit 2
+fi
+if [ -n "${head_sha}" ] && [ "${head_sha}" != "${build_sha}" ]; then
+  echo "build-release: refused: --sha ${build_sha} != HEAD ${head_sha} (avoid stale-checkout binaries)" >&2
   exit 2
 fi
 
