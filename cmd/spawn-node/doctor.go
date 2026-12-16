@@ -22,6 +22,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
 	"github.com/thinkseek/spawn-node/internal/daemon"
+	"github.com/thinkseek/spawn-node/internal/gatetoolchain"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/sandbox"
 )
@@ -29,6 +30,7 @@ import (
 func init() {
 	commands["doctor"] = cmdDoctor
 	commands["status"] = cmdStatus
+	commands["toolchain"] = cmdToolchain
 	extraUsage = append(extraUsage, `
   spawn-node status [--root <dir>] [--cas <dir>] [--config <file>] [--keep-agent-socket <path>] [--json]
       Read-only summary of buildinfo, zero-DB boundary, sandbox capabilities,
@@ -38,6 +40,10 @@ func init() {
       Read-only diagnostics including bwrap probe, zero-DB check, CAS layout,
       storage readiness, M2 gate readiness checks, and the advisory Linux OOM
       order (oom_protection); exits 1 under --strict when unhealthy.
+  spawn-node toolchain sync --config <file> [--root <dir>] [--json]
+      Ensure, verify, probe, and atomically activate the configured gate_toolchain bundle.
+  spawn-node toolchain doctor --config <file> [--root <dir>] [--json]
+      Read-only inspection and live bwrap/PG16 health probe of the configured gate_toolchain bundle.
 `)
 }
 
@@ -83,27 +89,28 @@ type enrolledFilesReport struct {
 }
 
 type gateReadinessReport struct {
-	ConfigPath          string               `json:"config_path"`
-	SandboxMode         string               `json:"sandbox_mode"`
-	WorkRoot            string               `json:"work_root"`
-	WorkRootOK          bool                 `json:"work_root_ok"`
-	GatePGBin           string               `json:"gate_pg_bin"`
-	GatePGOK            bool                 `json:"gate_pg_ok"`
-	GatePGMissing       []string             `json:"gate_pg_missing,omitempty"`
-	Tools               map[string]toolCheck `json:"tools"`
-	ForbidReadableCount int                  `json:"forbid_readable_count"`
-	ForbidReadableOK    bool                 `json:"forbid_readable_ok"`
-	TmpfsBudgetMB       int64                `json:"tmpfs_budget_mb"`
-	TmpfsBudgetSource   string               `json:"tmpfs_budget_source"` // config, enrolled or unset
-	GateCapMB           int64                `json:"gate_cap_mb"`
-	GateCapSource       string               `json:"gate_cap_source"` // config or auto
-	MinFreeGB           int64                `json:"min_free_gb"`
-	F4BudgetOK          bool                 `json:"f4_budget_ok"`
-	Enrolled            enrolledFilesReport  `json:"enrolled"`
-	Holds               map[string]string    `json:"holds,omitempty"`
-	CapacitiesTotal     map[string]int64     `json:"capacities_total,omitempty"`
-	Ready               bool                 `json:"ready"`
-	Issues              []string             `json:"issues,omitempty"`
+	ConfigPath          string                       `json:"config_path"`
+	SandboxMode         string                       `json:"sandbox_mode"`
+	WorkRoot            string                       `json:"work_root"`
+	WorkRootOK          bool                         `json:"work_root_ok"`
+	GatePGBin           string                       `json:"gate_pg_bin"`
+	GatePGOK            bool                         `json:"gate_pg_ok"`
+	GatePGMissing       []string                     `json:"gate_pg_missing,omitempty"`
+	Tools               map[string]toolCheck         `json:"tools"`
+	ForbidReadableCount int                          `json:"forbid_readable_count"`
+	ForbidReadableOK    bool                         `json:"forbid_readable_ok"`
+	TmpfsBudgetMB       int64                        `json:"tmpfs_budget_mb"`
+	TmpfsBudgetSource   string                       `json:"tmpfs_budget_source"` // config, enrolled or unset
+	GateCapMB           int64                        `json:"gate_cap_mb"`
+	GateCapSource       string                       `json:"gate_cap_source"` // config or auto
+	MinFreeGB           int64                        `json:"min_free_gb"`
+	F4BudgetOK          bool                         `json:"f4_budget_ok"`
+	Enrolled            enrolledFilesReport          `json:"enrolled"`
+	Holds               map[string]string            `json:"holds,omitempty"`
+	CapacitiesTotal     map[string]int64             `json:"capacities_total,omitempty"`
+	Toolchain           *gatetoolchain.InspectReport `json:"toolchain,omitempty"`
+	Ready               bool                         `json:"ready"`
+	Issues              []string                     `json:"issues,omitempty"`
 }
 
 type agentReadinessReport struct {
@@ -224,9 +231,11 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 
 	nsSupported := probeSandboxSupported()
 	bwrapRes := probeBwrap(ctx, mode == "doctor")
-	if !bwrapRes.Found && cfg != nil && cfg.GatePath != "" {
-		if alt := probeBwrapInPath(ctx, mode == "doctor", cfg.GatePath); alt.Found {
-			bwrapRes = alt
+	if !bwrapRes.Found && cfg != nil {
+		if effGatePath, _, _, _ := cfg.EffectiveGatePaths(dir); effGatePath != "" {
+			if alt := probeBwrapInPath(ctx, mode == "doctor", effGatePath); alt.Found {
+				bwrapRes = alt
+			}
 		}
 	}
 	casRes := d6cas.Inspect(casDir)
@@ -353,7 +362,7 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 	if workRoot == "" {
 		workRoot = rootDir
 	}
-	pgBin := cfg.GatePGBin
+	gatePath, pgBin, _, gitQuery := cfg.EffectiveGatePaths(rootDir)
 	if pgBin == "" {
 		pgBin = executor.DefaultGatePGBin
 	}
@@ -463,13 +472,12 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 		rep.Issues = append(rep.Issues, "node enrollment state files incomplete")
 	}
 
-	searchPath := cfg.GatePath
+	searchPath := gatePath
 	if searchPath == "" {
 		searchPath = os.Getenv("PATH")
 	}
-	gitQuery := "git"
-	if cfg.Git != "" {
-		gitQuery = cfg.Git
+	if gitQuery == "" {
+		gitQuery = "git"
 	}
 	for _, spec := range []struct {
 		name     string
@@ -494,6 +502,12 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 			}
 		}
 		rep.Tools[spec.name] = tc
+	}
+
+	if cfg.GateToolchain != nil {
+		tc := gatetoolchain.QuickInspect(*cfg.GateToolchain, rootDir)
+		rep.Toolchain = tc
+		rep.Issues = append(rep.Issues, tc.Issues...)
 	}
 
 	sort.Strings(rep.Issues)
@@ -613,7 +627,7 @@ func configHasGate(cfg *daemon.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	if cfg.GatePGBin != "" {
+	if cfg.GatePGBin != "" || cfg.GateToolchain != nil {
 		return true
 	}
 	for _, kv := range cfg.Capacities {
@@ -780,6 +794,10 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 		gr := rep.GateReadiness
 		fmt.Fprintf(w, "gate_readiness: ready=%t sandbox=%s work_root_ok=%t gate_pg_ok=%t forbid_readable_ok=%t(%d) f4_budget_ok=%t\n",
 			gr.Ready, gr.SandboxMode, gr.WorkRootOK, gr.GatePGOK, gr.ForbidReadableOK, gr.ForbidReadableCount, gr.F4BudgetOK)
+		if gr.Toolchain != nil {
+			fmt.Fprintf(w, "gate_toolchain: version=%s ready=%t verified=%t dir=%s\n",
+				gr.Toolchain.Version, gr.Toolchain.Ready, gr.Toolchain.Verified, gr.Toolchain.Dir)
+		}
 		if len(gr.Issues) > 0 {
 			fmt.Fprintf(w, "gate_issues: %s\n", strings.Join(gr.Issues, "; "))
 		}

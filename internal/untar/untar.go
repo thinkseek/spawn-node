@@ -27,9 +27,11 @@ const maxGzipTrailing = 1 << 20
 type Options struct {
 	MaxBytes int64 // total regular-file bytes (0: 4 GiB)
 	MaxFiles int   // entries (0: 1 000 000)
-	// NoSymlinks refuses every symbolic link, even one inside the root
-	// (hard links, devices and FIFOs are always refused).
+	// NoSymlinks refuses every symbolic link, even one inside the root.
 	NoSymlinks bool
+	// AllowHardlinks permits tar.TypeLink entries whose cleaned target stays
+	// strictly inside dst and refers to an existing regular file (never a symlink).
+	AllowHardlinks bool
 }
 
 // Extract writes the tar (or gzip-compressed tar) stream r under dst, which
@@ -101,7 +103,7 @@ func Extract(r io.Reader, dst string, opt Options) error {
 			continue // "./"
 		}
 		target := filepath.Join(dst, filepath.FromSlash(name))
-		if err := checkParents(dst, filepath.Dir(target)); err != nil {
+		if err := checkParents(dst, target); err != nil {
 			return err
 		}
 		switch h.Typeflag {
@@ -142,7 +144,7 @@ func Extract(r io.Reader, dst string, opt Options) error {
 			if opt.NoSymlinks {
 				return fmt.Errorf("untar: %s: symbolic link refused", h.Name)
 			}
-			if path.IsAbs(h.Linkname) {
+			if h.Linkname == "" || path.IsAbs(h.Linkname) || strings.ContainsAny(h.Linkname, "\x00\\") {
 				return fmt.Errorf("untar: %s: absolute link target", h.Name)
 			}
 			resolved := path.Clean(path.Join(path.Dir(name), h.Linkname))
@@ -155,7 +157,29 @@ func Extract(r io.Reader, dst string, opt Options) error {
 			if err := os.Symlink(h.Linkname, target); err != nil {
 				return fmt.Errorf("untar: %w", err)
 			}
-		case tar.TypeXGlobalHeader:
+		case tar.TypeLink:
+			if !opt.AllowHardlinks {
+				return fmt.Errorf("untar: %s: entry type %q refused", h.Name, h.Typeflag)
+			}
+			linkClean, err := cleanName(h.Linkname)
+			if err != nil || linkClean == "" {
+				return fmt.Errorf("untar: %s: invalid hardlink target %q", h.Name, h.Linkname)
+			}
+			linkTarget := filepath.Join(dst, filepath.FromSlash(linkClean))
+			if err := checkParents(dst, linkTarget); err != nil {
+				return err
+			}
+			fi, err := os.Lstat(linkTarget)
+			if err != nil || !fi.Mode().IsRegular() {
+				return fmt.Errorf("untar: %s: hardlink target %q must be an existing regular file", h.Name, h.Linkname)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := os.Link(linkTarget, target); err != nil {
+				return fmt.Errorf("untar: %w", err)
+			}
+		case tar.TypeXGlobalHeader, tar.TypeXHeader:
 		default:
 			return fmt.Errorf("untar: %s: entry type %q refused", h.Name, h.Typeflag)
 		}

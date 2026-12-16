@@ -20,6 +20,7 @@ import (
 	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/executor"
 	"github.com/thinkseek/spawn-node/heartbeat"
+	"github.com/thinkseek/spawn-node/internal/gatetoolchain"
 	"github.com/thinkseek/spawn-node/internal/readiness"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/spec"
@@ -44,14 +45,15 @@ type Config struct {
 	Versions      spec.Ordered[string] `json:"versions"`
 
 	// Execution.
-	WorkRoot            string   `json:"work_root"`             // slots at <work_root>/w/<slot>
-	ForbidReadablePaths []string `json:"forbid_readable_paths"` // N252: /data00/spawn-postgres
-	GatePGBin           string   `json:"gate_pg_bin"`           // N252: /data00/spawn-toolchain/bin (F18)
-	GatePath            string   `json:"gate_path"`
-	RustupHome          string   `json:"rustup_home"`
-	GateCapMB           int64    `json:"gate_cap_mb"`
-	MinFreeGB           int64    `json:"min_free_gb"`
-	Tier                string   `json:"tier"`
+	WorkRoot            string              `json:"work_root"`             // slots at <work_root>/w/<slot>
+	ForbidReadablePaths []string            `json:"forbid_readable_paths"` // N252: /data00/spawn-postgres
+	GatePGBin           string              `json:"gate_pg_bin"`           // N252: /data00/spawn-toolchain/bin (F18)
+	GatePath            string              `json:"gate_path"`
+	RustupHome          string              `json:"rustup_home"`
+	GateToolchain       *gatetoolchain.Spec `json:"gate_toolchain,omitempty"`
+	GateCapMB           int64               `json:"gate_cap_mb"`
+	MinFreeGB           int64               `json:"min_free_gb"`
+	Tier                string              `json:"tier"`
 	// Sandbox: "namespace" (default, Linux) or "direct-unsafe" (no
 	// isolation at all: tests and development only).
 	Sandbox    string   `json:"sandbox"`
@@ -127,6 +129,32 @@ func (c *Config) WorkRoots(root string) (work, agent string) {
 		agent = filepath.Join(work, "agent-work")
 	}
 	return work, agent
+}
+
+// EffectiveGatePaths resolves gate_path, gate_pg_bin, rustup_home, and git,
+// letting explicit non-empty config fields override paths derived from gate_toolchain.
+func (c *Config) EffectiveGatePaths(root string) (gatePath, gatePGBin, rustupHome, git string) {
+	if c == nil {
+		return "", "", "", ""
+	}
+	gatePath, gatePGBin, rustupHome, git = c.GatePath, c.GatePGBin, c.RustupHome, c.Git
+	if c.GateToolchain == nil {
+		return gatePath, gatePGBin, rustupHome, git
+	}
+	p := c.GateToolchain.EffectivePaths(root)
+	if gatePath == "" {
+		gatePath = p.GatePath
+	}
+	if gatePGBin == "" {
+		gatePGBin = p.GatePGBin
+	}
+	if rustupHome == "" {
+		rustupHome = p.RustupHome
+	}
+	if git == "" {
+		git = p.Git
+	}
+	return gatePath, gatePGBin, rustupHome, git
 }
 
 // ErrInvalidConfig marks a semantically invalid configuration field (mapped to exit code 2 by CLI).
@@ -404,6 +432,11 @@ func (c *Config) validate() error {
 	}
 	if err := agentexec.ValidateGuardianConfig(c.Guardian); err != nil {
 		return invalidField("guardian", "%v", err)
+	}
+	if c.GateToolchain != nil {
+		if err := c.GateToolchain.Validate(); err != nil {
+			return invalidField("gate_toolchain", "%v", err)
+		}
 	}
 	return nil
 }
