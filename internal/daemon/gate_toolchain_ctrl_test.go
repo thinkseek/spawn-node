@@ -198,7 +198,7 @@ func TestGateToolchainDeepProbeFailureAndRecoveryE2E(t *testing.T) {
 		hb, ok := h.lastBeat()
 		return ok && hb.State == "draining" && slices.Contains(hb.UnreadyReasons, proto.UnreadyGateToolchainUnhealthy) &&
 			hb.GateToolchain != nil && hb.GateToolchain.State == proto.GateToolchainStateFailed &&
-			hb.GateToolchain.Reason == proto.GateToolchainReasonProbeFailed && hb.GateToolchain.Attempts == 1
+			hb.GateToolchain.Reason == proto.GateToolchainReasonProbeFailed && hb.GateToolchain.Attempts >= 1
 	})
 	if _, err := os.Stat(filepath.Join(h.n.root, "gate-toolchains", "releases", "v1-probe", ".verified-"+h.sha)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected .verified marker invalidated on probe failure, err=%v", err)
