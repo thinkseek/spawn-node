@@ -68,11 +68,18 @@ type AgentEventsAnswer struct {
 	UsageDropped  uint64 `json:"usage_dropped,omitempty"`
 }
 
+func StructuredDriverKind(engine string) string {
+	return map[string]string{"claude": "claude_stream", "codex": "codex_appserver", "agy": "acp"}[engine]
+}
+
 // AgentGrantInputs is the typed `Grant.Inputs` payload for `JobKindAgent`.
 // Experimental Wave 2 (AR-5B) node-side forward contract.
 type AgentGrantInputs struct {
-	Engine   string `json:"engine"`
-	Terminal string `json:"terminal,omitempty"`
+	StructuredDriver bool   `json:"structured_driver,omitempty"`
+	DriverKind       string `json:"driver_kind,omitempty"`
+	SessionID        string `json:"session_id,omitempty"`
+	Engine           string `json:"engine"`
+	Terminal         string `json:"terminal,omitempty"`
 	// Workspace is the runtime-2 workspace (D3): the node clones Base
 	// from its mirror of Repo into the job's own tier. Nil: the engine
 	// runs in WorkingDir under agent_work_root (attended, the operator's
@@ -294,6 +301,9 @@ func ParseAgentGrantInputs(raw json.RawMessage) (AgentGrantInputs, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&in); err != nil {
 		return AgentGrantInputs{}, fmt.Errorf("agent inputs: %w", err)
+	}
+	if in.StructuredDriver && (!ValidRuntimeID(in.SessionID) || in.DriverKind == "" || in.DriverKind != StructuredDriverKind(in.Engine)) {
+		return AgentGrantInputs{}, errors.New("agent inputs: invalid structured session or driver")
 	}
 	if !ValidEngine(in.Engine) {
 		return AgentGrantInputs{}, fmt.Errorf("agent inputs: invalid engine %q", in.Engine)

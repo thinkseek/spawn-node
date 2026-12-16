@@ -79,6 +79,10 @@ func isSafeIdent(v string, maxLen int) bool {
 func IsSafeLocalTerminal(v string) bool { return isSafeIdent(v, 128) }
 func IsSafeStreamID(v string) bool      { return isSafeIdent(v, MaxStreamIDLen) }
 
+func ValidRuntimeID(id string) bool {
+	return len(id) <= 256 && strings.TrimSpace(id) != "" && strings.IndexFunc(id, unicode.IsControl) < 0
+}
+
 type TerminalOrigin struct {
 	Kind         string  `json:"kind"` // "spawn_managed" | "external"
 	OwnerSession string  `json:"owner_session,omitempty"`
@@ -127,22 +131,24 @@ type BridgeOscStatus struct {
 }
 
 type NodeTerminalSummary struct {
-	Local           string            `json:"local"`
-	Name            *string           `json:"name,omitempty"`
-	Origin          TerminalOrigin    `json:"origin"`
-	State           TerminalLiveState `json:"state"`
-	Cwd             string            `json:"cwd"`
-	Title           string            `json:"title"`
-	Argv            []string          `json:"argv"`
-	Labels          map[string]string `json:"labels"`
-	Cols            uint16            `json:"cols"`
-	Rows            uint16            `json:"rows"`
-	Agent           *string           `json:"agent,omitempty"`
-	AgentStatus     string            `json:"agent_status"`
-	CurrentActivity *string           `json:"current_activity,omitempty"`
-	ScreenPreview   []string          `json:"screen_preview,omitempty"`
-	Turn            uint64            `json:"turn"`
-	Keep            bool              `json:"keep"`
+	StructuredDriver bool              `json:"structured_driver,omitempty"`
+	DriverKind       string            `json:"driver_kind,omitempty"`
+	Local            string            `json:"local"`
+	Name             *string           `json:"name,omitempty"`
+	Origin           TerminalOrigin    `json:"origin"`
+	State            TerminalLiveState `json:"state"`
+	Cwd              string            `json:"cwd"`
+	Title            string            `json:"title"`
+	Argv             []string          `json:"argv"`
+	Labels           map[string]string `json:"labels"`
+	Cols             uint16            `json:"cols"`
+	Rows             uint16            `json:"rows"`
+	Agent            *string           `json:"agent,omitempty"`
+	AgentStatus      string            `json:"agent_status"`
+	CurrentActivity  *string           `json:"current_activity,omitempty"`
+	ScreenPreview    []string          `json:"screen_preview,omitempty"`
+	Turn             uint64            `json:"turn"`
+	Keep             bool              `json:"keep"`
 }
 
 type RemoteRawSnapshot struct {

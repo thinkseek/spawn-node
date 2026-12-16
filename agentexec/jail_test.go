@@ -141,6 +141,12 @@ func TestJailArgv(t *testing.T) {
 	if len(logs) != 1 {
 		t.Errorf("skips logged: %q", logs)
 	}
+	l.Runtime = mk("data01/spawn-node/agent/job-12345678.3/runtime-test", true)
+	argv, err = j.Argv(l)
+	if err != nil || !strings.Contains(strings.Join(argv, " "), "--ro-bind "+l.Runtime+" "+l.Runtime) {
+		t.Fatal(argv, err)
+	}
+	l.Runtime = ""
 	// L1: a bind, no --size.
 	l.Ask = tiers.Ask{Tier: tiers.L1, MB: 1024}
 	argv, _ = j.Argv(l)

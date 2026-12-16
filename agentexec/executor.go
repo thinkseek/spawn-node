@@ -120,6 +120,7 @@ type Config struct {
 	// ToolchainID reports the live synced toolchain channel.
 	ToolchainID func() string
 
+	Bridge  *agentobs.TerminalBridge
 	Pusher  *agentobs.Pusher
 	Cursors *agentobs.CursorStore
 
@@ -444,6 +445,9 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 	// never in runtime 1, whatever the jail's state (a failed rebuild
 	// leaves none). A snapshot_digest grant restores its workspace via
 	// cassync and is runtime 2 even without a git workspace spec.
+	if in.StructuredDriver && in.Workspace == nil && in.SnapshotDigest == "" {
+		return nil, refuse("structured agents require a workspace or snapshot")
+	}
 	if in.PromptMode == "oneshot" &&
 		((in.Workspace == nil && in.SnapshotDigest == "") || e.Jail() == nil) {
 		return nil, refuse("%s: an unattended (oneshot) grant needs a workspace/snapshot and the agent jail", proto.UnreadyExecutorMissing)
@@ -544,6 +548,7 @@ type Job struct {
 	launch string // the launch identity's nonce (SPAWN_LAUNCH, label spawn_launch)
 	// launchedMs is when the launch was first recorded (UTC unix ms; mu).
 	launchedMs int64
+	parked     bool // engine charge returned while its lease remains live (e.mu)
 	tainted    bool // exit unconfirmed: charges withheld until restart (e.mu)
 
 	// terminal.run runs on its own (runCtx, not j.ctx): spawn-hc goes on
@@ -1120,6 +1125,17 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 		return nil, "", nil, true
 	}
 
+	if j.in.StructuredDriver {
+		defer func() {
+			if r := j.r2.runtime; r != nil {
+				r.close()
+				if r.failed && exitCode != nil && *exitCode == 0 {
+					exitCode = new(1)
+				}
+				j.r2.runtime = nil
+			}
+		}()
+	}
 	var argv []string
 	if j.r2 != nil {
 		if argv, err = j.r2Argv(envMap); err != nil {
@@ -1154,6 +1170,9 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 			"spawn_engine":     j.in.Engine,
 		},
 		Env: envMap,
+	}
+	if j.in.StructuredDriver {
+		req.Labels[herdrOwnerLabel] = j.r2.runtime.id
 	}
 	if j.e.cfg.NodeID != "" {
 		req.Labels["spawn_node_id"] = j.e.cfg.NodeID
@@ -1216,7 +1235,7 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 		"lease_epoch": j.g.LeaseEpoch,
 	})
 
-	if j.in.InitialPrompt != "" && (j.r2 == nil || !j.r2.unattended) {
+	if !j.in.StructuredDriver && j.in.InitialPrompt != "" && (j.r2 == nil || !j.r2.unattended) {
 		if err := j.client.SendText(j.ctx, addr, j.in.InitialPrompt); err != nil {
 			j.appendLog("initial prompt send failed: " + err.Error())
 		}
@@ -1281,7 +1300,7 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 				j.notePersist()
 			}
 		}
-		if txt, rerr := j.client.ReadTerminal(j.ctx, addr, 120); rerr == nil && txt != "" {
+		if txt, rerr := j.readScreen(addr); rerr == nil && txt != "" {
 			dig := agentobs.DigestScreen(txt)
 			j.mu.Lock()
 			changed := dig != j.lastScreenDig
@@ -2248,22 +2267,29 @@ func (e *Executor) InFlight() int {
 // lease still settling, or a tainted one. A heartbeat counts it as held,
 // so the slot is never advertised free while its agent may still run.
 func (e *Executor) Withheld(running []leases.Held) map[string]int64 {
-	listed := make(map[proto.JobEpoch]bool, len(running))
+	listed := make(map[proto.JobEpoch]map[string]int64, len(running))
 	for _, h := range running {
-		listed[h.JobEpoch] = true
+		listed[h.JobEpoch] = h.Cost
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	var out map[string]int64
+	out := map[string]int64{}
 	for je, j := range e.live {
-		if listed[je] && !j.tainted {
-			continue
-		}
+		cost, listedJob := listed[je]
 		for k, v := range j.charges {
-			if out == nil {
-				out = map[string]int64{}
+			// Heartbeat and fits both add this adjustment to the live lease cost.
+			if j.parked && k == "agent_"+j.in.Engine {
+				v = 0
 			}
-			out[k] += v
+			if listedJob && !j.tainted {
+				if !j.in.StructuredDriver || k != "agent_"+j.in.Engine {
+					continue
+				}
+				v -= max(0, min(cost[k], j.charges[k]))
+			}
+			if v != 0 {
+				out[k] += v
+			}
 		}
 	}
 	return out

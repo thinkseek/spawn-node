@@ -136,6 +136,7 @@ func newSessionID() (string, error) {
 
 // r2 is a runtime-2 job's own state.
 type r2 struct {
+	runtime      *jobRuntime
 	nativeActive bool
 	restored     int64
 	restoredHex  string
@@ -249,6 +250,9 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		}
 	} else if e.keep == nil {
 		return nil, refuse("%s: keep route %s for %s has no keep-agent client", proto.UnreadyExecutorMissing, keepRoute, in.Engine)
+	}
+	if in.StructuredDriver && (jail == nil || e.cfg.Bridge == nil || in.PromptMode == "oneshot" && in.InitialPrompt == "") {
+		return nil, refuse("structured agent needs a jail, bridge and initial oneshot prompt")
 	}
 	unattended := in.PromptMode == "oneshot"
 	if unattended && jail == nil {
@@ -472,10 +476,8 @@ const agyUnattendedSettings = `{"toolPermission":"always-proceed","showFeedbackS
 // <uuid> [--model M] <prompt>`; attended Claude has no -p, no skip and gets
 // its prompt through the pane. Claude reads user settings only: the engine
 // home configures it (its model route included), never the workspace's
-// project settings. Codex runs `exec` unattended. Unattended agy runs
-// `agy -p <prompt>`: -p/--print takes the prompt as its own string argument
-// (it is not a boolean flag), so the prompt is passed inside the agy case
-// and the generic positional append adds none for agy.
+// project settings. Codex keeps its exec argv for pre-prompt fallback.
+// Unattended agy takes the prompt as the argument to -p.
 func (j *Job) r2EngineArgv() []string {
 	st, in := j.r2, j.in
 	a := []string{EngineBinary(in.Engine, j.engineBin)}
@@ -492,32 +494,22 @@ func (j *Job) r2EngineArgv() []string {
 		} else {
 			a = append(a, "--session-id", st.session)
 		}
-		if in.Model != "" {
-			a = append(a, "--model", in.Model)
-		}
 	case in.Engine == "codex" && st.unattended:
 		a = append(a, "exec", "--dangerously-bypass-approvals-and-sandbox")
-		if in.Model != "" {
-			a = append(a, "--model", in.Model)
-		}
 	case in.Engine == "agy" && st.unattended:
 		a = append(a, "--dangerously-skip-permissions", "--settings", agyUnattendedSettings)
 		if in.ResumeNativeSessionID != "" {
 			a = append(a, "--conversation", in.ResumeNativeSessionID)
 		}
-		if in.Model != "" {
-			a = append(a, "--model", in.Model)
-		}
-		if in.InitialPrompt != "" {
-			a = append(a, "-p", in.InitialPrompt)
-		}
-	default:
-		if in.Model != "" {
-			a = append(a, "--model", in.Model)
-		}
 	}
-	if st.unattended && in.InitialPrompt != "" && in.Engine != "agy" {
-		if claudeEngine(in.Engine) {
+	if in.Model != "" {
+		a = append(a, "--model", in.Model)
+	}
+	if st.unattended && in.InitialPrompt != "" && (!in.StructuredDriver || in.Engine == "codex") {
+		switch in.Engine {
+		case "agy":
+			a = append(a, "-p")
+		case "claude":
 			a = append(a, "--")
 		}
 		a = append(a, in.InitialPrompt)
@@ -580,6 +572,11 @@ func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, HomeDev: st.pin.Dev, HomeIno: st.pin.Ino, Self: self, Mirror: mirror,
 		Base: base, Engine: j.r2EngineArgv(), Env: env, ContextDigest: contextDigest, SnapshotDir: st.snapshotDir,
 		TargetCache: j.e.cfg.TargetCache, ToolchainID: tcID}
+	if in.StructuredDriver {
+		if err := j.startStructured(&l); err != nil {
+			return nil, err
+		}
+	}
 	if st.jail == nil {
 		return WrapArgv(l), nil
 	}

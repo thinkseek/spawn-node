@@ -72,7 +72,7 @@ func TestDepsStandardLibraryOnly(t *testing.T) {
 
 // TestNoListenerOutsideTests: no non-test file outside cmd/gwstub, front, and
 // coord calls a Listen* or Serve* function of net, net/http or crypto/tls, or
-// imports httptest.
+// imports httptest. The per-job Unix sockets are the sole local IPC exception.
 func TestNoListenerOutsideTests(t *testing.T) {
 	root := repoRoot(t)
 	gwstubDir := filepath.Join(root, "cmd", "gwstub")
@@ -125,6 +125,10 @@ func TestNoListenerOutsideTests(t *testing.T) {
 			}
 			switch names[x.Name] {
 			case "net", "net/http", "crypto/tls":
+				// Local job IPC only. ListenUnix cannot open an IP listener.
+				if names[x.Name] == "net" && sel.Sel.Name == "ListenUnix" && p == filepath.Join(root, "agentexec", "mcp_bridge.go") {
+					return true
+				}
 				if strings.HasPrefix(sel.Sel.Name, "Listen") || strings.HasPrefix(sel.Sel.Name, "Serve") || sel.Sel.Name == "Server" {
 					t.Errorf("%s uses %s.%s", p, x.Name, sel.Sel.Name)
 				}
@@ -139,7 +143,7 @@ func TestNoListenerOutsideTests(t *testing.T) {
 	if files == 0 {
 		t.Fatal("no files scanned")
 	}
-	t.Logf("%d non-test files scanned: no listener", files)
+	t.Logf("%d non-test files scanned: no network listener", files)
 }
 
 // TestWorkerPackagesDoNotImportListeners enforces Issue #113 Safeguard #7:
