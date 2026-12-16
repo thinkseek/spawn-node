@@ -70,6 +70,9 @@ type Config struct {
 	// Missing lists the programs the offered gate executor lacks (nil: no
 	// gate executor is offered).
 	Missing func() []string
+	// GateToolchainUnhealthy reports whether the managed Gate Toolchain is
+	// currently drifted, probe-failed, or unusable (nil: unmanaged).
+	GateToolchainUnhealthy func() bool
 	// OnPressure is told, from Check, which resources are under pressure
 	// (it must not block).
 	OnPressure func(Pressure)
@@ -111,11 +114,12 @@ func (r reading) clearAt() uint64 {
 type Monitor struct {
 	cfg Config
 
-	mu         sync.Mutex
-	root, work level
-	mem        level
-	missing    []string
-	memAbsent  bool // logged once: this platform has no memory probe
+	mu          sync.Mutex
+	root, work  level
+	mem         level
+	missing     []string
+	tcUnhealthy bool
+	memAbsent   bool // logged once: this platform has no memory probe
 }
 
 // New builds a monitor; every resource starts ready.
@@ -259,6 +263,21 @@ func (m *Monitor) Check() []proto.UnreadyReason {
 	if len(missing) > 0 {
 		out = append(out, proto.UnreadyExecutorMissing)
 	}
+	var tcUnhealthy bool
+	if m.cfg.GateToolchainUnhealthy != nil {
+		tcUnhealthy = m.cfg.GateToolchainUnhealthy()
+	}
+	if tcUnhealthy != m.tcUnhealthy {
+		if tcUnhealthy {
+			m.cfg.Logf("readiness: managed gate toolchain is unhealthy: %s", proto.UnreadyGateToolchainUnhealthy)
+		} else {
+			m.cfg.Logf("readiness: managed gate toolchain is healthy again: %s cleared", proto.UnreadyGateToolchainUnhealthy)
+		}
+		m.tcUnhealthy = tcUnhealthy
+	}
+	if tcUnhealthy {
+		out = append(out, proto.UnreadyGateToolchainUnhealthy)
+	}
 	slices.Sort(out)
 	if p.Any() && m.cfg.OnPressure != nil {
 		m.cfg.OnPressure(p)
@@ -290,6 +309,9 @@ func (m *Monitor) Preview(f Floors, workDirs, missing []string) []proto.UnreadyR
 	}
 	if len(missing) > 0 {
 		out = append(out, proto.UnreadyExecutorMissing)
+	}
+	if m.tcUnhealthy {
+		out = append(out, proto.UnreadyGateToolchainUnhealthy)
 	}
 	slices.Sort(out)
 	return out

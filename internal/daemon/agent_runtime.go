@@ -77,10 +77,8 @@ func rootWritePaths(stateDir, root string, c *Config) []string {
 	for _, h := range c.AgentEngineHomes {
 		paths = append(paths, h)
 	}
-	if c.GateToolchain != nil {
-		if dir := c.GateToolchain.ResolveDir(root); dir != "" {
-			paths = append(paths, dir)
-		}
+	if dir := c.ResolveGateToolchainDir(root); dir != "" {
+		paths = append(paths, dir)
 	}
 	return paths
 }

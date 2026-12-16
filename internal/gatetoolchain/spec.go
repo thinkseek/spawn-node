@@ -18,7 +18,49 @@ const (
 	MaxExtractFiles        = 500_000
 	DefaultKeep            = 2
 	MaxKeep                = 16
+
+	// Closed failure reason codes matching proto.GateToolchainReason*.
+	ReasonDownloadFailed = "download_failed"
+	ReasonHashMismatch   = "hash_mismatch"
+	ReasonExtractFailed  = "extract_failed"
+	ReasonProbeFailed    = "probe_failed"
+	ReasonDriftDetected  = "drift_detected"
 )
+
+// Error classifies a Gate Toolchain failure into a closed wire reason.
+type Error struct {
+	Reason string
+	Err    error
+}
+
+func (e *Error) Error() string {
+	if e.Err == nil {
+		return "gatetoolchain: " + e.Reason
+	}
+	return e.Err.Error()
+}
+
+func (e *Error) Unwrap() error { return e.Err }
+
+func wrapErr(reason string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &Error{Reason: reason, Err: err}
+}
+
+// ReasonOf extracts the closed failure reason from err (defaulting to
+// ReasonDownloadFailed when err is non-nil and untyped).
+func ReasonOf(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ge *Error
+	if errors.As(err, &ge) && ge.Reason != "" {
+		return ge.Reason
+	}
+	return ReasonDownloadFailed
+}
 
 // ErrUnsupportedPlatform is returned by Probe on non-Linux hosts.
 var ErrUnsupportedPlatform = errors.New("gatetoolchain: live bwrap probe is only supported on Linux")
@@ -41,10 +83,11 @@ type Spec struct {
 type Paths struct{ GatePath, GatePGBin, RustupHome, Git string }
 
 type Options struct {
-	Root  string
-	HTTP  *http.Client
-	Probe func(ctx context.Context, bundleDir string) (ProbeResult, error)
-	Logf  func(format string, a ...any)
+	Root            string
+	HTTP            *http.Client
+	Probe           func(ctx context.Context, bundleDir string) (ProbeResult, error)
+	Logf            func(format string, a ...any)
+	ForceRedownload bool // skip verified marker and manifest adoption (used on drift/probe repair)
 }
 
 type Status struct {

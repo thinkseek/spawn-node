@@ -50,6 +50,7 @@ type Config struct {
 	GatePGBin           string              `json:"gate_pg_bin"`           // N252: /data00/spawn-toolchain/bin (F18)
 	GatePath            string              `json:"gate_path"`
 	RustupHome          string              `json:"rustup_home"`
+	GateToolchainDir    string              `json:"gate_toolchain_dir,omitempty"`
 	GateToolchain       *gatetoolchain.Spec `json:"gate_toolchain,omitempty"`
 	GateCapMB           int64               `json:"gate_cap_mb"`
 	MinFreeGB           int64               `json:"min_free_gb"`
@@ -131,17 +132,40 @@ func (c *Config) WorkRoots(root string) (work, agent string) {
 	return work, agent
 }
 
-// EffectiveGatePaths resolves gate_path, gate_pg_bin, rustup_home, and git,
-// letting explicit non-empty config fields override paths derived from gate_toolchain.
-func (c *Config) EffectiveGatePaths(root string) (gatePath, gatePGBin, rustupHome, git string) {
-	if c == nil {
-		return "", "", "", ""
+// ResolveGateToolchainDir returns the install directory for managed Gate
+// Toolchain bundles: gate_toolchain.dir > gate_toolchain_dir > <root>/gate-toolchains.
+func (c *Config) ResolveGateToolchainDir(root string) string {
+	if c != nil && c.GateToolchain != nil && c.GateToolchain.Dir != "" {
+		return c.GateToolchain.Dir
 	}
-	gatePath, gatePGBin, rustupHome, git = c.GatePath, c.GatePGBin, c.RustupHome, c.Git
-	if c.GateToolchain == nil {
-		return gatePath, gatePGBin, rustupHome, git
+	if c != nil && c.GateToolchainDir != "" {
+		return c.GateToolchainDir
 	}
-	p := c.GateToolchain.EffectivePaths(root)
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, "gate-toolchains")
+}
+
+// GateToolchainSpec returns a copy of c.GateToolchain with Dir filled from
+// GateToolchainDir when unset, or nil if GateToolchain is absent.
+func (c *Config) GateToolchainSpec() *gatetoolchain.Spec {
+	if c == nil || c.GateToolchain == nil {
+		return nil
+	}
+	sp := *c.GateToolchain
+	if sp.Dir == "" {
+		sp.Dir = c.GateToolchainDir
+	}
+	return &sp
+}
+
+// ApplyGateToolchainPaths resolves gate_path, gate_pg_bin, rustup_home, and git
+// from p while preserving any explicit non-empty manual overrides in c.
+func (c *Config) ApplyGateToolchainPaths(p gatetoolchain.Paths) (gatePath, gatePGBin, rustupHome, git string) {
+	if c != nil {
+		gatePath, gatePGBin, rustupHome, git = c.GatePath, c.GatePGBin, c.RustupHome, c.Git
+	}
 	if gatePath == "" {
 		gatePath = p.GatePath
 	}
@@ -155,6 +179,19 @@ func (c *Config) EffectiveGatePaths(root string) (gatePath, gatePGBin, rustupHom
 		git = p.Git
 	}
 	return gatePath, gatePGBin, rustupHome, git
+}
+
+// EffectiveGatePaths resolves gate_path, gate_pg_bin, rustup_home, and git,
+// letting explicit non-empty config fields override paths derived from gate_toolchain.
+func (c *Config) EffectiveGatePaths(root string) (gatePath, gatePGBin, rustupHome, git string) {
+	if c == nil {
+		return "", "", "", ""
+	}
+	sp := c.GateToolchainSpec()
+	if sp == nil {
+		return c.GatePath, c.GatePGBin, c.RustupHome, c.Git
+	}
+	return c.ApplyGateToolchainPaths(sp.EffectivePaths(root))
 }
 
 // ErrInvalidConfig marks a semantically invalid configuration field (mapped to exit code 2 by CLI).
@@ -432,6 +469,11 @@ func (c *Config) validate() error {
 	}
 	if err := agentexec.ValidateGuardianConfig(c.Guardian); err != nil {
 		return invalidField("guardian", "%v", err)
+	}
+	if c.GateToolchainDir != "" {
+		if !filepath.IsAbs(c.GateToolchainDir) || filepath.Clean(c.GateToolchainDir) != c.GateToolchainDir || c.GateToolchainDir == "/" {
+			return invalidField("gate_toolchain_dir", "gate_toolchain_dir %q must be a clean absolute path below /", c.GateToolchainDir)
+		}
 	}
 	if c.GateToolchain != nil {
 		if err := c.GateToolchain.Validate(); err != nil {

@@ -110,6 +110,10 @@ type Options struct {
 	OnHandover func()
 	// EnsureGateToolchain overrides gatetoolchain.Ensure in tests.
 	EnsureGateToolchain func(context.Context, gatetoolchain.Spec, gatetoolchain.Options) (gatetoolchain.Status, error)
+	// ProbeGateToolchain overrides gatetoolchain.Probe in tests.
+	ProbeGateToolchain func(context.Context, string) (gatetoolchain.ProbeResult, error)
+	// GateToolchainProbeInterval overrides the 30m periodic deep probe cadence in tests.
+	GateToolchainProbeInterval time.Duration
 }
 
 // Node is the assembled daemon (exposed for tests).
@@ -131,6 +135,7 @@ type Node struct {
 	Tiers          *tiers.Tiers
 	Watchdog       *watchdog.Watchdog
 	Readiness      *readiness.Monitor
+	gateToolchain  *gateToolchainController
 	baseMu         sync.Mutex
 	base           *spec.Spec
 	results        string
@@ -414,15 +419,18 @@ func Run(ctx context.Context, o Options) error {
 			return err
 		}
 	}
-	if c.GateToolchain != nil {
+	var seedTCStatus *gatetoolchain.Status
+	seedTCSpec := c.GateToolchainSpec()
+	if seedTCSpec != nil {
 		ensureFn := o.EnsureGateToolchain
 		if ensureFn == nil {
 			ensureFn = gatetoolchain.Ensure
 		}
-		tcStatus, err := ensureFn(ctx, *c.GateToolchain, gatetoolchain.Options{Root: o.Root, HTTP: o.HTTPS, Logf: logf})
+		tcStatus, err := ensureFn(ctx, *seedTCSpec, gatetoolchain.Options{Root: o.Root, HTTP: o.HTTPS, Probe: o.ProbeGateToolchain, Logf: logf})
 		if err != nil {
 			return fmt.Errorf("gate_toolchain: %w", err)
 		}
+		seedTCStatus = &tcStatus
 		logf("gate_toolchain: ready version=%s dir=%s downloaded=%v adopted=%v",
 			tcStatus.Version, tcStatus.Dir, tcStatus.Downloaded, tcStatus.Adopted)
 	}
@@ -729,10 +737,37 @@ func Run(ctx context.Context, o Options) error {
 			n.MarkTelemetryDirty()
 			n.Submitter.Notify()
 		},
+		OnGateFault: func(reason string) {
+			if n.gateToolchain != nil {
+				n.gateToolchain.TriggerDeepProbe(reason)
+			}
+		},
 	})
 	if err != nil {
 		return err
 	}
+	tcKeep := 0
+	if seedTCSpec != nil {
+		tcKeep = seedTCSpec.Keep
+	}
+	n.gateToolchain = newGateToolchainController(gateToolchainCtrlOptions{
+		Root: o.Root, InstallDir: c.ResolveGateToolchainDir(o.Root), Keep: tcKeep,
+		SeedSpec: seedTCSpec, SeedStatus: seedTCStatus, HTTP: o.HTTPS,
+		Ensure: o.EnsureGateToolchain, Probe: o.ProbeGateToolchain, ProbeInterval: o.GateToolchainProbeInterval,
+		IsBusy:      func() bool { return n.Executor.InFlight() > 0 },
+		GateOffered: func() bool { return n.gateOffered.Load() },
+		OnHotSwap: func(sp gatetoolchain.Spec, p gatetoolchain.Paths) {
+			gp, pg, rh, git := n.Config().ApplyGateToolchainPaths(p)
+			n.Executor.SetGatePaths(gp, pg, resolveRustupHome(rh, os.Getenv("RUSTUP_HOME"), home), git)
+			n.Executor.SetToolchainVersion(sp.Version)
+		},
+		Notify: func(edge string) {
+			if n.Loop != nil {
+				n.Loop.Notify(edge)
+			}
+		},
+		Logf: logf,
+	})
 
 	n.AgentCursors, err = agentobs.OpenCursorStore(filepath.Join(st.Dir, agentobs.CursorsFile))
 	if err != nil {
@@ -805,8 +840,9 @@ func Run(ctx context.Context, o Options) error {
 			}
 			return n.probeGate()
 		},
-		OnPressure: n.kickGC,
-		Logf:       logf,
+		GateToolchainUnhealthy: n.gateToolchain.CheckFast,
+		OnPressure:             n.kickGC,
+		Logf:                   logf,
 	})
 	if st := n.storageTelemetry(); st.RootDiskMisuse != nil {
 		logf("placement: %s on the root disk while %s is far roomier: move them there (--root moves cas)",
@@ -888,6 +924,10 @@ func Run(ctx context.Context, o Options) error {
 			return n.AgentExecutor.HotReloadState()
 		},
 		GuardianReport: n.Guardian.Beat,
+		OnGateToolchainOffer: func(offer proto.GateToolchainOffer) {
+			n.gateToolchain.OnOffer(bg, offer)
+		},
+		GateToolchainReport: n.gateToolchain.Beat,
 	})
 	if err != nil {
 		return err
@@ -976,6 +1016,11 @@ func Run(ctx context.Context, o Options) error {
 		ToolchainID: func() string {
 			if tc := n.Syncer.Holds()["toolchain"]; tc != "" {
 				return tc
+			}
+			if n.gateToolchain != nil {
+				if v := n.gateToolchain.ActiveVersion(); v != "" {
+					return v
+				}
 			}
 			if c.GateToolchain != nil {
 				return c.GateToolchain.Version
@@ -1096,7 +1141,7 @@ func Run(ctx context.Context, o Options) error {
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(9)
+	wg.Add(10)
 	go func() { defer wg.Done(); n.reloadLoop(bg, o.Reload, o.ConfigPath) }()
 	go func() { defer wg.Done(); n.handoverLoop(bg, o.Handover, o.OnHandover) }()
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
@@ -1106,6 +1151,7 @@ func Run(ctx context.Context, o Options) error {
 	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
 	go func() { defer wg.Done(); n.gcLoop(bg, logf) }()
 	go func() { defer wg.Done(); n.telemetryLoop(bg, o.TelemetryFlushInterval) }()
+	go func() { defer wg.Done(); n.gateToolchain.Run(bg) }()
 	if o.Ready != nil {
 		o.Ready(n)
 	}

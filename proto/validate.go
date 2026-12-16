@@ -422,6 +422,9 @@ func ValidateHeartbeat(hb Heartbeat) error {
 	if err := ValidateGuardian(hb.Guardian); err != nil {
 		return fmt.Errorf("heartbeat: %w", err)
 	}
+	if err := ValidateGateToolchainBeat(hb.GateToolchain); err != nil {
+		return fmt.Errorf("heartbeat: %w", err)
+	}
 	if err := ValidateUnready(hb.State, hb.UnreadyReasons); err != nil {
 		return err
 	}

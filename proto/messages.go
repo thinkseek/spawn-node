@@ -224,6 +224,9 @@ type Heartbeat struct {
 	// Guardian reports the optional per-node Guardian agent lifecycle state;
 	// nil omits it so nodes without Guardian stay byte-identical.
 	Guardian *GuardianBeat `json:"guardian,omitempty"`
+	// GateToolchain reports the node's managed Gate Toolchain state;
+	// nil omits it so nodes without a managed toolchain stay byte-identical.
+	GateToolchain *GateToolchainBeat `json:"gate_toolchain,omitempty"`
 }
 
 // Marshal encodes the beat compactly, without HTML escaping, with empty
@@ -293,6 +296,9 @@ type Ack struct {
 	// to a build without it never receives the extension; older nodes
 	// ignore the unknown key and omitempty keeps old answers byte-identical.
 	Features map[string]int64 `json:"features,omitempty"`
+	// GateToolchain is the optional control-plane Gate Toolchain push offer;
+	// nil means no offer.
+	GateToolchain *GateToolchainOffer `json:"gate_toolchain,omitempty"`
 }
 
 // ArtifactURL is one input a grant names.

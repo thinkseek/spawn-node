@@ -112,6 +112,10 @@ type Config struct {
 	IncludeTelemetryInMeta bool
 	// OnFinished is called when a job's result directory is complete.
 	OnFinished func(je proto.JobEpoch)
+	// OnGateFault is called (must not block) when a gate ends with a
+	// wrapper_error, exit 126/127, or a host_fault verdict so the managed
+	// Gate Toolchain controller can trigger an immediate deep probe.
+	OnGateFault func(reason string)
 	// AgentWorkRoot is the agent jobs' directory off L1 (agent_work_root,
 	// or its <work_root>/agent-work fallback): every gate masks it.
 	AgentWorkRoot string
@@ -250,7 +254,50 @@ func MissingPrograms(path, git, pgBin string) []string {
 
 // MissingPrograms is MissingPrograms of this executor's configuration.
 func (e *Executor) MissingPrograms() []string {
-	return MissingPrograms(e.cfg.Path, e.cfg.Git, e.cfg.GatePGBin)
+	path, pgBin, _, git := e.GatePaths()
+	return MissingPrograms(path, git, pgBin)
+}
+
+// SetGatePaths atomically updates the gate execution paths (PATH, PG bin,
+// RUSTUP_HOME, git) for newly started gates and MissingPrograms without
+// disturbing in-flight jobs. Empty path/pgBin/git fall back to defaults.
+func (e *Executor) SetGatePaths(path, pgBin, rustupHome, git string) {
+	if path == "" {
+		path = DefaultPath
+	}
+	if pgBin == "" {
+		pgBin = DefaultGatePGBin
+	}
+	if git == "" {
+		git = DefaultGit
+	}
+	e.mu.Lock()
+	e.cfg.Path = path
+	e.cfg.GatePGBin = pgBin
+	e.cfg.RustupHome = rustupHome
+	e.cfg.Git = git
+	e.mu.Unlock()
+}
+
+// GatePaths returns the current (path, pgBin, rustupHome, git) snapshot.
+func (e *Executor) GatePaths() (path, pgBin, rustupHome, git string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cfg.Path, e.cfg.GatePGBin, e.cfg.RustupHome, e.cfg.Git
+}
+
+// SetToolchainVersion updates the reported toolchain version in result metadata
+// and target-cache keys after a zero-restart Gate Toolchain hot-swap.
+func (e *Executor) SetToolchainVersion(version string) {
+	e.mu.Lock()
+	e.cfg.Env.Toolchain = version
+	e.mu.Unlock()
+}
+
+func (e *Executor) toolchainVersion() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cfg.Env.Toolchain
 }
 
 // Mirror opens (once) the mirror of repo.
@@ -561,7 +608,9 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	gatePath, gatePGBin, rustupHome, gitBin := e.GatePaths()
 	j := &Job{e: e, g: g, id: id, dir: resultDir, slot: slot, charge: charge, backing: backing, gateCapMB: mountMB, minFreeGB: minFree,
+		gatePath: gatePath, gatePGBin: gatePGBin, rustupHome: rustupHome, gitBin: gitBin,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), started: e.cfg.Now(), code: -1}
 	if e.cfg.Watchdog != nil {
 		// Under the tier rules from its reservation on: a gate still
@@ -593,12 +642,16 @@ type Job struct {
 	backing Backing
 	// gateCapMB is the resolved L0 mount size (the configured cap for L1);
 	// minFreeGB is the executor's limit when the grant was accepted.
-	gateCapMB int64
-	minFreeGB int64
-	ctx       context.Context
-	cancel    context.CancelFunc
-	done      chan struct{}
-	started   time.Time
+	gateCapMB  int64
+	minFreeGB  int64
+	gatePath   string
+	gatePGBin  string
+	rustupHome string
+	gitBin     string
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+	started    time.Time
 
 	mu     sync.Mutex
 	pid    int
@@ -786,6 +839,9 @@ func (j *Job) run() {
 	// channel rather than the stale boot-time value. Only a non-empty live
 	// hold overrides the configured snapshot.
 	env := e.cfg.Env
+	if tc := e.toolchainVersion(); tc != "" {
+		env.Toolchain = tc
+	}
 	if e.cfg.Syncer != nil {
 		if toolchain := e.cfg.Syncer.Holds()["toolchain"]; toolchain != "" {
 			env.Toolchain = toolchain
@@ -1079,7 +1135,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if r != "" {
 		cargoHome = e.cfg.Syncer.RegistryDir(r)
 	}
-	rustup := e.cfg.RustupHome
+	rustup := j.rustupHome
 	if rustup == "" && e.cfg.Home != "" {
 		rustup = filepath.Join(e.cfg.Home, ".rustup")
 	}
@@ -1092,7 +1148,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	// host's toolchains and registries.
 	home := filepath.Join(slotDir, "h")
 	envm := map[string]string{
-		"PATH":                   e.cfg.Path,
+		"PATH":                   j.gatePath,
 		"HOME":                   home,
 		"XDG_CACHE_HOME":         filepath.Join(home, ".cache"),
 		"XDG_CONFIG_HOME":        filepath.Join(home, ".config"),
@@ -1101,7 +1157,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		"TMPDIR":                 filepath.Join(slotDir, "t"),
 		"CARGO_HOME":             cargoHome,
 		"RUSTUP_HOME":            rustup,
-		"SPAWN_GATE_PG_BIN":      e.cfg.GatePGBin,
+		"SPAWN_GATE_PG_BIN":      j.gatePGBin,
 		"SPAWN_GATE_VERDICT":     filepath.Join(slotDir, "o", "verdict"),
 		"SPAWN_GATE_MIN_FREE_GB": strconv.FormatInt(j.minFreeGB, 10),
 	}
@@ -1128,7 +1184,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		Mkdirs:      []string{"c", "t", "o", "h"},
 		Untar:       untar,
 		Materialize: materialize,
-		Clone:       &sandbox.Clone{Git: e.cfg.Git, Mirror: m.Dir, Dst: "r.git", Heads: map[string]string{"base": in.Base, "candidate": in.Candidate}},
+		Clone:       &sandbox.Clone{Git: j.gitBin, Mirror: m.Dir, Dst: "r.git", Heads: map[string]string{"base": in.Base, "candidate": in.Candidate}},
 		Argv:        argv, Verdict: "o/verdict",
 	}
 	if e.cfg.StateDir == "" {
@@ -1209,7 +1265,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
 	plan.Env = envv
-	plan.Keep = gateKeep(plan, e.cfg.Home, rustup, cargoHome, e.cfg.GatePGBin, e.cfg.Path, e.cfg.Git, roots)
+	plan.Keep = gateKeep(plan, e.cfg.Home, rustup, cargoHome, j.gatePGBin, j.gatePath, j.gitBin, roots)
 	plan.Shields = gateShields(roots, plan.Slot)
 	plan.Guarded = gateGuarded(e.cfg.Home, cargoHome, roots)
 	if h := resolved(e.cfg.Home); h != "" && !slices.ContainsFunc(plan.Shields, func(sh string) bool { return sandbox.WithinDir(sh, h) }) {
@@ -1442,6 +1498,29 @@ func (j *Job) finishWith(meta result.Meta, code string, o *sandbox.Outcome, info
 		j.code = *meta.ExitCode
 	}
 	j.mu.Unlock()
+	if j.e.cfg.OnGateFault != nil {
+		if fault := gateFaultReason(meta); fault != "" {
+			j.e.cfg.OnGateFault(fault)
+		}
+	}
+}
+
+func gateFaultReason(meta result.Meta) string {
+	if meta.WrapperError != "" {
+		return "wrapper_error:" + meta.WrapperError
+	}
+	if meta.ExitCode != nil && (*meta.ExitCode == 126 || *meta.ExitCode == 127) {
+		return fmt.Sprintf("exit_%d", *meta.ExitCode)
+	}
+	if meta.VerdictRaw != nil {
+		var v struct {
+			HostFault bool `json:"host_fault"`
+		}
+		if json.Unmarshal([]byte(*meta.VerdictRaw), &v) == nil && v.HostFault {
+			return "host_fault"
+		}
+	}
+	return ""
 }
 
 // homeCredentials are what of the node's home a gate never reads (its own

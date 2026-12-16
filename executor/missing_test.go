@@ -5,7 +5,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
+
+	"github.com/thinkseek/spawn-node/result"
 )
 
 // MissingPrograms names, sorted, every program a gate needs and does not
@@ -61,5 +64,67 @@ func TestMissingPrograms(t *testing.T) {
 		if got := MissingPrograms("", "", absent); !slices.Contains(got, filepath.Join(absent, p)) {
 			t.Fatalf("an absent gate_pg_bin: missing %v, want %s among them", got, p)
 		}
+	}
+}
+
+func TestSetGatePathsConcurrentHotSwapAndFaultReason(t *testing.T) {
+	badBin, badPG := t.TempDir(), t.TempDir()
+	goodBin, goodPG := t.TempDir(), t.TempDir()
+	for _, p := range []string{"sh", "bwrap", "cargo", "rustc", "git"} {
+		if err := os.WriteFile(filepath.Join(goodBin, p), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{"postgres", "initdb"} {
+		if err := os.WriteFile(filepath.Join(goodPG, p), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := &Executor{cfg: Config{Path: badBin, Git: filepath.Join(badBin, "git"), GatePGBin: badPG}}
+	if got := e.MissingPrograms(); len(got) == 0 {
+		t.Fatal("expected missing programs before hot-swap")
+	}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				_ = e.MissingPrograms()
+				_, _, _, _ = e.GatePaths()
+			}
+		}()
+	}
+	e.SetGatePaths(goodBin, goodPG, filepath.Join(goodBin, "rustup"), filepath.Join(goodBin, "git"))
+	e.SetToolchainVersion("v2-hotswap")
+	wg.Wait()
+
+	if got := e.MissingPrograms(); got != nil {
+		t.Fatalf("expected zero missing programs after SetGatePaths, got %v", got)
+	}
+	gp, pg, rh, git := e.GatePaths()
+	if gp != goodBin || pg != goodPG || rh != filepath.Join(goodBin, "rustup") || git != filepath.Join(goodBin, "git") || e.toolchainVersion() != "v2-hotswap" {
+		t.Fatalf("GatePaths mismatch: %q %q %q %q tc=%q", gp, pg, rh, git, e.toolchainVersion())
+	}
+
+	// Verify gateFaultReason covers wrapper_error, exit 126/127, and host_fault.
+	code127, code126, code1 := 127, 126, 1
+	hf := `{"v":1,"host_fault":true}`
+	okVerdict := `{"v":1,"verdict":"accepted"}`
+	if r := gateFaultReason(result.Meta{WrapperError: result.WrapSandboxFailed}); r != "wrapper_error:sandbox_failed" {
+		t.Fatalf("wrapper_error reason = %q", r)
+	}
+	if r := gateFaultReason(result.Meta{ExitCode: &code127}); r != "exit_127" {
+		t.Fatalf("exit 127 reason = %q", r)
+	}
+	if r := gateFaultReason(result.Meta{ExitCode: &code126}); r != "exit_126" {
+		t.Fatalf("exit 126 reason = %q", r)
+	}
+	if r := gateFaultReason(result.Meta{ExitCode: &code1, VerdictRaw: &hf}); r != "host_fault" {
+		t.Fatalf("host_fault reason = %q", r)
+	}
+	if r := gateFaultReason(result.Meta{ExitCode: &code1, VerdictRaw: &okVerdict}); r != "" {
+		t.Fatalf("normal exit should not trigger fault, got %q", r)
 	}
 }

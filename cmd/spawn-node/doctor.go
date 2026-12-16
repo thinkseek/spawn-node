@@ -504,8 +504,8 @@ func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir
 		rep.Tools[spec.name] = tc
 	}
 
-	if cfg.GateToolchain != nil {
-		tc := gatetoolchain.QuickInspect(*cfg.GateToolchain, rootDir)
+	if sp := cfg.GateToolchainSpec(); sp != nil {
+		tc := gatetoolchain.QuickInspect(*sp, rootDir)
 		rep.Toolchain = tc
 		rep.Issues = append(rep.Issues, tc.Issues...)
 	}
