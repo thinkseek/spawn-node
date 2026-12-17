@@ -234,7 +234,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	e.mu.Lock()
 	home, pin, jail := e.homes[in.Engine], e.pins[in.Engine], e.jail // one generation
 	e.mu.Unlock()
-	keepRoute := e.cfg.KeepRoutes[in.Engine]
+	keepRoute := e.keepRouteFor(in.Engine, in.Model)
 	if keepRoute == "" {
 		if home == "" {
 			return nil, refuse("%s: no engine home for %s", proto.UnreadyExecutorMissing, in.Engine)

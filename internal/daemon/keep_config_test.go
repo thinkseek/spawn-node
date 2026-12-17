@@ -2,8 +2,13 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/agentexec"
@@ -29,6 +34,49 @@ func TestLoadConfigKeepFieldsAndValidation(t *testing.T) {
 	}
 	if _, err := LoadConfig(write("badroute.json", `{"keep_agent_socket":"/run/keep.sock","keep_routes":{"claude":"BAD ROUTE"}}`)); err == nil {
 		t.Fatal("LoadConfig accepted bad route")
+	}
+}
+
+// keep_route_skip_model_prefixes round-trips through the config JSON and
+// rejects a prefix that is empty or holds whitespace, and a key that is
+// not an engine name.
+func TestLoadConfigKeepRouteSkipModelPrefixes(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	const body = `{"keep_agent_socket":"/run/keep.sock","keep_routes":{"claude":"claude-main"},` +
+		`"keep_route_skip_model_prefixes":{"claude":["model_api/","ark/"]}}`
+	cfg, err := LoadConfig(write("skip.json", body))
+	if err != nil || !slices.Equal(cfg.KeepRouteSkipModelPrefixes["claude"], []string{"model_api/", "ark/"}) || cfg.ValidateKeep() != nil {
+		t.Fatalf("skip config: prefixes=%v err=%v keep=%v", cfg.KeepRouteSkipModelPrefixes, err, cfg.ValidateKeep())
+	}
+	round, err := json.Marshal(cfg)
+	if err != nil || !strings.Contains(string(round), `"keep_route_skip_model_prefixes":{"claude":["model_api/","ark/"]}`) {
+		t.Fatalf("marshal = %s err=%v", round, err)
+	}
+	again := &Config{}
+	if err := json.Unmarshal(round, again); err != nil || !reflect.DeepEqual(again.KeepRouteSkipModelPrefixes, cfg.KeepRouteSkipModelPrefixes) {
+		t.Fatalf("round trip = %v err=%v", again.KeepRouteSkipModelPrefixes, err)
+	}
+	for _, tc := range []struct{ name, value, key string }{
+		{"empty prefix", `{"claude":["model_api/",""]}`, "keep_route_skip_model_prefixes"},
+		{"whitespace prefix", `{"claude":[" model_api/"]}`, "keep_route_skip_model_prefixes"},
+		{"whitespace inside", `{"claude":["model api/"]}`, "keep_route_skip_model_prefixes"},
+		{"not an engine", `{"Claude":["x"]}`, "keep_route_skip_model_prefixes"},
+	} {
+		var fe *FieldError
+		_, err := LoadConfig(write(tc.name+".json", `{"keep_route_skip_model_prefixes":`+tc.value+`}`))
+		if !errors.As(err, &fe) || fe.Key != tc.key || !strings.Contains(fe.Error(), "keep_route_skip_model_prefixes") {
+			t.Errorf("%s: LoadConfig = %v, want a FieldError of %s", tc.name, err, tc.key)
+		}
+	}
+	if cfg, err := LoadConfig(write("none.json", `{"keep_agent_socket":"/run/keep.sock","keep_routes":{"claude":"claude-main"}}`)); err != nil || cfg.KeepRouteSkipModelPrefixes != nil {
+		t.Fatalf("config without the key: prefixes=%v err=%v", cfg.KeepRouteSkipModelPrefixes, err)
 	}
 }
 

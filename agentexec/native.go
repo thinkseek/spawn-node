@@ -351,7 +351,7 @@ func (j *Job) verifyNativeMeta(meta nativeMeta, req *proto.NativeResumeSpec) err
 		return errors.New("node_id mismatch")
 	case meta.Repo != j.in.Workspace.Repo:
 		return errors.New("workspace repo mismatch")
-	case meta.KeepRoute != j.e.cfg.KeepRoutes[j.in.Engine]:
+	case meta.KeepRoute != j.e.keepRouteFor(j.in.Engine, j.in.Model):
 		return errors.New("keep route mismatch")
 	case meta.KeepBaseURL != l.BaseURL:
 		return errors.New("keep base_url mismatch")
@@ -482,7 +482,7 @@ func (j *Job) saveNative() *result.NativeSessionCandidate {
 		Repo:          j.in.Workspace.Repo,
 		Engine:        j.in.Engine,
 		Model:         j.in.Model,
-		KeepRoute:     j.e.cfg.KeepRoutes[j.in.Engine],
+		KeepRoute:     j.e.keepRouteFor(j.in.Engine, j.in.Model),
 		KeepBaseURL:   s.keep.lease.BaseURL,
 		KeepModelMap:  maps.Clone(s.keep.lease.ModelMap),
 		JobID:         j.g.JobID,
