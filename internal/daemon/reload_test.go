@@ -175,6 +175,8 @@ func TestReloadRefusesImmutableAtomically(t *testing.T) {
 			[]string{"name", "pg_dsn"}},
 		{"tier label", `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"labels":["linux","tier:other"],"gate_cap_mb":20480}`,
 			[]string{"tier"}},
+		{"keep route skip prefixes", `{"sandbox":"direct-unsafe","holds":{"pg":"16"},"keep_route_skip_model_prefixes":{"claude":["model_api/"]}}`,
+			[]string{"keep_route_skip_model_prefixes"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeConfig(t, path, tc.body)
@@ -207,7 +209,7 @@ func TestReloadRefusesImmutableAtomically(t *testing.T) {
 	if v, _ := capOf(n.beatsSince(n.beatCount(), 1)[0], "gate_sandbox"); v != 2 {
 		t.Fatalf("pools changed by a refused reload: gate_sandbox %d", v)
 	}
-	if s := d.ReloadStats(); s != (ReloadStats{Refused: 4}) {
+	if s := d.ReloadStats(); s != (ReloadStats{Refused: 5}) {
 		t.Fatalf("stats = %+v", s)
 	}
 }

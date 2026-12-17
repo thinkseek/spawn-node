@@ -94,6 +94,10 @@ type Config struct {
 	// KeepRoutes maps agent engine name (e.g. "claude", "codex", "agy") to a
 	// Keep route name for per-job credential leasing.
 	KeepRoutes map[string]string `json:"keep_routes,omitempty"`
+	// KeepRouteSkipModelPrefixes lists per-engine model prefixes (e.g. "model_api/", "ark/")
+	// that bypass KeepRoutes and instead run with the engine's pinned AgentEngineHomes directory.
+	// Fixed at boot like keep_routes (restart to change).
+	KeepRouteSkipModelPrefixes map[string][]string `json:"keep_route_skip_model_prefixes,omitempty"`
 	// AgentEngineModels: the models each engine accepts here (the spec's
 	// engine_models). Reloadable.
 	AgentEngineModels map[string][]string `json:"agent_engine_models,omitempty"`
@@ -462,6 +466,16 @@ func (c *Config) validate() error {
 		}
 		if !spec.ValidKeepRoute(route) {
 			return invalidField("keep_routes", "keep_routes[%s]: route %q", eng, route)
+		}
+	}
+	for eng, prefixes := range c.KeepRouteSkipModelPrefixes {
+		if !proto.ValidEngine(eng) {
+			return invalidField("keep_route_skip_model_prefixes", "keep_route_skip_model_prefixes: engine %q", eng)
+		}
+		for _, prefix := range prefixes {
+			if !agentexec.ValidKeepRouteSkipPrefix(prefix) {
+				return invalidField("keep_route_skip_model_prefixes", "keep_route_skip_model_prefixes[%s]: prefix %q", eng, prefix)
+			}
 		}
 	}
 	if err := spec.ValidateEngineModels(c.AgentEngineModels); err != nil {

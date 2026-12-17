@@ -19,6 +19,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
@@ -383,12 +384,32 @@ func isKeepExhaustedErr(err error) bool {
 	return slices.ContainsFunc(keepExhaustedHints, func(hint string) bool { return strings.Contains(msg, hint) })
 }
 
+// ValidKeepRouteSkipPrefix reports whether prefix can stand in a
+// KeepRouteSkipModelPrefixes entry: non-empty, with no whitespace (a model
+// name has none), so an entry can never match every model by accident.
+func ValidKeepRouteSkipPrefix(prefix string) bool {
+	return prefix != "" && !strings.ContainsFunc(prefix, unicode.IsSpace)
+}
+
+// keepRouteFor is the Keep route leasing this job's credential: "" when
+// the engine has none, or when in.Model starts with one of its configured
+// skip prefixes (keep_route_skip_model_prefixes), in which case the job
+// runs on the engine's pinned home instead. Both maps are fixed at New.
+func (e *Executor) keepRouteFor(engine, model string) string {
+	for _, prefix := range e.cfg.KeepRouteSkipModelPrefixes[engine] {
+		if strings.HasPrefix(model, prefix) {
+			return ""
+		}
+	}
+	return e.cfg.KeepRoutes[engine]
+}
+
 // keepFailover re-runs once, inside the same job, a one-shot run a Keep entry
 // refused for quota or broken auth: the entry is reported (fleet-wide
 // cooldown) and released at once, a backup entry of the route leased. It
 // reports whether the job is re-run; with no other entry, quotaS ends it.
 func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration) bool {
-	st, route := j.r2, j.e.cfg.KeepRoutes[j.in.Engine]
+	st, route := j.r2, j.e.keepRouteFor(j.in.Engine, j.in.Model)
 	// A backup credential must never inherit the previous entry's transcript.
 	if st == nil || st.nativeActive || st.keep == nil || !st.unattended || route == "" || j.getReason() != "" ||
 		wrapErr != "" || j.ctx.Err() != nil || exitCode == nil || *exitCode == 0 || elapsed > keepFailoverWindow {

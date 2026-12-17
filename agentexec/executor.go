@@ -88,7 +88,11 @@ type Config struct {
 	// static EngineHomes entry for that engine.
 	KeepAgentSocket string
 	KeepRoutes      map[string]string
-	KeepLeaseTTL    time.Duration // optional lease TTL override (0: DefaultKeepLeaseTTL)
+	// KeepRouteSkipModelPrefixes lists, per engine, the model prefixes that
+	// bypass its Keep route: such a job runs on the engine's pinned
+	// EngineHomes entry instead (executor_missing when there is none).
+	KeepRouteSkipModelPrefixes map[string][]string
+	KeepLeaseTTL               time.Duration // optional lease TTL override (0: DefaultKeepLeaseTTL)
 
 	// Agent runtime 2 (grants with a workspace, AR-5C §4.3).
 	//
@@ -283,6 +287,13 @@ func New(cfg Config) (*Executor, error) {
 		caps[k] = v
 	}
 	cfg.KeepRoutes = maps.Clone(cfg.KeepRoutes)
+	if cfg.KeepRouteSkipModelPrefixes != nil {
+		skips := make(map[string][]string, len(cfg.KeepRouteSkipModelPrefixes))
+		for eng, prefixes := range cfg.KeepRouteSkipModelPrefixes {
+			skips[eng] = slices.Clone(prefixes)
+		}
+		cfg.KeepRouteSkipModelPrefixes = skips
+	}
 	var keepClient *KeepClient
 	if cfg.KeepAgentSocket != "" {
 		keepClient = NewKeepClient(cfg.KeepAgentSocket)
@@ -945,9 +956,10 @@ func (j *Job) run() {
 		if j.r2 == nil || j.r2.quotaS == "" {
 			return false
 		}
-		msg := "keep route " + j.e.cfg.KeepRoutes[j.in.Engine] + ": no entry left; no engine launched"
+		route := j.e.keepRouteFor(j.in.Engine, j.in.Model)
+		msg := "keep route " + route + ": no entry left; no engine launched"
 		if j.r2.keepRetried {
-			msg = "keep route " + j.e.cfg.KeepRoutes[j.in.Engine] + ": no usable entry left after failover"
+			msg = "keep route " + route + ": no usable entry left after failover"
 		}
 		j.appendLog(msg)
 		j.finishResult(nil, result.WrapQuotaExhausted, nil)
