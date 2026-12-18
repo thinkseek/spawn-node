@@ -34,7 +34,7 @@ const (
 	herdrScreenPreviewTimeout                                = 150 * time.Millisecond
 	// 0 reads the visible screen only; lines > 0 triggers herdr-core's alt-screen
 	// scroll stitcher, which locks input and forces full repaints on attached viewers.
-	herdrScreenPreviewReadLines                              = 0
+	herdrScreenPreviewReadLines = 0
 )
 
 var (
