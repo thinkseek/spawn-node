@@ -440,6 +440,9 @@ func ValidateHeartbeat(hb Heartbeat) error {
 	if hb.Load1Milli != nil && (*hb.Load1Milli < 0 || *hb.Load1Milli > MaxWireSize) {
 		return fmt.Errorf("heartbeat: load1_milli %d out of bounds", *hb.Load1Milli)
 	}
+	if hb.CPUPctTenths != nil && (*hb.CPUPctTenths < 0 || *hb.CPUPctTenths > MaxCPUPctTenths) {
+		return fmt.Errorf("heartbeat: cpu_pct_tenths %d out of bounds", *hb.CPUPctTenths)
+	}
 	for _, p := range hb.Capacities {
 		if p.Free < 0 || p.Total < 0 || p.Free > p.Total {
 			return fmt.Errorf("heartbeat: capacity %q free %d / total %d out of bounds", p.Name, p.Free, p.Total)

@@ -37,6 +37,8 @@ const (
 	// MaxBatteryPct and MaxRemainingMins bound PowerTelemetry fields.
 	MaxBatteryPct    uint8  = 100
 	MaxRemainingMins uint32 = 999_999_999
+	// MaxCPUPctTenths bounds Heartbeat.CPUPctTenths (1000 == 100.0%).
+	MaxCPUPctTenths int64 = 1000
 )
 
 // ValidEdge reports whether e is one of the six edges.
@@ -195,6 +197,7 @@ type Heartbeat struct {
 	LeaseResultsPending []JobEpoch      `json:"lease_results_pending"`
 	WarmBases           []string        `json:"warm_bases"`
 	Load1Milli          *int64          `json:"load1_milli,omitempty"`
+	CPUPctTenths        *int64          `json:"cpu_pct_tenths,omitempty"`
 	Power               *PowerTelemetry `json:"power,omitempty"`
 	Edge                string          `json:"edge"`
 	// BuildSHA is the commit the daemon was built at (7-64 lowercase hex);

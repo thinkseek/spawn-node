@@ -150,6 +150,10 @@ type Config struct {
 	// Load1 optionally samples the host's 1-minute load average in milli-load
 	// (called from the loop for every beat; nil omits load1_milli).
 	Load1 func() (int64, error)
+	// CPUPctTenths optionally samples true host CPU busy utilization in tenths
+	// of a percent (0..=1000; called from the loop for every beat; must not block;
+	// nil or error omits cpu_pct_tenths).
+	CPUPctTenths func() (int64, error)
 
 	// Clocks and randomness (tests replace them).
 	WallNow func() time.Time // wall clock for ts_ms; default time.Now
