@@ -28,6 +28,7 @@ import (
 	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	"github.com/thinkseek/spawn-node/internal/gatetoolchain"
+	"github.com/thinkseek/spawn-node/internal/hostcpu"
 	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/internal/hostload"
 	"github.com/thinkseek/spawn-node/internal/hostmem"
@@ -84,10 +85,11 @@ type Options struct {
 	// Storage and gate probes behind readiness, the beat's telemetry and
 	// the GC (tests script them; nil: this host's, and the gate
 	// executor's MissingPrograms).
-	Disks     hostdisk.Host
-	Memory    func() (hostmem.Sample, error)
-	Load1     func() (int64, error)
-	ProbeGate func() []string
+	Disks        hostdisk.Host
+	Memory       func() (hostmem.Sample, error)
+	Load1        func() (int64, error)
+	CPUPctTenths func() (int64, error)
+	ProbeGate    func() []string
 	// Quotas are the store's per-namespace byte quotas (nil:
 	// cas.DefaultQuotas); disk pressure the sweep does not relieve leaves
 	// a quarter of each.
@@ -801,6 +803,10 @@ func Run(ctx context.Context, o Options) error {
 	if loadProbe == nil {
 		loadProbe = hostload.ReadMilli
 	}
+	cpuProbe := o.CPUPctTenths
+	if cpuProbe == nil {
+		cpuProbe = hostcpu.NewSampler(bg).ReadTenths
+	}
 	gateCap, _ := effSpec.CapacitiesTotal.Get("gate_sandbox")
 	n.gateOffered.Store(gateCap > 0)
 	n.customQuotas = o.Quotas
@@ -910,7 +916,7 @@ func Run(ctx context.Context, o Options) error {
 		Logf: logf, MinNextBeat: o.MinNextBeat, EdgeSpacing: o.EdgeSpacing,
 		DrainTimeout: drainTimeout, Drain: o.Drain,
 		BuildSHA: buildinfo.SHA(), NodeVersion: buildinfo.Version,
-		Readiness: n.Readiness.Check, Storage: n.storageTelemetry, Load1: loadProbe,
+		Readiness: n.Readiness.Check, Storage: n.storageTelemetry, Load1: loadProbe, CPUPctTenths: cpuProbe,
 		Withheld: func(running []leases.Held) map[string]int64 {
 			if n.AgentExecutor == nil {
 				return nil

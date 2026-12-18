@@ -105,7 +105,7 @@ SIGHUP（`systemctl --user reload spawn-node`）把 `--config` 作为一个事�
 | 入口 | `cmd/spawn-node`、`internal/daemon` |
 | 协议与身份 | `proto`、`identity`、`enroll`、`heartbeat`、`power`、`internal/buildinfo`、`internal/transport` |
 | 任务与 Agent 运行时 | `leases`、`spec`、`executor`、`sandbox`、`watchdog`、`result`、`agentexec`、`agentobs`、`tiers`、`internal/hotreload`、`internal/upgrade` |
-| 主机存储与就绪 | `internal/hostdisk`、`internal/hostload`、`internal/hostmem`、`internal/readiness`、`internal/nodegc`、`internal/safedir` |
+| 主机存储与就绪 | `internal/hostcpu`、`internal/hostdisk`、`internal/hostload`、`internal/hostmem`、`internal/readiness`、`internal/nodegc`、`internal/safedir` |
 | 缓存与同步 | `cas`、`internal/cas`、`cassync`、`artifacts`、`mirror`、`sync`、`internal/untar` |
 | 前端与加密中继 | `front`、`coord`、`e2e` |
 | 设备操控 | `device`（`android_gui` 协议 v1） |

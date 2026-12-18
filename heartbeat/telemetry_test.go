@@ -12,13 +12,14 @@ import (
 
 func TestLoad1AndMemAvailableInBeat(t *testing.T) {
 	plain := newHarness(t, opts{})
-	if hb, body := beatOf(t, plain); hb.Load1Milli != nil || hb.ScratchBudgetMB != nil ||
-		bytes.Contains(body, []byte(`"load1_milli"`)) || bytes.Contains(body, []byte(`"scratch_budget_mb"`)) {
-		t.Fatalf("beat without Load1/Storage carries telemetry fields: %s", body)
+	if hb, body := beatOf(t, plain); hb.Load1Milli != nil || hb.CPUPctTenths != nil || hb.ScratchBudgetMB != nil ||
+		bytes.Contains(body, []byte(`"load1_milli"`)) || bytes.Contains(body, []byte(`"cpu_pct_tenths"`)) || bytes.Contains(body, []byte(`"scratch_budget_mb"`)) {
+		t.Fatalf("beat without Load1/CPU/Storage carries telemetry fields: %s", body)
 	}
 
 	h := newHarness(t, opts{cfg: func(c *Config) {
 		c.Load1 = func() (int64, error) { return 2450, nil }
+		c.CPUPctTenths = func() (int64, error) { return 235, nil }
 		c.Tiers = func() (l0, l1 proto.FreeTotal) {
 			return proto.FreeTotal{Free: 1 << 40, Total: 1 << 40}, proto.FreeTotal{Free: 4096, Total: 8192}
 		}
@@ -35,6 +36,9 @@ func TestLoad1AndMemAvailableInBeat(t *testing.T) {
 	hb, body := beatOf(t, h)
 	if hb.Load1Milli == nil || *hb.Load1Milli != 2450 {
 		t.Fatalf("Load1Milli = %v, want 2450\n%s", hb.Load1Milli, body)
+	}
+	if hb.CPUPctTenths == nil || *hb.CPUPctTenths != 235 {
+		t.Fatalf("CPUPctTenths = %v, want 235\n%s", hb.CPUPctTenths, body)
 	}
 	// mem_available_mb is dead (AR-5C §1.4): mem_avail_bytes carries it.
 	if bytes.Contains(body, []byte(`"mem_available_mb"`)) || hb.Memory == nil || hb.Memory.MemAvailBytes != (32<<30)+(512<<20) {
@@ -63,11 +67,29 @@ func TestLoad1AndMemAvailableInBeat(t *testing.T) {
 			}
 		})
 	}
+
+	for _, tc := range []struct {
+		name string
+		fn   func() (int64, error)
+	}{
+		{"cpu probe error", func() (int64, error) { return 0, errors.New("boom") }},
+		{"negative cpu", func() (int64, error) { return -1, nil }},
+		{"cpu over MaxCPUPctTenths", func() (int64, error) { return proto.MaxCPUPctTenths + 1, nil }},
+	} {
+		t.Run("ignores "+tc.name, func(t *testing.T) {
+			bad := newHarness(t, opts{cfg: func(c *Config) { c.CPUPctTenths = tc.fn }})
+			got, raw := beatOf(t, bad)
+			if got.CPUPctTenths != nil || bytes.Contains(raw, []byte(`"cpu_pct_tenths"`)) {
+				t.Fatalf("%s was not omitted: %s", tc.name, raw)
+			}
+		})
+	}
 }
 
 func TestBeatFitsAgreesWithBuildBeatWithTelemetry(t *testing.T) {
 	h := newHarness(t, opts{cfg: func(c *Config) {
 		c.Load1 = func() (int64, error) { return 9007199254740991, nil }
+		c.CPUPctTenths = func() (int64, error) { return proto.MaxCPUPctTenths, nil }
 		c.Storage = func() Storage {
 			return Storage{
 				Memory: &proto.Memory{

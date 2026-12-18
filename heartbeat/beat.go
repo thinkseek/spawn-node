@@ -16,17 +16,18 @@ import (
 
 // beatInputs are what a beat reports besides its spec and pools.
 type beatInputs struct {
-	running    []leases.Held
-	pending    []proto.JobEpoch
-	unready    []proto.UnreadyReason
-	storage    Storage
-	load1Milli *int64
-	power      *proto.PowerTelemetry
-	warmBases  []string
-	tmpfsUsed  int64            // the local budget's reservations (see Config.TmpfsUsed)
-	tiers      *tierFree        // Config.Tiers' sample (nil: static budget)
-	withheld   map[string]int64 // Config.Withheld: held for work no lease lists
-	worstFree  bool             // BeatFits: every free count at its widest possible value
+	running      []leases.Held
+	pending      []proto.JobEpoch
+	unready      []proto.UnreadyReason
+	storage      Storage
+	load1Milli   *int64
+	cpuPctTenths *int64
+	power        *proto.PowerTelemetry
+	warmBases    []string
+	tmpfsUsed    int64            // the local budget's reservations (see Config.TmpfsUsed)
+	tiers        *tierFree        // Config.Tiers' sample (nil: static budget)
+	withheld     map[string]int64 // Config.Withheld: held for work no lease lists
+	worstFree    bool             // BeatFits: every free count at its widest possible value
 }
 
 // tierFree is one sample of the storage tiers.
@@ -164,6 +165,7 @@ func (l *Loop) liveInputs() (beatInputs, error) {
 	in.unready = l.checkReadiness()
 	in.storage = l.storage()
 	in.load1Milli = l.sampleLoad1()
+	in.cpuPctTenths = l.sampleCPUPctTenths()
 	if l.cfg.Power != nil {
 		l.mu.Lock()
 		usePending := l.hasPendingPower
@@ -228,6 +230,7 @@ func (l *Loop) quietInputs() beatInputs {
 		in.power = nil
 	}
 	in.load1Milli = l.sampleLoad1()
+	in.cpuPctTenths = l.sampleCPUPctTenths()
 	in.warmBases = l.warmBases()
 	in.tmpfsUsed = l.tmpfsUsed()
 	in.tiers = l.sampleTiers()
@@ -240,6 +243,17 @@ func (l *Loop) sampleLoad1() *int64 {
 	}
 	v, err := l.cfg.Load1()
 	if err != nil || v < 0 || v > proto.MaxWireSize {
+		return nil
+	}
+	return &v
+}
+
+func (l *Loop) sampleCPUPctTenths() *int64 {
+	if l.cfg.CPUPctTenths == nil {
+		return nil
+	}
+	v, err := l.cfg.CPUPctTenths()
+	if err != nil || v < 0 || v > proto.MaxCPUPctTenths {
 		return nil
 	}
 	return &v
@@ -359,8 +373,8 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 		Capacities: pools, TmpfsBudgetMB: proto.FreeTotal{Free: tmpfsFree, Total: tmpfsTotal},
 		ScratchBudgetMB:     scratch,
 		LeaseResultsPending: in.pending, Edge: edge,
-		Load1Milli: in.load1Milli,
-		BuildSHA:   l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
+		Load1Milli: in.load1Milli, CPUPctTenths: in.cpuPctTenths,
+		BuildSHA: l.cfg.BuildSHA, NodeVersion: l.cfg.NodeVersion,
 		UnreadyReasons: in.unready, Memory: st.Memory, Disks: st.Disks, RootDiskMisuse: st.RootDiskMisuse,
 		Power: in.power, WarmBases: in.warmBases,
 		Upgrade: l.upgradeReport(), HotReload: l.hotReloadReport(),

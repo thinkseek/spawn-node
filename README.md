@@ -105,7 +105,7 @@ Each rule is enforced by a test in `internal/guard` or the package that owns it.
 | Entry point | `cmd/spawn-node`, `internal/daemon` |
 | Protocol & identity | `proto`, `identity`, `enroll`, `heartbeat`, `power`, `internal/buildinfo`, `internal/transport` |
 | Jobs & agent runtime | `leases`, `spec`, `executor`, `sandbox`, `watchdog`, `result`, `agentexec`, `agentobs`, `tiers`, `internal/hotreload`, `internal/upgrade` |
-| Host storage & readiness | `internal/hostdisk`, `internal/hostload`, `internal/hostmem`, `internal/readiness`, `internal/nodegc`, `internal/safedir` |
+| Host storage & readiness | `internal/hostcpu`, `internal/hostdisk`, `internal/hostload`, `internal/hostmem`, `internal/readiness`, `internal/nodegc`, `internal/safedir` |
 | Caches & sync | `cas`, `internal/cas`, `cassync`, `artifacts`, `mirror`, `sync`, `internal/untar` |
 | Fronts & encrypted relay | `front`, `coord`, `e2e` |
 | Device tool-use | `device` (`android_gui` protocol v1) |
