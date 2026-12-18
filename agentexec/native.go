@@ -294,6 +294,14 @@ func (j *Job) prepareNative() error {
 	if j.in.Workspace == nil || j.in.SnapshotDigest != "" {
 		return errors.New("native_resume requires a git workspace without snapshot_digest")
 	}
+	if j.e.keepSkippedByModelPrefix(j.in.Engine, j.in.Model) {
+		j.in.NativeResume = nil
+		s.nativeActive, s.restored, s.restoredHex = false, 0, ""
+		if j.e.cfg.Logf != nil {
+			j.logf("native_resume skipped: model %s bypasses Keep route", j.in.Model)
+		}
+		return nil
+	}
 	if s.keep == nil || s.keep.ephemeralHome == "" || s.keep.ephemeralHome != s.home || !isAnthropicKeepLease(s.keep.lease) {
 		return errors.New("native_resume requires an isolated ephemeral Keep claude_proxy HOME")
 	}
