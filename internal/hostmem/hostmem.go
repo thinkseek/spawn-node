@@ -17,8 +17,12 @@ import (
 // ErrUnsupported is Read's error on a platform without a memory probe.
 var ErrUnsupported = errors.New("hostmem: no memory probe on this platform")
 
-// MinReserve is the least memory a host keeps out of Tier-0 storage.
-const MinReserve uint64 = 32 << 30
+// MinReserve is the least memory a >= 64 GiB host keeps out of Tier-0 storage.
+// Hosts below SmallHostMinRAM also use MinReserve so they lend tmpfs nothing.
+const (
+	MinReserve      uint64 = 32 << 30
+	SmallHostMinRAM uint64 = 28 << 30
+)
 
 // Sample is the host's memory in bytes: the total, and what new work may
 // take without swapping (MemAvailable).
@@ -27,10 +31,17 @@ type Sample struct {
 	AvailBytes uint64
 }
 
-// Reserve is the memory Tier-0 storage leaves to jobs and the OS: a
-// quarter of RAM, never less than 32 GiB, so a small host lends tmpfs
-// nothing at all.
-func Reserve(total uint64) uint64 { return max(MinReserve, total/4) }
+// Reserve is the memory Tier-0 storage leaves to jobs and the OS:
+//   - total >= 64 GiB: max(32 GiB, total/4)
+//   - 28 GiB <= total < 64 GiB: total/2 (continuous at 64 GiB = 32 GiB; unlocks
+//     bare-metal 32 GiB hosts while reserving half of RAM for the OS/controller)
+//   - total < 28 GiB: MinReserve (32 GiB), so tiny hosts lend tmpfs nothing.
+func Reserve(total uint64) uint64 {
+	if total >= SmallHostMinRAM && total < 2*MinReserve {
+		return total / 2
+	}
+	return max(MinReserve, total/4)
+}
 
 // EphemeralBudget is how much RAM Tier-0 storage may hold now: what is
 // available beyond the reserve, 0 below it (the subtraction saturates).

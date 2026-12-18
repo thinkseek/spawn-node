@@ -8,10 +8,11 @@ import (
 
 const gib = 1 << 30
 
-// The ephemeral RAM budget is what is available beyond max(32 GiB,
-// total/4), saturating at 0: a large host lends most of its free RAM to
-// Tier-0 storage, a small one nothing. N252 and Mac24 are the fleet's
-// sizes; the N199-class row assumes 512 GiB (its size is not on record).
+// The ephemeral RAM budget is what is available beyond Reserve(total),
+// saturating at 0: >= 64 GiB hosts reserve max(32 GiB, total/4); 28..64 GiB
+// bare-metal hosts (e.g. 31 GiB desktop) reserve total/2 (continuous at
+// 64 GiB = 32 GiB); hosts below 28 GiB (e.g. 24 GiB Mac24) reserve 32 GiB
+// and lend tmpfs nothing.
 func TestEphemeralBudget(t *testing.T) {
 	for _, c := range []struct {
 		name         string
@@ -23,7 +24,12 @@ func TestEphemeralBudget(t *testing.T) {
 		{"N252 under load, 600 GiB available", 2048 * gib, 600 * gib, 512 * gib, 88 * gib},
 		{"N252 at its reserve", 2048 * gib, 512 * gib, 512 * gib, 0},
 		{"N199-class (assumed 512 GiB), 480 GiB available", 512 * gib, 480 * gib, 128 * gib, 352 * gib},
-		{"Mac24, 24 GiB: under the 32 GiB floor", 24 * gib, 20 * gib, 32 * gib, 0},
+		{"Mac24, 24 GiB: under the 28 GiB small-host floor", 24 * gib, 20 * gib, 32 * gib, 0},
+		{"27 GiB host: just under SmallHostMinRAM", 27 * gib, 24 * gib, 32 * gib, 0},
+		{"28 GiB boundary: half reserved", 28 * gib, 20 * gib, 14 * gib, 6 * gib},
+		{"desktop, 31 GiB bare-metal, 25 GiB available", 31 * gib, 25 * gib, 31 * gib / 2, 25*gib - 31*gib/2},
+		{"32 GiB host, 26 GiB available", 32 * gib, 26 * gib, 16 * gib, 10 * gib},
+		{"48 GiB host, 40 GiB available", 48 * gib, 40 * gib, 24 * gib, 16 * gib},
 		{"64 GiB host, 60 GiB available", 64 * gib, 60 * gib, 32 * gib, 28 * gib},
 		{"128 GiB: the quarter meets the floor", 128 * gib, 100 * gib, 32 * gib, 68 * gib},
 		{"one byte over the floor", 64 * gib, 32*gib + 1, 32 * gib, 1},
@@ -33,7 +39,7 @@ func TestEphemeralBudget(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s := Sample{TotalBytes: c.total, AvailBytes: c.avail}
 			if got := Reserve(c.total); got != c.reserve {
-				t.Errorf("Reserve = %d GiB, want %d GiB", got/gib, c.reserve/gib)
+				t.Errorf("Reserve = %d bytes, want %d bytes", got, c.reserve)
 			}
 			if got := s.EphemeralBudget(); got != c.budget {
 				t.Errorf("EphemeralBudget = %d bytes, want %d", got, c.budget)
