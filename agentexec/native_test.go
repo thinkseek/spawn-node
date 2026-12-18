@@ -454,6 +454,105 @@ func TestNativeResumeFailClosed(t *testing.T) {
 	}
 }
 
+func TestNativeResumeKeepRouteSkipModelPrefixes(t *testing.T) {
+	srv := startFakeKeepServer(t)
+	srv.nextKey = "sk-test-nat"
+	nativeDir := filepath.Join(t.TempDir(), "native-sessions")
+	staticHome := t.TempDir()
+	mustOK(t, os.WriteFile(filepath.Join(staticHome, "settings.json"), []byte(`{"env":{}}`), 0o600))
+	pin, err := PinHome(staticHome)
+	mustOK(t, err)
+	t.Cleanup(pin.Close)
+
+	zero := 0
+	var (
+		mu      sync.Mutex
+		logBuf  bytes.Buffer
+		runs    []RunTerminalReq
+		skipMod = "model_api/seed-serving-dev-test-20261128"
+	)
+	herdr := &nativeHerdr{scriptHerdr: scriptHerdr{exitCode: &zero}}
+	herdr.onRun = func(req RunTerminalReq) {
+		mu.Lock()
+		runs = append(runs, req)
+		mu.Unlock()
+	}
+	withSkip := func(c *Config) {
+		c.EngineHomes = map[string]string{"claude": staticHome}
+		c.HomePins = map[string]HomePin{"claude": pin}
+		c.KeepRouteSkipModelPrefixes = map[string][]string{"claude": {"model_api/"}}
+		c.Logf = func(format string, a ...any) {
+			mu.Lock()
+			fmt.Fprintf(&logBuf, format+"\n", a...)
+			mu.Unlock()
+		}
+	}
+	ex := newNativeTestExec(t, srv, herdr, "claude", "claude-main", nativeDir, nil, withSkip)
+
+	// (a) Models matching keep_route_skip_model_prefixes skip native_resume cleanly (both seed & restore specs)
+	// and execute as fresh sessions on the pinned static engine-home without refusing the grant.
+	for i, nr := range []*proto.NativeResumeSpec{
+		{Scope: "mission:m1/res:r1"},
+		{Scope: "mission:m1/res:r1", SessionID: "prev-sid", ContentSHA256: "sha256:" + strings.Repeat("c", 64), SourceJobID: "job-prev", SourceLeaseEpoch: 1},
+	} {
+		resDir := filepath.Join(t.TempDir(), fmt.Sprintf("res-skip-%d", i))
+		j, err := ex.Start(makeNativeGrant(fmt.Sprintf("j-skip-%d", i), 1, "claude", skipMod, "spawn", nr), resDir)
+		mustOK(t, err)
+		<-j.Done()
+		meta, err := result.ReadMeta(resDir)
+		mustOK(t, err)
+		if meta.ExitCode == nil || *meta.ExitCode != 0 || meta.NativeSession != nil {
+			t.Fatalf("case %d: unexpected meta=%+v", i, meta)
+		}
+	}
+	mu.Lock()
+	gotRuns := slices.Clone(runs)
+	logs := logBuf.String()
+	mu.Unlock()
+	if len(gotRuns) != 2 || len(srv.leaseRoutes) != 0 {
+		t.Fatalf("runs=%d leases=%v, want 2 runs and 0 Keep leases", len(gotRuns), srv.leaseRoutes)
+	}
+	for i, req := range gotRuns {
+		if req.Env["HOME"] != staticHome || req.Env["CLAUDE_CONFIG_DIR"] != staticHome {
+			t.Fatalf("run %d env HOME=%q CLAUDE_CONFIG_DIR=%q, want %q", i, req.Env["HOME"], req.Env["CLAUDE_CONFIG_DIR"], staticHome)
+		}
+		if _, has := req.Env["ANTHROPIC_AUTH_TOKEN"]; has {
+			t.Fatalf("run %d unexpectedly injected Keep token", i)
+		}
+		if !slices.Contains(req.Argv, "--session-id") || slices.Contains(req.Argv, "--resume") || slices.Contains(req.Argv, "prev-sid") {
+			t.Fatalf("run %d argv=%v, want fresh --session-id without --resume/prev-sid", i, req.Argv)
+		}
+	}
+	if want := "native_resume skipped: model " + skipMod + " bypasses Keep route"; strings.Count(logs, want) != 2 {
+		t.Fatalf("logs=%q, want 2 occurrences of %q", logs, want)
+	}
+
+	// (b) Models NOT matching keep_route_skip_model_prefixes (or engines without keep_routes) MUST still fail closed
+	// when Keep ephemeral claude_proxy HOME is missing or invalid.
+	srv.leases = []KeepLease{
+		{LeaseID: "l-shared", Kind: "claude_cli", Home: filepath.Join(srv.dir, "l-shared", "home")},
+		{LeaseID: "l-codex", Kind: "codex_proxy", BaseURL: "https://relay.test", APIKeyFile: "api_key"},
+	}
+	for _, name := range []string{"shared home lease", "non-anthropic lease"} {
+		if _, err := ex.Start(makeNativeGrant("j-fc-"+name, 1, "claude", "claude-opus-5-5", "spawn", &proto.NativeResumeSpec{Scope: "mission:m1/res:r1"}), filepath.Join(t.TempDir(), "r")); !errors.Is(err, heartbeat.ErrRefused) || !strings.Contains(err.Error(), "ephemeral Keep") {
+			t.Fatalf("%s: got err=%v, want ErrRefused containing ephemeral Keep", name, err)
+		}
+	}
+	directJob := &Job{
+		e:  ex,
+		g:  &proto.Grant{JobID: "j-direct", LeaseEpoch: 1},
+		in: proto.AgentGrantInputs{Engine: "claude", Model: "claude-opus-5-5", PromptMode: "oneshot", Workspace: &proto.AgentWorkspace{Repo: "spawn", Base: strings.Repeat("a", 40)}, NativeResume: &proto.NativeResumeSpec{Scope: "mission:m1/res:r1"}},
+		r2: &r2{unattended: true, jail: ex.jail, home: staticHome},
+	}
+	if err := directJob.prepareNative(); err == nil || !strings.Contains(err.Error(), "ephemeral Keep") {
+		t.Fatalf("non-skipped model without Keep state: prepareNative() = %v, want ephemeral Keep error", err)
+	}
+	exNoKeepRoute := newNativeTestExec(t, nil, herdr, "claude", "", nativeDir, nil, withSkip)
+	if _, err := exNoKeepRoute.Start(makeNativeGrant("j-noroute", 1, "claude", skipMod, "spawn", &proto.NativeResumeSpec{Scope: "mission:m1/res:r1"}), filepath.Join(t.TempDir(), "r")); !errors.Is(err, heartbeat.ErrRefused) || !strings.Contains(err.Error(), "ephemeral Keep") {
+		t.Fatalf("no keep_routes configured: got err=%v, want ErrRefused containing ephemeral Keep", err)
+	}
+}
+
 func TestNativeStorePrune(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "store")
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)

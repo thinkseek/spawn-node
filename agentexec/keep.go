@@ -404,6 +404,12 @@ func (e *Executor) keepRouteFor(engine, model string) string {
 	return e.cfg.KeepRoutes[engine]
 }
 
+// keepSkippedByModelPrefix reports whether engine has a configured Keep route
+// that model intentionally bypasses via keep_route_skip_model_prefixes.
+func (e *Executor) keepSkippedByModelPrefix(engine, model string) bool {
+	return e != nil && e.cfg.KeepRoutes[engine] != "" && e.keepRouteFor(engine, model) == ""
+}
+
 // keepFailover re-runs once, inside the same job, a one-shot run a Keep entry
 // refused for quota or broken auth: the entry is reported (fleet-wide
 // cooldown) and released at once, a backup entry of the route leased. It
