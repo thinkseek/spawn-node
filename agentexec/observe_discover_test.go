@@ -533,6 +533,8 @@ func TestHerdrListScreenPreviewRedactionAndTimeout(t *testing.T) {
 	})
 
 	var deadReads atomic.Int32
+	var liveReadLines atomic.Int32
+	liveReadLines.Store(-1)
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -566,6 +568,9 @@ func TestHerdrListScreenPreviewRedactionAndTimeout(t *testing.T) {
 					term, _ := req.Params["terminal"].(string)
 					switch term {
 					case "live1":
+						if raw, ok := req.Params["lines"].(float64); ok {
+							liveReadLines.Store(int32(raw))
+						}
 						screen := strings.Join([]string{
 							"old1", "old2", "old3",
 							"────────────",
@@ -605,6 +610,9 @@ func TestHerdrListScreenPreviewRedactionAndTimeout(t *testing.T) {
 	}
 	if deadReads.Load() != 0 {
 		t.Fatalf("exited pane must not trigger ReadTerminal, got %d reads", deadReads.Load())
+	}
+	if got := liveReadLines.Load(); got != 0 {
+		t.Fatalf("live preview must read screen only (lines=0) to avoid herdr stitch lockups, got lines=%d", got)
 	}
 	byLocal := map[string]proto.NodeTerminalSummary{}
 	for _, s := range list {
