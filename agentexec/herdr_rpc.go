@@ -407,9 +407,9 @@ func (c *HerdrClient) GetTerminal(ctx context.Context, addr string) (agentobs.He
 
 // ReadTerminal reads plain-text screen/history lines via `terminal.read`.
 func (c *HerdrClient) ReadTerminal(ctx context.Context, addr string, tailLines int) (string, error) {
-	params := map[string]any{"terminal": addr}
-	if tailLines > 0 {
-		params["lines"] = tailLines
+	params := map[string]any{
+		"terminal": addr,
+		"lines":    max(0, tailLines),
 	}
 	res, err := c.call(ctx, "terminal.read", params)
 	if err != nil {

@@ -29,7 +29,7 @@ func (j *Job) readScreen(addr string) (string, error) {
 	if r := j.r2; r != nil && r.runtime != nil && !r.runtime.fallback.Load() {
 		return "", nil
 	}
-	return j.client.ReadTerminal(j.ctx, addr, 120)
+	return j.client.ReadTerminal(j.ctx, addr, 0)
 }
 
 func (j *Job) startStructured(l *Launch) error {
