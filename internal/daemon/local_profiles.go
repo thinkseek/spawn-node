@@ -69,9 +69,6 @@ func DiscoverLocalAgyHomes(ctx context.Context, userHome string, probe AgyLoginP
 			}
 			key := proto.EngineHomeKey("agy", prof)
 			discovered[key] = usageHome
-			if _, hasDefault := discovered["agy"]; !hasDefault {
-				discovered["agy"] = usageHome
-			}
 		}
 	}
 
@@ -92,9 +89,6 @@ func DiscoverLocalAgyHomes(ctx context.Context, userHome string, probe AgyLoginP
 			}
 			key := proto.EngineHomeKey("agy", prof)
 			discovered[key] = dir
-			if _, hasDefault := discovered["agy"]; !hasDefault {
-				discovered["agy"] = dir
-			}
 		}
 	}
 
@@ -105,15 +99,93 @@ func DiscoverLocalAgyHomes(ctx context.Context, userHome string, probe AgyLoginP
 }
 
 // MergeDiscoveredHomes overlays discovered local homes beneath explicit config
-// entries (explicit node.json entries always win).
+// entries (explicit node.json entries always win) and skips any discovered
+// directory whose cleaned or resolved path overlaps an explicit entry or an
+// already-admitted discovered entry so auto-discovery never triggers
+// engineHomeConflict at boot.
 func MergeDiscoveredHomes(explicit, discovered map[string]string) map[string]string {
 	if len(explicit) == 0 && len(discovered) == 0 {
 		return nil
 	}
 	out := make(map[string]string, len(explicit)+len(discovered))
-	maps.Copy(out, discovered)
-	maps.Copy(out, explicit)
+	var admitted []string
+	overlapsAdmitted := func(dir string) bool {
+		clean := filepath.Clean(dir)
+		res := resolvePath(clean)
+		for _, existing := range admitted {
+			if withinPath(clean, existing) || withinPath(existing, clean) ||
+				withinPath(res, existing) || withinPath(existing, res) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, k := range slices.Sorted(maps.Keys(explicit)) {
+		v := explicit[k]
+		out[k] = v
+		if v != "" {
+			clean := filepath.Clean(v)
+			admitted = append(admitted, clean)
+			if res := resolvePath(clean); res != clean {
+				admitted = append(admitted, res)
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(discovered)) {
+		if _, exists := out[k]; exists {
+			continue
+		}
+		v := discovered[k]
+		if v == "" || overlapsAdmitted(v) {
+			continue
+		}
+		out[k] = v
+		clean := filepath.Clean(v)
+		admitted = append(admitted, clean)
+		if res := resolvePath(clean); res != clean {
+			admitted = append(admitted, res)
+		}
+	}
 	return out
+}
+
+// filterSafeDiscoveredHomes keeps only discovered entries that do not overlap
+// explicit homes, pass homeConflict (configured and canonical), and (when
+// unattended) pass checkRootWrites. Conflicts are logged and skipped instead
+// of failing node boot.
+func filterSafeDiscoveredHomes(
+	c *Config,
+	disc map[string]string,
+	homeConflict func(*Config) error,
+	unattended bool,
+	checkRoot func([]string) error,
+	logf func(string, ...any),
+) map[string]string {
+	filtered := make(map[string]string, len(disc))
+	for _, k := range slices.Sorted(maps.Keys(disc)) {
+		dir := disc[k]
+		cand := MergeDiscoveredHomes(c.AgentEngineHomes, map[string]string{k: dir})
+		if cand[k] != dir {
+			continue
+		}
+		candCanon := canonicalHomes(cand)
+		if err := homeConflict(withHomes(c, cand)); err != nil {
+			logf("local_profiles: skipping %s: %v", k, err)
+			continue
+		}
+		if err := homeConflict(withHomes(c, candCanon)); err != nil {
+			logf("local_profiles: skipping %s: %v", k, err)
+			continue
+		}
+		if unattended && checkRoot != nil {
+			if err := checkRoot([]string{dir, candCanon[k]}); err != nil {
+				logf("local_profiles: skipping %s (root device): %v", k, err)
+				continue
+			}
+		}
+		filtered[k] = dir
+	}
+	return filtered
 }
 
 // ProfileLabels returns sorted "<engine>-profile:<profile>" labels for every

@@ -399,16 +399,39 @@ func Run(ctx context.Context, o Options) error {
 	// Each is pinned too (pinHomes): its directory's inode, held open for
 	// as long as it is in force, checked again before every admission and
 	// launch.
+	//
+	// Engine homes never overlap node data, the spawn-hc sockets, a
+	// forbid_readable_paths entry or each other, nor contain a masked
+	// credential (boot and every reload).
+	var n *Node
+	homeConflict := func(c *Config) error {
+		wr, awr := c.WorkRoots(o.Root)
+		node := []string{st.Dir, filepath.Join(o.Root, "cas"), filepath.Join(o.Root, "results"), wr, awr, o.ConfigPath}
+		node = append(node, agentexec.HerdrMaskDirs(c.HerdrSocket, os.Environ())...)
+		userHome, _ := os.UserHomeDir()
+		node = append(node, agentexec.KeepMaskDirs(keepSocket, userHome, os.Environ())...)
+		roots := slices.Clone(c.L1Roots)
+		if n != nil && n.Tiers != nil {
+			roots = append(roots, n.Tiers.L1Roots()...) // held and retained former roots
+		}
+		for _, r := range roots {
+			node = append(node, filepath.Join(r, "spawn-node"))
+		}
+		creds := agentexec.MaskSet{Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR")}.Masks()
+		return engineHomeConflict(c.AgentEngineHomes, node, c.ForbidReadablePaths, creds)
+	}
 	if c.AutoDiscoverLocalProfiles {
 		if userHome, herr := os.UserHomeDir(); herr == nil && userHome != "" {
-			agyBin := c.AgentEngines["agy"]
-			if disc := DiscoverLocalAgyHomes(ctx, userHome, DefaultAgyLoginProbe(agyBin)); len(disc) > 0 {
-				c = withHomes(c, MergeDiscoveredHomes(c.AgentEngineHomes, disc))
+			if disc := DiscoverLocalAgyHomes(ctx, userHome, DefaultAgyLoginProbe(c.AgentEngines["agy"])); len(disc) > 0 {
+				unattended := unattendedOffered(base, c, nsSupported, o.Launcher == nil)
+				checkRoot := func(paths []string) error { return checkRootWrites(disks, paths) }
+				if filtered := filterSafeDiscoveredHomes(c, disc, homeConflict, unattended, checkRoot, logf); len(filtered) > 0 {
+					c = withHomes(c, MergeDiscoveredHomes(c.AgentEngineHomes, filtered))
+				}
 			}
 		}
 	}
 	canon, bootPins := pinHomes(canonicalHomes(c.AgentEngineHomes))
-	var n *Node
 	defer func() {
 		if n == nil {
 			closePins(bootPins)
@@ -445,25 +468,6 @@ func Run(ctx context.Context, o Options) error {
 			tcStatus.Version, tcStatus.Dir, tcStatus.Downloaded, tcStatus.Adopted)
 	}
 	gatePath, gatePGBin, cfgRustupHome, gitBin := c.EffectiveGatePaths(o.Root)
-	// Engine homes never overlap node data, the spawn-hc sockets, a
-	// forbid_readable_paths entry or each other, nor contain a masked
-	// credential (boot and every reload).
-	homeConflict := func(c *Config) error {
-		wr, awr := c.WorkRoots(o.Root)
-		node := []string{st.Dir, filepath.Join(o.Root, "cas"), filepath.Join(o.Root, "results"), wr, awr, o.ConfigPath}
-		node = append(node, agentexec.HerdrMaskDirs(c.HerdrSocket, os.Environ())...)
-		userHome, _ := os.UserHomeDir()
-		node = append(node, agentexec.KeepMaskDirs(keepSocket, userHome, os.Environ())...)
-		roots := slices.Clone(c.L1Roots)
-		if n != nil && n.Tiers != nil {
-			roots = append(roots, n.Tiers.L1Roots()...) // held and retained former roots
-		}
-		for _, r := range roots {
-			node = append(node, filepath.Join(r, "spawn-node"))
-		}
-		creds := agentexec.MaskSet{Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR")}.Masks()
-		return engineHomeConflict(c.AgentEngineHomes, node, c.ForbidReadablePaths, creds)
-	}
 	if err := homeConflict(c); err != nil {
 		return fmt.Errorf("config: %w", err)
 	}

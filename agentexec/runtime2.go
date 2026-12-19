@@ -228,12 +228,39 @@ func (e *Executor) agentDirRoot(root string) (string, error) {
 	return filepath.Abs(base)
 }
 
+// resolveEngineHome looks up the configured HOME and pin for (engine, profile).
+// Named profiles are strictly pinned (fail-closed if absent); an empty profile
+// uses homes[engine] when present or falls back deterministically to the first
+// sorted "<engine>:<profile>" entry so auto-discovered profiles work without
+// duplicating paths in agent_engine_homes.
+func resolveEngineHome(homes map[string]string, pins map[string]HomePin, engine, profile string) (string, string, HomePin) {
+	homeKey := proto.EngineHomeKey(engine, profile)
+	if home := strings.TrimSpace(homes[homeKey]); home != "" || profile != "" {
+		return homeKey, home, pins[homeKey]
+	}
+	var cands []string
+	for k, v := range homes {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		if eng, prof, ok := proto.SplitEngineHomeKey(k); ok && eng == engine && prof != "" {
+			cands = append(cands, k)
+		}
+	}
+	if len(cands) == 0 {
+		return homeKey, "", HomePin{}
+	}
+	slices.Sort(cands)
+	picked := cands[0]
+	return picked, strings.TrimSpace(homes[picked]), pins[picked]
+}
+
 // startRuntime2 admits a runtime-2 grant: the engine home, the jail when
 // unattended, the tier, the slots; the job directory is made now.
 func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resultDir string) (*Job, error) {
-	homeKey := proto.EngineHomeKey(in.Engine, in.ExecutionProfile)
 	e.mu.Lock()
-	home, pin, jail := e.homes[homeKey], e.pins[homeKey], e.jail // one generation
+	homeKey, home, pin := resolveEngineHome(e.homes, e.pins, in.Engine, in.ExecutionProfile)
+	jail := e.jail // one generation
 	e.mu.Unlock()
 	keepRoute := e.keepRouteFor(in.Engine, in.Model)
 	if in.ExecutionProfile != "" {

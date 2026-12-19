@@ -37,15 +37,27 @@ func TestDiscoverLocalAgyHomesFindsT3AndSpawnProfilesWithoutReadingSecrets(t *te
 	if _, exists := got["agy:t3-61eb2214"]; exists {
 		t.Fatalf("unsigned T3 profile should not be included")
 	}
+	if _, hasDupDefault := got["agy"]; hasDupDefault {
+		t.Fatalf("discovered profiles must not duplicate a path into default agy key")
+	}
+	if err := engineHomeConflict(got, nil, nil, nil); err != nil {
+		t.Fatalf("discovered profiles must pass engineHomeConflict without overlap: %v", err)
+	}
 
-	// Explicit config entries override discovered paths.
-	explicit := map[string]string{"agy:ultra-sub1": "/custom/override"}
+	// Explicit config entries override discovered paths and suppress path overlaps.
+	explicit := map[string]string{
+		"agy:ultra-sub1": "/custom/override",
+		"agy":            t3Signed,
+	}
 	merged := MergeDiscoveredHomes(explicit, got)
 	if merged["agy:ultra-sub1"] != "/custom/override" {
 		t.Fatalf("explicit entry must win, got %q", merged["agy:ultra-sub1"])
 	}
-	if merged["agy:t3-ac0a3dfd"] != t3Signed {
-		t.Fatalf("discovered entry must survive merge")
+	if _, overlapped := merged["agy:t3-ac0a3dfd"]; overlapped {
+		t.Fatalf("discovered entry overlapping explicit path must be skipped")
+	}
+	if err := engineHomeConflict(merged, nil, nil, nil); err != nil {
+		t.Fatalf("merged profiles must pass engineHomeConflict without overlap: %v", err)
 	}
 
 	labels := ProfileLabels(got)
