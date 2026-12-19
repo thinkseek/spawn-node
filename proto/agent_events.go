@@ -90,6 +90,7 @@ type AgentGrantInputs struct {
 	InitialPrompt         string          `json:"initial_prompt,omitempty"`
 	ResumeNativeSessionID string          `json:"resume_native_session_id,omitempty"`
 	Model                 string          `json:"model,omitempty"`
+	ExecutionProfile      string          `json:"execution_profile,omitempty"`
 	TurnTimeoutS          int64           `json:"turn_timeout_s,omitempty"`
 	HerdrSession          string          `json:"herdr_session,omitempty"`
 	// ContextDigest names the grant's context pack ("sha256:<64 hex>"):
@@ -180,9 +181,43 @@ func (w AgentWorkspace) Validate() error {
 }
 
 var engineRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+var executionProfileRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // ValidEngine reports whether name is a valid agent engine identifier.
 func ValidEngine(name string) bool { return engineRE.MatchString(name) }
+
+// ValidExecutionProfile reports whether profile is a valid per-node execution profile name.
+func ValidExecutionProfile(profile string) bool { return executionProfileRE.MatchString(profile) }
+
+// EngineHomeKey returns the canonical lookup key in AgentEngineHomes.
+// Empty profile selects the engine default; non-empty selects "<engine>:<profile>".
+func EngineHomeKey(engine, profile string) string {
+	if profile == "" {
+		return engine
+	}
+	return engine + ":" + profile
+}
+
+// SplitEngineHomeKey parses "<engine>" or "<engine>:<profile>".
+func SplitEngineHomeKey(key string) (engine, profile string, ok bool) {
+	eng, prof, hasColon := strings.Cut(key, ":")
+	if !ValidEngine(eng) {
+		return "", "", false
+	}
+	if !hasColon {
+		return eng, "", true
+	}
+	if !ValidExecutionProfile(prof) {
+		return "", "", false
+	}
+	return eng, prof, true
+}
+
+// ValidEngineHomeKey reports whether key is "<engine>" or "<engine>:<profile>".
+func ValidEngineHomeKey(key string) bool {
+	_, _, ok := SplitEngineHomeKey(key)
+	return ok
+}
 
 // Validate checks protocol version, local terminal grammar, batch cap, keys, and event kinds.
 func (p AgentEventsPush) Validate() error {
@@ -307,6 +342,9 @@ func ParseAgentGrantInputs(raw json.RawMessage) (AgentGrantInputs, error) {
 	}
 	if !ValidEngine(in.Engine) {
 		return AgentGrantInputs{}, fmt.Errorf("agent inputs: invalid engine %q", in.Engine)
+	}
+	if in.ExecutionProfile != "" && !ValidExecutionProfile(in.ExecutionProfile) {
+		return AgentGrantInputs{}, fmt.Errorf("agent inputs: invalid execution_profile %q", in.ExecutionProfile)
 	}
 	if in.Terminal != "" && !ValidNodeLocalTerminal(in.Terminal) {
 		return AgentGrantInputs{}, fmt.Errorf("agent inputs: invalid terminal %q", in.Terminal)

@@ -399,6 +399,14 @@ func Run(ctx context.Context, o Options) error {
 	// Each is pinned too (pinHomes): its directory's inode, held open for
 	// as long as it is in force, checked again before every admission and
 	// launch.
+	if c.AutoDiscoverLocalProfiles {
+		if userHome, herr := os.UserHomeDir(); herr == nil && userHome != "" {
+			agyBin := c.AgentEngines["agy"]
+			if disc := DiscoverLocalAgyHomes(ctx, userHome, DefaultAgyLoginProbe(agyBin)); len(disc) > 0 {
+				c = withHomes(c, MergeDiscoveredHomes(c.AgentEngineHomes, disc))
+			}
+		}
+	}
 	canon, bootPins := pinHomes(canonicalHomes(c.AgentEngineHomes))
 	var n *Node
 	defer func() {
@@ -1283,7 +1291,7 @@ func prepareEffectiveSpec(
 		if len(c.AgentEngineHomes) > 0 || len(c.KeepRoutes) > 0 || len(base.KeepRoutes) > 0 {
 			homed := false
 			for _, eng := range slices.Sorted(maps.Keys(engineSet)) {
-				if validEngineHome(c.AgentEngineHomes[eng]) || c.KeepRoutes[eng] != "" || base.KeepRoutes[eng] != "" {
+				if hasEngineHome(c.AgentEngineHomes, eng) || c.KeepRoutes[eng] != "" || base.KeepRoutes[eng] != "" {
 					homed = true
 					continue
 				}
@@ -1293,6 +1301,11 @@ func prepareEffectiveSpec(
 				}
 				note("engine "+name+" has no engine home; zeroing agent_"+name, "")
 				setCap("agent_"+eng, 0)
+			}
+			for _, pl := range ProfileLabels(c.AgentEngineHomes) {
+				if !slices.Contains(out.Labels, pl) {
+					out.Labels = append(out.Labels, pl)
+				}
 			}
 			if homed {
 				setVer(agentexec.AgentRuntime, agentexec.AgentRuntimeVersion)
