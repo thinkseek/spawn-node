@@ -315,7 +315,8 @@ func (e *Executor) attachAdoptedJob(client HerdrAPI, a hotreload.AdoptedSession)
 			}
 		}
 		if agyHome == "" {
-			agyHome = strings.TrimSpace(e.EngineHomes()[in.Engine])
+			homeKey := proto.EngineHomeKey(in.Engine, in.ExecutionProfile)
+			agyHome = strings.TrimSpace(e.EngineHomes()[homeKey])
 		}
 	}
 	if agyHome != "" {

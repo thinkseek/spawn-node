@@ -231,22 +231,28 @@ func (e *Executor) agentDirRoot(root string) (string, error) {
 // startRuntime2 admits a runtime-2 grant: the engine home, the jail when
 // unattended, the tier, the slots; the job directory is made now.
 func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resultDir string) (*Job, error) {
+	homeKey := proto.EngineHomeKey(in.Engine, in.ExecutionProfile)
 	e.mu.Lock()
-	home, pin, jail := e.homes[in.Engine], e.pins[in.Engine], e.jail // one generation
+	home, pin, jail := e.homes[homeKey], e.pins[homeKey], e.jail // one generation
 	e.mu.Unlock()
 	keepRoute := e.keepRouteFor(in.Engine, in.Model)
+	if in.ExecutionProfile != "" {
+		// Named execution profiles pin an explicit local subscription HOME and never
+		// silently fall back to a shared Keep route or another profile.
+		keepRoute = ""
+	}
 	if keepRoute == "" {
 		if home == "" {
-			return nil, refuse("%s: no engine home for %s", proto.UnreadyExecutorMissing, in.Engine)
+			return nil, refuse("%s: no engine home for %s", proto.UnreadyExecutorMissing, homeKey)
 		}
 		if pin.Pinned() {
 			// Still the directory staged: no component of its path swapped
 			// for a symlink, no other directory in its place.
 			if err := pin.Check(home); err != nil {
-				return nil, refuse("%s: engine home of %s: %v", proto.UnreadyExecutorMissing, in.Engine, err)
+				return nil, refuse("%s: engine home of %s: %v", proto.UnreadyExecutorMissing, homeKey, err)
 			}
 		} else if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
-			return nil, refuse("%s: engine home of %s is not a directory", proto.UnreadyExecutorMissing, in.Engine)
+			return nil, refuse("%s: engine home of %s is not a directory", proto.UnreadyExecutorMissing, homeKey)
 		}
 	} else if e.keep == nil {
 		return nil, refuse("%s: keep route %s for %s has no keep-agent client", proto.UnreadyExecutorMissing, keepRoute, in.Engine)

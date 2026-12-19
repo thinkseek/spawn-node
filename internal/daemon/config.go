@@ -85,9 +85,14 @@ type Config struct {
 	// l1_cap_mb MiB in all. Fixed at boot (restart to change).
 	L1CapMB int64    `json:"l1_cap_mb,omitempty"`
 	L1Roots []string `json:"l1_roots,omitempty"`
-	// AgentEngineHomes is one engine home per engine (agent runtime 2):
-	// the engine's HOME, a login made on this machine. Reloadable.
+	// AgentEngineHomes maps "<engine>" or "<engine>:<execution_profile>" to a
+	// local engine HOME (a login made on this machine). Reloadable.
 	AgentEngineHomes map[string]string `json:"agent_engine_homes,omitempty"`
+	// AutoDiscoverLocalProfiles probes local already-signed-in AGY subscription
+	// homes on this machine (default HOME, ~/.t3/userdata/providers/antigravity/*/usage-home,
+	// and ~/.spawn-node/agy-homes/*) via official `agy login --status` without
+	// reading secret files or copying credentials across hosts.
+	AutoDiscoverLocalProfiles bool `json:"auto_discover_local_profiles,omitempty"`
 	// KeepAgentSocket is the optional local keep-agent Unix domain socket
 	// path (also overridable via SPAWN_KEEP_AGENT_SOCKET or CLI flag).
 	KeepAgentSocket string `json:"keep_agent_socket,omitempty"`
@@ -424,7 +429,7 @@ func (c *Config) validate() error {
 		}
 	}
 	for eng, home := range c.AgentEngineHomes {
-		if !proto.ValidEngine(eng) {
+		if !proto.ValidEngineHomeKey(eng) {
 			return invalidField("agent_engine_homes", "agent_engine_homes: engine %q", eng)
 		}
 		if !filepath.IsAbs(home) || filepath.Clean(home) != home || home == "/" {
