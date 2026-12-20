@@ -60,7 +60,7 @@ func (j *Job) usageReport(exitCode *int, wrapErr string) proto.UsageReport {
 		RequestedModel: j.in.Model,
 		SampledAtMs:    now,
 	}
-	hasNativeUsage := st != nil && ((claudeEngine(j.in.Engine) && st.configDir != "") || (agyEngine(j.in.Engine) && st.agyHome != ""))
+	hasNativeUsage := st != nil && ((claudeEngine(j.in.Engine) && st.configDir != "") || (agyEngine(j.in.Engine) && st.agyHome != "") || (codexEngine(j.in.Engine) && st.codexHome != ""))
 	switch {
 	case st != nil && st.quotaS != "":
 		r.Source, r.Reason = proto.UsageReportUnavailable, proto.UsageReportNoEngine

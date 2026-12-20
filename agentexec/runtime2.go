@@ -96,6 +96,11 @@ func ResolveEngine(engine, configured, path string) (string, error) {
 // claudeEngine reports the Claude Code engine.
 func claudeEngine(engine string) bool { return engine == "claude" }
 
+func codexEngine(engine string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(engine)))
+	return base == "codex" || base == "codex-router"
+}
+
 // agyEngine reports an Antigravity (agy) engine identifier.
 func agyEngine(engine string) bool {
 	base := strings.ToLower(filepath.Base(strings.TrimSpace(engine)))
@@ -152,15 +157,18 @@ type r2 struct {
 	// tailDir is configDir under the home as it resolves (an operator's
 	// symlinked home): the tailer follows no symlink of its own below
 	// the home's parent.
-	tailDir    string
-	agyHome    string // resolved agy engine home ("": not an agy engine)
-	session    string // the native session id the engine writes
-	unattended bool
-	release    func() // the mirror hold
-	herdrSock  string // the spawn-hc socket this job's terminal runs under ("": injected)
-	tailer     *agentobs.SessionTailer
-	agyTailer  *agentobs.AgyTranscriptTailer
-	usageSent  bool
+	tailDir     string
+	agyHome     string // resolved agy engine home ("": not an agy engine)
+	codexHome   string // resolved codex engine home ("": not a codex engine)
+	lastTailErr string // dedup repeated live tailUsage errors
+	session     string // the native session id the engine writes
+	unattended  bool
+	release     func() // the mirror hold
+	herdrSock   string // the spawn-hc socket this job's terminal runs under ("": injected)
+	tailer      *agentobs.SessionTailer
+	agyTailer   *agentobs.AgyTranscriptTailer
+	codexTailer *agentobs.CodexTranscriptTailer
+	usageSent   bool
 	// usageLines is how many native usage entries this job queued, and
 	// reportedModel the last model its transcript named: the usage report
 	// says whether the source was read and which model it reported.
@@ -425,6 +433,8 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 			}
 		case agyEngine(in.Engine):
 			st.stageHome(in.Engine, home)
+		case codexEngine(in.Engine):
+			st.stageHome(in.Engine, home)
 		}
 	}
 	if err := os.MkdirAll(resultDir, 0o700); err != nil {
@@ -461,6 +471,9 @@ func (st *r2) stageHome(engine, home string) {
 	}
 	st.agyTailer = nil
 	st.agyHome = ""
+	st.codexTailer = nil
+	st.codexHome = ""
+	st.lastTailErr = ""
 	switch {
 	case claudeEngine(engine):
 		st.configDir, st.setConfig = ClaudeConfigDir(home)
@@ -472,6 +485,15 @@ func (st *r2) stageHome(engine, home string) {
 		st.agyHome = home
 		if r, err := filepath.EvalSymlinks(home); err == nil {
 			st.agyHome = r
+		}
+	case codexEngine(engine):
+		codexDir := filepath.Join(home, ".codex")
+		if fi, err := os.Stat(filepath.Join(home, "sessions")); err == nil && fi.IsDir() {
+			codexDir = home
+		}
+		st.codexHome = codexDir
+		if r, err := filepath.EvalSymlinks(codexDir); err == nil {
+			st.codexHome = r
 		}
 	}
 }
@@ -654,11 +676,22 @@ func (j *Job) tailUsage(drain bool) (bool, error) {
 	if st.agyHome != "" {
 		return j.tailAgy(drain)
 	}
+	if st.codexHome != "" {
+		return j.tailCodex(drain)
+	}
 	if st.configDir == "" {
 		return true, nil
 	}
 	if st.tailer == nil {
 		st.tailer = agentobs.NewSessionTailer(st.tailDir, st.session, j.usageKey)
+		var fallbacks []string
+		if st.home != "" {
+			fallbacks = append(fallbacks, filepath.Join(st.home, ".claude-cfg"))
+		}
+		if st.dir != "" {
+			fallbacks = append(fallbacks, filepath.Join(ScratchDir(st.dir, st.ask.Tier), "tmp"))
+		}
+		st.tailer.SetFallbackDirs(fallbacks...)
 		st.tailer.SeekOffset(st.restored)
 	}
 	p := j.e.cfg.Pusher
@@ -749,6 +782,46 @@ func (j *Job) tailAgy(drain bool) (bool, error) {
 		}
 	}
 	if len(st.pending) > 0 {
+		if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
+			if perr != nil {
+				return false, perr
+			}
+			return false, err
+		}
+	}
+	return complete, err
+}
+
+func (j *Job) tailCodex(drain bool) (bool, error) {
+	st := j.r2
+	if st == nil || st.codexHome == "" || j.e.cfg.Pusher == nil {
+		return true, nil
+	}
+	if st.codexTailer == nil {
+		started := j.started
+		if started.IsZero() && j.e.cfg.Now != nil {
+			started = j.e.cfg.Now()
+		}
+		resumeID := j.in.ResumeNativeSessionID
+		if resumeID == "" {
+			resumeID = st.session
+		}
+		st.codexTailer = agentobs.NewCodexTranscriptTailer(st.codexHome, started, resumeID)
+	}
+	if len(st.pending) > 0 {
+		if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
+			return false, perr
+		}
+	}
+	lines, complete, err := st.codexTailer.Poll(drain)
+	if sid := st.codexTailer.SessionID(); sid != "" && st.session != sid {
+		st.session = sid
+		j.mu.Lock()
+		j.nativeSessID = sid
+		j.mu.Unlock()
+	}
+	if len(lines) > 0 {
+		st.pending = append(st.pending, lines...)
 		if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
 			if perr != nil {
 				return false, perr
