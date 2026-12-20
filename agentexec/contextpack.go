@@ -68,7 +68,10 @@ const MaxContextFiles = 10_000
 // ContextExclude is the line agent-wrap keeps in the workspace's
 // .git/info/exclude: .spawn/context below the work tree's top, nothing
 // else of .spawn.
-const ContextExclude = ".spawn/context/"
+const (
+	ContextExclude = ".spawn/context/"
+	ReportExclude  = ".spawn/report.md"
+)
 
 // ContextDir is a job directory's context directory, bound read-only in
 // the jail.
@@ -226,6 +229,22 @@ const maxExcludeBytes = 1 << 20
 // .git, .git/info and the exclude file are never symlinks (checked just
 // before: nothing else runs in the workspace yet).
 func excludeContext(r *os.Root) error {
+	return excludeGitPattern(r, ContextExclude)
+}
+
+func excludeWorkspacePattern(ws, pattern string) error {
+	r, err := os.OpenRoot(ws)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if fi, err := r.Lstat(".git"); err != nil || !fi.IsDir() {
+		return nil
+	}
+	return excludeGitPattern(r, pattern)
+}
+
+func excludeGitPattern(r *os.Root, pattern string) error {
 	if fi, err := r.Lstat(".git"); err != nil || !fi.IsDir() {
 		return fmt.Errorf("workspace .git: not a directory (%v)", err)
 	}
@@ -251,11 +270,11 @@ func excludeContext(r *os.Root) error {
 		return err
 	}
 	for l := range strings.SplitSeq(string(b), "\n") {
-		if strings.TrimSpace(l) == ContextExclude {
+		if strings.TrimSpace(l) == pattern {
 			return f.Close()
 		}
 	}
-	line := ContextExclude + "\n"
+	line := pattern + "\n"
 	if len(b) > 0 && b[len(b)-1] != '\n' {
 		line = "\n" + line
 	}
