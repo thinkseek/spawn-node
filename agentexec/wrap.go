@@ -247,6 +247,9 @@ func Wrap(o WrapOptions) int {
 			return fail("context pack: %v", err)
 		}
 	}
+	if err := excludeWorkspacePattern(ws, ReportExclude); err != nil {
+		return fail("exclude report: %v", err)
+	}
 	// The workspace as checked out, held: the report is read from this
 	// very directory, whatever takes its name while the engine runs.
 	held, err := pin(ws)
