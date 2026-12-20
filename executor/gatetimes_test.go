@@ -401,3 +401,48 @@ func TestGateTimesHarvestedOnlyFromAcceptedGates(t *testing.T) {
 
 func ptr(s string) *string { return &s }
 func h0() string           { return strings.Repeat("0", 40) }
+
+func TestWebDepsSkippedWhenUnderMaskedRoot(t *testing.T) {
+	w := strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		name     string
+		maskRoot bool
+		wantBind bool
+	}{
+		{"outside mask", false, true},
+		{"under masked root", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			spy := &planSpy{}
+			h.exec.cfg.Launcher = spy
+			nm := filepath.Join(h.syncer.WebDir(w), "node_modules")
+			must(t, os.MkdirAll(filepath.Join(nm, "left-pad"), 0o755))
+			if tc.maskRoot {
+				// Mirror N252 production layout where --root sits inside a masked path ($HOME/.spawn-node).
+				h.exec.cfg.ForbidReadable = append(h.exec.cfg.ForbidReadable, filepath.Dir(h.syncer.WebDir(w)))
+			}
+			ctl := h.controller(fakeGate{Verdict: ptr(`{"v":1,"verdict":"accepted"}`)}, nil)
+			g := h.grant(1, ctl, 60, func(g *proto.Grant) { g.Requires["web_lock"] = w })
+			j, err := h.exec.Start(g, h.dir(g))
+			must(t, err)
+			h.wait(j.(*Job))
+			meta, _ := h.read(g)
+			spy.mu.Lock()
+			plan := spy.plan
+			spy.mu.Unlock()
+			gotBind := slices.Contains(plan.Binds, sandbox.Bind{Src: nm, Dst: "c/web/node_modules"})
+			if gotBind != tc.wantBind {
+				t.Fatalf("web-deps bind=%v, want %v (binds=%v)", gotBind, tc.wantBind, plan.Binds)
+			}
+			var m struct {
+				VerdictRaw   *string `json:"verdict_raw"`
+				WrapperError string  `json:"wrapper_error"`
+			}
+			must(t, json.Unmarshal([]byte(meta), &m))
+			if m.VerdictRaw == nil || m.WrapperError != "" {
+				t.Fatalf("unexpected wrapper_error or missing verdict: %s", meta)
+			}
+		})
+	}
+}
