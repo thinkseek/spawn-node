@@ -439,6 +439,9 @@ func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
+	// Drain attempt-1 usage before releasing its Keep lease (which removes its home dir)
+	// and resetting the tailer for the backup attempt.
+	j.drainUsage()
 	j.finishKeepLease() // report the outcome, release the entry's slot now
 	st.keep = nil
 	if st.keepRetried { // the backup entry refused too: no usable entry is left

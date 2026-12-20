@@ -49,12 +49,14 @@ var ErrTranscript = errors.New("transcript: not a regular file")
 // directory, or a regular file for the transcript, before anything is read; each
 // Poll reads at most MaxPollBytes for at most MaxPollTime.
 type SessionTailer struct {
-	configDir  string
-	session    string
-	subProfile string // child dir holding projects/ when found under a router sub-profile
-	project    string // the <p> of projects/<p>/<session>.jsonl once found
-	offset     int64
-	last       os.FileInfo // the transcript's fstat at the last poll (its identity)
+	configDir    string // Claude's config directory ("": not a Claude engine)
+	foundDir     string // exact config directory when matched via fallbackDirs
+	fallbackDirs []string
+	session      string
+	subProfile   string // child dir holding projects/ when found under a router sub-profile
+	project      string // the <p> of projects/<p>/<session>.jsonl once found
+	offset       int64
+	last         os.FileInfo // the transcript's fstat at the last poll (its identity)
 	// scan is projects/ while a search the poll deadline cut is under
 	// way, and pending the entries of its last batch not looked at yet:
 	// the next poll goes on from there. After direct projects/ finishes
@@ -76,10 +78,26 @@ func NewSessionTailer(configDir, session string, key func(UsageLine) string) *Se
 	return &SessionTailer{configDir: filepath.Clean(configDir), session: session, seen: map[string]bool{}, key: key}
 }
 
+// SetFallbackDirs registers additional directories to search for router-created
+// private Claude config dirs (e.g. `<home>/.claude-cfg` or `<tmp>/.claude-seed-cfg-*`)
+// after direct `projects/` and non-hidden sub-profiles miss.
+func (t *SessionTailer) SetFallbackDirs(dirs ...string) {
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d = strings.TrimSpace(d); d != "" {
+			out = append(out, filepath.Clean(d))
+		}
+	}
+	t.fallbackDirs = out
+}
+
 // Path is the transcript once found ("" before).
 func (t *SessionTailer) Path() string {
 	if t.project == "" {
 		return ""
+	}
+	if t.foundDir != "" {
+		return filepath.Join(t.foundDir, "projects", t.project, t.session+".jsonl")
 	}
 	if t.subProfile != "" {
 		return filepath.Join(t.configDir, t.subProfile, "projects", t.project, t.session+".jsonl")
@@ -113,12 +131,16 @@ func (t *SessionTailer) Offset() int64 { return t.offset }
 // openConfigDir opens configDir: its parent as it resolves (the node's),
 // then configDir itself as a step (no symlink, a directory).
 func (t *SessionTailer) openConfigDir() (*os.File, error) {
-	parent, err := os.OpenFile(filepath.Dir(t.configDir), os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
+	return openConfigDirAt(t.configDir)
+}
+
+func openConfigDirAt(dir string) (*os.File, error) {
+	parent, err := os.OpenFile(filepath.Dir(dir), os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer parent.Close()
-	return openStep(parent, filepath.Base(t.configDir), true)
+	return openStep(parent, filepath.Base(dir), true)
 }
 
 // checkStep keeps f, a step just opened, when it is what was asked (a
@@ -229,7 +251,75 @@ func (t *SessionTailer) find(cfg *os.File, deadline time.Time) (found, searched 
 		t.scan, t.subOpen, t.pending = nil, nil, nil
 		t.subIdx++
 	}
+	if proj, found := t.findFallback(deadline); found {
+		t.project = proj
+		return done(true, true, nil)
+	}
 	return done(false, true, nil)
+}
+
+func (t *SessionTailer) findFallback(deadline time.Time) (string, bool) {
+	for _, root := range t.fallbackDirs {
+		if findNow().After(deadline) {
+			return "", false
+		}
+		d, err := openConfigDirAt(root)
+		if err != nil {
+			continue
+		}
+		if proj, ok := t.scanConfigDir(d, deadline); ok {
+			d.Close()
+			t.foundDir = root
+			return proj, true
+		}
+		ents, rerr := d.ReadDir(findBatch)
+		d.Close()
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			continue
+		}
+		for _, e := range ents {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), ".claude-seed-cfg-") {
+				continue
+			}
+			cand := filepath.Join(root, e.Name())
+			cd, err := openConfigDirAt(cand)
+			if err != nil {
+				continue
+			}
+			proj, ok := t.scanConfigDir(cd, deadline)
+			cd.Close()
+			if ok {
+				t.foundDir = cand
+				return proj, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (t *SessionTailer) scanConfigDir(cfg *os.File, deadline time.Time) (string, bool) {
+	projects, err := openStep(cfg, "projects", true)
+	if err != nil {
+		return "", false
+	}
+	defer projects.Close()
+	for !findNow().After(deadline) {
+		ents, err := projects.ReadDir(findBatch)
+		for _, e := range ents {
+			if !e.IsDir() {
+				continue
+			}
+			f, oerr := t.openIn(projects, e.Name())
+			if oerr == nil {
+				f.Close()
+				return e.Name(), true
+			}
+		}
+		if errors.Is(err, io.EOF) || err != nil {
+			break
+		}
+	}
+	return "", false
 }
 
 func (t *SessionTailer) scanProjects(deadline time.Time) (string, bool, error) {
@@ -343,7 +433,14 @@ func (t *SessionTailer) openIn(projects *os.File, project string) (*os.File, err
 // a symlink or a FIFO since is refused), and returns it with its fstat.
 func (t *SessionTailer) open(cfg *os.File) (*os.File, os.FileInfo, error) {
 	base := cfg
-	if t.subProfile != "" {
+	if t.foundDir != "" {
+		fd, err := openConfigDirAt(t.foundDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer fd.Close()
+		base = fd
+	} else if t.subProfile != "" {
 		sub, err := openStep(cfg, t.subProfile, true)
 		if err != nil {
 			return nil, nil, err
@@ -385,13 +482,27 @@ func (t *SessionTailer) PollLimit(drain bool, maxLines int) (lines []UsageLine, 
 	maxLines = min(max(maxLines, 1), MaxPollLines)
 	cfg, err := t.openConfigDir()
 	if err != nil {
-		// A search under way is in a directory no longer reachable
-		// as configured: let it go.
-		t.ResetScan()
-		if errors.Is(err, fs.ErrNotExist) && t.project == "" {
-			return nil, true, nil
+		if errors.Is(err, fs.ErrNotExist) && len(t.fallbackDirs) > 0 {
+			deadline := time.Now().Add(MaxPollTime)
+			if t.project == "" {
+				if proj, found := t.findFallback(deadline); found {
+					t.project = proj
+				} else {
+					t.ResetScan()
+					return nil, true, nil
+				}
+			}
+			if t.foundDir != "" {
+				cfg, err = openConfigDirAt(t.foundDir)
+			}
 		}
-		return nil, false, err
+		if err != nil {
+			t.ResetScan()
+			if errors.Is(err, fs.ErrNotExist) && t.project == "" {
+				return nil, true, nil
+			}
+			return nil, false, err
+		}
 	}
 	defer cfg.Close()
 	deadline := time.Now().Add(MaxPollTime)

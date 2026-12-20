@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
 )
@@ -60,7 +61,7 @@ func (j *Job) usageReport(exitCode *int, wrapErr string) proto.UsageReport {
 		RequestedModel: j.in.Model,
 		SampledAtMs:    now,
 	}
-	hasNativeUsage := st != nil && ((claudeEngine(j.in.Engine) && st.configDir != "") || (agyEngine(j.in.Engine) && st.agyHome != ""))
+	hasNativeUsage := st != nil && ((claudeEngine(j.in.Engine) && st.configDir != "") || (agyEngine(j.in.Engine) && st.agyHome != "") || (codexEngine(j.in.Engine) && st.codexHome != ""))
 	switch {
 	case st != nil && st.quotaS != "":
 		r.Source, r.Reason = proto.UsageReportUnavailable, proto.UsageReportNoEngine
@@ -160,4 +161,113 @@ func atoi64(s string) int64 {
 		n = n*10 + int64(r-'0')
 	}
 	return n
+}
+
+func (j *Job) tailAgy(drain bool) (bool, error) {
+	st := j.r2
+	if st == nil || st.agyHome == "" || j.e.cfg.Pusher == nil {
+		return true, nil
+	}
+	if st.agyTailer == nil {
+		started := j.started
+		if started.IsZero() && j.e.cfg.Now != nil {
+			started = j.e.cfg.Now()
+		}
+		resumeID := j.in.ResumeNativeSessionID
+		if resumeID == "" {
+			resumeID = st.session
+		}
+		st.agyTailer = agentobs.NewAgyTranscriptTailer(st.agyHome, started, resumeID)
+		if st.restored > 0 {
+			st.agyTailer.SeekOffset(st.restored)
+		}
+	}
+	if len(st.pending) > 0 {
+		if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
+			return false, perr
+		}
+	}
+	p := j.e.cfg.Pusher
+	if !drain {
+		if maxQ := p.QueueCap(); maxQ > 0 && p.PendingUsage(j.localTerm) >= maxQ {
+			return false, nil
+		}
+	}
+	events, complete, err := st.agyTailer.Poll(drain)
+	if sid := st.agyTailer.SessionID(); sid != "" && st.session != sid {
+		st.session = sid
+		j.mu.Lock()
+		j.nativeSessID = sid
+		j.mu.Unlock()
+	}
+	for _, aev := range events {
+		if aev.Usage != nil {
+			st.pending = append(st.pending, *aev.Usage)
+			continue
+		}
+		entry, berr := agentobs.BuildAgyEvent(j.e.cfg.BootID, j.localTerm, "agy", aev)
+		if berr != nil {
+			j.logf("build agy event: %v", berr)
+			continue
+		}
+		kept, eerr := p.EnqueueKept(j.localTerm, agentobs.UsageFidelity, entry.SourceEventID, entry)
+		if eerr != nil {
+			j.logf("enqueue agy event: %v", eerr)
+			continue
+		}
+		if kept {
+			j.mu.Lock()
+			j.latestKey = entry.SourceEventID
+			j.mu.Unlock()
+		}
+	}
+	if len(st.pending) > 0 {
+		if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
+			if perr != nil {
+				return false, perr
+			}
+			return false, err
+		}
+	}
+	return complete, err
+}
+
+func (j *Job) tailCodex(drain bool) (bool, error) {
+	st := j.r2
+	if st == nil || st.codexHome == "" || j.e.cfg.Pusher == nil {
+		return true, nil
+	}
+	if st.codexTailer == nil {
+		started := j.started
+		if started.IsZero() && j.e.cfg.Now != nil {
+			started = j.e.cfg.Now()
+		}
+		resumeID := j.in.ResumeNativeSessionID
+		if resumeID == "" {
+			resumeID = st.session
+		}
+		st.codexTailer = agentobs.NewCodexTranscriptTailer(st.codexHome, started, resumeID)
+	}
+	if len(st.pending) > 0 {
+		if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
+			return false, perr
+		}
+	}
+	lines, complete, err := st.codexTailer.Poll(drain)
+	if sid := st.codexTailer.SessionID(); sid != "" && st.session != sid {
+		st.session = sid
+		j.mu.Lock()
+		j.nativeSessID = sid
+		j.mu.Unlock()
+	}
+	if len(lines) > 0 {
+		st.pending = append(st.pending, lines...)
+		if ok, perr := j.enqueuePendingUsage(drain); !ok || perr != nil {
+			if perr != nil {
+				return false, perr
+			}
+			return false, err
+		}
+	}
+	return complete, err
 }

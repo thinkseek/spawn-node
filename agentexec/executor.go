@@ -1371,7 +1371,15 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 	poll := func() bool {
 		finished, c, aborted := sampleTerminal()
 		if _, err := j.tailUsage(false); err != nil {
-			j.logf("tail usage: %v", err) // the final drain decides
+			msg := err.Error()
+			if j.r2 == nil || j.r2.lastTailErr != msg {
+				if j.r2 != nil {
+					j.r2.lastTailErr = msg
+				}
+				j.logf("tail usage: %v", err) // the final drain decides
+			}
+		} else if j.r2 != nil {
+			j.r2.lastTailErr = ""
 		}
 		blindWake.arm(&outage, j.e.cfg.Now())
 		if !finished {
