@@ -1190,11 +1190,6 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if e.cfg.StateDir == "" {
 		plan.Mask = plan.Mask[:len(plan.Mask)-1]
 	}
-	if w != "" {
-		if nm := filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules"); isDir(nm) {
-			plan.Binds = append(plan.Binds, sandbox.Bind{Src: nm, Dst: "c/web/node_modules"})
-		}
-	}
 	// The gate's HOME is its slot. The node's home is shielded whole (what
 	// the gate reads below it bound back: its toolchain, PATH, mirror);
 	// credentials, spawn-hc's sockets and the engine homes are masked
@@ -1236,6 +1231,15 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		plan.Mask = append(plan.Mask, a)
 	}
 	keep := keepFilter(gateGuarded(e.cfg.Home, cargoHome, roots), append(slices.Clone(plan.Mask), plan.SensitiveMasks...))
+	if w != "" {
+		if nm := filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules"); isDir(nm) {
+			if keep(nm) {
+				plan.Binds = append(plan.Binds, sandbox.Bind{Src: nm, Dst: "c/web/node_modules"})
+			} else {
+				e.cfg.Logf("gate %s: web deps %s is masked or guarded: not bound", g.JobID, nm)
+			}
+		}
+	}
 	if seedSrc != "" {
 		if keep(seedSrc) {
 			plan.Binds = append(plan.Binds, sandbox.Bind{Src: seedSrc, Dst: "target-seed"})
