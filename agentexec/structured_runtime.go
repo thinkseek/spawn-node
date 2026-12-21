@@ -269,6 +269,50 @@ type directWait struct {
 // final turn item after a normal child exit before cancellation.
 const structuredDrainGrace = 5 * time.Second
 
+func openPipe3() (inR, inW, outR, outW, errR, errW *os.File, err error) {
+	var opened []*os.File
+	mk := func() (*os.File, *os.File, error) {
+		r, w, e := os.Pipe()
+		if e == nil {
+			opened = append(opened, r, w)
+		}
+		return r, w, e
+	}
+	if inR, inW, err = mk(); err == nil {
+		if outR, outW, err = mk(); err == nil {
+			errR, errW, err = mk()
+		}
+	}
+	if err != nil {
+		for _, f := range opened {
+			_ = f.Close()
+		}
+	}
+	return
+}
+
+func waitDirectCmd(cmd *exec.Cmd, onExit func()) directWait {
+	err := cmd.Wait()
+	onExit()
+	w := directWait{err: err}
+	if err == nil {
+		c := 0
+		w.code = &c
+		return w
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			s := int(ws.Signal())
+			w.signal = &s
+		} else {
+			c := ee.ExitCode()
+			w.code = &c
+		}
+	}
+	return w
+}
+
 // runStructuredAttempt supervises a structured engine over direct OS pipes
 // with no spawn-hc/PTY dependency.
 func (j *Job) runStructuredAttempt(tmpDir string, envMap map[string]string) (exitCode *int, wrapErr string, handoff *result.AgentHandoff, done bool) {
@@ -287,7 +331,7 @@ func (j *Job) runStructuredAttempt(tmpDir string, envMap map[string]string) (exi
 		if r != nil {
 			r.close()
 			if r.failed && exitCode != nil && *exitCode == 0 {
-				*exitCode = 1 // a refused/failed turn flips the engine's 0
+				*exitCode = 1
 			}
 			j.r2.runtime = nil
 		}
@@ -305,27 +349,9 @@ func (j *Job) runStructuredAttempt(tmpDir string, envMap map[string]string) (exi
 		return nil, "", nil, true
 	}
 
-	inR, inW, err := os.Pipe()
+	inR, inW, outR, outW, errR, errW, err := openPipe3()
 	if err != nil {
-		j.appendLog("stdin pipe: " + err.Error())
-		j.finishEarly(result.WrapSandboxFailed)
-		return nil, "", nil, true
-	}
-	outR, outW, err := os.Pipe()
-	if err != nil {
-		_ = inR.Close()
-		_ = inW.Close()
-		j.appendLog("stdout pipe: " + err.Error())
-		j.finishEarly(result.WrapSandboxFailed)
-		return nil, "", nil, true
-	}
-	errR, errW, err := os.Pipe()
-	if err != nil {
-		_ = inR.Close()
-		_ = inW.Close()
-		_ = outR.Close()
-		_ = outW.Close()
-		j.appendLog("stderr pipe: " + err.Error())
+		j.appendLog("structured pipe: " + err.Error())
 		j.finishEarly(result.WrapSandboxFailed)
 		return nil, "", nil, true
 	}
@@ -336,11 +362,7 @@ func (j *Job) runStructuredAttempt(tmpDir string, envMap map[string]string) (exi
 	}
 	sort.Strings(envSlice)
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir = j.workDir
-	cmd.Env = envSlice
-	cmd.Stdin = inR
-	cmd.Stdout = outW
-	cmd.Stderr = errW
+	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = j.workDir, envSlice, inR, outW, errW
 	setDirectProcAttr(cmd)
 
 	if err := cmd.Start(); err != nil {
@@ -369,8 +391,7 @@ func (j *Job) runStructuredAttempt(tmpDir string, envMap map[string]string) (exi
 	j.setPhase(proto.PhaseRunning)
 	j.appendLog("started direct structured " + j.in.Engine + " (" + j.in.DriverKind + ")")
 	j.emitObservation("control_only", "turn_started", "started "+j.in.Engine+" directly", []string{"spawn_control"}, map[string]any{
-		"job_id":      j.g.JobID,
-		"lease_epoch": j.g.LeaseEpoch,
+		"job_id": j.g.JobID, "lease_epoch": j.g.LeaseEpoch,
 	})
 
 	stderrDone := make(chan struct{})
@@ -398,30 +419,13 @@ func (j *Job) runStructuredAttempt(tmpDir string, envMap map[string]string) (exi
 	}()
 
 	sessDone := j.startStructuredSession(&pipeStream{r: outR, w: inW}, pid, r)
-
 	waitCh := make(chan directWait, 1)
 	go func() {
-		err := cmd.Wait()
-		j.mu.Lock()
-		j.herdrExited = true
-		j.mu.Unlock()
-		w := directWait{err: err}
-		if err == nil {
-			c := 0
-			w.code = &c
-		} else {
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-					s := int(ws.Signal())
-					w.signal = &s
-				} else {
-					c := ee.ExitCode()
-					w.code = &c
-				}
-			}
-		}
-		waitCh <- w
+		waitCh <- waitDirectCmd(cmd, func() {
+			j.mu.Lock()
+			j.herdrExited = true
+			j.mu.Unlock()
+		})
 	}()
 
 	turnTimer := time.NewTimer(j.turnTimeout())
@@ -444,13 +448,11 @@ loop:
 				handoff = j.drainHandoff("drain_completed")
 			}
 			break loop
-
 		case <-j.ctx.Done():
 			j.appendLog("lease ended while structured run active")
 			r.cancel()
 			j.forceTerminate()
 			break loop
-
 		case <-turnTimer.C:
 			j.mu.Lock()
 			if j.reason == "" {
@@ -460,21 +462,16 @@ loop:
 			r.cancel()
 			j.forceTerminate()
 			break loop
-
 		case <-j.drainCh:
 			if drainTimer == nil {
 				drainTimer = time.NewTimer(j.drainWait())
 				drainTimerC = drainTimer.C
 			}
-
 		case <-drainTimerC:
-			exitCode = nil
-			wrapErr = result.WrapAgentDrained
-			handoff = j.drainHandoff("drain")
+			exitCode, wrapErr, handoff = nil, result.WrapAgentDrained, j.drainHandoff("drain")
 			r.cancel()
 			j.forceTerminate()
 			break loop
-
 		case <-ticker.C:
 			j.pollTailUsage()
 		}
@@ -482,7 +479,6 @@ loop:
 	if drainTimer != nil {
 		drainTimer.Stop()
 	}
-
 	if !gotWait {
 		select {
 		case waited = <-waitCh:
@@ -490,25 +486,20 @@ loop:
 		case <-time.After(j.e.cfg.SettleTimeout):
 		}
 	}
-
-	if normalExit {
-		select {
-		case <-sessDone:
-		case <-time.After(structuredDrainGrace):
-			r.cancel()
-			select {
-			case <-sessDone:
-			case <-time.After(2 * time.Second):
-			}
-		}
-	} else {
+	grace := structuredDrainGrace
+	if !normalExit {
+		r.cancel()
+		grace = 2 * time.Second
+	}
+	select {
+	case <-sessDone:
+	case <-time.After(grace):
 		r.cancel()
 		select {
 		case <-sessDone:
 		case <-time.After(2 * time.Second):
 		}
 	}
-
 	select {
 	case <-stderrDone:
 	case <-time.After(2 * time.Second):

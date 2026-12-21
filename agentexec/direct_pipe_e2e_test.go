@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -130,11 +129,10 @@ func fakeACPMPCCall(dir string) error {
 // --- minimal signed WS bridge harness for the direct-pipe E2E ---
 
 type e2eSigner struct {
-	priv   ed25519.PrivateKey
-	nodeID string
-	boot   string
-	seq    uint64
-	mu     sync.Mutex
+	priv         ed25519.PrivateKey
+	nodeID, boot string
+	seq          uint64
+	mu           sync.Mutex
 }
 
 func (s *e2eSigner) NewRequest(method, target string, body []byte) (*proto.SignedRequest, error) {
@@ -147,9 +145,7 @@ func (s *e2eSigner) NewRequest(method, target string, body []byte) (*proto.Signe
 
 type e2eEmptyBackend struct{}
 
-func (e2eEmptyBackend) List(context.Context) ([]proto.NodeTerminalSummary, error) {
-	return []proto.NodeTerminalSummary{}, nil
-}
+func (e2eEmptyBackend) List(context.Context) ([]proto.NodeTerminalSummary, error) { return nil, nil }
 func (e2eEmptyBackend) Snapshot(context.Context, string, proto.BridgeScope) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
 	return nil, &proto.BridgeRpcError{Status: 404, Kind: "not_found"}
 }
@@ -162,10 +158,9 @@ func (e2eEmptyBackend) Attach(context.Context, string, proto.BridgeScope, bool, 
 
 type e2EBridgeHarness struct {
 	br        *agentobs.TerminalBridge
+	mu        sync.Mutex
 	mcpReqs   []map[string]any
-	mcpMu     sync.Mutex
 	inventory []string
-	invMu     sync.Mutex
 }
 
 func startE2EBridge(t *testing.T) *e2EBridgeHarness {
@@ -179,97 +174,66 @@ func startE2EBridge(t *testing.T) *e2EBridgeHarness {
 	connected := make(chan struct{})
 	var once sync.Once
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rawReq := &proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header}
-		env, err := proto.CheckRequest(rawReq, nodePub)
+		env, err := proto.CheckRequest(&proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header}, nodePub)
 		if err != nil {
 			w.WriteHeader(400)
 			return
 		}
-		conn, rw, ok := e2EHijack(w, r, gwPub, gwPriv, env)
-		if !ok {
+		sig, _ := (proto.RespInput{Status: 101, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: 1795600000123, BodySHA256Hex: proto.EmptySHA256Hex}).Sign(gwPriv)
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
 			return
 		}
 		defer conn.Close()
+		hdr := http.Header{
+			"Upgrade": {"websocket"}, "Connection": {"Upgrade"},
+			"Sec-WebSocket-Accept":   {proto.WSAcceptKey(r.Header.Get("Sec-WebSocket-Key"))},
+			"Sec-WebSocket-Protocol": {proto.BridgeWSSubprotocol},
+			proto.HeaderPrimaryKey:   {proto.KeyID(gwPub)}, proto.HeaderPrimarySig: {sig}, proto.HeaderServerTimeMs: {"1795600000123"},
+		}
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
+		_ = hdr.Write(rw)
+		_, _ = rw.WriteString("\r\n")
+		_ = rw.Flush()
 		once.Do(func() { close(connected) })
 		for {
 			op, pl, rerr := e2EReadFrame(rw.Reader)
 			if rerr != nil {
 				return
 			}
-			if op != 1 {
-				continue
-			}
 			var f map[string]any
-			if json.Unmarshal(pl, &f) != nil {
+			if op != 1 || json.Unmarshal(pl, &f) != nil {
 				continue
 			}
+			h.mu.Lock()
 			if f["kind"] == "inventory" {
-				h.invMu.Lock()
 				h.inventory = append(h.inventory, string(pl))
-				h.invMu.Unlock()
 			}
-			switch f["type"] {
-			case "mcp.request":
-				h.mcpMu.Lock()
+			if f["type"] == "mcp.request" {
 				h.mcpReqs = append(h.mcpReqs, f)
-				h.mcpMu.Unlock()
-				resp := map[string]any{
+				b, _ := json.Marshal(map[string]any{
 					"type": "mcp.response", "session_id": f["session_id"], "call_id": f["call_id"],
 					"ok": true, "result": map[string]any{"ok": true, "status": "progress"}, "error": nil,
-				}
-				b, _ := json.Marshal(resp)
+				})
 				e2EWriteFrame(rw, 1, b)
 			}
+			h.mu.Unlock()
 		}
 	}))
 	t.Cleanup(srv.Close)
 	gw, err := transport.ParseGateway(srv.URL, srv.Client())
 	mustOK(t, err)
-	br, err := agentobs.NewTerminalBridge(agentobs.BridgeConfig{
-		Gateway: gw, Signer: signer, Primary: gwPub, Backend: e2eEmptyBackend{},
-	})
+	h.br, err = agentobs.NewTerminalBridge(agentobs.BridgeConfig{Gateway: gw, Signer: signer, Primary: gwPub, Backend: e2eEmptyBackend{}})
 	mustOK(t, err)
-	h.br = br
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go br.Run(ctx)
+	go h.br.Run(ctx)
 	select {
 	case <-connected:
 	case <-time.After(5 * time.Second):
 		t.Fatal("bridge WS did not connect")
 	}
 	return h
-}
-
-func (h *e2EBridgeHarness) mcpCount() int {
-	h.mcpMu.Lock()
-	defer h.mcpMu.Unlock()
-	return len(h.mcpReqs)
-}
-
-func e2EHijack(w http.ResponseWriter, r *http.Request, gwPub ed25519.PublicKey, gwPriv ed25519.PrivateKey, env proto.Envelope) (net.Conn, *bufio.ReadWriter, bool) {
-	sig, _ := (proto.RespInput{Status: 101, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: 1795600000123, BodySHA256Hex: proto.EmptySHA256Hex}).Sign(gwPriv)
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		return nil, nil, false
-	}
-	conn, rw, err := hj.Hijack()
-	if err != nil {
-		return nil, nil, false
-	}
-	h := make(http.Header)
-	h.Set("Upgrade", "websocket")
-	h.Set("Connection", "Upgrade")
-	h.Set("Sec-WebSocket-Accept", proto.WSAcceptKey(r.Header.Get("Sec-WebSocket-Key")))
-	h.Set("Sec-WebSocket-Protocol", proto.BridgeWSSubprotocol)
-	h.Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
-	h.Set(proto.HeaderPrimarySig, sig)
-	h.Set(proto.HeaderServerTimeMs, "1795600000123")
-	_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
-	_ = h.Write(rw)
-	_, _ = rw.WriteString("\r\n")
-	_ = rw.Flush()
-	return conn, rw, true
 }
 
 func e2EReadFrame(br *bufio.Reader) (byte, []byte, error) {
@@ -300,14 +264,10 @@ func e2EReadFrame(br *bufio.Reader) (byte, []byte, error) {
 }
 
 func e2EWriteFrame(rw *bufio.ReadWriter, op byte, payload []byte) {
-	n := len(payload)
-	if n < 126 {
+	if n := len(payload); n < 126 {
 		_, _ = rw.Write([]byte{0x80 | op, byte(n)})
 	} else {
-		var h [4]byte
-		h[0], h[1] = 0x80|op, 126
-		binary.BigEndian.PutUint16(h[2:4], uint16(n))
-		_, _ = rw.Write(h[:])
+		_, _ = rw.Write([]byte{0x80 | op, 126, byte(n >> 8), byte(n)})
 	}
 	_, _ = rw.Write(payload)
 	_ = rw.Flush()
@@ -381,23 +341,23 @@ func TestDirectPipeACPE2EWithMCPAndBundle(t *testing.T) {
 	if !strings.Contains(log, "started direct structured agy (acp)") {
 		t.Fatalf("missing direct start log: %q", log)
 	}
-	if h.mcpCount() != 1 {
-		t.Fatalf("MCP tool calls via bridge = %d, want 1", h.mcpCount())
+	h.mu.Lock()
+	mcpLen, sawDirect := len(h.mcpReqs), false
+	var mcpTool any
+	if mcpLen > 0 {
+		mcpTool = h.mcpReqs[0]["tool"]
 	}
-	if len(h.mcpReqs) > 0 && h.mcpReqs[0]["tool"] != "spawn_report" {
-		t.Fatalf("unexpected MCP tool: %v", h.mcpReqs[0]["tool"])
-	}
-	// Inventory carried the direct terminal even though Backend.List is empty.
-	h.invMu.Lock()
-	var sawDirect bool
 	for _, inv := range h.inventory {
 		if strings.Contains(inv, `"local":"term-e2e"`) && strings.Contains(inv, `"structured_driver":true`) {
 			sawDirect = true
 		}
 	}
-	h.invMu.Unlock()
+	h.mu.Unlock()
+	if mcpLen != 1 || mcpTool != "spawn_report" {
+		t.Fatalf("MCP tool calls=%d tool=%v, want 1 spawn_report", mcpLen, mcpTool)
+	}
 	if !sawDirect {
-		t.Fatalf("direct terminal missing from inventory pushes: %v", h.inventory)
+		t.Fatalf("direct terminal missing from inventory pushes")
 	}
 	// Valid handoff + bundle produced by real agent-wrap.
 	hbBytes, err := os.ReadFile(filepath.Join(j.r2.dir, "out", HandoffFile))
