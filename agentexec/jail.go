@@ -119,9 +119,6 @@ func OutDir(dir string) string { return filepath.Join(dir, "out") }
 func WrapArgv(l Launch) []string {
 	scratch := l.Scratch()
 	a := []string{l.Self, "agent-wrap", "--dir", scratch, "--out", OutDir(l.Dir)}
-	if l.Runtime != "" {
-		a = append(a, "--runtime", l.Runtime)
-	}
 	if l.SnapshotDir != "" {
 		// Snapshot resume: the materialized tree is the workspace; the
 		// mirror/base clone flags are omitted (base is carried only when

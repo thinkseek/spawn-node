@@ -7,8 +7,15 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
+
+// setDirectProcAttr puts a directly supervised structured child in its own
+// process group so SIGTERM/SIGKILL can reap the whole engine tree.
+func setDirectProcAttr(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
 
 // processStartID returns a normalized process start timestamp on Darwin
 // using `/bin/ps -o lstart= -p <pid>` to guard against PID reuse before fencing.

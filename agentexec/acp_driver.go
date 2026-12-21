@@ -10,9 +10,16 @@ import (
 // acpTextMax bounds the buffered assistant text of one ACP turn.
 const acpTextMax = 64 << 10
 
-type callRPC func(string, object) (object, error)
+// acpCodec implements the Agent Client Protocol wire dialect. It owns the
+// per-turn accumulation state; the streamDriver owns the turn lifecycle.
+type acpCodec struct {
+	text  strings.Builder
+	tools bool
+}
 
-func (d *streamDriver) initACP(rpc callRPC, server object) error {
+func (c *acpCodec) needsInit() bool { return true }
+
+func (c *acpCodec) init(d *streamDriver, rpc callRPC, server object) error {
 	res, err := rpc("initialize", object{"protocolVersion": 1, "clientCapabilities": object{}})
 	if err != nil {
 		return err
@@ -36,60 +43,77 @@ func (d *streamDriver) initACP(rpc callRPC, server object) error {
 	return err
 }
 
-func (d *streamDriver) acp(m object) (string, error) {
+func (c *acpCodec) begin(d *streamDriver, text string) error {
+	c.text.Reset()
+	c.tools = false
+	id, err := d.request("session/prompt", object{"sessionId": d.thread, "prompt": textInput(text)})
+	d.promptID = id
+	return err
+}
+
+// ACP has no live steer: a new prompt is queued and starts after the turn.
+func (c *acpCodec) steer(*streamDriver, submission) (bool, error) { return false, nil }
+
+func (c *acpCodec) interrupt(d *streamDriver, sub submission) error {
+	if err := d.write(object{"jsonrpc": "2.0", "method": "session/cancel", "params": object{"sessionId": d.thread}}); err != nil {
+		return err
+	}
+	d.accept(sub)
+	return nil
+}
+
+func (c *acpCodec) handle(d *streamDriver, m object) (turnOutcome, error) {
 	if m["method"] == nil && fmt.Sprint(m["id"]) == d.promptID {
 		if m["error"] != nil {
 			msg := str(child(m, "error"), "message")
 			if msg == "" {
 				msg = string(raw(m["error"]))
 			}
-			d.acpFailText = msg
-			return "failed", nil
+			return classifyOutcome(msg), nil
 		}
 		result := child(m, "result")
 		stopReason := str(result, "stopReason")
-		text := strings.TrimSpace(d.acpText.String())
+		text := strings.TrimSpace(c.text.String())
 		if stopReason != "end_turn" {
-			d.acpFailText = fmt.Sprintf("agent turn ended with stopReason %q", stopReason)
+			msg := fmt.Sprintf("agent turn ended with stopReason %q", stopReason)
 			if text != "" {
-				d.acpFailText += ": " + text
+				msg += ": " + text
 			}
-			return "failed", nil
+			return classifyOutcome(msg), nil
 		}
 		// A quota/auth/rate-limit refusal can come back as prose with no tool
 		// calls and stopReason end_turn (agy acp exits 0): it is a failure,
 		// not a completed turn, so Keep failover sees the refusal.
-		if !d.acpTools && text != "" {
-			if out, _, _ := classifyKeepError(text, nil); out != "" {
-				d.acpFailText = text
-				return "failed", nil
+		if !c.tools && text != "" {
+			if kind, _, _ := classifyKeepError(text, nil); kind != "" {
+				return turnOutcome{status: turnProviderRefused, text: text}, nil
 			}
 		}
 		if text != "" {
 			// The runtime records the final message in the job log.
 			d.emit(TurnItem{Kind: "assistant_message", Text: text})
 		}
-		return "completed", nil
+		return turnOutcome{status: turnCompleted}, nil
 	}
 	p := child(m, "params")
 	if str(p, "sessionId") != d.thread {
-		return "", nil
+		return turnOutcome{status: turnRunning}, nil
 	}
 	switch str(m, "method") {
 	case "session/request_permission":
 		d.emit(TurnItem{Kind: "blocked", Text: str(child(p, "toolCall"), "title")})
-		return "", d.write(object{"jsonrpc": "2.0", "id": m["id"], "result": object{"outcome": object{"outcome": "cancelled"}}})
+		return turnOutcome{status: turnRunning}, d.write(object{"jsonrpc": "2.0", "id": m["id"], "result": object{"outcome": object{"outcome": "cancelled"}}})
 	case "session/update":
 		u := child(p, "update")
 		switch str(u, "sessionUpdate") {
 		case "agent_message_chunk":
 			txt := str(child(u, "content"), "text")
-			d.appendACPText(txt)
+			c.appendText(txt)
 			d.emit(TurnItem{Kind: "assistant_delta", Text: txt})
 		case "agent_thought_chunk":
 			d.emit(TurnItem{Kind: "reasoning", Text: str(child(u, "content"), "text")})
 		case "tool_call", "tool_call_update":
-			d.acpTools = true
+			c.tools = true
 			kind := "tool_call"
 			if u["status"] == "completed" || u["status"] == "failed" {
 				kind = "tool_result"
@@ -97,20 +121,28 @@ func (d *streamDriver) acp(m object) (string, error) {
 			d.emit(TurnItem{Kind: kind, CallID: str(u, "toolCallId"), ToolName: str(u, "title"), Payload: raw(u)})
 		}
 	}
-	return "", nil
+	return turnOutcome{status: turnRunning}, nil
 }
 
-// appendACPText buffers a chunk up to acpTextMax bytes without splitting a
+// classifyOutcome maps a terminal failure text to the closed outcome ADT.
+func classifyOutcome(text string) turnOutcome {
+	if kind, _, _ := classifyKeepError(text, nil); kind != "" {
+		return turnOutcome{status: turnProviderRefused, text: text}
+	}
+	return turnOutcome{status: turnFailed, text: text}
+}
+
+// appendText buffers a chunk up to acpTextMax bytes without splitting a
 // UTF-8 sequence at the cap.
-func (d *streamDriver) appendACPText(s string) {
-	if d.acpText.Len() >= acpTextMax {
+func (c *acpCodec) appendText(s string) {
+	if c.text.Len() >= acpTextMax {
 		return
 	}
-	if room := acpTextMax - d.acpText.Len(); len(s) > room {
+	if room := acpTextMax - c.text.Len(); len(s) > room {
 		s = s[:room]
 		for !utf8.ValidString(s) { // drop a rune split at the cap (at most 3 bytes)
 			s = s[:len(s)-1]
 		}
 	}
-	d.acpText.WriteString(s)
+	c.text.WriteString(s)
 }

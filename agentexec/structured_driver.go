@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"strings"
 	"time"
@@ -23,10 +22,63 @@ type TurnItem = agentobs.TurnItem
 // Stream is the full-duplex stdio of the engine started by jailed agent-wrap.
 // Only the signed grant supplies the session identity, never engine output.
 type Spec struct {
-	Stream                                  net.Conn
+	Stream                                  engineStream
 	Kind, Prompt, Model, Cwd, Self, Runtime string
 	OneShot                                 bool
 	slot                                    func(context.Context, bool)
+}
+
+// engineStream is the narrow deadline-capable byte stream the driver reads
+// JSON-RPC from and writes to. Both net.Pipe/*net.UnixConn and the direct
+// os.Pipe-backed pipeStream satisfy it.
+type engineStream interface {
+	io.ReadWriteCloser
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+}
+
+// turnStatus is the closed outcome of one engine turn.
+type turnStatus uint8
+
+const (
+	turnRunning turnStatus = iota // the turn is still emitting/notifications
+	turnCompleted
+	turnFailed
+	turnProviderRefused // a quota/auth/rate-limit refusal (Keep failover)
+	turnBlocked
+)
+
+// turnOutcome is the terminal result of one codec-handled engine message.
+type turnOutcome struct {
+	status turnStatus
+	text   string
+}
+
+// wireCodec owns every engine-specific wire dialect. The streamDriver loop
+// contains no engine-kind branches: a single factory selects the codec.
+type wireCodec interface {
+	needsInit() bool
+	init(d *streamDriver, rpc callRPC, server object) error
+	begin(d *streamDriver, text string) error
+	// steer handles a live turn; handled=false asks the driver to queue the
+	// text as a follow-up for the next turn.
+	steer(d *streamDriver, c submission) (handled bool, err error)
+	interrupt(d *streamDriver, c submission) error
+	handle(d *streamDriver, m object) (turnOutcome, error)
+}
+
+// newWireCodec is the single engine-kind lookup at driver startup.
+func newWireCodec(kind string) wireCodec {
+	switch kind {
+	case "acp":
+		return &acpCodec{}
+	case "claude_stream":
+		return &claudeCodec{}
+	case "codex_appserver":
+		return &codexCodec{}
+	default:
+		return nil
+	}
 }
 
 type StructuredDriver interface {
@@ -40,6 +92,8 @@ type StructuredDriver interface {
 }
 
 type object = map[string]any
+
+type callRPC func(string, object) (object, error)
 
 func str(m object, key string) string   { s, _ := m[key].(string); return s }
 func child(m object, key string) object { c, _ := m[key].(object); return c }
@@ -62,6 +116,7 @@ type streamDriver struct {
 	Spec
 	ctx            context.Context
 	cancel         context.CancelFunc
+	codec          wireCodec
 	events         chan TurnItemEvent
 	commands       chan submission
 	done           chan struct{}
@@ -69,19 +124,11 @@ type streamDriver struct {
 	thread, turn   string
 	parking        bool
 	question       string
-	awaitingSteer  string
 	seq, requestID uint64
 	promptID       string
 	queue          []string
 	receipts       map[string]TurnAck
 	pending        map[string]submission
-	// ACP turn accumulation: the buffered assistant text, whether the turn
-	// made any tool call, and the terminal failure text for a turn the engine
-	// ended without a JSON-RPC error (a non-end_turn stop or a quota refusal
-	// disguised as end_turn). Reset at every begin.
-	acpText     strings.Builder
-	acpTools    bool
-	acpFailText string
 }
 
 var _ StructuredDriver = (*streamDriver)(nil)
@@ -93,7 +140,11 @@ func (d *streamDriver) Start(ctx context.Context, s Spec) error {
 	if s.Stream == nil || s.OneShot && s.Prompt == "" {
 		return errors.New("missing engine stream or initial prompt")
 	}
-	*d = streamDriver{Spec: s, events: make(chan TurnItemEvent, 32), commands: make(chan submission),
+	codec := newWireCodec(s.Kind)
+	if codec == nil {
+		return errors.New("unsupported structured driver")
+	}
+	*d = streamDriver{Spec: s, codec: codec, events: make(chan TurnItemEvent, 32), commands: make(chan submission),
 		done: make(chan struct{}), receipts: make(map[string]TurnAck), pending: make(map[string]submission)}
 	d.ctx, d.cancel = context.WithCancel(ctx)
 	go func() {
@@ -193,20 +244,25 @@ func (d *streamDriver) begin(text string) error {
 		return d.ctx.Err()
 	}
 	d.seq, d.turn = 0, rand.Text()
-	d.acpText.Reset()
-	d.acpTools, d.acpFailText = false, ""
-	if d.Kind == "claude_stream" {
-		return d.user(text)
-	}
-	method, params := "turn/start", object{"threadId": d.thread, "input": textInput(text)}
-	if d.Kind == "acp" {
-		method, params = "session/prompt", object{"sessionId": d.thread, "prompt": textInput(text)}
-	}
-	var err error
-	d.promptID, err = d.request(method, params)
-	return err
+	return d.codec.begin(d, text)
 }
 func textInput(text string) []object { return []object{{"type": "text", "text": text}} }
+
+// queueOrBegin acknowledges a queued follow-up and starts it immediately when
+// no turn is active.
+func (d *streamDriver) queueOrBegin(c submission) error {
+	if len(d.queue) >= 32 {
+		d.ack(c, "rejected", "queue full")
+		return nil
+	}
+	d.ack(c, "queued", "")
+	if d.turn == "" {
+		return d.begin(c.Text)
+	}
+	d.queue = append(d.queue, c.Text)
+	return nil
+}
+
 func (d *streamDriver) command(c submission) error {
 	if c.ctx.Err() != nil {
 		return nil
@@ -229,47 +285,27 @@ func (d *streamDriver) command(c submission) error {
 		return nil
 	}
 	if c.Type == "park" {
+		// A blocked spawn_report parks the turn and interrupts its engine
+		// request exactly like an interrupt, but the run loop emits blocked.
 		d.parking, d.question = true, c.Text
+		return d.codec.interrupt(d, c)
 	}
-	if c.Type == "turn.followup" || c.Type == "turn.steer" && (d.Kind == "acp" || d.parking) {
-		if len(d.queue) >= 32 {
-			d.ack(c, "rejected", "queue full")
-			return nil
+	switch c.Type {
+	case "turn.followup":
+		return d.queueOrBegin(c)
+	case "turn.steer":
+		if d.parking {
+			return d.queueOrBegin(c)
 		}
-		d.ack(c, "queued", "")
-		if d.turn == "" {
-			return d.begin(c.Text)
+		handled, err := d.codec.steer(d, c)
+		if err != nil || handled {
+			return err
 		}
-		d.queue = append(d.queue, c.Text)
-		return nil
+		return d.queueOrBegin(c)
+	case "turn.interrupt":
+		return d.codec.interrupt(d, c)
 	}
-	steer := c.Type == "turn.steer"
-	var err error
-	switch d.Kind {
-	case "codex_appserver":
-		method, params := "turn/interrupt", object{"threadId": d.thread, "turnId": d.turn}
-		if steer {
-			method, params = "turn/steer", object{"threadId": d.thread, "expectedTurnId": d.turn, "input": textInput(c.Text)}
-		}
-		id, err := d.request(method, params)
-		maps.DeleteFunc(d.pending, func(_ string, v submission) bool { return v.ctx.Err() != nil })
-		d.pending[id] = c
-		return err
-	case "acp":
-		err = d.write(object{"jsonrpc": "2.0", "method": "session/cancel", "params": object{"sessionId": d.thread}})
-	case "claude_stream":
-		if steer {
-			err = d.user(c.Text)
-			d.awaitingSteer = c.Text
-		} else {
-			d.awaitingSteer = ""
-			err = d.write(object{"type": "control_request", "request_id": rand.Text(), "request": object{"subtype": "interrupt"}})
-		}
-	}
-	if err == nil {
-		d.accept(c)
-	}
-	return err
+	return nil
 }
 func (d *streamDriver) accept(c submission) {
 	if c.Type == "turn.steer" {
@@ -283,11 +319,7 @@ func (d *streamDriver) run() error {
 	defer context.AfterFunc(d.ctx, func() { d.Stream.Close() })()
 	scan := jsonLines(d.Stream)
 	d.Stream.SetReadDeadline(time.Now().Add(30 * time.Second))
-	parse := map[string]func(object) (string, error){"claude_stream": d.claude, "acp": d.acp, "codex_appserver": d.codex}[d.Kind]
-	if parse == nil {
-		return errors.New("unsupported structured driver")
-	}
-	if d.Kind != "claude_stream" {
+	if d.codec.needsInit() {
 		if err := d.initialize(scan); err != nil {
 			return err
 		}
@@ -340,11 +372,11 @@ func (d *streamDriver) run() error {
 				}
 				continue
 			}
-			end, err := parse(m)
+			outcome, err := d.codec.handle(d, m)
 			if err != nil {
 				return err
 			}
-			if end == "" || d.turn == "" {
+			if outcome.status == turnRunning || d.turn == "" {
 				continue
 			}
 			if d.parking {
@@ -353,9 +385,16 @@ func (d *streamDriver) run() error {
 					d.slot(d.ctx, true)
 				}
 			} else {
-				item := TurnItem{Kind: end}
-				if end == "failed" && d.acpFailText != "" {
-					item.Text = d.acpFailText
+				item := TurnItem{}
+				switch outcome.status {
+				case turnCompleted:
+					item.Kind = "completed"
+				case turnBlocked:
+					item.Kind = "blocked"
+					item.Text = outcome.text
+				default: // turnFailed / turnProviderRefused
+					item.Kind = "failed"
+					item.Text = outcome.text
 				}
 				d.emit(item)
 			}
@@ -369,9 +408,9 @@ func (d *streamDriver) run() error {
 			} else if d.OneShot && !d.parking {
 				// Signal EOF on stdin but keep draining trailing notifications.
 				// Closing both halves can fail agent-wrap's stdout copy.
-				if c, ok := d.Stream.(*net.UnixConn); ok {
-					c.CloseWrite()
-					c.SetReadDeadline(time.Now().Add(5 * time.Second))
+				if cw, ok := d.Stream.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+					_ = d.Stream.SetReadDeadline(time.Now().Add(5 * time.Second))
 					for range lines {
 					}
 				}
@@ -400,8 +439,5 @@ func (d *streamDriver) initialize(scan *bufio.Scanner) error {
 		return nil, fmt.Errorf("engine rejected %s", method)
 	}
 	server := object{"command": d.Self, "args": []string{"agent-mcp", d.Runtime}}
-	if d.Kind == "acp" {
-		return d.initACP(rpc, server)
-	}
-	return d.initCodex(rpc, server)
+	return d.codec.init(d, rpc, server)
 }

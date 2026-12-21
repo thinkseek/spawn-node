@@ -54,20 +54,121 @@ type mcpResponse struct {
 }
 
 type TurnSession struct {
-	bridge             *TerminalBridge
-	id, launch, driver string
-	commands           chan TurnCommand
-	ready              chan struct{}
-	once               sync.Once
+	bridge   *TerminalBridge
+	id       string
+	launch   string
+	driver   string
+	summary  proto.NodeTerminalSummary
+	commands chan TurnCommand
+	ready    chan struct{}
+	once     sync.Once
+
+	ringMu sync.Mutex
+	ring   []string
+	ringN  int
 }
 
-func (b *TerminalBridge) OpenTurnSession(id, launch, driver string) (*TurnSession, error) {
-	s := &TurnSession{bridge: b, id: id, launch: launch, driver: driver, commands: make(chan TurnCommand, 16), ready: make(chan struct{})}
+// turnRingLines is the maximum number of redacted lines retained per direct
+// structured session; turnRingBytes bounds their total encoded size.
+const (
+	turnRingLines = 64
+	turnRingBytes = 32 << 10
+)
+
+func (b *TerminalBridge) OpenTurnSession(id, launch, driver string, summary proto.NodeTerminalSummary) (*TurnSession, error) {
+	s := &TurnSession{bridge: b, id: id, launch: launch, driver: driver, summary: summary,
+		commands: make(chan TurnCommand, 16), ready: make(chan struct{})}
 	if _, dup := b.sessions.LoadOrStore(id, s); dup {
 		return nil, errors.New("duplicate structured session")
 	}
 	b.RefreshInventory()
 	return s, nil
+}
+
+// Summary returns the inventory summary the session published.
+func (s *TurnSession) Summary() proto.NodeTerminalSummary { return s.summary }
+
+// appendRing records one redacted, bounded line for direct snapshots. Only
+// durable turn items are retained; streaming deltas and reasoning are not.
+func (s *TurnSession) appendRing(e TurnItemEvent) {
+	switch e.Item.Kind {
+	case "tool_call", "tool_result", "assistant_message", "blocked", "failed":
+	default:
+		return
+	}
+	line := e.Item.Text
+	if line == "" {
+		line = e.Item.Kind
+		if e.Item.ToolName != "" {
+			line = e.Item.Kind + ": " + e.Item.ToolName
+		}
+	}
+	s.ringMu.Lock()
+	defer s.ringMu.Unlock()
+	s.ring = append(s.ring, line)
+	s.ringN += len(line)
+	for len(s.ring) > turnRingLines || s.ringN > turnRingBytes {
+		old := s.ring[0]
+		s.ring = s.ring[1:]
+		s.ringN -= len(old)
+		if s.ringN < 0 {
+			s.ringN = 0
+		}
+	}
+}
+
+// ringText returns the retained lines joined for a raw snapshot.
+func (s *TurnSession) ringText() string {
+	s.ringMu.Lock()
+	defer s.ringMu.Unlock()
+	return strings.Join(s.ring, "\n")
+}
+
+// Snapshot builds a clean raw snapshot from the ring buffer.
+func (s *TurnSession) Snapshot() *proto.RemoteRawSnapshot {
+	txt := s.ringText()
+	how := "turn-ring"
+	status := s.summary.AgentStatus
+	if status == "" {
+		status = "working"
+	}
+	cols, rows := s.summary.Cols, s.summary.Rows
+	if cols == 0 {
+		cols = 80
+	}
+	if rows == 0 {
+		rows = 24
+	}
+	return &proto.RemoteRawSnapshot{
+		Local:       s.summary.Local,
+		Origin:      s.summary.Origin,
+		State:       proto.TerminalLiveState{State: "live", PID: s.summary.State.PID},
+		Cols:        cols,
+		Rows:        rows,
+		RawText:     &txt,
+		How:         &how,
+		Complete:    false,
+		Agent:       s.summary.Agent,
+		AgentStatus: status,
+		Turn:        s.summary.Turn,
+	}
+}
+
+// sessionByLocal finds an active direct session whose terminal local matches.
+func (b *TerminalBridge) sessionByLocal(local string) *TurnSession {
+	if b == nil || local == "" {
+		return nil
+	}
+	var found *TurnSession
+	b.sessions.Range(func(_, v any) bool {
+		s := v.(*TurnSession)
+		if s.summary.Local == local {
+			found = s
+			return false
+		}
+		return true
+	})
+	return found
 }
 func (s *TurnSession) Close() {
 	s.bridge.sessions.CompareAndDelete(s.id, s)
@@ -94,6 +195,7 @@ func (s *TurnSession) Item(e TurnItemEvent) error {
 	if e.Item.Payload != nil {
 		e.Item.Payload = redactMetadataJSON(e.Item.Payload)
 	}
+	s.appendRing(e)
 	return s.bridge.active.Load().sendJSON(map[string]any{"type": "turn.item", "session_id": s.id, "turn_id": e.TurnID, "seq": e.Seq, "ts_ms": e.TsMs, "item": e.Item})
 }
 

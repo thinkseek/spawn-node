@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 	"unicode/utf8"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -70,12 +69,11 @@ type Handoff struct {
 
 // WrapOptions is agent-wrap's command line.
 type WrapOptions struct {
-	Runtime string
-	Dir     string // D: the job's scratch (L0 tmpfs or L1)
-	Out     string // O: the job's out directory
-	Mirror  string // the bare mirror
-	Base    string // the commit the workspace starts at
-	Git     string // git ("": git on PATH)
+	Dir    string // D: the job's scratch (L0 tmpfs or L1)
+	Out    string // O: the job's out directory
+	Mirror string // the bare mirror
+	Base   string // the commit the workspace starts at
+	Git    string // git ("": git on PATH)
 	// Home, HomeDev, HomeIno: the engine home and its directory as staged;
 	// checked (CheckHome) before the workspace is touched ("": none).
 	Home             string
@@ -108,7 +106,6 @@ func ParseWrapArgs(args []string) (WrapOptions, error) {
 	fs := flag.NewFlagSet("agent-wrap", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var o WrapOptions
-	fs.StringVar(&o.Runtime, "runtime", "", "")
 	fs.StringVar(&o.Dir, "dir", "", "")
 	fs.StringVar(&o.Out, "out", "", "")
 	fs.StringVar(&o.Mirror, "mirror", "", "")
@@ -318,48 +315,6 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int, err error) {
 	cmd := exec.Command(o.Engine[0], o.Engine[1:]...)
 	cmd.Dir = ws
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = o.Stdin, o.Stdout, o.Stderr
-	if o.Runtime != "" {
-		conn, err := dialJob(o.Runtime)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer conn.Close()
-		// Probe only before sending a prompt. Replaying after a failed
-		// turn could run a tool twice.
-		if len(o.Engine) > 1 && o.Engine[1] == "app-server" {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			err := exec.CommandContext(ctx, o.Engine[0], "app-server", "--help").Run()
-			cancel()
-			if err != nil {
-				if _, err := conn.Write([]byte{0}); err != nil {
-					return nil, nil, err
-				}
-				if err := json.NewDecoder(conn).Decode(&o.Engine); err != nil || len(o.Engine) == 0 {
-					return nil, nil, errors.New("missing fallback argv")
-				}
-				o.Runtime = ""
-				return runEngine(o, ws)
-			}
-		}
-		if _, err := conn.Write([]byte{1}); err != nil {
-			return nil, nil, err
-		}
-		// Keep human attach line-oriented and separate from engine JSONL.
-		tty, err := dialJob(o.Runtime)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer tty.Close()
-		go io.Copy(tty, o.Stdin)
-		go io.Copy(o.Stdout, tty)
-		cmd.Stdin = nil
-		in, err := cmd.StdinPipe()
-		if err != nil {
-			return nil, nil, err
-		}
-		go func() { io.Copy(in, conn); in.Close() }()
-		cmd.Stdout = conn
-	}
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigs)

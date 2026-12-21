@@ -464,16 +464,21 @@ func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
 		return nil, refuse("%s: an unattended (oneshot) grant needs a workspace/snapshot and the agent jail", proto.UnreadyExecutorMissing)
 	}
 	if in.Workspace != nil || in.SnapshotDigest != "" {
-		client, sock, err := e.herdrEndpoint()
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
-		}
 		j, err := e.startRuntime2(g, in, resultDir)
 		if err != nil {
 			return nil, err
 		}
-		j.client = client
-		j.r2.herdrSock = sock
+		if !in.StructuredDriver {
+			// Human-interactive runtime-2 jobs keep the herdr PTY path.
+			// Structured jobs are supervised over direct pipes with no
+			// spawn-hc dependency (j.client stays nil).
+			client, sock, err := e.herdrEndpoint()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+			}
+			j.client = client
+			j.r2.herdrSock = sock
+		}
 		go j.run()
 		return j, nil
 	}
@@ -704,7 +709,7 @@ func (j *Job) forceTerminateCtx(ctx context.Context) {
 	if exited {
 		return
 	}
-	if addr != "" {
+	if addr != "" && j.client != nil {
 		for attempt := 0; attempt < 3; attempt++ {
 			kCtx, kCancel := context.WithTimeout(ctx, 400*time.Millisecond)
 			err := j.client.KillTerminal(kCtx, addr)
@@ -1136,33 +1141,14 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 		j.finishResult(nil, result.WrapSandboxFailed, nil)
 		return nil, "", nil, true
 	}
-
 	if j.in.StructuredDriver {
-		defer func() {
-			if r := j.r2.runtime; r != nil {
-				r.close()
-				if r.failed && exitCode != nil && *exitCode == 0 {
-					exitCode = new(1)
-				}
-				j.r2.runtime = nil
-			}
-		}()
+		return j.runStructuredAttempt(tmpDir, envMap)
 	}
 	var argv []string
 	if j.r2 != nil {
 		if argv, err = j.r2Argv(envMap); err != nil {
 			j.appendLog("workspace: " + err.Error())
-			wrap := result.WrapInputsMissing
-			var ae *artifacts.Error
-			switch {
-			case errors.Is(err, ErrMaskHides):
-				wrap = result.WrapSandboxFailed
-			case errors.As(err, &ae) && ae.Code == artifacts.CodeDigestMismatch:
-				wrap = result.WrapDigestMismatch
-			case errors.As(err, &ae):
-				wrap = result.WrapFetchFailed
-			}
-			j.finishResult(nil, wrap, nil)
+			j.finishResult(nil, r2ArgvWrapError(err), nil)
 			return nil, "", nil, true
 		}
 	} else {
@@ -1182,9 +1168,6 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 			"spawn_engine":     j.in.Engine,
 		},
 		Env: envMap,
-	}
-	if j.in.StructuredDriver {
-		req.Labels[herdrOwnerLabel] = j.r2.runtime.id
 	}
 	if j.e.cfg.NodeID != "" {
 		req.Labels["spawn_node_id"] = j.e.cfg.NodeID
@@ -1370,17 +1353,7 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 	// poll samples the terminal once; it reports whether supervision ends.
 	poll := func() bool {
 		finished, c, aborted := sampleTerminal()
-		if _, err := j.tailUsage(false); err != nil {
-			msg := err.Error()
-			if j.r2 == nil || j.r2.lastTailErr != msg {
-				if j.r2 != nil {
-					j.r2.lastTailErr = msg
-				}
-				j.logf("tail usage: %v", err) // the final drain decides
-			}
-		} else if j.r2 != nil {
-			j.r2.lastTailErr = ""
-		}
+		j.pollTailUsage()
 		blindWake.arm(&outage, j.e.cfg.Now())
 		if !finished {
 			return false
@@ -1408,17 +1381,7 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 		}
 		if drainTimer != nil {
 			drainTimer.Stop()
-			j.mu.Lock()
-			ns := j.nativeSessID
-			lk := j.latestKey
-			j.mu.Unlock()
-			handoff = &result.AgentHandoff{
-				HandoffReason:   "drain_completed",
-				Terminal:        j.localTerm,
-				Engine:          j.in.Engine,
-				NativeSessionID: ns,
-				LatestKey:       lk,
-			}
+			handoff = j.drainHandoff("drain_completed")
 		}
 		return true
 	}
@@ -1440,18 +1403,7 @@ loop:
 
 		case <-j.drainCh:
 			if drainTimer == nil {
-				j.mu.Lock()
-				dl := j.drainDeadline
-				j.mu.Unlock()
-				now := j.e.cfg.Now()
-				rem := dl.Sub(now)
-				wait := time.Duration(0)
-				if rem > DefaultDrainCutoffReserve*2 {
-					wait = rem - DefaultDrainCutoffReserve
-				} else if rem > 200*time.Millisecond {
-					wait = rem / 2
-				}
-				drainTimer = time.NewTimer(wait)
+				drainTimer = time.NewTimer(j.drainWait())
 				drainTimerC = drainTimer.C
 			}
 
@@ -1462,18 +1414,8 @@ loop:
 			}
 			exitCode = nil
 			wrapErr = result.WrapAgentDrained
-			j.mu.Lock()
-			ns := j.nativeSessID
-			lk := j.latestKey
-			j.mu.Unlock()
 			// drain_handoff is observed once the settle stands it (no loss).
-			handoff = &result.AgentHandoff{
-				HandoffReason:   "drain",
-				Terminal:        j.localTerm,
-				Engine:          j.in.Engine,
-				NativeSessionID: ns,
-				LatestKey:       lk,
-			}
+			handoff = j.drainHandoff("drain")
 			j.forceTerminate()
 			break loop
 
@@ -1494,6 +1436,71 @@ loop:
 	}
 
 	return exitCode, wrapErr, handoff, false
+}
+
+func r2ArgvWrapError(err error) string {
+	var ae *artifacts.Error
+	switch {
+	case errors.Is(err, ErrMaskHides):
+		return result.WrapSandboxFailed
+	case errors.As(err, &ae) && ae.Code == artifacts.CodeDigestMismatch:
+		return result.WrapDigestMismatch
+	case errors.As(err, &ae):
+		return result.WrapFetchFailed
+	default:
+		return result.WrapInputsMissing
+	}
+}
+
+func (j *Job) turnTimeout() time.Duration {
+	if j.g.TimeoutS > 0 {
+		return time.Duration(j.g.TimeoutS) * time.Second
+	}
+	if j.in.TurnTimeoutS > 0 {
+		return time.Duration(j.in.TurnTimeoutS) * time.Second
+	}
+	return DefaultTurnTimeout
+}
+
+func (j *Job) drainWait() time.Duration {
+	j.mu.Lock()
+	dl := j.drainDeadline
+	j.mu.Unlock()
+	rem := dl.Sub(j.e.cfg.Now())
+	if rem > DefaultDrainCutoffReserve*2 {
+		return rem - DefaultDrainCutoffReserve
+	}
+	if rem > 200*time.Millisecond {
+		return rem / 2
+	}
+	return 0
+}
+
+func (j *Job) drainHandoff(reason string) *result.AgentHandoff {
+	j.mu.Lock()
+	ns, lk := j.nativeSessID, j.latestKey
+	j.mu.Unlock()
+	return &result.AgentHandoff{
+		HandoffReason:   reason,
+		Terminal:        j.localTerm,
+		Engine:          j.in.Engine,
+		NativeSessionID: ns,
+		LatestKey:       lk,
+	}
+}
+
+func (j *Job) pollTailUsage() {
+	if _, err := j.tailUsage(false); err != nil {
+		msg := err.Error()
+		if j.r2 == nil || j.r2.lastTailErr != msg {
+			if j.r2 != nil {
+				j.r2.lastTailErr = msg
+			}
+			j.logf("tail usage: %v", err) // the final drain decides
+		}
+	} else if j.r2 != nil {
+		j.r2.lastTailErr = ""
+	}
 }
 
 // finalize is the one commit point between a completed run and Cancel:
@@ -2081,6 +2088,20 @@ func (j *Job) gone(ctx context.Context) bool {
 		}
 	}
 	if found > 0 {
+		return false
+	}
+	if j.client == nil {
+		// Direct structured job: no spawn-hc pane, runOutcome or label
+		// adoption exists. The attempt has already waited cmd.Wait; once
+		// the recorded pid is dead and the launch scan found nothing, the
+		// exit is confirmed.
+		alive := j.e.cfg.ProcessAlive
+		if alive == nil {
+			alive = processAlive
+		}
+		if exited && found == 0 && (pid <= 1 || !alive(pid)) {
+			return true
+		}
 		return false
 	}
 	st, runAddr := j.runOutcome()

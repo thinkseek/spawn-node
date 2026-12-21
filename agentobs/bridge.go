@@ -275,15 +275,43 @@ func (s *bridgeSession) refreshInventory(ctx context.Context, force, init bool) 
 	s.invMu.Lock()
 	defer s.invMu.Unlock()
 	var ready []*TurnSession
+	matched := map[*TurnSession]bool{}
 	for i, t := range list {
 		if v, ok := s.b.sessions.Load(t.Labels["spawn_owner"]); ok && t.State.State == "live" {
 			job := v.(*TurnSession)
 			if job.launch == t.Labels["spawn_launch"] {
 				list[i].StructuredDriver, list[i].DriverKind = true, job.driver
 				ready = append(ready, job)
+				matched[job] = true
 			}
 		}
 	}
+	// Direct structured sessions own their terminal inventory: append every
+	// active session the backend did not already list (empty Backend.List is
+	// the normal direct-pipe case). Their summary is wire-compatible with
+	// spawn-node-gateway runtime.rs binding(t).
+	s.b.sessions.Range(func(_, v any) bool {
+		job := v.(*TurnSession)
+		if matched[job] || job.summary.Local == "" {
+			return true
+		}
+		sum := job.summary
+		sum.StructuredDriver = true
+		sum.DriverKind = job.driver
+		sum.State = proto.TerminalLiveState{State: "live", PID: sum.State.PID}
+		if sum.Argv == nil {
+			sum.Argv = []string{}
+		}
+		if sum.Labels == nil {
+			sum.Labels = map[string]string{}
+		}
+		if sum.AgentStatus == "" {
+			sum.AgentStatus = "working"
+		}
+		list = append(list, sum)
+		ready = append(ready, job)
+		return true
+	})
 	nextSeq := s.invSeq + 1
 	next, err := proto.EncodeInventoryFrame(nextSeq, list)
 	if err != nil {
@@ -323,6 +351,13 @@ func (s *bridgeSession) handleFrame(ctx context.Context, f proto.BridgeFrame) {
 		go func() {
 			if !proto.IsSafeStreamID(f.ID) || !proto.IsSafeLocalTerminal(f.Local) {
 				s.sendJSON(proto.BridgeFrame{Kind: "snapshot_resp", ID: f.ID, Error: &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: "invalid snapshot id"}})
+				return
+			}
+			// Direct structured sessions are spawn_managed: their ring
+			// snapshot is served locally under both scopes, never a
+			// ObserveBackend 404.
+			if sess := s.b.sessionByLocal(f.Local); sess != nil {
+				s.sendJSON(proto.BridgeFrame{Kind: "snapshot_resp", ID: f.ID, Snapshot: sess.Snapshot()})
 				return
 			}
 			snap, rpcErr := s.b.cfg.Backend.Snapshot(ctx, f.Local, f.Scope)

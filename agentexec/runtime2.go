@@ -564,7 +564,7 @@ func (j *Job) r2EngineArgv() []string {
 	if in.Model != "" {
 		a = append(a, "--model", in.Model)
 	}
-	if st.unattended && in.InitialPrompt != "" && (!in.StructuredDriver || in.Engine == "codex") {
+	if st.unattended && in.InitialPrompt != "" && !in.StructuredDriver {
 		switch in.Engine {
 		case "agy":
 			a = append(a, "-p")
@@ -632,7 +632,7 @@ func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 		Base: base, Engine: j.r2EngineArgv(), Env: env, ContextDigest: contextDigest, SnapshotDir: st.snapshotDir,
 		TargetCache: j.e.cfg.TargetCache, ToolchainID: tcID}
 	if in.StructuredDriver {
-		if err := j.startStructured(&l); err != nil {
+		if err := j.prepareStructured(&l); err != nil {
 			return nil, err
 		}
 	}

@@ -36,7 +36,9 @@ import (
 
 // testHelpers are the test binary's other roles (os.Args[1]), each
 // registered by the test that re-executes it.
-var testHelpers = map[string]func(args []string) int{}
+var testHelpers = map[string]func(args []string) int{
+	"acp": func([]string) int { return fakeACPEngine() },
+}
 
 // TestMain lets the test binary stand in for spawn-node: the executor runs
 // `<self> agent-wrap ...`.

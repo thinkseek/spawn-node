@@ -6,10 +6,17 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
 )
+
+// setDirectProcAttr puts a directly supervised structured child in its own
+// process group so SIGTERM/SIGKILL can reap the whole engine tree.
+func setDirectProcAttr(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
 
 // procStat returns the /proc/<pid>/stat fields after the command name:
 // index 0 is field 3 (state), index 19 is field 22 (starttime).
