@@ -230,6 +230,10 @@ type Heartbeat struct {
 	// GateToolchain reports the node's managed Gate Toolchain state;
 	// nil omits it so nodes without a managed toolchain stay byte-identical.
 	GateToolchain *GateToolchainBeat `json:"gate_toolchain,omitempty"`
+	// LocalQuotas reports zero-secret remaining quota summaries probed from
+	// locally signed-in CLI subscriptions (e.g. `agy usage --json`); omitted
+	// when empty so beats without local quota probes stay byte-identical.
+	LocalQuotas []LocalQuotaBeat `json:"local_quotas,omitempty"`
 }
 
 // Marshal encodes the beat compactly, without HTML escaping, with empty

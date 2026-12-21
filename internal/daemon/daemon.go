@@ -138,6 +138,7 @@ type Node struct {
 	Watchdog       *watchdog.Watchdog
 	Readiness      *readiness.Monitor
 	gateToolchain  *gateToolchainController
+	localQuota     *localQuotaProber
 	baseMu         sync.Mutex
 	base           *spec.Spec
 	results        string
@@ -764,6 +765,22 @@ func Run(ctx context.Context, o Options) error {
 	if seedTCSpec != nil {
 		tcKeep = seedTCSpec.Keep
 	}
+	if o.ProbeEngine == nil {
+		n.localQuota = newLocalQuotaProber(
+			func() (string, map[string]string) {
+				n.reloadMu.Lock()
+				defer n.reloadMu.Unlock()
+				homes := maps.Clone(n.canonHomes)
+				return c.AgentEngines["agy"], homes
+			},
+			defaultAgyUsageProbe,
+			func() {
+				if n.Loop != nil {
+					n.Loop.Notify(proto.EdgeSync)
+				}
+			},
+		)
+	}
 	n.gateToolchain = newGateToolchainController(gateToolchainCtrlOptions{
 		Root: o.Root, InstallDir: c.ResolveGateToolchainDir(o.Root), Keep: tcKeep,
 		SeedSpec: seedTCSpec, SeedStatus: seedTCStatus, HTTP: o.HTTPS,
@@ -946,6 +963,7 @@ func Run(ctx context.Context, o Options) error {
 			n.gateToolchain.OnOffer(bg, offer)
 		},
 		GateToolchainReport: n.gateToolchain.Beat,
+		LocalQuotasReport:   n.localQuota.Beat,
 	})
 	if err != nil {
 		return err
@@ -1161,7 +1179,7 @@ func Run(ctx context.Context, o Options) error {
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(10)
+	wg.Add(11)
 	go func() { defer wg.Done(); n.reloadLoop(bg, o.Reload, o.ConfigPath) }()
 	go func() { defer wg.Done(); n.handoverLoop(bg, o.Handover, o.OnHandover) }()
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
@@ -1172,6 +1190,7 @@ func Run(ctx context.Context, o Options) error {
 	go func() { defer wg.Done(); n.gcLoop(bg, logf) }()
 	go func() { defer wg.Done(); n.telemetryLoop(bg, o.TelemetryFlushInterval) }()
 	go func() { defer wg.Done(); n.gateToolchain.Run(bg) }()
+	go func() { defer wg.Done(); n.localQuota.Run(bg) }()
 	if o.Ready != nil {
 		o.Ready(n)
 	}
