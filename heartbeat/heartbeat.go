@@ -117,6 +117,9 @@ type Config struct {
 	// GateToolchainReport fills the beat's optional `gate_toolchain` block
 	// (nil omits it). Preserved across beat trimming; must not block.
 	GateToolchainReport func() *proto.GateToolchainBeat
+	// LocalQuotasReport fills the beat's optional `local_quotas` block
+	// (nil/empty omits it). Dropped when a beat nears 4 KiB; must not block.
+	LocalQuotasReport func() []proto.LocalQuotaBeat
 	// WarmBases fills the beat's warm_bases (at most four).
 	WarmBases func() []string
 	// OnAck is called after every signed 200 to a beat (it must not

@@ -90,6 +90,18 @@ func (l *Loop) gateToolchainReport() *proto.GateToolchainBeat {
 	return l.cfg.GateToolchainReport()
 }
 
+// localQuotasReport returns optional cached local subscription quota summaries.
+func (l *Loop) localQuotasReport() []proto.LocalQuotaBeat {
+	if l.cfg.LocalQuotasReport == nil {
+		return nil
+	}
+	items := l.cfg.LocalQuotasReport()
+	if len(items) == 0 || proto.ValidateLocalQuotas(items) != nil {
+		return nil
+	}
+	return items
+}
+
 // BeatFits reports whether the next beat would fit the 4 KiB budget if
 // it named specBody, advertised pools and reported unready (the readiness
 // verdict the caller expects, e.g. under new floors), built and trimmed
@@ -380,6 +392,7 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 		Upgrade: l.upgradeReport(), HotReload: l.hotReloadReport(),
 		Guardian:      l.guardianReport(),
 		GateToolchain: l.gateToolchainReport(),
+		LocalQuotas:   l.localQuotasReport(),
 	}
 	for _, h := range in.running {
 		el := int64(h.Elapsed / time.Second)
@@ -401,7 +414,7 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
 	}
-	hb.Disks, hb.RootDiskMisuse = nil, nil
+	hb.Disks, hb.RootDiskMisuse, hb.LocalQuotas = nil, nil, nil
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
 	}
