@@ -2,6 +2,11 @@
 
 package agentexec
 
+import "os/exec"
+
+// setDirectProcAttr is a no-op on platforms without process groups.
+func setDirectProcAttr(*exec.Cmd) {}
+
 func processStartID(int) (string, bool) {
 	return "", false
 }

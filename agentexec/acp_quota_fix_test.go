@@ -110,18 +110,18 @@ const acpQuotaChunk = "\n⚠ Third-party quota reached. ... Resets in 48h56m0s.\
 
 // The buffered turn text is capped at 64 KiB and never ends on a split rune.
 func TestACPTextCap(t *testing.T) {
-	d := &streamDriver{}
-	d.acpText.WriteString(strings.Repeat("a", acpTextMax-1))
-	d.appendACPText(strings.Repeat("b", 100))
-	if d.acpText.Len() != acpTextMax {
-		t.Fatalf("len %d, want %d", d.acpText.Len(), acpTextMax)
+	c := &acpCodec{}
+	c.text.WriteString(strings.Repeat("a", acpTextMax-1))
+	c.appendText(strings.Repeat("b", 100))
+	if c.text.Len() != acpTextMax {
+		t.Fatalf("len %d, want %d", c.text.Len(), acpTextMax)
 	}
-	d.acpText.Reset()
+	c.text.Reset()
 	// A multibyte rune crossing the cap is not split.
-	d.acpText.WriteString(strings.Repeat("a", acpTextMax-1))
-	d.appendACPText("é")
-	if !utf8.ValidString(d.acpText.String()) || d.acpText.Len() > acpTextMax {
-		t.Fatalf("invalid or oversized buffer len %d", d.acpText.Len())
+	c.text.WriteString(strings.Repeat("a", acpTextMax-1))
+	c.appendText("é")
+	if !utf8.ValidString(c.text.String()) || c.text.Len() > acpTextMax {
+		t.Fatalf("invalid or oversized buffer len %d", c.text.Len())
 	}
 }
 
@@ -235,7 +235,7 @@ func TestKeepACPDisguisedQuotaFailover(t *testing.T) {
 		}
 	})
 
-	// Drive the real ACP driver exactly as startStructured consumes it.
+	// Drive the real ACP driver exactly as startStructuredSession consumes it.
 	d, p := newACPTestPair(t)
 	sendACP(t, p, object{"jsonrpc": "2.0", "method": "session/update", "params": object{"sessionId": "s1", "update": object{
 		"sessionUpdate": "agent_message_chunk",

@@ -13,6 +13,86 @@ import (
 	"github.com/thinkseek/spawn-node/proto"
 )
 
+func TestDirectTurnSessionInventoryReadyAndSnapshotEmptyBackend(t *testing.T) {
+	backend := &stubBackend{listFn: func() []proto.NodeTerminalSummary { return []proto.NodeTerminalSummary{} }}
+	var bridge *TerminalBridge
+	runBridgeSessionTest(t, backend, func(rw *bufio.ReadWriter) {
+		if !expectTextFrame(t, rw.Reader, "initial empty", `"terminals":[]`) {
+			return
+		}
+		s, err := bridge.OpenTurnSession("s-direct", "nonce-direct", "acp", proto.NodeTerminalSummary{
+			Local: "direct-term", Origin: proto.TerminalOrigin{Kind: "spawn_managed", OwnerSession: "owner-1"},
+			State: proto.TerminalLiveState{State: "live"}, Cwd: "/tmp/ws",
+			Labels: map[string]string{"spawn_owner": "s-direct", "spawn_launch": "nonce-direct"},
+		})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer s.Close()
+		if !expectTextFrame(t, rw.Reader, "direct inventory", `"local":"direct-term"`, `"structured_driver":true`, `"driver_kind":"acp"`, `"spawn_owner":"s-direct"`) {
+			return
+		}
+		// WaitReady unblocks purely from the inventory push: Backend.List is empty.
+		readyCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.WaitReady(readyCtx); err != nil {
+			t.Errorf("WaitReady with empty Backend.List: %v", err)
+			return
+		}
+		if err := s.Item(TurnItemEvent{TurnID: "t1", Seq: 1, TsMs: 7, Item: TurnItem{Kind: "assistant_message", Text: "hello direct"}}); err != nil {
+			t.Error(err)
+			return
+		}
+		if !expectTextFrame(t, rw.Reader, "item", `"type":"turn.item"`, `"hello direct"`) {
+			return
+		}
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"snapshot_req","id":"snap1","local":"direct-term","scope":"spawn_managed_only"}`))
+		if !expectTextFrame(t, rw.Reader, "snapshot managed-only", `"kind":"snapshot_resp"`, `"id":"snap1"`, `"raw_text":"hello direct"`) {
+			return
+		}
+		// A tool call line is retained too; delta/reasoning are not.
+		s.Item(TurnItemEvent{TurnID: "t1", Seq: 2, Item: TurnItem{Kind: "tool_call", ToolName: "read", CallID: "c1"}})
+		if !expectTextFrame(t, rw.Reader, "tool item", `"kind":"tool_call"`) {
+			return
+		}
+		s.Item(TurnItemEvent{TurnID: "t1", Seq: 3, Item: TurnItem{Kind: "assistant_delta", Text: "stream-delta"}})
+		if !expectTextFrame(t, rw.Reader, "delta item", `"kind":"assistant_delta"`) {
+			return
+		}
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"snapshot_req","id":"snap2","local":"direct-term","scope":"all"}`))
+		if !expectTextFrame(t, rw.Reader, "snapshot all", `"id":"snap2"`, `tool_call: read`, `hello direct`) {
+			return
+		}
+	}, func(b *TerminalBridge) { bridge = b })
+}
+
+func TestTurnSessionRingBufferBounded(t *testing.T) {
+	s := &TurnSession{}
+	for range 100 {
+		s.appendRing(TurnItemEvent{Item: TurnItem{Kind: "assistant_message", Text: "line"}})
+		s.appendRing(TurnItemEvent{Item: TurnItem{Kind: "assistant_delta", Text: "delta"}})
+	}
+	s.ringMu.Lock()
+	n, bytes := len(s.ring), s.ringN
+	s.ringMu.Unlock()
+	if n > turnRingLines || n != turnRingLines {
+		t.Fatalf("lines=%d want exactly %d", n, turnRingLines)
+	}
+	if bytes > turnRingBytes {
+		t.Fatalf("bytes=%d over cap %d", bytes, turnRingBytes)
+	}
+	if got := s.ringText(); strings.Contains(got, "delta") {
+		t.Fatalf("delta must not be ringed: %q", got)
+	}
+	// A single oversized line is evicted rather than growing the ring past cap.
+	s2 := &TurnSession{}
+	s2.appendRing(TurnItemEvent{Item: TurnItem{Kind: "failed", Text: strings.Repeat("x", turnRingBytes+100)}})
+	if s2.ringN > turnRingBytes {
+		t.Fatalf("ring exceeded byte cap: %d", s2.ringN)
+	}
+}
+
 func TestRuntimeMultiplex(t *testing.T) {
 	backend := &stubBackend{listFn: func() []proto.NodeTerminalSummary {
 		return []proto.NodeTerminalSummary{{Local: "t", State: proto.TerminalLiveState{State: "live"}, Labels: map[string]string{"spawn_launch": "nonce", "spawn_owner": "s"}}}
@@ -20,7 +100,7 @@ func TestRuntimeMultiplex(t *testing.T) {
 	var bridge *TerminalBridge
 	runBridgeSessionTest(t, backend, func(rw *bufio.ReadWriter) {
 		expectTextFrame(t, rw.Reader, "initial", `"kind":"inventory"`)
-		s, err := bridge.OpenTurnSession("s", "nonce", "claude_stream")
+		s, err := bridge.OpenTurnSession("s", "nonce", "claude_stream", proto.NodeTerminalSummary{Local: "t", State: proto.TerminalLiveState{State: "live"}})
 		if err != nil {
 			t.Error(err)
 			return

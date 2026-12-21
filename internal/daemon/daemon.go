@@ -1342,41 +1342,51 @@ func prepareEffectiveSpec(
 		}
 
 		hp := probeHerdrFn(ctx, c.HerdrSocket)
-		if !hp.OK {
-			note("spawn-hc unavailable; zeroing all agent capacities", hp.Error)
-			for _, k := range order {
-				if isAgentCapacityKey(k) {
-					capMap[k] = 0
-				}
-			}
-		} else {
+		if hp.OK {
 			setVer("spawn-hc", hp.Version)
-			engines := make([]string, 0, len(engineSet))
-			for eng := range engineSet {
-				engines = append(engines, eng)
+		} else {
+			note("spawn-hc unavailable; only jailed structured engines keep capacity", hp.Error)
+			if _, ok := capMap["agent_session"]; ok {
+				capMap["agent_session"] = 0
 			}
-			sort.Strings(engines)
-			for _, eng := range engines {
-				ep := probeEngineFn(ctx, eng, engineSet[eng])
-				if !ep.OK {
-					name := eng
-					if !proto.ValidEngine(name) {
-						name = "?"
-					}
-					note("engine "+name+" unavailable; zeroing agent_"+name, ep.Error)
-					setCap("agent_"+eng, 0)
-					continue
-				}
-				if eng == "claude" && jailVersion != "" && capMap["agent_"+eng] > 0 && (c.KeepRoutes[eng] != "" || base.KeepRoutes[eng] != "") {
-					setVer(agentexec.NativeResumeClaudeCapability, agentexec.NativeResumeVersion)
-				}
-				if verMap[agentexec.AgentJailVersion] != "" && capMap["agent_"+eng] > 0 && proto.StructuredDriverKind(eng) != "" {
-					setVer("structured-driver", "1")
-				}
-				setVer(eng, ep.Version)
-				resolved[eng] = ep.Binary
-				if ep.Binary == "" {
-					resolved[eng] = engineSet[eng]
+		}
+		engines := slices.Sorted(maps.Keys(engineSet))
+		retainedStructured := map[string]bool{}
+		for _, eng := range engines {
+			ep := probeEngineFn(ctx, eng, engineSet[eng])
+			poolKey := "agent_" + eng
+			name := eng
+			if !proto.ValidEngine(name) {
+				name = "?"
+			}
+			if !ep.OK {
+				note("engine "+name+" unavailable; zeroing agent_"+name, ep.Error)
+				setCap(poolKey, 0)
+				continue
+			}
+			canStructured := verMap[agentexec.AgentJailVersion] != "" && capMap[poolKey] > 0 && proto.StructuredDriverKind(eng) != ""
+			if !hp.OK && !canStructured {
+				note("spawn-hc unavailable; zeroing non-structured agent_"+name, hp.Error)
+				setCap(poolKey, 0)
+				continue
+			}
+			if canStructured {
+				retainedStructured[eng] = true
+				setVer("structured-driver", "1")
+			}
+			if eng == "claude" && jailVersion != "" && capMap[poolKey] > 0 && (c.KeepRoutes[eng] != "" || base.KeepRoutes[eng] != "") {
+				setVer(agentexec.NativeResumeClaudeCapability, agentexec.NativeResumeVersion)
+			}
+			setVer(eng, ep.Version)
+			resolved[eng] = ep.Binary
+			if ep.Binary == "" {
+				resolved[eng] = engineSet[eng]
+			}
+		}
+		if !hp.OK {
+			for _, k := range order {
+				if isAgentCapacityKey(k) && k != "agent_session" && !retainedStructured[strings.TrimPrefix(k, "agent_")] {
+					capMap[k] = 0
 				}
 			}
 		}
