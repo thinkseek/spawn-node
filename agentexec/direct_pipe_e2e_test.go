@@ -96,7 +96,7 @@ func fakeACPEngine() int {
 }
 
 func fakeACPMPCCall(dir string) error {
-	c, err := net.DialTimeout("unix", filepath.Join(dir, "mcp"), 5*time.Second)
+	c, err := dialJob(dir)
 	if err != nil {
 		return err
 	}
