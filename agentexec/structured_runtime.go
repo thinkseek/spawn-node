@@ -1,16 +1,23 @@
 package agentexec
 
 import (
+	"bufio"
 	"cmp"
 	"context"
+	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
 )
 
 // pipeStream is an engineStream backed by two os.Pipe pairs: r reads the
@@ -249,4 +256,277 @@ func (j *Job) engineSlot(ctx context.Context, park bool) {
 		e.used[key] += n
 		j.parked = park
 	}
+}
+
+// directWait is cmd.Wait's outcome.
+type directWait struct {
+	code   *int
+	signal *int
+	err    error
+}
+
+// structuredDrainGrace is how long the session gets to process the engine's
+// final turn item after a normal child exit before cancellation.
+const structuredDrainGrace = 5 * time.Second
+
+// runStructuredAttempt supervises a structured engine over direct OS pipes
+// with no spawn-hc/PTY dependency.
+func (j *Job) runStructuredAttempt(tmpDir string, envMap map[string]string) (exitCode *int, wrapErr string, handoff *result.AgentHandoff, done bool) {
+	argv, err := j.r2Argv(envMap)
+	if err != nil {
+		j.appendLog("workspace: " + err.Error())
+		if rt := j.r2.runtime; rt != nil {
+			rt.close()
+			j.r2.runtime = nil
+		}
+		j.finishResult(nil, r2ArgvWrapError(err), nil)
+		return nil, "", nil, true
+	}
+	r := j.r2.runtime
+	defer func() {
+		if r != nil {
+			r.close()
+			if r.failed && exitCode != nil && *exitCode == 0 {
+				*exitCode = 1 // a refused/failed turn flips the engine's 0
+			}
+			j.r2.runtime = nil
+		}
+	}()
+
+	if t := procTicksNow(); t > launchSlackTicks {
+		j.minStartTick = t - launchSlackTicks
+	}
+	j.mu.Lock()
+	j.launchedMs = j.e.cfg.Now().UTC().UnixMilli()
+	j.mu.Unlock()
+	if err := j.persistLaunch(); err != nil {
+		j.appendLog("record the launch: " + err.Error())
+		j.finishResult(nil, result.WrapSandboxFailed, nil)
+		return nil, "", nil, true
+	}
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		j.appendLog("stdin pipe: " + err.Error())
+		j.finishEarly(result.WrapSandboxFailed)
+		return nil, "", nil, true
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		j.appendLog("stdout pipe: " + err.Error())
+		j.finishEarly(result.WrapSandboxFailed)
+		return nil, "", nil, true
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = inR.Close()
+		_ = inW.Close()
+		_ = outR.Close()
+		_ = outW.Close()
+		j.appendLog("stderr pipe: " + err.Error())
+		j.finishEarly(result.WrapSandboxFailed)
+		return nil, "", nil, true
+	}
+
+	envSlice := make([]string, 0, len(envMap))
+	for k, v := range envMap {
+		envSlice = append(envSlice, k+"="+v)
+	}
+	sort.Strings(envSlice)
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = j.workDir
+	cmd.Env = envSlice
+	cmd.Stdin = inR
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+	setDirectProcAttr(cmd)
+
+	if err := cmd.Start(); err != nil {
+		for _, f := range []*os.File{inR, inW, outR, outW, errR, errW} {
+			_ = f.Close()
+		}
+		j.appendLog("start structured engine: " + err.Error())
+		j.finishEarly(result.WrapSandboxFailed)
+		return nil, "", nil, true
+	}
+	_ = inR.Close()
+	_ = outW.Close()
+	_ = errW.Close()
+
+	pid := cmd.Process.Pid
+	startID, ok := j.e.cfg.ProcessStartID(pid)
+	j.mu.Lock()
+	j.herdrPID = pid
+	if ok {
+		j.herdrStartID = startID
+	} else {
+		j.herdrStartID = ""
+	}
+	j.mu.Unlock()
+	j.notePersist()
+	j.setPhase(proto.PhaseRunning)
+	j.appendLog("started direct structured " + j.in.Engine + " (" + j.in.DriverKind + ")")
+	j.emitObservation("control_only", "turn_started", "started "+j.in.Engine+" directly", []string{"spawn_control"}, map[string]any{
+		"job_id":      j.g.JobID,
+		"lease_epoch": j.g.LeaseEpoch,
+	})
+
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		br := bufio.NewReaderSize(errR, 4<<10)
+		for {
+			line, isPrefix, rerr := br.ReadLine()
+			if len(line) > 4<<10 {
+				line = line[:4<<10]
+			}
+			if trimmed := strings.TrimRight(string(line), "\r"); strings.TrimSpace(trimmed) != "" {
+				j.appendLog(trimmed)
+			}
+			for isPrefix {
+				_, isPrefix, rerr = br.ReadLine()
+				if rerr != nil {
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	sessDone := j.startStructuredSession(&pipeStream{r: outR, w: inW}, pid, r)
+
+	waitCh := make(chan directWait, 1)
+	go func() {
+		err := cmd.Wait()
+		j.mu.Lock()
+		j.herdrExited = true
+		j.mu.Unlock()
+		w := directWait{err: err}
+		if err == nil {
+			c := 0
+			w.code = &c
+		} else {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+					s := int(ws.Signal())
+					w.signal = &s
+				} else {
+					c := ee.ExitCode()
+					w.code = &c
+				}
+			}
+		}
+		waitCh <- w
+	}()
+
+	turnTimer := time.NewTimer(j.turnTimeout())
+	defer turnTimer.Stop()
+	ticker := time.NewTicker(j.e.cfg.PollInterval)
+	defer ticker.Stop()
+
+	var drainTimer *time.Timer
+	var drainTimerC <-chan time.Time
+	var waited directWait
+	gotWait, normalExit := false, false
+
+loop:
+	for {
+		select {
+		case w := <-waitCh:
+			waited, gotWait, normalExit = w, true, true
+			if drainTimer != nil {
+				drainTimer.Stop()
+				handoff = j.drainHandoff("drain_completed")
+			}
+			break loop
+
+		case <-j.ctx.Done():
+			j.appendLog("lease ended while structured run active")
+			r.cancel()
+			j.forceTerminate()
+			break loop
+
+		case <-turnTimer.C:
+			j.mu.Lock()
+			if j.reason == "" {
+				j.reason = "timed_out"
+			}
+			j.mu.Unlock()
+			r.cancel()
+			j.forceTerminate()
+			break loop
+
+		case <-j.drainCh:
+			if drainTimer == nil {
+				drainTimer = time.NewTimer(j.drainWait())
+				drainTimerC = drainTimer.C
+			}
+
+		case <-drainTimerC:
+			exitCode = nil
+			wrapErr = result.WrapAgentDrained
+			handoff = j.drainHandoff("drain")
+			r.cancel()
+			j.forceTerminate()
+			break loop
+
+		case <-ticker.C:
+			j.pollTailUsage()
+		}
+	}
+	if drainTimer != nil {
+		drainTimer.Stop()
+	}
+
+	if !gotWait {
+		select {
+		case waited = <-waitCh:
+			gotWait = true
+		case <-time.After(j.e.cfg.SettleTimeout):
+		}
+	}
+
+	if normalExit {
+		select {
+		case <-sessDone:
+		case <-time.After(structuredDrainGrace):
+			r.cancel()
+			select {
+			case <-sessDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
+	} else {
+		r.cancel()
+		select {
+		case <-sessDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	select {
+	case <-stderrDone:
+	case <-time.After(2 * time.Second):
+	}
+	_ = errR.Close()
+
+	if gotWait && wrapErr == "" {
+		if waited.signal != nil {
+			sig := *waited.signal
+			j.mu.Lock()
+			j.exitSignal = &sig
+			j.mu.Unlock()
+		} else if waited.code != nil {
+			c := *waited.code
+			exitCode = &c
+		} else if waited.err != nil {
+			j.appendLog("structured wait: " + waited.err.Error())
+		}
+	}
+	return exitCode, wrapErr, handoff, false
 }

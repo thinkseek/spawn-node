@@ -127,8 +127,6 @@ func fakeACPMPCCall(dir string) error {
 	return fmt.Errorf("no tools/call response")
 }
 
-func init() { testHelpers["acp"] = func([]string) int { return fakeACPEngine() } }
-
 // --- minimal signed WS bridge harness for the direct-pipe E2E ---
 
 type e2eSigner struct {
