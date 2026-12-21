@@ -318,3 +318,99 @@ func TestWrapExcludesReportFromEngineCommit(t *testing.T) {
 		t.Fatalf("report %q", r)
 	}
 }
+
+// wrapMirrorWithTrackedReport builds a bare mirror whose base commit tracks
+// .spawn/report.md with the given content, returning mirror and base SHA.
+func wrapMirrorWithTrackedReport(t *testing.T, report string) (mirror, base string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Fatal("no git")
+	}
+	src := t.TempDir()
+	mustGit := func(args ...string) {
+		t.Helper()
+		if o, err := exec.Command("git", append([]string{"-C", src}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, o)
+		}
+	}
+	mustGit("init", "-q")
+	mustGit("config", "user.name", "t")
+	mustGit("config", "user.email", "t@t")
+	if err := os.MkdirAll(filepath.Join(src, ".spawn"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, ".spawn", "report.md"), []byte(report), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("add", ".spawn/report.md")
+	mustGit("commit", "-q", "-m", "base with report")
+	mirror = filepath.Join(t.TempDir(), "m.git")
+	if o, err := exec.Command("git", "clone", "-q", "--bare", src, mirror).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, o)
+	}
+	b, err := exec.Command("git", "-C", mirror, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mirror, strings.TrimSpace(string(b))
+}
+
+// A tracked .spawn/report.md unchanged at base when head == base is the
+// repo's stale file, not the agent's report: the handed-back report is empty.
+func TestWrapStaleTrackedReportAtBaseIsEmpty(t *testing.T) {
+	mirror, base := wrapMirrorWithTrackedReport(t, "STALE-REPORT\n")
+	t.Setenv("GIT_AUTHOR_NAME", "a")
+	t.Setenv("GIT_AUTHOR_EMAIL", "a@a")
+	t.Setenv("GIT_COMMITTER_NAME", "a")
+	t.Setenv("GIT_COMMITTER_EMAIL", "a@a")
+	dir, out := t.TempDir(), t.TempDir()
+	var stderr bytes.Buffer
+	code := Wrap(WrapOptions{Dir: dir, Out: out, Mirror: mirror, Base: base,
+		Engine: []string{"/bin/sh", "-c", "true"},
+		Stdin:  strings.NewReader(""), Stdout: &bytes.Buffer{}, Stderr: &stderr})
+	if code != 0 {
+		t.Fatalf("code %d %s", code, stderr.String())
+	}
+	hb, err := os.ReadFile(filepath.Join(out, HandoffFile))
+	mustOK(t, err)
+	var h Handoff
+	mustOK(t, json.Unmarshal(hb, &h))
+	if h.Head != base {
+		t.Fatalf("head %s, want base %s", h.Head, base)
+	}
+	r, err := os.ReadFile(filepath.Join(out, ReportFile))
+	mustOK(t, err)
+	if len(r) != 0 {
+		t.Fatalf("stale base report copied: %q, want empty", r)
+	}
+}
+
+// An agent that rewrites .spawn/report.md while head stays at base keeps its
+// new report.
+func TestWrapModifiedTrackedReportAtBaseKept(t *testing.T) {
+	mirror, base := wrapMirrorWithTrackedReport(t, "STALE-REPORT\n")
+	t.Setenv("GIT_AUTHOR_NAME", "a")
+	t.Setenv("GIT_AUTHOR_EMAIL", "a@a")
+	t.Setenv("GIT_COMMITTER_NAME", "a")
+	t.Setenv("GIT_COMMITTER_EMAIL", "a@a")
+	dir, out := t.TempDir(), t.TempDir()
+	var stderr bytes.Buffer
+	code := Wrap(WrapOptions{Dir: dir, Out: out, Mirror: mirror, Base: base,
+		Engine: []string{"/bin/sh", "-c", "printf 'FRESH-REPORT\\n' > .spawn/report.md"},
+		Stdin:  strings.NewReader(""), Stdout: &bytes.Buffer{}, Stderr: &stderr})
+	if code != 0 {
+		t.Fatalf("code %d %s", code, stderr.String())
+	}
+	hb, err := os.ReadFile(filepath.Join(out, HandoffFile))
+	mustOK(t, err)
+	var h Handoff
+	mustOK(t, json.Unmarshal(hb, &h))
+	if h.Head != base {
+		t.Fatalf("head %s, want base %s", h.Head, base)
+	}
+	r, err := os.ReadFile(filepath.Join(out, ReportFile))
+	mustOK(t, err)
+	if string(r) != "FRESH-REPORT\n" {
+		t.Fatalf("report %q, want FRESH-REPORT", r)
+	}
+}

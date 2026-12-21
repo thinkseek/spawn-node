@@ -32,7 +32,7 @@ var (
 	keepModelEnv       = map[string]string{"default": "ANTHROPIC_MODEL", "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL", "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL", "haiku": "ANTHROPIC_DEFAULT_HAIKU_MODEL"}
 	keepRateLimitRE    = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+429|status(?:\s+code|_code)?[:=\s]+429|error[:\s]+429|429\s+(?:too\s+many\s+requests|rate[\s_-]?limit)|too\s+many\s+requests|resource_exhausted|error_code["\s:=]+429|rate_limit_error|rate_limit_exceeded|rate\s+limit\s+exceeded)\b`)
 	keepAuthErrorRE    = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+401|status(?:\s+code|_code)?[:=\s]+401|error[:\s]+401|401\s+(?:unauthorized|authentication)|invalid_api_key|invalid\s+api\s+key|invalid\s+x-api-key|authentication_error|unauthenticated|invalid_grant|please\s+sign\s+in)\b`)
-	keepQuotaRE        = regexp.MustCompile(`(?i)\b(?:quota\s+reached|quota_exhausted|insufficient_quota)\b`)
+	keepQuotaRE        = regexp.MustCompile(`(?i)\b(?:quota\s+reached|quota_exhausted|insufficient_quota|reached\s+your\b.{0,40}\bquota)\b`)
 	keepResetsInRE     = regexp.MustCompile(`(?i)\bresets\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?`)
 	keepEndpoint5xxRE  = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+5[0-9]{2}|status(?:\s+code|_code)?[:=\s]+5[0-9]{2}|error[:\s]+5[0-9]{2}|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout|529\s+(?:overloaded|service\s+overloaded))\b`)
 	keepRetryAfterRE   = regexp.MustCompile(`(?i)\bretry[-_\s]?after["\s:=]+([0-9]{1,5})\b`)
@@ -306,32 +306,53 @@ func (j *Job) noteKeepOutcome(exitCode *int, aborted bool, logText string) {
 		k.out = "ok"
 		return
 	}
+	if j.r2.attemptLogTotal > 0 {
+		j.mu.Lock()
+		written := j.logBuf.totalBytes - j.r2.attemptLogTotal
+		j.mu.Unlock()
+		switch {
+		case written <= 0:
+			logText = ""
+		case int64(len(logText)) > written:
+			logText = logText[len(logText)-int(written):]
+		}
+	}
+	k.out, k.retryAfter, k.retryTrusted = classifyKeepError(logText, j.e.cfg.Now)
+}
+
+// classifyKeepError maps a refused run's log tail to the Keep outcome it
+// names. Precedence is auth > quota > rate-limit > endpoint-5xx; the retry
+// wait is parsed with the same rules as noteKeepOutcome. A nil nowf uses the
+// clock. It returns "" for text that names no refusal.
+func classifyKeepError(logText string, nowf func() time.Time) (out string, retryAfter int64, retryTrusted bool) {
 	if len(logText) > 16<<10 {
 		logText = logText[len(logText)-(16<<10):]
 	}
 	switch {
 	case keepAuthErrorRE.MatchString(logText):
-		k.out = "auth_broken"
+		return "auth_broken", 0, false
 	case keepQuotaRE.MatchString(logText):
-		k.out = "quota_exhausted"
-		k.retryAfter, k.retryTrusted = keepRetryWindowTrusted(logText, j.e.cfg.Now, 3600)
+		n, trusted := keepRetryWindowTrusted(logText, nowf, keepQuotaOutcomeDefault)
+		return "quota_exhausted", n, trusted
 	case keepRateLimitRE.MatchString(logText):
-		k.out = "rate_limited"
 		if m := keepRetryAfterRE.FindStringSubmatch(logText); len(m) == 2 {
 			if n, _ := strconv.ParseInt(m[1], 10, 64); n > 0 && n <= 86400 {
-				k.retryAfter, k.retryTrusted = n, true
+				return "rate_limited", n, true
 			}
 		}
+		return "rate_limited", 0, false
 	case keepEndpoint5xxRE.MatchString(logText):
-		k.out = "endpoint_5xx"
+		return "endpoint_5xx", 0, false
 	}
+	return "", 0, false
 }
 
 // keepFailoverWindow bounds a refused run's backup failover;
 // keepQuotaRetryDefault is the wait (seconds) Keep names none.
 const (
-	keepFailoverWindow    = 60 * time.Second
-	keepQuotaRetryDefault = 1800
+	keepFailoverWindow      = 60 * time.Second
+	keepQuotaRetryDefault   = 1800
+	keepQuotaOutcomeDefault = 3600
 )
 
 // keepRetryWindow is the wait text names ("Resets in 1h2m3s", a retry-after,
@@ -471,6 +492,9 @@ func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration)
 	j.startKeepRenew()
 	j.resetAttempt()
 	j.appendLog(fmt.Sprintf("keep: entry %s refused (%s); failed over to %s", prev, k.out, next.lease.EntryID))
+	j.mu.Lock()
+	st.attemptLogTotal = j.logBuf.totalBytes
+	j.mu.Unlock()
 	return true
 }
 

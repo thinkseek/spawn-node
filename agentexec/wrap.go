@@ -207,6 +207,37 @@ func (o WrapOptions) runGit(ctx context.Context, dir string, ws *workspace, args
 	return stdout.Bytes(), nil
 }
 
+// gitReportBlob reads at most proto.MaxAgentReport bytes of the git blob
+// spec through the held workspace. The read is bounded: when the blob is
+// larger, the producer is killed after the prefix so git never blocks on a
+// full pipe. A missing blob is an error.
+func (o WrapOptions) gitReportBlob(ctx context.Context, ws *workspace, spec string) ([]byte, error) {
+	bin := cmp.Or(o.Git, "git")
+	cmd := exec.CommandContext(ctx, bin, "cat-file", "blob", spec)
+	cmd.Env = handBackGitEnv(os.Environ())
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := ws.start(cmd); err != nil {
+		return nil, err
+	}
+	b, readErr := io.ReadAll(io.LimitReader(stdout, proto.MaxAgentReport))
+	if len(b) >= proto.MaxAgentReport {
+		_ = cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if waitErr != nil && len(b) < proto.MaxAgentReport {
+		return nil, fmt.Errorf("git cat-file blob %s: %v: %s", spec, waitErr, firstLineLimited(stderr.String(), 200))
+	}
+	return b, nil
+}
+
 // Wrap runs the wrapper and returns the process status.
 func Wrap(o WrapOptions) int {
 	o.Stdin = cmp.Or[io.Reader](o.Stdin, os.Stdin)
@@ -370,7 +401,7 @@ func runEngine(o WrapOptions, ws string) (exit, sig *int, err error) {
 func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace) error {
 	// CAS persists snapshots, so they only need a report and exit status.
 	if o.SnapshotDir != "" {
-		return o.saveHandoff(ws, Handoff{Base: o.Base, Head: o.Base, BundleSHA256: proto.EmptySHA256Hex, EngineExit: exit, EngineSignal: sig})
+		return o.saveHandoff(ctx, ws, Handoff{Base: o.Base, Head: o.Base, BundleSHA256: proto.EmptySHA256Hex, EngineExit: exit, EngineSignal: sig})
 	}
 	git := func(args ...string) ([]byte, error) { return o.gitIn(ctx, ws, args...) }
 	// Before any git: .git as checked out (its config, no attributes of
@@ -448,12 +479,21 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 	if err := ws.check(git, head); err != nil { // the bundle is that workspace's
 		return fmt.Errorf("workspace: %w", err)
 	}
-	return o.saveHandoff(ws, h)
+	return o.saveHandoff(ctx, ws, h)
 }
-func (o WrapOptions) saveHandoff(ws *workspace, h Handoff) error {
+func (o WrapOptions) saveHandoff(ctx context.Context, ws *workspace, h Handoff) error {
 	report, err := ws.report()
 	if err != nil {
 		return err
+	}
+	// A repo that tracks .spawn/report.md carries a stale report in base.
+	// When the agent never moved HEAD and left the workspace copy byte-identical
+	// to base's blob, that file is not the agent's report: hand back none. An
+	// agent that modified it (even with head == base) keeps its copy.
+	if o.SnapshotDir == "" && h.Head == h.Base && len(report) > 0 {
+		if baseReport, err := o.gitReportBlob(ctx, ws, h.Base+":.spawn/report.md"); err == nil && bytes.Equal(report, baseReport) {
+			report = nil
+		}
 	}
 	if err := saveReport(report, filepath.Join(o.Out, ReportFile)); err != nil {
 		return err
