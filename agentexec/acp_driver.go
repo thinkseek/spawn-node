@@ -3,7 +3,12 @@ package agentexec
 import (
 	"errors"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 )
+
+// acpTextMax bounds the buffered assistant text of one ACP turn.
+const acpTextMax = 64 << 10
 
 type callRPC func(string, object) (object, error)
 
@@ -33,8 +38,36 @@ func (d *streamDriver) initACP(rpc callRPC, server object) error {
 
 func (d *streamDriver) acp(m object) (string, error) {
 	if m["method"] == nil && fmt.Sprint(m["id"]) == d.promptID {
-		if m["error"] != nil || child(m, "result")["stopReason"] != "end_turn" {
+		if m["error"] != nil {
+			msg := str(child(m, "error"), "message")
+			if msg == "" {
+				msg = string(raw(m["error"]))
+			}
+			d.acpFailText = msg
 			return "failed", nil
+		}
+		result := child(m, "result")
+		stopReason := str(result, "stopReason")
+		text := strings.TrimSpace(d.acpText.String())
+		if stopReason != "end_turn" {
+			d.acpFailText = fmt.Sprintf("agent turn ended with stopReason %q", stopReason)
+			if text != "" {
+				d.acpFailText += ": " + text
+			}
+			return "failed", nil
+		}
+		// A quota/auth/rate-limit refusal can come back as prose with no tool
+		// calls and stopReason end_turn (agy acp exits 0): it is a failure,
+		// not a completed turn, so Keep failover sees the refusal.
+		if !d.acpTools && text != "" {
+			if out, _, _ := classifyKeepError(text, nil); out != "" {
+				d.acpFailText = text
+				return "failed", nil
+			}
+		}
+		if text != "" {
+			// The runtime records the final message in the job log.
+			d.emit(TurnItem{Kind: "assistant_message", Text: text})
 		}
 		return "completed", nil
 	}
@@ -50,10 +83,13 @@ func (d *streamDriver) acp(m object) (string, error) {
 		u := child(p, "update")
 		switch str(u, "sessionUpdate") {
 		case "agent_message_chunk":
-			d.emit(TurnItem{Kind: "assistant_delta", Text: str(child(u, "content"), "text")})
+			txt := str(child(u, "content"), "text")
+			d.appendACPText(txt)
+			d.emit(TurnItem{Kind: "assistant_delta", Text: txt})
 		case "agent_thought_chunk":
 			d.emit(TurnItem{Kind: "reasoning", Text: str(child(u, "content"), "text")})
 		case "tool_call", "tool_call_update":
+			d.acpTools = true
 			kind := "tool_call"
 			if u["status"] == "completed" || u["status"] == "failed" {
 				kind = "tool_result"
@@ -62,4 +98,19 @@ func (d *streamDriver) acp(m object) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// appendACPText buffers a chunk up to acpTextMax bytes without splitting a
+// UTF-8 sequence at the cap.
+func (d *streamDriver) appendACPText(s string) {
+	if d.acpText.Len() >= acpTextMax {
+		return
+	}
+	if room := acpTextMax - d.acpText.Len(); len(s) > room {
+		s = s[:room]
+		for !utf8.ValidString(s) { // drop a rune split at the cap (at most 3 bytes)
+			s = s[:len(s)-1]
+		}
+	}
+	d.acpText.WriteString(s)
 }

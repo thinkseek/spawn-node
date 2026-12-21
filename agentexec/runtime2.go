@@ -183,6 +183,10 @@ type r2 struct {
 	// lastCursorOff is the transcript offset last persisted to the
 	// CursorStore by the observation loop (the polling goroutine only).
 	lastCursorOff int64
+	// attemptLogTotal is logBuf.totalBytes when the current Keep attempt began,
+	// so attempt 2's noteKeepOutcome never classifies attempt 1's refusal text
+	// or the failover banner ("refused (quota_exhausted)").
+	attemptLogTotal int64
 	// lastUsageID is the pusher's id of the last usage event queued: the
 	// result waits for the gateway to settle up to it (awaitUsageAck).
 	lastUsageID uint64

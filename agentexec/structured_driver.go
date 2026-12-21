@@ -75,6 +75,13 @@ type streamDriver struct {
 	queue          []string
 	receipts       map[string]TurnAck
 	pending        map[string]submission
+	// ACP turn accumulation: the buffered assistant text, whether the turn
+	// made any tool call, and the terminal failure text for a turn the engine
+	// ended without a JSON-RPC error (a non-end_turn stop or a quota refusal
+	// disguised as end_turn). Reset at every begin.
+	acpText     strings.Builder
+	acpTools    bool
+	acpFailText string
 }
 
 var _ StructuredDriver = (*streamDriver)(nil)
@@ -186,6 +193,8 @@ func (d *streamDriver) begin(text string) error {
 		return d.ctx.Err()
 	}
 	d.seq, d.turn = 0, rand.Text()
+	d.acpText.Reset()
+	d.acpTools, d.acpFailText = false, ""
 	if d.Kind == "claude_stream" {
 		return d.user(text)
 	}
@@ -344,7 +353,11 @@ func (d *streamDriver) run() error {
 					d.slot(d.ctx, true)
 				}
 			} else {
-				d.emit(TurnItem{Kind: end})
+				item := TurnItem{Kind: end}
+				if end == "failed" && d.acpFailText != "" {
+					item.Text = d.acpFailText
+				}
+				d.emit(item)
 			}
 			d.turn = ""
 			if len(d.queue) > 0 {
