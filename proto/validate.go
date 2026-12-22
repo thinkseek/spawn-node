@@ -273,6 +273,8 @@ func CapFor(method, target string) (int, bool) {
 		return MaxCheckpointBody, true
 	case method == "POST" && strings.HasPrefix(path, "/node/v1/jobs/") && strings.HasSuffix(path, "/result"):
 		return MaxResultMeta, true // the signed metadata line
+	case method == "POST" && path == RawSessionSegmentsPath && query == "":
+		return MaxRawSessionMetaBytes, true // the signed metadata line
 	case method == "GET" && (strings.HasPrefix(path, "/node/v1/artifacts/") || path == "/node/v1/registry-manifest" || path == TerminalBridgePath):
 		return 0, true
 	}
