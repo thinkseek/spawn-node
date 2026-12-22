@@ -129,6 +129,8 @@ type Spec struct {
 	ResourcesTotal  Resources         `json:"resources_total"`
 	CapacitiesTotal Ordered[int64]    `json:"capacities_total"`
 	TmpfsBudgetMB   int64             `json:"tmpfs_budget_mb"`
+	GateCapMB       int64             `json:"gate_cap_mb,omitempty"`
+	L0HeadroomMB    int64             `json:"l0_headroom_mb,omitempty"`
 	Holds           Ordered[string]   `json:"holds"`
 	Versions        Ordered[string]   `json:"versions,omitempty"`
 	KeepAgentSocket string            `json:"keep_agent_socket,omitempty"`

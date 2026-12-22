@@ -231,45 +231,6 @@ type Node struct {
 	logf          func(format string, a ...any)
 }
 
-// BaseSpec merges the configuration over the enrolled spec.
-func BaseSpec(enrolled []byte, c *Config) (*spec.Spec, error) {
-	s, err := spec.Parse(enrolled)
-	if err != nil {
-		return nil, err
-	}
-	if c.Name != "" {
-		s.Name = c.Name
-	}
-	if c.CellID != "" {
-		s.CellID = c.CellID
-	}
-	if c.Labels != nil {
-		s.Labels = c.Labels
-	}
-	if c.Resources != nil {
-		s.ResourcesTotal = *c.Resources
-	}
-	if c.Capacities != nil {
-		s.CapacitiesTotal = c.Capacities
-	}
-	if c.TmpfsBudgetMB != nil {
-		s.TmpfsBudgetMB = *c.TmpfsBudgetMB
-	}
-	if c.Versions != nil {
-		s.Versions = c.Versions
-	}
-	if c.Holds != nil {
-		s.Holds = spec.CanonicalHolds(c.Holds)
-	}
-	if len(c.AgentEngineModels) > 0 {
-		s.EngineModels = c.AgentEngineModels
-	}
-	if s.CellID == "" {
-		s.CellID = "c0"
-	}
-	return s, nil
-}
-
 func tierOf(s *spec.Spec, c *Config) string {
 	if c.Tier != "" {
 		return c.Tier

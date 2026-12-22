@@ -542,3 +542,47 @@ func ParseDrainTimeout(raw string) (time.Duration, error) {
 	}
 	return d, nil
 }
+
+// BaseSpec merges the configuration over the enrolled spec.
+func BaseSpec(enrolled []byte, c *Config) (*spec.Spec, error) {
+	s, err := spec.Parse(enrolled)
+	if err != nil {
+		return nil, err
+	}
+	if c.Name != "" {
+		s.Name = c.Name
+	}
+	if c.CellID != "" {
+		s.CellID = c.CellID
+	}
+	if c.Labels != nil {
+		s.Labels = c.Labels
+	}
+	if c.Resources != nil {
+		s.ResourcesTotal = *c.Resources
+	}
+	if c.Capacities != nil {
+		s.CapacitiesTotal = c.Capacities
+	}
+	if c.TmpfsBudgetMB != nil {
+		s.TmpfsBudgetMB = *c.TmpfsBudgetMB
+	}
+	if s.TmpfsBudgetMB > 0 {
+		s.GateCapMB, s.L0HeadroomMB = c.EffectiveGateCapMB(s.TmpfsBudgetMB), executor.HeadroomMB
+	} else {
+		s.GateCapMB, s.L0HeadroomMB = 0, 0
+	}
+	if c.Versions != nil {
+		s.Versions = c.Versions
+	}
+	if c.Holds != nil {
+		s.Holds = spec.CanonicalHolds(c.Holds)
+	}
+	if len(c.AgentEngineModels) > 0 {
+		s.EngineModels = c.AgentEngineModels
+	}
+	if s.CellID == "" {
+		s.CellID = "c0"
+	}
+	return s, nil
+}

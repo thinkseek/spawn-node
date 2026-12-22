@@ -401,9 +401,19 @@ func TestReloadTmpfsBudgetExplicitZero(t *testing.T) {
 }
 
 func TestReloadGateCapAutoAndTmpfsBudget(t *testing.T) {
-	_, d, path := reloadNode(t, baseConfig)
+	n, d, path := reloadNode(t, baseConfig)
 	if capMB, _ := d.Executor.Limits(); capMB != executor.AutoGateCapMB(enrolledTmpfsMB) {
 		t.Fatalf("boot auto cap = %d, want %d", capMB, executor.AutoGateCapMB(enrolledTmpfsMB))
+	}
+	specLimits := func(body []byte) (capMB, headroomMB int64) {
+		var s struct {
+			GateCapMB    int64 `json:"gate_cap_mb"`
+			L0HeadroomMB int64 `json:"l0_headroom_mb"`
+		}
+		if err := json.Unmarshal(body, &s); err != nil {
+			t.Fatalf("unmarshal spec: %v", err)
+		}
+		return s.GateCapMB, s.L0HeadroomMB
 	}
 	for _, tc := range []struct {
 		body    string
@@ -420,5 +430,14 @@ func TestReloadGateCapAutoAndTmpfsBudget(t *testing.T) {
 		if capMB, _ := d.Executor.Limits(); capMB != tc.wantCap {
 			t.Fatalf("%s: Limits cap = %d, want %d", tc.body, capMB, tc.wantCap)
 		}
+		eventually(t, 5*time.Second, fmt.Sprintf("spec gate_cap_mb=%d", tc.wantCap), func() bool {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if len(n.specs) == 0 {
+				return false
+			}
+			gotCap, gotHeadroom := specLimits(n.specs[len(n.specs)-1])
+			return gotCap == tc.wantCap && gotHeadroom == executor.HeadroomMB
+		})
 	}
 }

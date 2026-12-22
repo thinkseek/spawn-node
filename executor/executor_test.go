@@ -18,6 +18,7 @@ import (
 
 	"github.com/thinkseek/spawn-node/heartbeat"
 	d6cas "github.com/thinkseek/spawn-node/internal/cas"
+	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/internal/testrepo"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
@@ -1093,5 +1094,43 @@ func TestJobReportsTmpfsPeakMB(t *testing.T) {
 	}
 	if m.TmpfsPeakMB != 513 || m.Validate() != nil {
 		t.Fatalf("meta.TmpfsPeakMB = %d, validate = %v\n%s", m.TmpfsPeakMB, m.Validate(), raw)
+	}
+}
+
+func TestL1JobReportsDirPeakMB(t *testing.T) {
+	h := newHarness(t)
+	l1Root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	statfs := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 40, AvailBytes: 1 << 40}, nil
+	}
+	h.exec.cfg.Tiers = tiers.New(tiers.Config{
+		L0:         h.exec.cfg.Budget,
+		NoRAMBound: true,
+		L1CapMB:    1024,
+		L1Roots:    []string{l1Root},
+		Statfs:     statfs,
+	})
+	// Write a 3 MiB artifact inside the L1 slot directory so dirUsedMB reports >= 3 MiB.
+	ctl := h.controller(fakeGate{}, map[string]testrepo.File{
+		"scripts/rsi/gate.sh": {Body: "#!/bin/sh\ndd if=/dev/zero of=\"$HOME/blob.bin\" bs=1048576 count=3 2>/dev/null\nexit 0\n", Exec: true},
+	})
+	g := h.grant(1, ctl, 60, nil)
+	g.Cost = map[string]int64{"gate_sandbox": 1, tiers.KeyL1: 256}
+	started, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := started.(*Job)
+	h.wait(j)
+	raw, _ := h.read(g)
+	var m result.Meta
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatalf("unmarshal meta: %v\n%s", err, raw)
+	}
+	if m.TmpfsPeakMB < 3 || m.Validate() != nil {
+		t.Fatalf("L1 meta.TmpfsPeakMB = %d (want >= 3), validate = %v\n%s", m.TmpfsPeakMB, m.Validate(), raw)
 	}
 }
