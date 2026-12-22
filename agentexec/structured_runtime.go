@@ -158,15 +158,16 @@ func (j *Job) startStructuredSession(stream engineStream, pid int, r *jobRuntime
 			return
 		}
 		spec := Spec{
-			Stream:  stream,
-			slot:    j.engineSlot,
-			Kind:    j.in.DriverKind,
-			Prompt:  j.in.InitialPrompt,
-			Model:   j.in.Model,
-			Self:    j.r2Self(),
-			Runtime: r.dir,
-			OneShot: j.r2.unattended,
-			Cwd:     cmp.Or(j.r2.snapshotDir, filepath.Join(ScratchDir(j.r2.dir, j.r2.ask.Tier), "ws")),
+			Stream:    stream,
+			slot:      j.engineSlot,
+			onSession: j.bindNativeSession,
+			Kind:      j.in.DriverKind,
+			Prompt:    j.in.InitialPrompt,
+			Model:     j.in.Model,
+			Self:      j.r2Self(),
+			Runtime:   r.dir,
+			OneShot:   j.r2.unattended,
+			Cwd:       cmp.Or(j.r2.snapshotDir, filepath.Join(ScratchDir(j.r2.dir, j.r2.ask.Tier), "ws")),
 		}
 		d := &streamDriver{}
 		if err := d.Start(ctx, spec); err != nil {

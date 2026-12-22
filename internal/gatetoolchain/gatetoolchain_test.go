@@ -328,3 +328,41 @@ func TestQuickInspectDetectsFaults(t *testing.T) {
 		t.Fatalf("expected llvmjit & missing jq issues, got %+v", rep)
 	}
 }
+
+func TestQuickInspectActiveRecognizesPushedRelease(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "tc")
+	v1Tar, v1SHA := makeTarGz(t, validBundleEntries("v1-seed"))
+	v2Tar, v2SHA := makeTarGz(t, validBundleEntries("v2-pushed"))
+	var payload []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(payload) }))
+	defer srv.Close()
+	okProbe := func(context.Context, string) (ProbeResult, error) { return ProbeResult{ProbeSHA256: "p"}, nil }
+
+	payload = v1Tar
+	seedSpec := Spec{Version: "v1-seed", URL: srv.URL, SHA256: v1SHA, Dir: dir}
+	if _, err := Ensure(context.Background(), seedSpec, Options{HTTP: srv.Client(), Probe: okProbe}); err != nil {
+		t.Fatal(err)
+	}
+	payload = v2Tar
+	pushedSpec := Spec{Version: "v2-pushed", URL: srv.URL, SHA256: v2SHA, Dir: dir}
+	if _, err := Ensure(context.Background(), pushedSpec, Options{HTTP: srv.Client(), Probe: okProbe}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Strict QuickInspect still flags drift against the older seedSpec.
+	if strict := QuickInspect(seedSpec, ""); strict.Ready {
+		t.Fatalf("expected strict QuickInspect(seedSpec) to flag symlink mismatch, got %+v", strict)
+	}
+	// QuickInspectActive recognizes the verified control-plane-pushed v2-pushed release.
+	active := QuickInspectActive(seedSpec, "")
+	if !active.Ready || !active.Verified || active.Version != "v2-pushed" {
+		t.Fatalf("expected QuickInspectActive ready on v2-pushed, got %+v", active)
+	}
+	// Removing v2-pushed's verified marker must cause QuickInspectActive to fail.
+	if err := InvalidateVerifiedMarker(pushedSpec, ""); err != nil {
+		t.Fatal(err)
+	}
+	if unverified := QuickInspectActive(seedSpec, ""); unverified.Ready {
+		t.Fatalf("expected QuickInspectActive to fail when active release lacks verified marker, got %+v", unverified)
+	}
+}

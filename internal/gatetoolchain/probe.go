@@ -15,6 +15,60 @@ var (
 	requiredPGBins = []string{"postgres", "initdb", "pg_ctl", "psql", "createdb", "dropdb"}
 )
 
+// QuickInspectActive checks the active control-plane-pushed release pointed to
+// by <dir>/current when it carries a valid .verified-<sha256> marker inside
+// <dir>/releases/<version>, falling back to strict QuickInspect(spec, root)
+// otherwise. Use this for operator diagnostics (doctor) where config.json holds
+// an older bootstrap seed superseded by a verified control-plane push.
+func QuickInspectActive(spec Spec, root string) *InspectReport {
+	if err := spec.Validate(); err != nil {
+		return QuickInspect(spec, root)
+	}
+	dir, cur := spec.ResolveDir(root), spec.ActiveDir(root)
+	if dir == "" {
+		return QuickInspect(spec, root)
+	}
+	link, err := os.Readlink(cur)
+	if err != nil {
+		return QuickInspect(spec, root)
+	}
+	const prefix = "releases/"
+	if !strings.HasPrefix(link, prefix) {
+		return QuickInspect(spec, root)
+	}
+	activeVer := strings.TrimPrefix(link, prefix)
+	if activeVer == spec.Version || activeVer == "" || activeVer == "." || activeVer == ".." || strings.Contains(activeVer, "/") || !versionRE.MatchString(activeVer) {
+		return QuickInspect(spec, root)
+	}
+	if m, ok := readAnyVerifiedMarker(filepath.Join(dir, "releases", activeVer), activeVer); ok {
+		eff := spec
+		eff.Version, eff.SHA256 = m.Version, m.SHA256
+		return QuickInspect(eff, root)
+	}
+	return QuickInspect(spec, root)
+}
+
+func readAnyVerifiedMarker(releaseDir, version string) (verifiedMarker, bool) {
+	ents, err := os.ReadDir(releaseDir)
+	if err != nil {
+		return verifiedMarker{}, false
+	}
+	const pfx = ".verified-"
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), pfx) {
+			continue
+		}
+		sha := strings.TrimPrefix(e.Name(), pfx)
+		if !sha256RE.MatchString(sha) {
+			continue
+		}
+		if m, ok := readVerifiedMarker(filepath.Join(releaseDir, e.Name()), version, sha); ok {
+			return m, true
+		}
+	}
+	return verifiedMarker{}, false
+}
+
 // QuickInspect performs a fast, read-only health check of the configured bundle.
 func QuickInspect(spec Spec, root string) *InspectReport {
 	dir, cur := spec.ResolveDir(root), spec.ActiveDir(root)

@@ -123,6 +123,143 @@ func TestJobTailAgyEmitsEventsAndModelUsage(t *testing.T) {
 	}
 }
 
+func TestJobTailAgyACPUsesBoundSessionInSharedHome(t *testing.T) {
+	_, primary, _ := ed25519.GenerateKey(rand.Reader)
+	_, node, _ := ed25519.GenerateKey(rand.Reader)
+	gw := &reportGateway{}
+	srv := gw.server(t, primary)
+	defer srv.Close()
+	p := reportPusher(t, srv, primary, node)
+
+	home := t.TempDir()
+	siblingConv := "11111111-1111-1111-1111-111111111111"
+	ownConv := "22222222-2222-2222-2222-222222222222"
+	writeTranscript := func(conv, content string) {
+		t.Helper()
+		dir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", conv, ".system_generated", "logs")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "transcript.jsonl"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Sibling job already wrote usage in the shared agyHome (and even has a newer mtime).
+	siblingLine := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T01:00:00Z","model":"gemini-4-neon","content":"sibling","input_tokens":9999,"output_tokens":8888}` + "\n"
+	ownLine := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T01:05:00Z","model":"gemini-4-neon","content":"own","input_tokens":120,"output_tokens":34}` + "\n"
+	writeTranscript(ownConv, ownLine)
+	writeTranscript(siblingConv, siblingLine+`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T01:06:00Z","model":"gemini-4-neon","content":"sibling2","input_tokens":7777,"output_tokens":6666}`+"\n")
+
+	st := &r2{}
+	st.stageHome("agy", home)
+	j := &Job{
+		e: &Executor{cfg: Config{
+			Pusher:          p,
+			BootID:          "boot12345678",
+			Now:             time.Now,
+			UsageAckTimeout: 5 * time.Second,
+			Logf:            func(string, ...any) {},
+		}},
+		g:         &proto.Grant{Kind: proto.JobKindAgent, JobID: "job-acp-own", LeaseEpoch: 1, Attempt: 1},
+		in:        proto.AgentGrantInputs{Engine: "agy", DriverKind: "acp", Model: "gemini-4-neon"},
+		localTerm: "a-acp-own",
+		ctx:       context.Background(),
+		started:   time.Now().Add(-time.Second),
+		r2:        st,
+	}
+
+	// Before session/new binds ownConv, ACP must wait instead of latching onto siblingConv.
+	if _, err := j.tailUsage(false); err != nil {
+		t.Fatalf("pre-bind tailUsage: %v", err)
+	}
+	if j.nativeSessionID() != "" || st.agyTailer != nil || st.usageLines != 0 {
+		t.Fatalf("pre-bind latched prematurely: sid=%q tailer=%v lines=%d", j.nativeSessionID(), st.agyTailer != nil, st.usageLines)
+	}
+
+	// Once session/new binds ownConv, tailing reads strictly ownConv and never siblingConv.
+	j.bindNativeSession(ownConv)
+	if !j.drainUsage() {
+		t.Fatal("drainUsage returned false")
+	}
+	if err := p.FlushTerminal(context.Background(), j.localTerm); err != nil {
+		t.Fatalf("FlushTerminal: %v", err)
+	}
+	if j.nativeSessionID() != ownConv || st.usageLines != 1 {
+		t.Fatalf("post-bind state: sid=%q lines=%d, want %q / 1", j.nativeSessionID(), st.usageLines, ownConv)
+	}
+	for _, body := range gw.sent() {
+		var push proto.AgentEventsPush
+		if err := json.Unmarshal(body, &push); err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range push.Events {
+			if ev.Kind.Detail.NativeSessionID == nil || *ev.Kind.Detail.NativeSessionID != ownConv {
+				t.Fatalf("cross-task leak: native_session_id = %v, want %q", ev.Kind.Detail.NativeSessionID, ownConv)
+			}
+		}
+	}
+}
+
+func TestJobTailCodexAppServerUsesBoundThreadInSharedHome(t *testing.T) {
+	_, primary, _ := ed25519.GenerateKey(rand.Reader)
+	_, node, _ := ed25519.GenerateKey(rand.Reader)
+	gw := &reportGateway{}
+	srv := gw.server(t, primary)
+	defer srv.Close()
+	p := reportPusher(t, srv, primary, node)
+
+	home := t.TempDir()
+	sessionsDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "22")
+	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	siblingID := "019b0000-0000-7000-8000-111111111111"
+	ownID := "019b0000-0000-7000-8000-222222222222"
+	mkRollout := func(id string, outTok int) {
+		t.Helper()
+		content := `{"timestamp":"2026-12-22T01:00:00Z","type":"turn_context","payload":{"model":"gpt-6.3-astra"}}` + "\n" +
+			`{"timestamp":"2026-12-22T01:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":` + string(rune('0'+outTok)) + `}}}}` + "\n"
+		p := filepath.Join(sessionsDir, "rollout-2026-12-22T01-00-00-"+id+".jsonl")
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkRollout(ownID, 3)
+	mkRollout(siblingID, 9)
+
+	st := &r2{}
+	st.stageHome("codex", home)
+	j := &Job{
+		e: &Executor{cfg: Config{
+			Pusher:          p,
+			BootID:          "boot12345678",
+			Now:             time.Now,
+			UsageAckTimeout: 5 * time.Second,
+			Logf:            func(string, ...any) {},
+		}},
+		g:         &proto.Grant{Kind: proto.JobKindAgent, JobID: "job-codex-own", LeaseEpoch: 1, Attempt: 1},
+		in:        proto.AgentGrantInputs{Engine: "codex", DriverKind: "codex_appserver", Model: "gpt-6.3-astra"},
+		localTerm: "a-codex-own",
+		ctx:       context.Background(),
+		started:   time.Now().Add(-time.Second),
+		r2:        st,
+	}
+
+	if _, err := j.tailUsage(false); err != nil {
+		t.Fatalf("pre-bind tailUsage: %v", err)
+	}
+	if j.nativeSessionID() != "" || st.codexTailer != nil || st.usageLines != 0 {
+		t.Fatalf("pre-bind latched prematurely: sid=%q tailer=%v lines=%d", j.nativeSessionID(), st.codexTailer != nil, st.usageLines)
+	}
+	j.bindNativeSession(ownID)
+	if !j.drainUsage() {
+		t.Fatal("drainUsage returned false")
+	}
+	if j.nativeSessionID() != ownID || st.usageLines != 1 {
+		t.Fatalf("post-bind state: sid=%q lines=%d, want %q / 1", j.nativeSessionID(), st.usageLines, ownID)
+	}
+}
+
 type labelCaptureHerdr struct {
 	req RunTerminalReq
 }

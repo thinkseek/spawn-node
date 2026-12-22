@@ -26,6 +26,7 @@ type Spec struct {
 	Kind, Prompt, Model, Cwd, Self, Runtime string
 	OneShot                                 bool
 	slot                                    func(context.Context, bool)
+	onSession                               func(string)
 }
 
 // engineStream is the narrow deadline-capable byte stream the driver reads
@@ -322,6 +323,9 @@ func (d *streamDriver) run() error {
 	if d.codec.needsInit() {
 		if err := d.initialize(scan); err != nil {
 			return err
+		}
+		if d.thread != "" && d.onSession != nil {
+			d.onSession(d.thread)
 		}
 	}
 	d.Stream.SetReadDeadline(time.Time{})
