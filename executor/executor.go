@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1381,8 +1383,15 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 		e.cfg.Watchdog.Remove(j.id)
 		e.cfg.Watchdog.Unwatch(j.id)
 	}
-	if _, isL0 := j.backing.(Tmpfs); isL0 && peakMB > 0 {
-		meta.TmpfsPeakMB = peakMB
+	switch j.backing.(type) {
+	case Tmpfs:
+		if peakMB > 0 {
+			meta.TmpfsPeakMB = peakMB
+		}
+	case Dir:
+		if mb := dirUsedMB(p.plan.Slot); mb > 0 {
+			meta.TmpfsPeakMB = mb
+		}
 	}
 	j.setPhase("collecting")
 	o := proc.Outcome()
@@ -1420,6 +1429,34 @@ func (j *Job) launch(p *prepared, cleanups *[]func(), meta result.Meta) {
 			j.logf("gate times: %v", err)
 		}
 	}
+}
+
+// dirUsedMB returns the total regular-file bytes inside root rounded up to MiB
+// (clamped to proto.MaxTmpfsBudgetMB) so L1 (scratch_mb) spills report real
+// workspace peak usage for single-step adaptive L0 sizing.
+func dirUsedMB(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		if info, err := d.Info(); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			if info.Size() > math.MaxInt64-total {
+				total = math.MaxInt64
+				return fs.SkipAll
+			}
+			total += info.Size()
+		}
+		return nil
+	})
+	if total <= 0 {
+		return 0
+	}
+	const mib = int64(1) << 20
+	if total > math.MaxInt64-(mib-1) {
+		return proto.MaxTmpfsBudgetMB
+	}
+	return min((total+mib-1)>>20, proto.MaxTmpfsBudgetMB)
 }
 
 // OverflowPct is how full a gate's tmpfs is, at least, when a failure

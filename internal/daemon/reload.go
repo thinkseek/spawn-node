@@ -42,7 +42,7 @@ var reloadableKeys = map[string]bool{
 // sent before the next beat (SetSpec/SetPools).
 var specKeys = map[string]bool{
 	"labels": true, "resources_total": true, "capacities_total": true, "versions": true, "agent_engines": true,
-	"tmpfs_budget_mb": true, "agent_engine_homes": true, // the homes decide the engine pools and the jail
+	"tmpfs_budget_mb": true, "gate_cap_mb": true, "agent_engine_homes": true, // the homes decide the engine pools and the jail
 	"agent_engine_models": true, // advertised so admission matches the models the node runs
 }
 
