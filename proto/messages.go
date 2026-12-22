@@ -306,6 +306,9 @@ type Ack struct {
 	// GateToolchain is the optional control-plane Gate Toolchain push offer;
 	// nil means no offer.
 	GateToolchain *GateToolchainOffer `json:"gate_toolchain,omitempty"`
+	// RawArchivePubKey is the optional non-secret SRW1 X25519 recipient public
+	// key ("srw1pub_...") for source-encrypted verbatim raw session archival.
+	RawArchivePubKey string `json:"raw_archive_pubkey,omitempty"`
 }
 
 // ArtifactURL is one input a grant names.

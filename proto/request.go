@@ -77,6 +77,15 @@ func signedBodyOf(method, target string, body []byte) ([]byte, error) {
 		if len(body)-i-1 > MaxResultLog {
 			return nil, errors.New("result log over 32 MiB")
 		}
+	} else if target == RawSessionSegmentsPath {
+		i := bytes.IndexByte(body, '\n')
+		if i < 0 {
+			return nil, errors.New("raw session body: no metadata line")
+		}
+		signed = body[:i]
+		if len(body)-i-1 > MaxRawSessionCiphertextBytes {
+			return nil, errors.New("raw session ciphertext over 16 MiB")
+		}
 	}
 	if len(signed) > limit {
 		return nil, fmt.Errorf("body of %d bytes is over the %d-byte cap", len(signed), limit)
