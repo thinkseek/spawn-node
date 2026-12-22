@@ -63,9 +63,10 @@ type TurnSession struct {
 	ready    chan struct{}
 	once     sync.Once
 
-	ringMu sync.Mutex
-	ring   []string
-	ringN  int
+	ringMu     sync.Mutex
+	ring       []string
+	ringCallID []string
+	ringN      int
 }
 
 // turnRingLines is the maximum number of redacted lines retained per direct
@@ -74,6 +75,19 @@ const (
 	turnRingLines = 64
 	turnRingBytes = 32 << 10
 )
+
+func compactRingLine(raw string, maxBytes int) string {
+	for _, part := range strings.Split(raw, "\n") {
+		s := strings.Join(strings.Fields(part), " ")
+		if s != "" {
+			if len(s) > maxBytes {
+				return TruncateUTF8(s, maxBytes) + "…"
+			}
+			return s
+		}
+	}
+	return ""
+}
 
 func (b *TerminalBridge) OpenTurnSession(id, launch, driver string, summary proto.NodeTerminalSummary) (*TurnSession, error) {
 	s := &TurnSession{bridge: b, id: id, launch: launch, driver: driver, summary: summary,
@@ -96,20 +110,59 @@ func (s *TurnSession) appendRing(e TurnItemEvent) {
 	default:
 		return
 	}
-	line := e.Item.Text
-	if line == "" {
-		line = e.Item.Kind
-		if e.Item.ToolName != "" {
-			line = e.Item.Kind + ": " + e.Item.ToolName
+	var line string
+	switch e.Item.Kind {
+	case "tool_call", "tool_result":
+		body := compactRingLine(e.Item.Text, 160)
+		if body == "" {
+			body = compactRingLine(e.Item.ToolName, 160)
+		}
+		if body == "" {
+			line = e.Item.Kind
+		} else {
+			line = e.Item.Kind + ": " + body
+		}
+	default:
+		line = e.Item.Text
+		if line == "" {
+			line = e.Item.Kind
+			if e.Item.ToolName != "" {
+				line = e.Item.Kind + ": " + compactRingLine(e.Item.ToolName, 160)
+			}
 		}
 	}
 	s.ringMu.Lock()
 	defer s.ringMu.Unlock()
+	// Deduplicate repeated tool_call updates or redundant tool_result echoes
+	// for the same CallID in place instead of printing the command twice.
+	if cid := e.Item.CallID; cid != "" && (e.Item.Kind == "tool_call" || e.Item.Kind == "tool_result") {
+		for i := len(s.ringCallID) - 1; i >= 0; i-- {
+			if s.ringCallID[i] != cid {
+				continue
+			}
+			if e.Item.Kind == "tool_call" && s.ring[i] == line {
+				return
+			}
+			if e.Item.Kind == "tool_result" && e.Item.Text == "" {
+				label := compactRingLine(e.Item.ToolName, 160)
+				if label == "" {
+					label = strings.TrimPrefix(s.ring[i], "tool_call: ")
+				}
+				updated := "tool_done: " + label
+				s.ringN += len(updated) - len(s.ring[i])
+				s.ring[i] = updated
+				return
+			}
+			break
+		}
+	}
 	s.ring = append(s.ring, line)
+	s.ringCallID = append(s.ringCallID, e.Item.CallID)
 	s.ringN += len(line)
 	for len(s.ring) > turnRingLines || s.ringN > turnRingBytes {
 		old := s.ring[0]
 		s.ring = s.ring[1:]
+		s.ringCallID = s.ringCallID[1:]
 		s.ringN -= len(old)
 		if s.ringN < 0 {
 			s.ringN = 0

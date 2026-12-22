@@ -327,6 +327,11 @@ func TestIsActionableHostProcess(t *testing.T) {
 		{"claude stream-json both flags space form", HostProcess{Comm: "claude", Argv: []string{"claude", "--output-format", "stream-json", "--input-format", "stream-json"}}, false},
 		{"claude input stream-json equals form", HostProcess{Comm: "claude", Argv: []string{"claude", "--input-format=stream-json"}}, false},
 		{"claude output stream-json equals form path exe", HostProcess{Comm: "claude", Argv: []string{"/usr/local/bin/claude", "--output-format=stream-json"}}, false},
+		{"codex app-server headless", HostProcess{Comm: "codex", Argv: []string{"/usr/local/bin/codex", "app-server"}}, false},
+		{"opencode serve daemon", HostProcess{Comm: "opencode", Argv: []string{"/usr/local/bin/opencode.exe", "serve", "--port", "4096"}}, false},
+		{"astergate tls proxy", HostProcess{Comm: "astergate-codex", Argv: []string{"/astergate-codex-tls"}}, false},
+		{"opencode bridge script", HostProcess{Comm: "python3", Argv: []string{"/usr/bin/python3", "/home/ckl/.local/bin/opencode-bridge.py"}}, false},
+		{"pa mcp-bridge daemon", HostProcess{Comm: "pa-harness", Argv: []string{"pa-harness", "mcp-bridge", "--socket", "/tmp/pa.sock"}}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
