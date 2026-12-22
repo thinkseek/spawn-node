@@ -2,6 +2,7 @@ package agentexec
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
@@ -28,7 +29,7 @@ func (j *Job) emitUsageReport(exitCode *int, wrapErr string) {
 		return
 	}
 	r := j.usageReport(exitCode, wrapErr)
-	ev, err := proto.BuildUsageReportEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, j.nativeSessID, r)
+	ev, err := proto.BuildUsageReportEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, j.nativeSessionID(), r)
 	if err != nil {
 		j.logf("usage report not built: %v", err)
 		return
@@ -163,6 +164,23 @@ func atoi64(s string) int64 {
 	return n
 }
 
+func (j *Job) bindNativeSession(sid string) {
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		return
+	}
+	j.mu.Lock()
+	j.nativeSessID = sid
+	j.mu.Unlock()
+}
+
+func (j *Job) nativeSessionID() string {
+	j.mu.Lock()
+	sid := j.nativeSessID
+	j.mu.Unlock()
+	return sid
+}
+
 func (j *Job) tailAgy(drain bool) (bool, error) {
 	st := j.r2
 	if st == nil || st.agyHome == "" || j.e.cfg.Pusher == nil {
@@ -175,7 +193,18 @@ func (j *Job) tailAgy(drain bool) (bool, error) {
 		}
 		resumeID := j.in.ResumeNativeSessionID
 		if resumeID == "" {
+			resumeID = j.nativeSessionID()
+		}
+		if resumeID == "" {
 			resumeID = st.session
+		}
+		// ACP always returns an exact sessionId from session/new before the
+		// first prompt; wait for it instead of scanning a shared agyHome.
+		if resumeID == "" && j.in.DriverKind == "acp" {
+			return true, nil
+		}
+		if resumeID != "" {
+			st.session = resumeID
 		}
 		st.agyTailer = agentobs.NewAgyTranscriptTailer(st.agyHome, started, resumeID)
 		if st.restored > 0 {
@@ -244,7 +273,18 @@ func (j *Job) tailCodex(drain bool) (bool, error) {
 		}
 		resumeID := j.in.ResumeNativeSessionID
 		if resumeID == "" {
+			resumeID = j.nativeSessionID()
+		}
+		if resumeID == "" {
 			resumeID = st.session
+		}
+		// Codex app-server always returns thread.id from thread/start; wait
+		// for it instead of scanning a shared codexHome.
+		if resumeID == "" && j.in.DriverKind == "codex_appserver" {
+			return true, nil
+		}
+		if resumeID != "" {
+			st.session = resumeID
 		}
 		st.codexTailer = agentobs.NewCodexTranscriptTailer(st.codexHome, started, resumeID)
 	}

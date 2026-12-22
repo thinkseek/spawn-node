@@ -23,7 +23,11 @@ func TestStructuredStreams(t *testing.T) {
 			defer p.Close()
 			p.SetDeadline(time.Now().Add(5 * time.Second))
 			d := &streamDriver{}
-			if err := d.Start(ctx, Spec{Stream: c, Kind: kind, Prompt: "start", OneShot: true}); err != nil {
+			gotSession := make(chan string, 1)
+			if err := d.Start(ctx, Spec{
+				Stream: c, Kind: kind, Prompt: "start", OneShot: true,
+				onSession: func(sid string) { gotSession <- sid },
+			}); err != nil {
 				t.Fatal(err)
 			}
 			defer d.Close()
@@ -54,6 +58,13 @@ func TestStructuredStreams(t *testing.T) {
 				}
 				expect("agent-mcp")
 				send(`{"id":2,"result":{"sessionId":"s","thread":{"id":"th"}}}`)
+				wantSession := "s"
+				if kind == "codex_appserver" {
+					wantSession = "th"
+				}
+				if got := <-gotSession; got != wantSession {
+					t.Fatalf("onSession = %q, want %q", got, wantSession)
+				}
 			}
 			expect("start")
 			if kind == "codex_appserver" {

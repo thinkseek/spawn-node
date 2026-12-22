@@ -489,6 +489,12 @@ func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration)
 	}
 	st.keep, st.pin = next, HomePin{}
 	st.stageHome(j.in.Engine, home)
+	if j.in.ResumeNativeSessionID == "" && (agyEngine(j.in.Engine) || codexEngine(j.in.Engine)) {
+		st.session = ""
+		j.mu.Lock()
+		j.nativeSessID = ""
+		j.mu.Unlock()
+	}
 	j.startKeepRenew()
 	j.resetAttempt()
 	j.appendLog(fmt.Sprintf("keep: entry %s refused (%s); failed over to %s", prev, k.out, next.lease.EntryID))
