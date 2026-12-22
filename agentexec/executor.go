@@ -25,6 +25,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/rawarchive"
 	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/tiers"
 )
@@ -172,6 +173,9 @@ type Config struct {
 	// StateDir, masked from the jail) caching verified unattended native
 	// session transcripts by content sha256.
 	NativeSessionDir string
+	// RawArchiver, when set, seals verbatim job wire logs, prompts, and
+	// ephemeral home transcripts with SRW1 before r2Done deletes them.
+	RawArchiver *rawarchive.Archiver
 	// HandoverPath is the PR-C2 hot-reload manifest
 	// (<state>/hot-reload-handover.json) written before a SIGUSR2/graceful
 	// handover and read by Adopt at the next startup.

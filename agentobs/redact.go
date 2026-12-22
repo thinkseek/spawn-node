@@ -1320,6 +1320,21 @@ func redactMetadataJSON(raw json.RawMessage) json.RawMessage {
 	}
 	out := bytes.TrimSuffix(b.Bytes(), []byte("\n"))
 	if len(out) > MaxMetadataBytes {
+		previewBudget := max(MaxMetadataBytes-128, 256)
+		preview := TruncateUTF8(string(out), previewBudget)
+		var wrapped bytes.Buffer
+		wenc := json.NewEncoder(&wrapped)
+		wenc.SetEscapeHTML(false)
+		if err := wenc.Encode(map[string]any{
+			"truncated":      true,
+			"original_bytes": len(out),
+			"preview":        preview,
+		}); err == nil {
+			res := bytes.TrimSuffix(wrapped.Bytes(), []byte("\n"))
+			if len(res) <= MaxMetadataBytes {
+				return json.RawMessage(res)
+			}
+		}
 		return json.RawMessage(`{"truncated":true}`)
 	}
 	return json.RawMessage(out)

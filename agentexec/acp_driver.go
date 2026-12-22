@@ -8,7 +8,7 @@ import (
 )
 
 // acpTextMax bounds the buffered assistant text of one ACP turn.
-const acpTextMax = 64 << 10
+const acpTextMax = 512 << 10
 
 // acpCodec implements the Agent Client Protocol wire dialect. It owns the
 // per-turn accumulation state; the streamDriver owns the turn lifecycle.
