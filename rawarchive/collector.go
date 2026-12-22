@@ -275,6 +275,12 @@ func (a *Archiver) scanRoot(ctx context.Context, root scanRoot, budget int) (int
 		if !root.match(relSlash, d.Name()) {
 			return nil
 		}
+		// Skip compact truncated transcript.jsonl when verbatim transcript_full.jsonl exists beside it.
+		if d.Name() == "transcript.jsonl" {
+			if _, serr := os.Lstat(filepath.Join(filepath.Dir(p), "transcript_full.jsonl")); serr == nil {
+				return nil
+			}
+		}
 		n, changed := a.syncFile(root, p, relSlash, budget-enqueued)
 		enqueued += n
 		if changed {
