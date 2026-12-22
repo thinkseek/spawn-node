@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
@@ -25,6 +26,7 @@ type Spec struct {
 	Stream                                  engineStream
 	Kind, Prompt, Model, Cwd, Self, Runtime string
 	OneShot                                 bool
+	RawWireLog                              io.WriteCloser
 	slot                                    func(context.Context, bool)
 	onSession                               func(string)
 }
@@ -130,6 +132,7 @@ type streamDriver struct {
 	queue          []string
 	receipts       map[string]TurnAck
 	pending        map[string]submission
+	wireMu         sync.Mutex
 }
 
 var _ StructuredDriver = (*streamDriver)(nil)
@@ -153,6 +156,9 @@ func (d *streamDriver) Start(ctx context.Context, s Spec) error {
 		defer close(d.events)
 		defer d.cancel()
 		defer d.Stream.Close()
+		if d.RawWireLog != nil {
+			defer d.RawWireLog.Close()
+		}
 		d.err = d.run()
 		if d.err != nil && d.ctx.Err() == nil {
 			if d.turn == "" {
@@ -220,7 +226,30 @@ func (d *streamDriver) ack(c submission, disposition, reason string) {
 }
 func (d *streamDriver) write(v object) error {
 	_ = d.Stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	return json.NewEncoder(d.Stream).Encode(v)
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	d.logWire("in", b)
+	_, err = d.Stream.Write(append(b, '\n'))
+	return err
+}
+
+func (d *streamDriver) logWire(dir string, rawLine []byte) {
+	if d.RawWireLog == nil || len(rawLine) == 0 {
+		return
+	}
+	rec, err := json.Marshal(map[string]any{
+		"ts_ms": time.Now().UnixMilli(),
+		"dir":   dir,
+		"frame": json.RawMessage(rawLine),
+	})
+	if err != nil {
+		return
+	}
+	d.wireMu.Lock()
+	_, _ = d.RawWireLog.Write(append(rec, '\n'))
+	d.wireMu.Unlock()
 }
 func (d *streamDriver) request(method string, params object) (string, error) {
 	d.requestID++
@@ -338,8 +367,10 @@ func (d *streamDriver) run() error {
 	go func() {
 		defer close(lines)
 		for scan.Scan() {
+			rawText := scan.Text()
+			d.logWire("out", []byte(rawText))
 			var m object
-			dec := json.NewDecoder(strings.NewReader(scan.Text()))
+			dec := json.NewDecoder(strings.NewReader(rawText))
 			dec.UseNumber()
 			if dec.Decode(&m) != nil {
 				return
