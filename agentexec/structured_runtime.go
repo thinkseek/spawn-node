@@ -157,17 +157,24 @@ func (j *Job) startStructuredSession(stream engineStream, pid int, r *jobRuntime
 			r.failed = true
 			return
 		}
+		var wireLog *os.File
+		if j.r2 != nil && j.r2.dir != "" {
+			if wf, werr := os.OpenFile(filepath.Join(j.r2.dir, rawWireLogFile), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); werr == nil {
+				wireLog = wf
+			}
+		}
 		spec := Spec{
-			Stream:    stream,
-			slot:      j.engineSlot,
-			onSession: j.bindNativeSession,
-			Kind:      j.in.DriverKind,
-			Prompt:    j.in.InitialPrompt,
-			Model:     j.in.Model,
-			Self:      j.r2Self(),
-			Runtime:   r.dir,
-			OneShot:   j.r2.unattended,
-			Cwd:       cmp.Or(j.r2.snapshotDir, filepath.Join(ScratchDir(j.r2.dir, j.r2.ask.Tier), "ws")),
+			Stream:     stream,
+			RawWireLog: wireLog,
+			slot:       j.engineSlot,
+			onSession:  j.bindNativeSession,
+			Kind:       j.in.DriverKind,
+			Prompt:     j.in.InitialPrompt,
+			Model:      j.in.Model,
+			Self:       j.r2Self(),
+			Runtime:    r.dir,
+			OneShot:    j.r2.unattended,
+			Cwd:        cmp.Or(j.r2.snapshotDir, filepath.Join(ScratchDir(j.r2.dir, j.r2.ask.Tier), "ws")),
 		}
 		d := &streamDriver{}
 		if err := d.Start(ctx, spec); err != nil {

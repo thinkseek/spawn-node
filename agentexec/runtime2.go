@@ -1000,6 +1000,10 @@ func (j *Job) r2Done() {
 	// continuing TurnSeq while the workspace is still present and before
 	// scratch/context cleanup and tier release. Best-effort.
 	j.pushFinalCheckpoint()
+	// Seal verbatim raw wire logs, prompt/brief, and Keep ephemeralHome
+	// transcripts with SRW1 into the durable encrypted spool BEFORE
+	// ContextDir or ephemeralHome is deleted.
+	j.captureRawJobArtifacts()
 	id := j.g.JobID + "." + strconv.FormatUint(j.g.LeaseEpoch, 10)
 	if j.e.cfg.Watchdog != nil {
 		j.e.cfg.Watchdog.Unwatch(id)

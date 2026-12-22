@@ -114,6 +114,10 @@ type Config struct {
 	// self-draining for unready_reasons (only suppressed on graceful shutdown
 	// drain), so a broken toolchain can always receive its repair push.
 	OnGateToolchainOffer func(offer proto.GateToolchainOffer)
+	// OnRawArchivePubKey receives a signed 200 answer's optional non-secret
+	// SRW1 recipient public key (`raw_archive_pubkey`) for source-encrypted
+	// verbatim raw session archival.
+	OnRawArchivePubKey func(pubkey string)
 	// GateToolchainReport fills the beat's optional `gate_toolchain` block
 	// (nil omits it). Preserved across beat trimming; must not block.
 	GateToolchainReport func() *proto.GateToolchainBeat
@@ -1061,6 +1065,9 @@ func (l *Loop) beat(ctx context.Context, edge string) outcome {
 	}
 	if ack.GateToolchain != nil && l.cfg.OnGateToolchainOffer != nil && !l.isDraining() {
 		l.cfg.OnGateToolchainOffer(*ack.GateToolchain)
+	}
+	if ack.RawArchivePubKey != "" && l.cfg.OnRawArchivePubKey != nil {
+		l.cfg.OnRawArchivePubKey(ack.RawArchivePubKey)
 	}
 	if l.cfg.OnAck != nil {
 		l.cfg.OnAck()

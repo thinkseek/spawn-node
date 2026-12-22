@@ -115,6 +115,9 @@ type Archiver struct {
 
 	wakeCh chan struct{}
 	logf   func(format string, a ...any)
+
+	cursorMu sync.Mutex
+	cursors  map[string]fileCursor
 }
 
 // NewArchiver initializes a durable SRW1 spool and incremental host collector.
@@ -141,6 +144,7 @@ func NewArchiver(opts UploaderOptions) (*Archiver, error) {
 		spoolCapBytes: capBytes,
 		wakeCh:        make(chan struct{}, 1),
 		logf:          logf,
+		cursors:       map[string]fileCursor{},
 	}
 	if opts.Config != nil && strings.TrimSpace(opts.Config.PublicKey) != "" {
 		pk, err := ParsePublicKey(opts.Config.PublicKey)
@@ -152,6 +156,7 @@ func NewArchiver(opts UploaderOptions) (*Archiver, error) {
 	if err := os.MkdirAll(a.spoolDir, 0o700); err != nil {
 		return nil, err
 	}
+	a.loadCursors()
 	return a, nil
 }
 
@@ -323,16 +328,28 @@ func (a *Archiver) EnqueueFile(in SegmentInput, filePath string) error {
 	return nil
 }
 
-// Run drives periodic encrypted spool uploads until ctx is canceled.
+// Run drives both periodic host-wide incremental session collection and encrypted spool upload.
 func (a *Archiver) Run(ctx context.Context) {
 	if a == nil {
 		<-ctx.Done()
 		return
 	}
+	scanInterval := a.opts.ScanInterval
+	if scanInterval <= 0 {
+		if a.opts.Config != nil && a.opts.Config.ScanIntervalSec > 0 {
+			scanInterval = time.Duration(a.opts.Config.ScanIntervalSec) * time.Second
+		} else {
+			scanInterval = DefaultScanInterval
+		}
+	}
+	scanTicker := time.NewTicker(scanInterval)
 	drainTicker := time.NewTicker(5 * time.Second)
+	defer scanTicker.Stop()
 	defer drainTicker.Stop()
 
+	// Kick one initial pass shortly after startup once a key is available.
 	if a.Enabled() {
+		a.ScanOnce(ctx)
 		a.DrainSpoolOnce(ctx)
 	}
 	for {
@@ -345,6 +362,11 @@ func (a *Archiver) Run(ctx context.Context) {
 			}
 		case <-drainTicker.C:
 			if a.Enabled() {
+				a.DrainSpoolOnce(ctx)
+			}
+		case <-scanTicker.C:
+			if a.Enabled() {
+				a.ScanOnce(ctx)
 				a.DrainSpoolOnce(ctx)
 			}
 		}

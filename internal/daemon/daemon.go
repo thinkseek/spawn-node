@@ -41,6 +41,7 @@ import (
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/power"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/rawarchive"
 	"github.com/thinkseek/spawn-node/result"
 	"github.com/thinkseek/spawn-node/sandbox"
 	"github.com/thinkseek/spawn-node/spec"
@@ -130,6 +131,7 @@ type Node struct {
 	Guardian       *agentexec.GuardianManager
 	AgentPusher    *agentobs.Pusher
 	TerminalBridge *agentobs.TerminalBridge
+	RawArchiver    *rawarchive.Archiver
 	AgentCursors   *agentobs.CursorStore
 	Router         *KindRouter
 	Submitter      *result.Submitter
@@ -962,6 +964,11 @@ func Run(ctx context.Context, o Options) error {
 		OnGateToolchainOffer: func(offer proto.GateToolchainOffer) {
 			n.gateToolchain.OnOffer(bg, offer)
 		},
+		OnRawArchivePubKey: func(pubkey string) {
+			if n.RawArchiver != nil {
+				n.RawArchiver.SetGatewayPublicKey(pubkey)
+			}
+		},
 		GateToolchainReport: n.gateToolchain.Beat,
 		LocalQuotasReport:   n.localQuota.Beat,
 	})
@@ -1018,6 +1025,9 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	if err := n.initRawArchiver(o, c, st.Dir, initCell, canon, primary, logf); err != nil {
+		return err
+	}
 	snapMaterializer, checkpointPusher := newHotReloadAdapters(o, n, primary, logf)
 	// A node with no spawn-hc configured that never recorded a launch
 	// owns no detached pane: it must not discover the host's spawn-hc
@@ -1072,6 +1082,7 @@ func Run(ctx context.Context, o Options) error {
 		OnFault:              n.MarkTelemetryDirty,
 		LaunchesPath:         launchesPath,
 		NativeSessionDir:     filepath.Join(st.Dir, "native-sessions"),
+		RawArchiver:          n.RawArchiver,
 		HandoverPath:         filepath.Join(st.Dir, hotreload.ManifestFile),
 		HandoverGrants:       n.Leases.SignedGrants,
 		SnapshotMaterializer: snapMaterializer,
@@ -1179,12 +1190,13 @@ func Run(ctx context.Context, o Options) error {
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(11)
+	wg.Add(12)
 	go func() { defer wg.Done(); n.reloadLoop(bg, o.Reload, o.ConfigPath) }()
 	go func() { defer wg.Done(); n.handoverLoop(bg, o.Handover, o.OnHandover) }()
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
 	go func() { defer wg.Done(); n.AgentPusher.Run(bg) }()
 	go func() { defer wg.Done(); n.TerminalBridge.Run(bg) }()
+	go func() { defer wg.Done(); n.RawArchiver.Run(bg) }()
 	go func() { defer wg.Done(); n.Guardian.Run(bg) }()
 	go func() { defer wg.Done(); n.Watchdog.Run(bg) }()
 	go func() { defer wg.Done(); n.gcLoop(bg, logf) }()

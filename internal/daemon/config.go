@@ -23,6 +23,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/gatetoolchain"
 	"github.com/thinkseek/spawn-node/internal/readiness"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/rawarchive"
 	"github.com/thinkseek/spawn-node/spec"
 )
 
@@ -107,8 +108,10 @@ type Config struct {
 	// engine_models). Reloadable.
 	AgentEngineModels map[string][]string `json:"agent_engine_models,omitempty"`
 	// Guardian configures the optional per-node Guardian agent lifecycle. Reloadable.
-	Guardian           *GuardianConfig `json:"guardian,omitempty"`
-	parsedDrainTimeout time.Duration   // populated by LoadConfig
+	Guardian *GuardianConfig `json:"guardian,omitempty"`
+	// RawArchive configures source-encrypted (SRW1) verbatim raw session archival.
+	RawArchive         *rawarchive.Config `json:"raw_archive,omitempty"`
+	parsedDrainTimeout time.Duration      // populated by LoadConfig
 	// configuredHomes is the engine homes as configured when
 	// AgentEngineHomes holds them as resolved (withHomes).
 	configuredHomes map[string]string
