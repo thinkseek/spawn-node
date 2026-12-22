@@ -1386,6 +1386,27 @@ func isActionableHostProcess(p HostProcess) bool {
 	if isClaudeHostProcess(p) && hasStreamJSONFormatFlag(p.Argv) {
 		return false
 	}
+	// Headless Codex JSON-RPC app-server, opencode background `serve` daemon,
+	// AsterGate TLS proxies, and local bridge scripts have no interactive TUI.
+	if matchAgentName(p.Comm) == "codex" || (exe != "" && matchAgentName(filepath.Base(exe)) == "codex") {
+		if hasExactArg(p.Argv, "app-server") {
+			return false
+		}
+	}
+	if matchAgentName(p.Comm) == "opencode" || (exe != "" && matchAgentName(filepath.Base(exe)) == "opencode") {
+		if hasExactArg(p.Argv, "serve") {
+			return false
+		}
+	}
+	if strings.HasPrefix(strings.ToLower(filepath.Base(exe)), "astergate-") {
+		return false
+	}
+	for _, a := range p.Argv {
+		base := strings.ToLower(filepath.Base(a))
+		if strings.Contains(base, "-bridge") {
+			return false
+		}
+	}
 	return true
 }
 

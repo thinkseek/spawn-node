@@ -91,6 +91,14 @@ func TestTurnSessionRingBufferBounded(t *testing.T) {
 	if s2.ringN > turnRingBytes {
 		t.Fatalf("ring exceeded byte cap: %d", s2.ringN)
 	}
+	// Duplicate tool_call updates & empty-text tool_result fold in place as single-line compact entries.
+	s3 := &TurnSession{}
+	s3.appendRing(TurnItemEvent{Item: TurnItem{Kind: "tool_call", CallID: "c1", ToolName: "python3 -c '\nimport os\nprint(1)\n'"}})
+	s3.appendRing(TurnItemEvent{Item: TurnItem{Kind: "tool_call", CallID: "c1", ToolName: "python3 -c '\nimport os\nprint(1)\n'"}})
+	s3.appendRing(TurnItemEvent{Item: TurnItem{Kind: "tool_result", CallID: "c1", ToolName: "python3 -c '\nimport os\nprint(1)\n'"}})
+	if got := s3.ringText(); got != "tool_done: python3 -c '" {
+		t.Fatalf("folded tool ring = %q, want %q", got, "tool_done: python3 -c '")
+	}
 }
 
 func TestRuntimeMultiplex(t *testing.T) {
