@@ -1003,6 +1003,25 @@ func TestAutoGateCapMB(t *testing.T) {
 	}
 }
 
+func TestCairnL0BudgetCrossRepoInvariants(t *testing.T) {
+	for _, grant := range []int32{4096, 8192, 12288, 16384, 20480, 40960, 81920} {
+		usable := SpawnL0BudgetUsableTmpfsMb(grant, HeadroomMB)
+		floor := SpawnL0BudgetFittedMinFreeGb(grant, HeadroomMB, DefaultMinFreeGB)
+		if FloorOverCap(int64(floor), int64(usable)) {
+			t.Fatalf("grant=%d floor=%d exceeds usable=%d", grant, floor, usable)
+		}
+		if rt := SpawnL0BudgetUsableTmpfsMb(SpawnL0BudgetGrantForUsableMb(usable, HeadroomMB), HeadroomMB); rt != usable {
+			t.Fatalf("round-trip usable mismatch for grant=%d: got %d want %d", grant, rt, usable)
+		}
+	}
+	if got := SpawnL0BudgetAdaptiveGateGrantMb(0, 4096, HeadroomMB); got != 12288 {
+		t.Fatalf("4 GiB overflow escalation = %d, want 12288", got)
+	}
+	if got := SpawnL0BudgetAdaptiveGateGrantMb(0, 8192, HeadroomMB); got != 12288 {
+		t.Fatalf("8 GiB dead-zone overflow escalation = %d, want 12288", got)
+	}
+}
+
 func TestDynamicGrantMountSizingAndAutoCap(t *testing.T) {
 	h := newHarness(t)
 	if err := h.exec.cfg.Budget.SetTotal(983040); err != nil {

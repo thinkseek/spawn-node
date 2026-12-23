@@ -447,14 +447,14 @@ func (e *Executor) Charge(g *proto.Grant) int64 {
 }
 
 // AutoGateCapMB derives the effective gate tmpfs ceiling from tmpfs_budget_mb
-// when gate_cap_mb is 0 (auto): returns tmpfsBudgetMB - HeadroomMB whenever
-// the budget can hold HeadroomMB plus at least DefaultMinFreeGB (12 GiB total,
-// including budgets above DefaultGateCapMB + HeadroomMB), else DefaultGateCapMB.
+// when gate_cap_mb is 0 (auto): delegates to the Cairn-verified SSOT
+// (`spec/cairn/l0_budget.ca` -> `l0_budget_verified.go`) for all int32-range
+// budgets (up to 2 PB), keeping lossless int64 fallback above math.MaxInt32.
 func AutoGateCapMB(tmpfsBudgetMB int64) int64 {
-	if tmpfsBudgetMB > DefaultGateCapMB+HeadroomMB {
-		return tmpfsBudgetMB - HeadroomMB
+	if tmpfsBudgetMB >= math.MinInt32 && tmpfsBudgetMB <= math.MaxInt32 {
+		return int64(SpawnL0BudgetAutoGateCapMb(int32(tmpfsBudgetMB)))
 	}
-	if tmpfsBudgetMB > HeadroomMB && tmpfsBudgetMB-HeadroomMB >= DefaultMinFreeGB*1024 {
+	if tmpfsBudgetMB > DefaultGateCapMB+HeadroomMB {
 		return tmpfsBudgetMB - HeadroomMB
 	}
 	return DefaultGateCapMB
@@ -465,12 +465,20 @@ func AutoGateCapMB(tmpfsBudgetMB int64) int64 {
 // names both usable cap and HeadroomMB; the node's gate_cap_mb is strictly
 // an upper ceiling on mountMB, never a refusal floor.
 func resolveL0Budget(g *proto.Grant, capMB int64) (chargeMB, mountMB int64) {
-	if v, ok := g.Cost["tmpfs_mb"]; ok && v > 0 {
-		usable := v - HeadroomMB
+	costMB, ok := g.Cost["tmpfs_mb"]
+	hasCost := ok && costMB > 0
+	if capMB >= math.MinInt32 && capMB <= math.MaxInt32 &&
+		costMB >= math.MinInt32 && costMB <= math.MaxInt32 &&
+		(hasCost || capMB <= math.MaxInt32-HeadroomMB) {
+		out := SpawnL0BudgetResolveL0Budget(hasCost, int32(costMB), int32(capMB))
+		return int64(out.ChargeMb), int64(out.MountMb)
+	}
+	if hasCost {
+		usable := costMB - HeadroomMB
 		if usable <= 0 {
-			usable = v
+			usable = costMB
 		}
-		return v, min(capMB, usable)
+		return costMB, min(capMB, usable)
 	}
 	if capMB > proto.MaxTmpfsBudgetMB-HeadroomMB {
 		return proto.MaxTmpfsBudgetMB + 1, capMB
@@ -540,6 +548,10 @@ func (Dir) isBacking()   {}
 // fit a capMB MiB cap (F4), without the overflow floorGB*1024 has for a
 // grant's huge SPAWN_GATE_MIN_FREE_GB.
 func FloorOverCap(floorGB, capMB int64) bool {
+	if floorGB >= math.MinInt32 && floorGB <= math.MaxInt32 &&
+		capMB >= math.MinInt32 && capMB <= math.MaxInt32 {
+		return SpawnL0BudgetFloorOverCap(int32(floorGB), int32(capMB))
+	}
 	return floorGB > capMB/1024
 }
 
