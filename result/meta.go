@@ -192,6 +192,84 @@ type Meta struct {
 	AgentReturn   *AgentReturn            `json:"agent_return,omitempty"`
 }
 
+// OutcomeKind classifies m's §6.2 wire outcome through the Cairn-verified
+// kernel shared with `thinkseek/spawn` (`spec/cairn/result_outcome.ca`).
+func (m Meta) OutcomeKind() SpawnResultOutcomeOutcomeKind {
+	wrapperField := SpawnResultOutcomeWrapperFieldAbsent
+	if m.WrapperError != "" {
+		wrapperField = SpawnResultOutcomeWrapperFieldPresent
+	}
+	processStatus := SpawnResultOutcomeProcessStatusNeither
+	switch {
+	case m.ExitCode != nil && m.Signal != nil:
+		processStatus = SpawnResultOutcomeProcessStatusBoth
+	case m.ExitCode != nil:
+		processStatus = SpawnResultOutcomeProcessStatusExited
+	case m.Signal != nil:
+		processStatus = SpawnResultOutcomeProcessStatusSignalled
+	}
+	var exitCode int64
+	if m.ExitCode != nil {
+		exitCode = int64(*m.ExitCode)
+	}
+	return SpawnResultOutcomeClassifyWireOutcome(SpawnResultOutcomeResultWireInput{
+		TimedOut:      m.TimedOut,
+		SelfFenced:    m.SelfFenced,
+		WrapperField:  wrapperField,
+		ProcessStatus: processStatus,
+		ExitCode:      exitCode,
+	})
+}
+
+// ClassifyWrapperKind maps a wire `wrapper_error` token onto its Cairn-verified
+// closed enum discriminant (exact parity with Rust `WrapperErrorKind::classify`).
+func ClassifyWrapperKind(code string) SpawnResultOutcomeWrapperKind {
+	switch code {
+	case WrapTmpfsBudgetExceeded:
+		return SpawnResultOutcomeWrapperKindTmpfsBudgetExceeded
+	case WrapScratchBudgetExceeded:
+		return SpawnResultOutcomeWrapperKindScratchBudgetExceeded
+	case WrapAgentDrained:
+		return SpawnResultOutcomeWrapperKindAgentDrained
+	case WrapPaneKilled:
+		return SpawnResultOutcomeWrapperKindPaneKilled
+	case WrapFetchFailed:
+		return SpawnResultOutcomeWrapperKindFetchFailed
+	case WrapDigestMismatch:
+		return SpawnResultOutcomeWrapperKindDigestMismatch
+	case WrapInputsMissing:
+		return SpawnResultOutcomeWrapperKindInputsMissing
+	case WrapScenariosMismatch:
+		return SpawnResultOutcomeWrapperKindScenariosMismatch
+	case WrapRequiresNotHeld:
+		return SpawnResultOutcomeWrapperKindRequiresNotHeld
+	case WrapFloorOverCap:
+		return SpawnResultOutcomeWrapperKindFloorOverCap
+	case WrapMountFailed:
+		return SpawnResultOutcomeWrapperKindMountFailed
+	case WrapForbiddenPathReadable:
+		return SpawnResultOutcomeWrapperKindForbiddenPathReadable
+	case WrapCapDropFailed:
+		return SpawnResultOutcomeWrapperKindCapDropFailed
+	case WrapPopulateFailed:
+		return SpawnResultOutcomeWrapperKindPopulateFailed
+	case WrapSandboxFailed:
+		return SpawnResultOutcomeWrapperKindSandboxFailed
+	case WrapUnsupported:
+		return SpawnResultOutcomeWrapperKindUnsupportedKind
+	case WrapQuotaExhausted:
+		return SpawnResultOutcomeWrapperKindQuotaExhausted
+	case "rate_limited":
+		return SpawnResultOutcomeWrapperKindRateLimited
+	case "auth_failure":
+		return SpawnResultOutcomeWrapperKindAuthFailure
+	case "auth_revoked":
+		return SpawnResultOutcomeWrapperKindAuthRevoked
+	default:
+		return SpawnResultOutcomeWrapperKindUnknown
+	}
+}
+
 // Validate is upstream's ResultMeta::validate on a metadata line already
 // decoded: v 1; a job_id of upstream's form (isUpstreamJobID); a
 // verdict_raw of at most MaxVerdict bytes; seconds, stdout_bytes and log_bytes not negative,
@@ -216,18 +294,22 @@ func (m Meta) Validate() error {
 		return errors.New("meta: log_bytes over the limit, or stdout_bytes over log_bytes")
 	case !proto.IsLowerHex(m.LogSHA256, 64):
 		return errors.New("meta: log_sha256 is not 64 lowercase hex")
-	case m.ExitCode != nil && m.Signal != nil:
-		return errors.New("meta: both exit_code and signal")
-	case m.ExitCode != nil && (*m.ExitCode < 0 || *m.ExitCode > 255):
-		return errors.New("meta: exit_code out of 0..255")
 	case m.Signal != nil && (*m.Signal < 1 || *m.Signal > 128):
 		return errors.New("meta: signal out of 1..128")
-	case m.TimedOut && m.SelfFenced:
-		return errors.New("meta: both timed_out and self_fenced")
-	case !m.SelfFenced && m.WrapperError == "" && !m.TimedOut && m.Signal == nil && m.ExitCode == nil:
-		return errors.New("meta: no outcome")
 	case m.TmpfsPeakMB < 0 || m.TmpfsPeakMB > proto.MaxTmpfsBudgetMB:
 		return errors.New("meta: tmpfs_peak_mb out of bounds")
+	}
+	switch m.OutcomeKind() {
+	case SpawnResultOutcomeOutcomeKindInvalidTimedOutAndSelfFenced:
+		return errors.New("meta: both timed_out and self_fenced")
+	case SpawnResultOutcomeOutcomeKindInvalidExitAndSignal:
+		return errors.New("meta: both exit_code and signal")
+	case SpawnResultOutcomeOutcomeKindInvalidExitCode:
+		return errors.New("meta: exit_code out of 0..255")
+	case SpawnResultOutcomeOutcomeKindInvalidWrapperError:
+		return errors.New(`meta: an empty "wrapper_error"`)
+	case SpawnResultOutcomeOutcomeKindInvalidNoOutcome:
+		return errors.New("meta: no outcome")
 	}
 	if m.NativeSession != nil {
 		if err := m.NativeSession.Validate(); err != nil {
