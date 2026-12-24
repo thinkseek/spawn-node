@@ -340,6 +340,28 @@ func TestObserveProcessBlockedT3ClaudeAndPAResolved(t *testing.T) {
 	}
 }
 
+func TestObserveProcessDarwinHelpers(t *testing.T) {
+	line := `/Users/flora/.local/bin/agy acp --gemini-dir /Users/flora/.t3/userdata SECRET_TOKEN=sk-never-keep HOME=/Users/flora T3CODE_HOME=/Users/flora/.t3 T3CODE_THREAD_ID=mcp:launch:abc123 CLAUDE_CONFIG_DIR=/Users/flora/My Config/.claude`
+	got := parseDarwinPsEnv(line)
+	if got["HOME"] != "/Users/flora" || got["T3CODE_HOME"] != "/Users/flora/.t3" ||
+		got["T3CODE_THREAD_ID"] != "mcp:launch:abc123" || got["CLAUDE_CONFIG_DIR"] != "/Users/flora/My Config/.claude" {
+		t.Fatalf("parseDarwinPsEnv = %+v", got)
+	}
+	if _, leaked := got["SECRET_TOKEN"]; leaked {
+		t.Fatalf("parseDarwinPsEnv must ignore non-allowlisted keys: %+v", got)
+	}
+
+	tmp := t.TempDir()
+	rollout := filepath.Join(tmp, "rollout-2026-12-24T11-28-40-abc.jsonl")
+	writeFile(t, rollout, `{"type":"event_msg","payload":{"type":"task_started"}}`+"\n")
+	lsofOut := fmt.Sprintf("p1234\nf1\nn/dev/null\nf9\nn%s\nf10\nn%s\n", rollout, rollout)
+	paths := parseLsofPaths(lsofOut)
+	turns := turnsFromOpenPaths(paths, "codex", "t3_code")
+	if len(turns) != 1 || turns[0].status != "working" || turns[0].source != "t3_code" {
+		t.Fatalf("turnsFromOpenPaths(lsof) = %+v, want 1 working t3_code turn", turns)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {

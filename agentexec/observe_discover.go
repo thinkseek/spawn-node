@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -1318,7 +1319,11 @@ func (b *ObserveBackend) attachTmuxPolling(ctx context.Context, p TmuxPane, cols
 func defaultListHostProcesses(ctx context.Context) []HostProcess {
 	cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(cCtx, "ps", "-eo", "pid=,ppid=,rss=,comm=,args=").Output()
+	cols := "pid=,ppid=,rss=,comm=,args="
+	if runtime.GOOS == "darwin" {
+		cols = "pid=,ppid=,rss=,ucomm=,args="
+	}
+	out, err := exec.CommandContext(cCtx, "ps", "-eo", cols).Output()
 	if err != nil {
 		return nil
 	}
