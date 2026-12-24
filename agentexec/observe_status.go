@@ -24,7 +24,27 @@ var (
 	shellNames    = map[string]bool{"sh": true, "bash": true, "zsh": true, "fish": true, "dash": true, "ash": true, "ksh": true, "tcsh": true, "csh": true, "login": true, "su": true, "sudo": true, "env": true, "timeout": true, "stdbuf": true, "script": true, "caffeinate": true}
 	sidecarTokens = []string{"mcp-server", "mcp_server", "language_server", "language-server", "crashpad", "dbus-daemon", "gpg-agent", "ssh-agent", "keep-agent"}
 	blockedCues   = []string{"waiting for approval", "needs approval", "allow once", "等待确认"}
+	apiErrorCues  = [][2]string{
+		{"no eligible upstream account", "API 故障 (无可用账号/503)"},
+		{"\"no_account\"", "API 故障 (无可用账号/503)"},
+		{"api error: 503", "API 故障 (503)"},
+		{"api error: 502", "API 故障 (502)"},
+		{"api error: 401", "API 故障 (401 鉴权失败)"},
+		{"api error: 403", "API 故障 (403 鉴权拒绝)"},
+		{"authentication_error", "API 故障 (鉴权失败)"},
+		{"invalid x-api-key", "API 故障 (密钥无效)"},
+	}
 )
+
+func apiErrorActivity(text string) string {
+	lo := strings.ToLower(text)
+	for _, cue := range apiErrorCues {
+		if strings.Contains(lo, cue[0]) {
+			return cue[1]
+		}
+	}
+	return ""
+}
 
 type procIndex struct{ children map[uint32][]HostProcess }
 
@@ -213,13 +233,24 @@ func deriveTerminalStatusAndActivity(in statusInput) (*string, string, *string) 
 		}
 	}
 	hay := in.Title
+	screenTail := ""
 	if in.ScreenText != "" {
-		lines := strings.Split(strings.TrimSpace(stripANSI(in.ScreenText)), "\n")
-		hay += "\n" + strings.Join(lines[max(0, len(lines)-6):], "\n")
+		var nonEmpty []string
+		for _, ln := range strings.Split(stripANSI(in.ScreenText), "\n") {
+			if t := strings.TrimSpace(ln); t != "" {
+				nonEmpty = append(nonEmpty, t)
+			}
+		}
+		if len(nonEmpty) > 0 {
+			screenTail = strings.Join(nonEmpty[max(0, len(nonEmpty)-12):], "\n")
+			hay += "\n" + strings.Join(nonEmpty[max(0, len(nonEmpty)-6):], "\n")
+		}
 	}
 	switch {
 	case hasAnySubstr(strings.ToLower(hay), blockedCues):
 		return agentPtr, "blocked", activityPtr("等待确认")
+	case apiErrorActivity(screenTail) != "":
+		return agentPtr, "blocked", activityPtr(apiErrorActivity(screenTail))
 	case strings.ContainsAny(in.Title, spinnerRunes):
 		return agentPtr, "working", activityPtr(strings.TrimSpace(strings.TrimLeft(in.Title, spinnerRunes+" ")))
 	case agentName != "" || (cmd0 != "" && isShellComm(cmd0)) || (in.FgCommand != "" && isShellComm(in.FgCommand)):
@@ -233,6 +264,7 @@ func deriveTerminalStatusAndActivity(in statusInput) (*string, string, *string) 
 
 type transcriptEntry struct {
 	Type, Subtype, Status string
+	IsApiErrorMessage     bool `json:"isApiErrorMessage"`
 	Message               struct{ Content json.RawMessage }
 	ToolCalls             []struct {
 		Name string
@@ -264,8 +296,8 @@ func parseTranscriptActivity(agent, tail string) (string, string) {
 				continue
 			}
 			var blocks []struct {
-				Type, Name string
-				Input      json.RawMessage
+				Type, Name, Text string
+				Input            json.RawMessage
 			}
 			if json.Unmarshal(e.Message.Content, &blocks) == nil {
 				hasThinking, hasText := false, false
@@ -276,14 +308,23 @@ func parseTranscriptActivity(agent, tail string) (string, string) {
 							return toolCallStatus(blocks[j].Name, blocks[j].Input)
 						}
 					case "text":
+						if errAct := apiErrorActivity(blocks[j].Text); errAct != "" {
+							return "blocked", errAct
+						}
 						hasText = true
 					case "thinking":
 						hasThinking = true
 					}
 				}
+				if e.IsApiErrorMessage {
+					return "blocked", "API 故障"
+				}
 				if hasThinking && !hasText {
 					return "working", "思考中"
 				}
+			}
+			if e.IsApiErrorMessage {
+				return "blocked", "API 故障"
 			}
 			return "idle", "待命"
 		case "agy", "antigravity":
