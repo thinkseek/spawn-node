@@ -362,6 +362,94 @@ func TestObserveProcessDarwinHelpers(t *testing.T) {
 	}
 }
 
+func TestT3CodeControllableBridgeSendAndSnapshot(t *testing.T) {
+	root := t.TempDir()
+	procRoot := filepath.Join(root, "proc")
+	t3Home := filepath.Join(root, "t3")
+	sentFile := filepath.Join(root, "sent.txt")
+	argsFile := filepath.Join(root, "args.txt")
+
+	t3Bin := filepath.Join(t3Home, "runtime", "versions", "0.1.16", "t3")
+	if err := os.MkdirAll(filepath.Dir(t3Bin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" > %q
+if [ "$1" = "thread" ] && [ "$2" = "send" ]; then
+  cat > %q
+  exit 0
+fi
+if [ "$1" = "thread" ] && [ "$2" = "show" ]; then
+  echo "Thread: agy live"
+  echo "Assistant: ready to take commands"
+  exit 0
+fi
+exit 1
+`, argsFile, sentFile)
+	if err := os.WriteFile(t3Bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	threadID := "thread-live-agy-01"
+	logDir := filepath.Join(t3Home, "userdata", "logs", "provider")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(logDir, t3ProviderLogName(threadID)),
+		`[2026-12-24T02:27:00Z] {"event":{"provider":"antigravity","threadId":"`+threadID+`","kind":"request","payload":{"method":"session/prompt","status":"started"}}}`+"\n")
+
+	pidDir := filepath.Join(procRoot, "3001")
+	if err := os.MkdirAll(pidDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(pidDir, "environ"), "T3CODE_HOME="+t3Home+"\x00T3CODE_THREAD_ID="+threadID+"\x00")
+
+	be := NewObserveBackendWithOptions(ObserveOptions{
+		DiscoverHerdr: func() []string { return nil },
+		ListTmux:      func(context.Context) []TmuxPane { return nil },
+		ListProcesses: func(context.Context) []HostProcess {
+			return []HostProcess{
+				{PID: 3000, PPID: 1, Comm: "t3", Argv: []string{"t3", "serve"}},
+				{PID: 3001, PPID: 3000, Comm: "agy", Agent: "agy", Argv: []string{"agy", "acp"}},
+			}
+		},
+	})
+	be.procRoot = procRoot
+
+	ctx := context.Background()
+	rows, err := be.List(ctx)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("List = (%+v, %v), want 1 controllable t3_code row", rows, err)
+	}
+	row := rows[0]
+	if row.Labels[carrierLabelKey] != "t3_code" || row.Labels[controlLabelKey] == "observe_only" {
+		t.Fatalf("expected controllable t3_code labels (no observe_only), got %v", row.Labels)
+	}
+
+	snap, rpcE := be.Snapshot(ctx, row.Local, proto.BridgeScopeAll)
+	if rpcE != nil || snap == nil || snap.How == nil || *snap.How != "t3_code" || snap.RawText == nil || !strings.Contains(*snap.RawText, "ready to take commands") {
+		t.Fatalf("Snapshot = (%+v, %+v), want t3 thread show output", snap, rpcE)
+	}
+
+	res, rpcE := be.Rpc(ctx, row.Local, proto.BridgeScopeAll, proto.BridgeRpcCommand{Method: "terminal.send", Text: "check status now"})
+	if rpcE != nil || res == nil || res.Method != "terminal.send" || res.Turn == nil {
+		t.Fatalf("Rpc(terminal.send) = (%+v, %+v)", res, rpcE)
+	}
+	gotBody, err := os.ReadFile(sentFile)
+	if err != nil || string(gotBody) != "check status now" {
+		t.Fatalf("sent stdin = (%q, %v), want %q", string(gotBody), err, "check status now")
+	}
+	gotArgs, _ := os.ReadFile(argsFile)
+	if !strings.Contains(string(gotArgs), "thread send --base-dir "+t3Home+" "+threadID+" -") {
+		t.Fatalf("args = %q", string(gotArgs))
+	}
+
+	// Read-only viewer scope must still be rejected with 403 forbidden_external.
+	if _, rpcE := be.Rpc(ctx, row.Local, proto.BridgeScopeSpawnManagedOnly, proto.BridgeRpcCommand{Method: "terminal.send", Text: "nope"}); rpcE == nil || rpcE.Status != 403 {
+		t.Fatalf("viewer Rpc = %+v, want 403", rpcE)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
