@@ -85,6 +85,7 @@ type ObserveOptions struct {
 
 type ObserveBackend struct {
 	opts     ObserveOptions
+	procRoot string // only real process listings may consult host /proc
 	tmuxTurn atomic.Uint64
 }
 
@@ -126,16 +127,14 @@ func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
 	if opts.OpenPTY == nil {
 		opts.OpenPTY = openSystemPTY
 	}
+	procRoot := ""
 	if opts.ListProcesses == nil {
 		opts.ListProcesses = defaultListHostProcesses
-	}
-	customClaudeTail := opts.ReadClaudeTail != nil
-	if opts.ReadClaudeTail == nil {
-		opts.ReadClaudeTail = defaultReadClaudeTail
+		procRoot = "/proc"
 	}
 	if opts.ReadAgentTail == nil {
 		switch {
-		case customClaudeTail:
+		case opts.ReadClaudeTail != nil:
 			opts.ReadAgentTail = defaultReadAgentTail(opts.ReadClaudeTail)
 		case opts.DisableHostScan:
 			opts.ReadAgentTail = func(string, string) string { return "" }
@@ -143,7 +142,7 @@ func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
 			opts.ReadAgentTail = defaultReadAgentTail(nil)
 		}
 	}
-	return &ObserveBackend{opts: opts}
+	return &ObserveBackend{opts: opts, procRoot: procRoot}
 }
 
 type herdrListItem struct {
@@ -179,13 +178,17 @@ type herdrOscRaw struct {
 }
 
 func (b *ObserveBackend) List(ctx context.Context) ([]proto.NodeTerminalSummary, error) {
+	return b.list(ctx, true)
+}
+
+func (b *ObserveBackend) list(ctx context.Context, preview bool) ([]proto.NodeTerminalSummary, error) {
 	var procs []HostProcess
 	var pIdx *procIndex
 	if !b.opts.DisableHostScan {
 		procs = b.opts.ListProcesses(ctx)
 		pIdx = newProcIndex(procs)
 	}
-	herdrList, ownerPIDs := b.listHerdr(ctx, pIdx)
+	herdrList, ownerPIDs := b.listHerdr(ctx, pIdx, preview)
 	out := make([]proto.NodeTerminalSummary, 0, len(herdrList))
 	seen := make(map[string]bool, len(herdrList))
 	addUnique := func(s proto.NodeTerminalSummary) {
@@ -204,18 +207,7 @@ func (b *ObserveBackend) List(ctx context.Context) ([]proto.NodeTerminalSummary,
 			}
 			addUnique(b.tmuxToSummary(p, pIdx))
 		}
-		ppid := make(map[uint32]uint32, len(procs))
-		for _, p := range procs {
-			ppid[p.PID] = p.PPID
-		}
-		for _, p := range procs {
-			if !isActionableHostProcess(p) {
-				continue
-			}
-			if p.Agent != "" && !hasOwnedAncestor(p.PID, ownerPIDs, ppid) {
-				addUnique(b.procToSummary(p, fmt.Sprintf("proc-%d", p.PID), pIdx))
-			}
-		}
+		b.addProcesses(ctx, procs, pIdx, ownerPIDs, addUnique)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Local < out[j].Local })
 	if len(out) > proto.MaxTerminalsPerPush {
@@ -228,6 +220,21 @@ func (b *ObserveBackend) Snapshot(ctx context.Context, local string, scope proto
 	if !proto.IsSafeLocalTerminal(local) {
 		return nil, rpcErr(400, "invalid_params", "invalid local terminal address")
 	}
+	if strings.HasPrefix(local, "proc-") {
+		if scope == proto.BridgeScopeSpawnManagedOnly {
+			return nil, rpcErr(403, "forbidden_external", "viewer cannot inspect external host process "+local)
+		}
+		if b.opts.DisableHostScan {
+			return nil, rpcErr(404, "not_found", "host process not found")
+		}
+		rows, _ := b.list(ctx, false)
+		for _, row := range rows {
+			if row.Local == local && row.Labels[carrierLabelKey] == "process" {
+				return snapshotProc(row), nil
+			}
+		}
+		return nil, rpcErr(404, "not_found", "host process not found")
+	}
 	if sock := b.findHerdrSocketFor(ctx, local); sock != "" {
 		return b.snapshotHerdr(ctx, NewHerdrClient(sock), local, scope)
 	}
@@ -239,15 +246,6 @@ func (b *ObserveBackend) Snapshot(ctx context.Context, local string, scope proto
 						return nil, rpcErr(403, "forbidden_external", "viewer cannot inspect external tmux pane "+local)
 					}
 					return b.snapshotTmux(ctx, p)
-				}
-			}
-		} else if strings.HasPrefix(local, "proc-") {
-			for _, p := range b.opts.ListProcesses(ctx) {
-				if isActionableHostProcess(p) && p.Agent != "" && fmt.Sprintf("proc-%d", p.PID) == local {
-					if scope == proto.BridgeScopeSpawnManagedOnly {
-						return nil, rpcErr(403, "forbidden_external", "viewer cannot inspect external host process "+local)
-					}
-					return b.snapshotProc(p), nil
 				}
 			}
 		}
@@ -373,7 +371,7 @@ func (b *ObserveBackend) herdrForScoped(ctx context.Context, local string, scope
 	return c, item, nil
 }
 
-func (b *ObserveBackend) listHerdr(ctx context.Context, pIdx *procIndex) ([]proto.NodeTerminalSummary, map[uint32]bool) {
+func (b *ObserveBackend) listHerdr(ctx context.Context, pIdx *procIndex, preview bool) ([]proto.NodeTerminalSummary, map[uint32]bool) {
 	owners := map[uint32]bool{}
 	var out []proto.NodeTerminalSummary
 	for _, sock := range b.opts.DiscoverHerdr() {
@@ -395,11 +393,11 @@ func (b *ObserveBackend) listHerdr(ctx context.Context, pIdx *procIndex) ([]prot
 			if !isLocalTerminalAddr(local) {
 				continue
 			}
-			if it.PID != nil && *it.PID > 0 {
-				owners[*it.PID] = true
-			}
 			summary := herdrItemToSummaryWith(local, it, pIdx, b.opts.ReadAgentTail)
-			if summary.State.State == "live" && ctx.Err() == nil {
+			if summary.State.PID != nil {
+				owners[*summary.State.PID] = true
+			}
+			if preview && summary.State.State == "live" && ctx.Err() == nil {
 				readCtx, cancel := context.WithTimeout(ctx, herdrScreenPreviewTimeout)
 				raw, err := c.ReadTerminal(readCtx, local, herdrScreenPreviewReadLines)
 				cancel()
@@ -1337,7 +1335,10 @@ func defaultListHostProcesses(ctx context.Context) []HostProcess {
 			continue
 		}
 		comm, argv, agent := filepath.Base(f[3]), f[4:], ""
-		if !skipProcNames[strings.ToLower(comm)] {
+		if comm == "pa-harness" && slices.Contains(argv[1:], "serve") && !slices.Contains(argv[1:], "mcp-bridge") {
+			agent = "pa"
+		}
+		if agent == "" && !skipProcNames[strings.ToLower(comm)] {
 			agent = cmp.Or(matchAgentName(comm), matchAgentName(filepath.Base(argv[0])))
 			if agent == "" && (comm == "node" || comm == "bun" || strings.HasPrefix(comm, "python")) {
 				for _, a := range argv[1:] {
@@ -1354,14 +1355,15 @@ func defaultListHostProcesses(ctx context.Context) []HostProcess {
 	return procs
 }
 
-// isActionableHostProcess reports whether a bare host process is a
-// user-facing interactive agent that deserves a proc-* discovery entry.
-// Host infrastructure and headless RPC/ACP subprocesses are filtered out:
-// they have no interactive screen or PTY the viewer can act on. Applied at
-// the ListProcesses consumption boundary, so both the real `ps` lister and
-// injected mock listers receive the same filtering. herdr terminals and tmux
-// panes never pass through this helper and are unaffected.
+// A headless transport needs a bound turn before it can appear in inventory.
 func isActionableHostProcess(p HostProcess) bool {
+	return !isInfrastructure(p) && !isHeadlessAgent(p)
+}
+
+func isInfrastructure(p HostProcess) bool {
+	if isDefunctProc(p) {
+		return true
+	}
 	exe := ""
 	if len(p.Argv) > 0 {
 		exe = p.Argv[0]
@@ -1374,61 +1376,39 @@ func isActionableHostProcess(p HostProcess) bool {
 		strings.HasPrefix(exe, "/usr/libexec/"),
 		strings.HasPrefix(exe, "/sbin/"),
 		strings.HasPrefix(exe, "/usr/sbin/"):
-		return false
+		return true
 	}
-	// Headless ACP adapter: `agy acp [--gemini-dir ...]` speaks the Agent
-	// Client Protocol over stdio instead of presenting an interactive TUI.
-	if isAgyHostProcess(p) && hasExactArg(p.Argv, "acp") {
-		return false
+	if cmp.Or(p.Agent, matchAgentName(p.Comm), matchAgentName(filepath.Base(exe))) == "opencode" && slices.Contains(p.Argv, "serve") {
+		return true
 	}
-	// Headless pipe-RPC Claude Code subprocesses driven with stream-json on
-	// stdin/stdout (`--input-format stream-json`, `--output-format=...`).
-	if isClaudeHostProcess(p) && hasStreamJSONFormatFlag(p.Argv) {
-		return false
+	baseComm := strings.ToLower(filepath.Base(p.Comm))
+	baseExe := strings.ToLower(filepath.Base(exe))
+	if baseComm == "codex-code-mode" || baseExe == "codex-code-mode" ||
+		baseComm == "codex-linux-sandbox" || baseExe == "codex-linux-sandbox" {
+		return true
 	}
-	// Headless Codex JSON-RPC app-server, opencode background `serve` daemon,
-	// AsterGate TLS proxies, and local bridge scripts have no interactive TUI.
-	if matchAgentName(p.Comm) == "codex" || (exe != "" && matchAgentName(filepath.Base(exe)) == "codex") {
-		if hasExactArg(p.Argv, "app-server") {
-			return false
-		}
-	}
-	if matchAgentName(p.Comm) == "opencode" || (exe != "" && matchAgentName(filepath.Base(exe)) == "opencode") {
-		if hasExactArg(p.Argv, "serve") {
-			return false
-		}
-	}
-	if strings.HasPrefix(strings.ToLower(filepath.Base(exe)), "astergate-") {
-		return false
+	if strings.HasPrefix(baseExe, "astergate-") {
+		return true
 	}
 	for _, a := range p.Argv {
 		base := strings.ToLower(filepath.Base(a))
 		if strings.Contains(base, "-bridge") {
-			return false
-		}
-	}
-	return true
-}
-
-func isAgyHostProcess(p HostProcess) bool {
-	if matchAgentName(p.Comm) == "agy" {
-		return true
-	}
-	return len(p.Argv) > 0 && matchAgentName(filepath.Base(p.Argv[0])) == "agy"
-}
-
-func isClaudeHostProcess(p HostProcess) bool {
-	if matchAgentName(p.Comm) == "claude" {
-		return true
-	}
-	return len(p.Argv) > 0 && matchAgentName(filepath.Base(p.Argv[0])) == "claude"
-}
-
-func hasExactArg(argv []string, want string) bool {
-	for _, a := range argv {
-		if a == want {
 			return true
 		}
+	}
+	return false
+}
+
+func isHeadlessAgent(p HostProcess) bool {
+	switch cmp.Or(p.Agent, matchAgentName(p.Comm)) {
+	case "agy", "antigravity":
+		return slices.Contains(p.Argv, "acp")
+	case "claude":
+		return hasStreamJSONFormatFlag(p.Argv)
+	case "codex":
+		return slices.Contains(p.Argv, "app-server")
+	case "pa":
+		return true
 	}
 	return false
 }
@@ -1450,60 +1430,12 @@ func hasStreamJSONFormatFlag(argv []string) bool {
 	return false
 }
 
-func (b *ObserveBackend) procToSummary(p HostProcess, local string, pIdx *procIndex) proto.NodeTerminalSummary {
-	agent, status, activity := deriveTerminalStatusAndActivity(statusInput{
-		Alive: true, PID: p.PID, Cwd: p.Cwd, Title: p.Agent, Argv: p.Argv,
-		KnownAgent: p.Agent, Procs: pIdx, ReadAgentTail: b.opts.ReadAgentTail,
-	})
-	return proto.NodeTerminalSummary{
-		Local: local, Origin: proto.TerminalOrigin{Kind: "external"},
-		State: liveStateFromFields(true, int(p.PID), nil, nil, ""), Cwd: p.Cwd, Title: p.Agent,
-		Argv: p.Argv, Labels: map[string]string{carrierLabelKey: "process", controlLabelKey: "observe_only"},
-		Cols: 80, Rows: 24, Agent: agent, AgentStatus: status, CurrentActivity: activity,
-	}
-}
-
-func (b *ObserveBackend) snapshotProc(p HostProcess) *proto.RemoteRawSnapshot {
-	var body strings.Builder
-	fmt.Fprintf(&body, "Host agent process: %s (PID %d, RSS %d KiB)\n", p.Agent, p.PID, p.RSSKB)
-	if p.Cwd != "" {
-		fmt.Fprintf(&body, "CWD: %s\n", p.Cwd)
-	}
-	if len(p.Argv) > 0 {
-		fmt.Fprintf(&body, "Cmd: %s\n", strings.Join(redactArgv(p.Argv), " "))
-	}
-	if p.Agent == "claude" {
-		if tail := b.opts.ReadClaudeTail(p.Cwd); tail != "" {
-			body.WriteString("\n--- Recent output ---\n" + agentobs.RedactString(tail))
-		}
-	}
-	_, status, _ := deriveTerminalStatusAndActivity(statusInput{
-		Alive: true, PID: p.PID, Cwd: p.Cwd, Title: p.Agent, Argv: p.Argv,
-		KnownAgent: p.Agent, Procs: b.procIdx(context.Background()), ReadAgentTail: b.opts.ReadAgentTail,
-	})
-	txt, how, agent := body.String(), "screen", p.Agent
-	return &proto.RemoteRawSnapshot{
-		Local: fmt.Sprintf("proc-%d", p.PID), Origin: proto.TerminalOrigin{Kind: "external"},
-		State: liveStateFromFields(true, int(p.PID), nil, nil, ""), Cols: 80, Rows: 24,
-		Title: &agent, RawText: &txt, How: &how, Complete: true, Agent: &agent, AgentStatus: status,
-	}
-}
-
-func defaultReadClaudeTail(cwd string) string {
-	return readClaudeTailMaxAge(cwd, 0)
-}
-
 func readClaudeTailMaxAge(cwd string, maxAge time.Duration) string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" || cwd == "" {
 		return ""
 	}
-	slug := strings.Map(func(r rune) rune {
-		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			return r
-		}
-		return '-'
-	}, cwd)
+	slug := claudeProjectSlug(cwd)
 	dir := filepath.Join(home, ".claude", "projects", slug)
 	newest, _ := newestRegularInDir(dir, func(e os.DirEntry) string {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
@@ -1512,22 +1444,6 @@ func readClaudeTailMaxAge(cwd string, maxAge time.Duration) string {
 		return filepath.Join(dir, e.Name())
 	})
 	return readFileTailIfFresh(newest, maxAge)
-}
-
-func hasOwnedAncestor(pid uint32, owners map[uint32]bool, ppids map[uint32]uint32) bool {
-	seen := map[uint32]bool{}
-	for i, cur := 0, pid; i < 64 && cur > 1 && !seen[cur]; i++ {
-		if owners[cur] {
-			return true
-		}
-		seen[cur] = true
-		next, ok := ppids[cur]
-		if !ok || next == cur {
-			break
-		}
-		cur = next
-	}
-	return false
 }
 
 func redactArgv(argv []string) []string {
@@ -1644,4 +1560,13 @@ func mapHerdrError(err error) *proto.BridgeRpcError {
 		return rpcErr(503, "unavailable", err.Error())
 	}
 	return rpcErr(502, "internal", err.Error())
+}
+
+func claudeProjectSlug(cwd string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return '-'
+	}, cwd)
 }

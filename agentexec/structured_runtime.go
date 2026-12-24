@@ -158,7 +158,7 @@ func (j *Job) startStructuredSession(stream engineStream, pid int, r *jobRuntime
 			return
 		}
 		var wireLog *os.File
-		if j.r2 != nil && j.r2.dir != "" {
+		if j.r2 != nil && j.r2.dir != "" && j.e.cfg.RawArchiver != nil && j.e.cfg.RawArchiver.Enabled() {
 			if wf, werr := os.OpenFile(filepath.Join(j.r2.dir, rawWireLogFile), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); werr == nil {
 				wireLog = wf
 			}
@@ -178,6 +178,9 @@ func (j *Job) startStructuredSession(stream engineStream, pid int, r *jobRuntime
 		}
 		d := &streamDriver{}
 		if err := d.Start(ctx, spec); err != nil {
+			if wireLog != nil {
+				_ = wireLog.Close()
+			}
 			j.appendLog(err.Error())
 			r.failed = true
 			return

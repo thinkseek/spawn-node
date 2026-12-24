@@ -1858,3 +1858,75 @@ func TestDrainHandoffWaitsForRoom(t *testing.T) {
 		t.Fatalf("pushed %v, lost %d", r.got, r.pusher.UsageLost(term))
 	}
 }
+
+func TestR2EnvConfigDirsTempAndNoHostHomeLeak(t *testing.T) {
+	base := t.TempDir()
+	jobDir := filepath.Join(base, "job")
+	ephemeralHome := filepath.Join(jobDir, "home")
+	if err := os.MkdirAll(ephemeralHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Bare Keep ephemeral HOME (no settings.json directly in home): r2Env still
+	// exports CLAUDE_CONFIG_DIR=<home>/.claude and TMPDIR/TMP/TEMP=<scratch>/tmp.
+	st := &r2{dir: jobDir, ask: tiers.Ask{Tier: tiers.L1}}
+	st.stageHome("claude", ephemeralHome)
+	j := &Job{
+		e:         &Executor{cfg: Config{Home: "/daemon/home", Node: "n252", Path: "/usr/bin"}},
+		g:         &proto.Grant{JobID: "agent-env-1", LeaseEpoch: 1},
+		in:        proto.AgentGrantInputs{Engine: "claude"},
+		localTerm: "a-env1",
+		r2:        st,
+	}
+	_, envMap, err := j.buildWorkerEnv("/unused-tmp")
+	if err != nil {
+		t.Fatalf("buildWorkerEnv: %v", err)
+	}
+	wantTmp := filepath.Join(ScratchDir(jobDir, tiers.L1), "tmp")
+	if envMap["HOME"] != ephemeralHome || envMap["CLAUDE_CONFIG_DIR"] != filepath.Join(ephemeralHome, ".claude") {
+		t.Fatalf("claude env HOME=%q CLAUDE_CONFIG_DIR=%q", envMap["HOME"], envMap["CLAUDE_CONFIG_DIR"])
+	}
+	if envMap["TMPDIR"] != wantTmp || envMap["TMP"] != wantTmp || envMap["TEMP"] != wantTmp {
+		t.Fatalf("temp env TMPDIR=%q TMP=%q TEMP=%q, want %q", envMap["TMPDIR"], envMap["TMP"], envMap["TEMP"], wantTmp)
+	}
+
+	// Codex with a symlinked engine home: CODEX_HOME stays engine-visible under
+	// st.home while st.codexHome resolves only home (never a .codex symlink).
+	realHome := filepath.Join(base, "real-codex")
+	if err := os.MkdirAll(realHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symHome := filepath.Join(base, "sym-codex")
+	if err := os.Symlink(realHome, symHome); err != nil {
+		t.Fatal(err)
+	}
+	evilTarget := filepath.Join(base, "outside")
+	if err := os.MkdirAll(evilTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(evilTarget, filepath.Join(realHome, ".codex")); err != nil {
+		t.Fatal(err)
+	}
+	stCodex := &r2{dir: jobDir, ask: tiers.Ask{Tier: tiers.L1}}
+	stCodex.stageHome("codex", symHome)
+	resolvedReal, err := filepath.EvalSymlinks(realHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stCodex.codexDir != filepath.Join(symHome, ".codex") || stCodex.codexHome != filepath.Join(resolvedReal, ".codex") {
+		t.Fatalf("codexDir=%q codexHome=%q", stCodex.codexDir, stCodex.codexHome)
+	}
+	jCodex := &Job{
+		e:         &Executor{cfg: Config{Home: "/daemon/home", Node: "n252", Path: "/usr/bin"}},
+		g:         &proto.Grant{JobID: "agent-env-2", LeaseEpoch: 1},
+		in:        proto.AgentGrantInputs{Engine: "codex"},
+		localTerm: "a-env2",
+		r2:        stCodex,
+	}
+	_, cEnv, err := jCodex.buildWorkerEnv("/unused-tmp")
+	if err != nil {
+		t.Fatalf("buildWorkerEnv(codex): %v", err)
+	}
+	if cEnv["CODEX_HOME"] != filepath.Join(symHome, ".codex") || cEnv["HOME"] != symHome {
+		t.Fatalf("codex env HOME=%q CODEX_HOME=%q", cEnv["HOME"], cEnv["CODEX_HOME"])
+	}
+}

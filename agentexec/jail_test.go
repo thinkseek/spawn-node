@@ -29,7 +29,7 @@ func TestJailVersion(t *testing.T) {
 
 // The argv follows H5: ro root, pid namespace, no --new-session, no
 // --unshare-net; dirs masked with tmpfs, files with the empty file,
-// missing paths skipped and logged, symlinks masked at their target; the
+// missing paths skipped silently, symlinks masked at their target; the
 // writable binds last; the wrapper after "--".
 func TestJailArgv(t *testing.T) {
 	root := t.TempDir()
@@ -138,7 +138,7 @@ func TestJailArgv(t *testing.T) {
 	if strings.Index(s, "--bind "+home) < strings.Index(s, "--tmpfs "+homes) {
 		t.Error("the engine home is bound before its root is masked")
 	}
-	if len(logs) != 1 {
+	if len(logs) != 0 {
 		t.Errorf("skips logged: %q", logs)
 	}
 	l.Runtime = mk("data01/spawn-node/agent/job-12345678.3/runtime-test", true)

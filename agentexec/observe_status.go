@@ -232,15 +232,15 @@ func deriveTerminalStatusAndActivity(in statusInput) (*string, string, *string) 
 }
 
 type transcriptEntry struct {
-	Type, Status string
-	Message      struct{ Content json.RawMessage }
-	ToolCalls    []struct {
+	Type, Subtype, Status string
+	Message               struct{ Content json.RawMessage }
+	ToolCalls             []struct {
 		Name string
 		Args json.RawMessage
 	} `json:"tool_calls"`
 	Payload struct {
-		Type, Role, Name   string
-		Arguments, Command json.RawMessage
+		Type, Role, Name, Phase string
+		Arguments, Command      json.RawMessage
 	}
 }
 
@@ -257,6 +257,9 @@ func parseTranscriptActivity(agent, tail string) (string, string) {
 			if e.Type == "user" || e.Type == "progress" {
 				return "working", "思考中"
 			}
+			if e.Type == "system" && e.Subtype == "turn_duration" {
+				return "idle", "待命"
+			}
 			if e.Type != "assistant" {
 				continue
 			}
@@ -265,10 +268,21 @@ func parseTranscriptActivity(agent, tail string) (string, string) {
 				Input      json.RawMessage
 			}
 			if json.Unmarshal(e.Message.Content, &blocks) == nil {
+				hasThinking, hasText := false, false
 				for j := len(blocks) - 1; j >= 0; j-- {
-					if blocks[j].Type == "tool_use" && blocks[j].Name != "" {
-						return toolCallStatus(blocks[j].Name, blocks[j].Input)
+					switch blocks[j].Type {
+					case "tool_use":
+						if blocks[j].Name != "" {
+							return toolCallStatus(blocks[j].Name, blocks[j].Input)
+						}
+					case "text":
+						hasText = true
+					case "thinking":
+						hasThinking = true
 					}
+				}
+				if hasThinking && !hasText {
+					return "working", "思考中"
 				}
 			}
 			return "idle", "待命"
@@ -288,6 +302,10 @@ func parseTranscriptActivity(agent, tail string) (string, string) {
 		case "codex":
 			pt := strings.ToLower(strings.TrimSpace(e.Payload.Type))
 			switch {
+			case e.Type == "event_msg" && (pt == "turn_aborted" || pt == "task_failed" || pt == "turn_failed"):
+				return "idle", "待命"
+			case e.Type == "response_item" && (pt == "reasoning" || pt == "message" && e.Payload.Role == "assistant" && e.Payload.Phase == "commentary"):
+				return "working", "思考中"
 			case e.Type == "event_msg" && (pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "request_user_input"):
 				return "blocked", "等待确认"
 			case (e.Type == "event_msg" && (pt == "task_complete" || pt == "turn_complete")) || (e.Type == "response_item" && pt == "message" && e.Payload.Role == "assistant"):
@@ -390,10 +408,13 @@ func codexMatchesCwd(path, cwd string) bool {
 	_ = f.Close()
 	var meta struct{ Payload struct{ Cwd string } }
 	line, _, _ := bytes.Cut(buf[:n], []byte("\n"))
-	return json.Unmarshal(line, &meta) != nil || meta.Payload.Cwd == "" || filepath.Clean(meta.Payload.Cwd) == filepath.Clean(cwd)
+	return json.Unmarshal(line, &meta) == nil && meta.Payload.Cwd != "" && filepath.Clean(meta.Payload.Cwd) == filepath.Clean(cwd)
 }
 
 func readFileTailIfFresh(path string, maxAge time.Duration) string {
+	return readFileTail(path, maxAge, maxTranscriptTailBytes)
+}
+func readFileTail(path string, maxAge time.Duration, limit int64) string {
 	fi, err := os.Lstat(path)
 	if err != nil || !fi.Mode().IsRegular() || (maxAge > 0 && time.Since(fi.ModTime()) > maxAge) {
 		return ""
@@ -403,10 +424,10 @@ func readFileTailIfFresh(path string, maxAge time.Duration) string {
 		return ""
 	}
 	defer f.Close()
-	if fi.Size() > maxTranscriptTailBytes {
-		_, _ = f.Seek(-maxTranscriptTailBytes, io.SeekEnd)
+	if fi.Size() > limit {
+		_, _ = f.Seek(-limit, io.SeekEnd)
 	}
-	raw, _ := io.ReadAll(io.LimitReader(f, maxTranscriptTailBytes))
+	raw, _ := io.ReadAll(io.LimitReader(f, limit))
 	return string(raw)
 }
 

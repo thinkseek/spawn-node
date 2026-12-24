@@ -102,14 +102,14 @@ func TestUsageReportWireFollowsTheNegotiation(t *testing.T) {
 	j.ctx = context.Background()
 
 	// Old gateway (no features): nothing is sent.
-	j.emitUsageReport(nil, "")
+	j.emitUsageReport(j.usageReport(nil, ""))
 	if got := g.sent(); len(got) != 0 {
 		t.Fatalf("sent %d batches to a gateway that advertised nothing", len(got))
 	}
 
 	// New gateway: one report, for agy explicitly unavailable.
 	p.SetUsageReportEnabled(true)
-	j.emitUsageReport(nil, "")
+	j.emitUsageReport(j.usageReport(nil, ""))
 	got := g.sent()
 	if len(got) != 1 {
 		t.Fatalf("sent %d batches, want 1", len(got))
@@ -136,7 +136,7 @@ func TestUsageReportWireFollowsTheNegotiation(t *testing.T) {
 
 	// A re-send (duplicate delivery, a retry after a lost answer) keeps the
 	// same key, so the gateway deduplicates it.
-	j.emitUsageReport(nil, "")
+	j.emitUsageReport(j.usageReport(nil, ""))
 	got = g.sent()
 	if len(got) != 2 {
 		t.Fatalf("sent %d batches, want 2", len(got))
@@ -151,7 +151,7 @@ func TestUsageReportWireFollowsTheNegotiation(t *testing.T) {
 
 	// Rollback: the gateway stops advertising; the node stops sending.
 	p.SetUsageReportEnabled(false)
-	j.emitUsageReport(nil, "")
+	j.emitUsageReport(j.usageReport(nil, ""))
 	if got := g.sent(); len(got) != 2 {
 		t.Fatalf("sent after rollback: %d batches", len(got))
 	}

@@ -46,7 +46,13 @@ func (t *CodexTranscriptTailer) SessionID() string { return t.session }
 func (t *CodexTranscriptTailer) Offset() int64     { return t.offset }
 
 func (t *CodexTranscriptTailer) discover() (string, error) {
+	if fi, err := os.Lstat(t.homeDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: %s", ErrTranscript, t.homeDir)
+	}
 	sessionsDir := filepath.Join(t.homeDir, "sessions")
+	if fi, err := os.Lstat(sessionsDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: %s", ErrTranscript, sessionsDir)
+	}
 	cutoff := t.jobStart.Add(-agyDiscoverySkew)
 	var bestPath string
 	var bestMtime time.Time

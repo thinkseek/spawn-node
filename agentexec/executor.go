@@ -779,13 +779,12 @@ func (j *Job) buildWorkerEnv(tmpDir string) ([]string, map[string]string, error)
 	} else if p := os.Getenv("PATH"); p != "" {
 		envMap["PATH"] = p
 	}
-	if j.e.cfg.Home != "" {
+	if j.r2 != nil {
+		j.r2Env(envMap)
+	} else if j.e.cfg.Home != "" {
 		envMap["HOME"] = j.e.cfg.Home
 	} else if h := os.Getenv("HOME"); h != "" {
 		envMap["HOME"] = h
-	}
-	if j.r2 != nil {
-		j.r2Env(envMap)
 	}
 	for k, v := range j.g.Env {
 		envMap[k] = v
@@ -1674,9 +1673,11 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 	// events and only when the gateway advertised the extension. The Keep
 	// outcome above is what lets it name quota exhaustion or a credential
 	// refusal; a missing report is never a fault of the result.
-	j.emitUsageReport(exitCode, wrapErr)
-	// env: where the job ran, and the wait a route with no entry left asks.
-	env := &result.Env{Host: j.e.cfg.Host, Node: j.e.cfg.Node, Tier: j.e.cfg.Tier}
+	report := j.usageReport(exitCode, wrapErr)
+	j.emitUsageReport(report)
+	env := &result.Env{Host: j.e.cfg.Host, Node: j.e.cfg.Node, Tier: j.e.cfg.Tier,
+		Engine: j.in.Engine, RequestedModel: report.RequestedModel, ReportedModel: report.ReportedModel,
+		UsageSource: report.Source, UsageReason: report.Reason}
 	if j.r2 != nil {
 		env.QuotaRetryAfterS = j.r2.quotaS
 	}

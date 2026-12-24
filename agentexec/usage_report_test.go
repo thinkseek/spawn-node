@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/result"
 )
 
 const reportNow = int64(1_765_000_000_000)
@@ -120,5 +121,57 @@ func TestUsageReportPoolIdentityIsAnEntryIdNotACredential(t *testing.T) {
 		if err := r.Validate(); err == nil {
 			t.Fatalf("accepted %q as a pool identity", bad)
 		}
+	}
+}
+
+func TestModelNameSanitizationAndResultEnvAttribution(t *testing.T) {
+	for _, good := range []string{
+		"claude-opus-5-5",
+		"gemini-pro-orchestrator-neon",
+		"passthrough/accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+		"claude-3-5-sonnet@20241022",
+		"qwen:latest",
+	} {
+		if got := modelName(good); got != good {
+			t.Errorf("modelName(%q) = %q, want %q", good, got, good)
+		}
+	}
+	for _, bad := range []string{
+		"", "unknown", "UNKNOWN", "/etc/passwd", "a/../b", "model with space",
+		"sk-ant-api03-secretvalue1234567890", strings.Repeat("a", 129),
+	} {
+		if got := modelName(bad); got != "" {
+			t.Errorf("modelName(%q) = %q, want empty", bad, got)
+		}
+	}
+
+	resDir := t.TempDir()
+	zero := 0
+	j := &Job{
+		e: &Executor{cfg: Config{
+			Host:        "n252",
+			Node:        "n252",
+			Tier:        "tmpfs-bwrap",
+			MaxLogBytes: 1 << 20,
+			Now:         func() time.Time { return time.UnixMilli(reportNow) },
+			Logf:        func(string, ...any) {},
+		}},
+		g:       &proto.Grant{V: 1, Kind: proto.JobKindAgent, JobID: "agent-attr-1", LeaseEpoch: 1, Attempt: 1},
+		in:      proto.AgentGrantInputs{Engine: "agy", Model: "gemini-pro-orchestrator-neon"},
+		dir:     resDir,
+		started: time.UnixMilli(reportNow - 5000),
+		r2:      &r2{agyHome: "/h", usageLines: 2, reportedModel: "gemini-pro-orchestrator-neon"},
+	}
+	j.finishResult(&zero, result.WrapQuotaExhausted, nil)
+	meta, err := result.ReadMeta(resDir)
+	if err != nil {
+		t.Fatalf("ReadMeta: %v", err)
+	}
+	if meta.Env == nil || meta.Env.Engine != "agy" ||
+		meta.Env.RequestedModel != "gemini-pro-orchestrator-neon" ||
+		meta.Env.ReportedModel != "gemini-pro-orchestrator-neon" ||
+		meta.Env.UsageSource != proto.UsageReportNativeSession ||
+		meta.Env.UsageReason != "" {
+		t.Fatalf("unexpected meta.Env: %+v", meta.Env)
 	}
 }

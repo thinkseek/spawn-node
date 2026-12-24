@@ -380,6 +380,9 @@ func TestDirectPipeACPE2EWithMCPAndBundle(t *testing.T) {
 	if hex.EncodeToString(sum[:]) != hb.BundleSHA256 {
 		t.Fatal("bundle sha256 mismatch")
 	}
+	if _, err := os.Stat(filepath.Join(j.r2.dir, rawWireLogFile)); !os.IsNotExist(err) {
+		t.Fatalf("raw wire log written while RawArchiver disabled: err=%v", err)
+	}
 }
 
 func TestDirectPipeACPQuotaRefusalFailover(t *testing.T) {

@@ -143,3 +143,43 @@ func TestMetaTmpfsPeakRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip got %+v (%v)", got, err)
 	}
 }
+
+func TestMetaEnvAttributionAndGateOmission(t *testing.T) {
+	zero := 0
+	gate := Meta{
+		V: 1, JobID: "gate-0123456789", ExitCode: &zero, LogBytes: 1, LogSHA256: strings.Repeat("d", 64),
+		Env: &Env{Host: "n252", Toolchain: "1.95.0", Node: "n252", Tier: "tmpfs-bwrap"},
+	}
+	rawGate, err := gate.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"engine", "requested_model", "reported_model", "usage_source", "usage_reason"} {
+		if strings.Contains(string(rawGate), `"`+k+`"`) {
+			t.Fatalf("gate meta unexpectedly carries %q: %s", k, rawGate)
+		}
+	}
+
+	agent := Meta{
+		V: 1, JobID: "agent-0123456789", ExitCode: &zero, LogBytes: 1, LogSHA256: strings.Repeat("d", 64),
+		Env: &Env{
+			Host: "n252", Node: "n252", Tier: "tmpfs-bwrap",
+			Engine: "agy", RequestedModel: "gemini-pro-orchestrator-neon",
+			ReportedModel: "gemini-pro-orchestrator-neon", UsageSource: "native_session",
+		},
+	}
+	rawAgent, err := agent.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Env map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal(rawAgent, &parsed); err != nil {
+		t.Fatalf("env is not a flat string map (OrderedMap<String> compat): %v (%s)", err, rawAgent)
+	}
+	if parsed.Env["engine"] != "agy" || parsed.Env["requested_model"] != "gemini-pro-orchestrator-neon" ||
+		parsed.Env["reported_model"] != "gemini-pro-orchestrator-neon" || parsed.Env["usage_source"] != "native_session" {
+		t.Fatalf("unexpected agent env map: %+v", parsed.Env)
+	}
+}

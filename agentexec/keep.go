@@ -475,7 +475,7 @@ func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration)
 	same := err == nil && (next.lease.EntryID == "" || next.lease.EntryID == prev)
 	if same {
 		releaseKeepLease(next.client, next.lease.LeaseID, j.logf) // the same entry again: no other is left
-		err = fmt.Errorf("keep route %s: no entry besides %s (%s)", route, prev, k.out)
+		err = fmt.Errorf("keep route %s: no other entry (%s)", route, k.out)
 	}
 	if err != nil {
 		j.logf("keep backup for %s (route %s): %v", j.in.Engine, route, err)
@@ -497,7 +497,7 @@ func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration)
 	}
 	j.startKeepRenew()
 	j.resetAttempt()
-	j.appendLog(fmt.Sprintf("keep: entry %s refused (%s); failed over to %s", prev, k.out, next.lease.EntryID))
+	j.appendLog("keep: entry refused (" + k.out + "); failed over")
 	j.mu.Lock()
 	st.attemptLogTotal = j.logBuf.totalBytes
 	j.mu.Unlock()
