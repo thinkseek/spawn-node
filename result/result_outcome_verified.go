@@ -144,42 +144,85 @@ func SpawnResultOutcomeWrapperDispositionFromI32(v int32) (SpawnResultOutcomeWra
 	}
 }
 
+type SpawnResultOutcomeWrapperField int32
+
+const (
+	SpawnResultOutcomeWrapperFieldAbsent  SpawnResultOutcomeWrapperField = 0
+	SpawnResultOutcomeWrapperFieldEmpty   SpawnResultOutcomeWrapperField = 1
+	SpawnResultOutcomeWrapperFieldPresent SpawnResultOutcomeWrapperField = 2
+)
+
+func SpawnResultOutcomeWrapperFieldFromI32(v int32) (SpawnResultOutcomeWrapperField, bool) {
+	switch v {
+	case 0:
+		return SpawnResultOutcomeWrapperFieldAbsent, true
+	case 1:
+		return SpawnResultOutcomeWrapperFieldEmpty, true
+	case 2:
+		return SpawnResultOutcomeWrapperFieldPresent, true
+	default:
+		return 0, false
+	}
+}
+
+type SpawnResultOutcomeProcessStatus int32
+
+const (
+	SpawnResultOutcomeProcessStatusNeither   SpawnResultOutcomeProcessStatus = 0
+	SpawnResultOutcomeProcessStatusExited    SpawnResultOutcomeProcessStatus = 1
+	SpawnResultOutcomeProcessStatusSignalled SpawnResultOutcomeProcessStatus = 2
+	SpawnResultOutcomeProcessStatusBoth      SpawnResultOutcomeProcessStatus = 3
+)
+
+func SpawnResultOutcomeProcessStatusFromI32(v int32) (SpawnResultOutcomeProcessStatus, bool) {
+	switch v {
+	case 0:
+		return SpawnResultOutcomeProcessStatusNeither, true
+	case 1:
+		return SpawnResultOutcomeProcessStatusExited, true
+	case 2:
+		return SpawnResultOutcomeProcessStatusSignalled, true
+	case 3:
+		return SpawnResultOutcomeProcessStatusBoth, true
+	default:
+		return 0, false
+	}
+}
+
 type SpawnResultOutcomeResultWireInput struct {
-	TimedOut          bool
-	SelfFenced        bool
-	HasWrapperError   bool
-	WrapperErrorEmpty bool
-	HasExitCode       bool
-	ExitCode          int64
-	HasSignal         bool
+	TimedOut      bool
+	SelfFenced    bool
+	WrapperField  SpawnResultOutcomeWrapperField
+	ProcessStatus SpawnResultOutcomeProcessStatus
+	ExitCode      int64
 }
 
 func SpawnResultOutcomeClassifyWireOutcome(req SpawnResultOutcomeResultWireInput) SpawnResultOutcomeOutcomeKind {
 	if req.TimedOut && req.SelfFenced {
 		return SpawnResultOutcomeOutcomeKindInvalidTimedOutAndSelfFenced
 	}
-	if req.HasExitCode && req.HasSignal {
+	if req.ProcessStatus == SpawnResultOutcomeProcessStatusBoth {
 		return SpawnResultOutcomeOutcomeKindInvalidExitAndSignal
 	}
-	if req.HasExitCode && (req.ExitCode < int64(0) || req.ExitCode > int64(255)) {
+	if req.ProcessStatus == SpawnResultOutcomeProcessStatusExited && (req.ExitCode < int64(0) || req.ExitCode > int64(255)) {
 		return SpawnResultOutcomeOutcomeKindInvalidExitCode
 	}
-	if req.HasWrapperError && req.WrapperErrorEmpty {
+	if req.WrapperField == SpawnResultOutcomeWrapperFieldEmpty {
 		return SpawnResultOutcomeOutcomeKindInvalidWrapperError
 	}
 	if req.SelfFenced {
 		return SpawnResultOutcomeOutcomeKindSelfFenced
 	}
-	if req.HasWrapperError {
+	if req.WrapperField == SpawnResultOutcomeWrapperFieldPresent {
 		return SpawnResultOutcomeOutcomeKindWrapperError
 	}
 	if req.TimedOut {
 		return SpawnResultOutcomeOutcomeKindTimedOut
 	}
-	if req.HasSignal {
+	if req.ProcessStatus == SpawnResultOutcomeProcessStatusSignalled {
 		return SpawnResultOutcomeOutcomeKindSignalled
 	}
-	if req.HasExitCode {
+	if req.ProcessStatus == SpawnResultOutcomeProcessStatusExited {
 		return SpawnResultOutcomeOutcomeKindExited
 	}
 	return SpawnResultOutcomeOutcomeKindInvalidNoOutcome

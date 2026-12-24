@@ -195,18 +195,29 @@ type Meta struct {
 // OutcomeKind classifies m's §6.2 wire outcome through the Cairn-verified
 // kernel shared with `thinkseek/spawn` (`spec/cairn/result_outcome.ca`).
 func (m Meta) OutcomeKind() SpawnResultOutcomeOutcomeKind {
+	wrapperField := SpawnResultOutcomeWrapperFieldAbsent
+	if m.WrapperError != "" {
+		wrapperField = SpawnResultOutcomeWrapperFieldPresent
+	}
+	processStatus := SpawnResultOutcomeProcessStatusNeither
+	switch {
+	case m.ExitCode != nil && m.Signal != nil:
+		processStatus = SpawnResultOutcomeProcessStatusBoth
+	case m.ExitCode != nil:
+		processStatus = SpawnResultOutcomeProcessStatusExited
+	case m.Signal != nil:
+		processStatus = SpawnResultOutcomeProcessStatusSignalled
+	}
 	var exitCode int64
 	if m.ExitCode != nil {
 		exitCode = int64(*m.ExitCode)
 	}
 	return SpawnResultOutcomeClassifyWireOutcome(SpawnResultOutcomeResultWireInput{
-		TimedOut:          m.TimedOut,
-		SelfFenced:        m.SelfFenced,
-		HasWrapperError:   m.WrapperError != "",
-		WrapperErrorEmpty: false,
-		HasExitCode:       m.ExitCode != nil,
-		ExitCode:          exitCode,
-		HasSignal:         m.Signal != nil,
+		TimedOut:      m.TimedOut,
+		SelfFenced:    m.SelfFenced,
+		WrapperField:  wrapperField,
+		ProcessStatus: processStatus,
+		ExitCode:      exitCode,
 	})
 }
 

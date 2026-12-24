@@ -8,7 +8,7 @@ import (
 )
 
 // Pinned go_sha256 from thinkseek/spawn `spec/cairn/result_outcome.proof.json`.
-const expectedResultOutcomeGoSHA256 = "f39bf0ced7bd0ecada3b796efed73ca78947b2b0381b386e22f4d521e091fe56"
+const expectedResultOutcomeGoSHA256 = "75617ece9ef1c9d5336bcd1092a598846cf05eef5ee6c0ffbbb35af1e8c91aea"
 
 func TestCairnResultOutcomeArtifactSHA256(t *testing.T) {
 	data, err := os.ReadFile("result_outcome_verified.go")
