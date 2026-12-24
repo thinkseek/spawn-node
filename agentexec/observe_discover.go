@@ -82,12 +82,20 @@ type ObserveOptions struct {
 	ReadAgentTail func(agent, cwd string) string
 	// EnsureGuardian handles the "guardian.ensure" bridge RPC on demand.
 	EnsureGuardian func(context.Context) (proto.GuardianBeat, error)
+	// ResolveT3Binary overrides locating the `t3` executable for a T3CODE_HOME.
+	ResolveT3Binary func(t3Home string) string
+}
+
+type t3ControlTarget struct {
+	bin, home, threadID string
 }
 
 type ObserveBackend struct {
-	opts     ObserveOptions
-	procRoot string // only real process listings may consult host /proc
-	tmuxTurn atomic.Uint64
+	opts      ObserveOptions
+	procRoot  string // only real process listings may consult host /proc
+	tmuxTurn  atomic.Uint64
+	t3Mu      sync.RWMutex
+	t3Targets map[string]t3ControlTarget
 }
 
 func NewObserveBackend(herdrSocket string, disableHostScan bool) *ObserveBackend {
@@ -143,7 +151,10 @@ func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
 			opts.ReadAgentTail = defaultReadAgentTail(nil)
 		}
 	}
-	return &ObserveBackend{opts: opts, procRoot: procRoot}
+	if opts.ResolveT3Binary == nil {
+		opts.ResolveT3Binary = defaultResolveT3Binary
+	}
+	return &ObserveBackend{opts: opts, procRoot: procRoot, t3Targets: map[string]t3ControlTarget{}}
 }
 
 type herdrListItem struct {
@@ -230,7 +241,10 @@ func (b *ObserveBackend) Snapshot(ctx context.Context, local string, scope proto
 		}
 		rows, _ := b.list(ctx, false)
 		for _, row := range rows {
-			if row.Local == local && row.Labels[carrierLabelKey] == "process" {
+			if row.Local == local && (row.Labels[carrierLabelKey] == "process" || row.Labels[carrierLabelKey] == "t3_code") {
+				if target, ok := b.getT3Target(local); ok {
+					return snapshotT3Thread(ctx, row, target), nil
+				}
 				return snapshotProc(row), nil
 			}
 		}
@@ -264,6 +278,9 @@ func (b *ObserveBackend) Rpc(ctx context.Context, local string, scope proto.Brid
 	if strings.HasPrefix(local, "proc-") {
 		if scope == proto.BridgeScopeSpawnManagedOnly {
 			return nil, rpcErr(403, "forbidden_external", "viewer cannot access external terminal "+local)
+		}
+		if target, ok := b.lookupT3Target(ctx, local); ok {
+			return b.execT3RPC(ctx, local, target, cmd)
 		}
 		return nil, rpcErr(409, "observe_only", local+" has no terminal input channel")
 	}

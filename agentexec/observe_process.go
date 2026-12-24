@@ -16,13 +16,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
 const sourceLabelKey = "spawn.source"
 
 // One stdio server can own many turns. IDs and content never leave the host.
-type hostTurn struct{ source, id, status string }
+type hostTurn struct{ source, id, status, t3Home string }
 
 func isWrapperComm(comm string) bool {
 	c := strings.ToLower(filepath.Base(comm))
@@ -68,18 +69,66 @@ func (b *ObserveBackend) addProcesses(ctx context.Context, procs []HostProcess, 
 		turns := b.boundTurns(ctx, p, fromT3, headless)
 		if len(turns) == 0 && !headless {
 			_, status, _ := deriveTerminalStatusAndActivity(statusInput{Alive: true, PID: p.PID, Cwd: p.Cwd, KnownAgent: p.Agent, Procs: idx, ReadAgentTail: b.opts.ReadAgentTail})
-			turns = []hostTurn{{p.Agent + "_cli", "", status}}
+			turns = []hostTurn{{source: p.Agent + "_cli", status: status}}
 		}
 		for _, turn := range turns {
 			if headless && turn.status != "working" && turn.status != "blocked" {
 				continue
 			}
-			add(processSummary(p, turn))
+			add(b.processSummary(p, turn))
 		}
 	}
 }
 
-func processSummary(p HostProcess, t hostTurn) proto.NodeTerminalSummary {
+func defaultResolveT3Binary(t3Home string) string {
+	if !filepath.IsAbs(t3Home) {
+		return ""
+	}
+	isExec := func(p string) bool {
+		fi, err := os.Stat(p)
+		return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
+	}
+	if cur := filepath.Join(t3Home, "runtime", "current", "t3"); isExec(cur) {
+		return cur
+	}
+	matches, _ := filepath.Glob(filepath.Join(t3Home, "runtime", "versions", "*", "t3"))
+	sort.Strings(matches)
+	for i := len(matches) - 1; i >= 0; i-- {
+		if isExec(matches[i]) {
+			return matches[i]
+		}
+	}
+	return ""
+}
+
+func (b *ObserveBackend) setT3Target(local string, t t3ControlTarget) {
+	b.t3Mu.Lock()
+	if b.t3Targets == nil {
+		b.t3Targets = map[string]t3ControlTarget{}
+	}
+	b.t3Targets[local] = t
+	b.t3Mu.Unlock()
+}
+
+func (b *ObserveBackend) getT3Target(local string) (t3ControlTarget, bool) {
+	b.t3Mu.RLock()
+	t, ok := b.t3Targets[local]
+	b.t3Mu.RUnlock()
+	return t, ok
+}
+
+func (b *ObserveBackend) lookupT3Target(ctx context.Context, local string) (t3ControlTarget, bool) {
+	if t, ok := b.getT3Target(local); ok {
+		return t, true
+	}
+	if b.opts.DisableHostScan {
+		return t3ControlTarget{}, false
+	}
+	_, _ = b.list(ctx, false)
+	return b.getT3Target(local)
+}
+
+func (b *ObserveBackend) processSummary(p HostProcess, t hostTurn) proto.NodeTerminalSummary {
 	local := fmt.Sprintf("proc-%d", p.PID)
 	key := local
 	if t.id != "" {
@@ -96,11 +145,58 @@ func processSummary(p HostProcess, t hostTurn) proto.NodeTerminalSummary {
 	}
 	activity := map[string]string{"working": "工作中", "blocked": "等待确认", "idle": "待命"}[t.status]
 	agent := p.Agent
+	labels := map[string]string{carrierLabelKey: "process", controlLabelKey: "observe_only", sourceLabelKey: t.source}
+	if t.source == "t3_code" && t.id != "" && t.t3Home != "" && b.opts.ResolveT3Binary != nil {
+		if bin := b.opts.ResolveT3Binary(t.t3Home); bin != "" {
+			b.setT3Target(local, t3ControlTarget{bin: bin, home: t.t3Home, threadID: t.id})
+			labels = map[string]string{carrierLabelKey: "t3_code", sourceLabelKey: t.source}
+		}
+	}
 	return proto.NodeTerminalSummary{
 		Local: local, Origin: proto.TerminalOrigin{Kind: "external"}, State: liveStateFromFields(true, int(p.PID), nil, nil, ""),
-		Title: title, Argv: []string{}, Labels: map[string]string{carrierLabelKey: "process", controlLabelKey: "observe_only", sourceLabelKey: t.source},
+		Title: title, Argv: []string{}, Labels: labels,
 		Cols: 80, Rows: 24, Agent: &agent, AgentStatus: t.status, CurrentActivity: activityPtr(activity),
 	}
+}
+
+func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3ControlTarget, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	if cmd.Method != "terminal.send" {
+		return nil, rpcErr(409, "unsupported_method", "t3_code thread supports terminal.send only")
+	}
+	text := strings.TrimSpace(cmd.Text)
+	if text == "" {
+		return nil, rpcErr(400, "invalid_params", "terminal.send requires non-empty text")
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	c := exec.CommandContext(runCtx, target.bin, "thread", "send", "--base-dir", target.home, target.threadID, "-")
+	c.Stdin = strings.NewReader(text)
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
+	if err := c.Run(); err != nil {
+		detail := strings.TrimSpace(agentobs.RedactString(stderr.String()))
+		if detail == "" {
+			detail = agentobs.RedactString(err.Error())
+		}
+		return nil, rpcErr(502, "t3_send_failed", agentobs.TruncateUTF8(detail, 240))
+	}
+	turn := b.tmuxTurn.Add(1)
+	return &proto.BridgeRpcResult{Method: "terminal.send", Terminal: local, Turn: &turn}, nil
+}
+
+func snapshotT3Thread(ctx context.Context, s proto.NodeTerminalSummary, target t3ControlTarget) *proto.RemoteRawSnapshot {
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c := exec.CommandContext(runCtx, target.bin, "thread", "show", "--base-dir", target.home, "--messages", "6", target.threadID)
+	out, err := c.Output()
+	txt := ""
+	if err == nil && len(bytes.TrimSpace(out)) > 0 {
+		txt = agentobs.TruncateUTF8(agentobs.RedactString(string(out)), 32<<10)
+	} else {
+		txt = s.Title + "\n" + s.Labels[sourceLabelKey] + " · " + s.AgentStatus + " · 可发送消息"
+	}
+	return &proto.RemoteRawSnapshot{Local: s.Local, Origin: s.Origin, State: s.State, Cols: s.Cols, Rows: s.Rows,
+		Title: &s.Title, RawText: &txt, How: ptrStr("t3_code"), Complete: false, Agent: s.Agent, AgentStatus: s.AgentStatus}
 }
 
 // Process snapshots contain only the same closed metadata as inventory. In
@@ -151,7 +247,7 @@ func (b *ObserveBackend) boundTurns(ctx context.Context, p HostProcess, fromT3, 
 				}
 				tail := readFileTail(logPath, maxAge, 128<<10)
 				if status := t3TurnStatus(tail, id, p.Agent); status != "" {
-					return []hostTurn{{source, id, status}}
+					return []hostTurn{{source: source, id: id, status: status, t3Home: home}}
 				}
 			}
 		}
@@ -164,7 +260,7 @@ func (b *ObserveBackend) boundTurns(ctx context.Context, p HostProcess, fromT3, 
 			if id != "" && filepath.IsAbs(config) {
 				tail := readTurnTail(filepath.Join(config, "projects", claudeProjectSlug(p.Cwd), id+".jsonl"))
 				if status, _ := parseTranscriptActivity("claude", tail); status != "" {
-					return []hostTurn{{source, id, status}}
+					return []hostTurn{{source: source, id: id, status: status}}
 				}
 			}
 		}
@@ -340,7 +436,7 @@ func turnsFromOpenPaths(candidates []string, agent, source string) []hostTurn {
 			return paTurns(tail)
 		}
 		if status, _ := parseTranscriptActivity(agent, tail); status != "" {
-			out = append(out, hostTurn{source, base, status})
+			out = append(out, hostTurn{source: source, id: base, status: status})
 			if len(out) >= proto.MaxTerminalsPerPush {
 				break
 			}
@@ -478,7 +574,7 @@ func paTurns(tail string) []hostTurn {
 	sort.Strings(ids)
 	out := make([]hostTurn, 0, len(ids))
 	for _, id := range ids {
-		out = append(out, hostTurn{"pa_wal", id, states[id]})
+		out = append(out, hostTurn{source: "pa_wal", id: id, status: states[id]})
 	}
 	return out
 }
