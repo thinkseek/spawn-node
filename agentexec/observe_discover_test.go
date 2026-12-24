@@ -330,6 +330,7 @@ func TestIsActionableHostProcess(t *testing.T) {
 		{"codex app-server headless", HostProcess{Comm: "codex", Argv: []string{"/usr/local/bin/codex", "app-server"}}, false},
 		{"opencode serve daemon", HostProcess{Comm: "opencode", Argv: []string{"/usr/local/bin/opencode.exe", "serve", "--port", "4096"}}, false},
 		{"astergate tls proxy", HostProcess{Comm: "astergate-codex", Argv: []string{"/astergate-codex-tls"}}, false},
+		{"codex code-mode helper", HostProcess{Comm: "codex-code-mode", Agent: "codex", Argv: []string{"/usr/local/bin/codex-code-mode"}}, false},
 		{"opencode bridge script", HostProcess{Comm: "python3", Argv: []string{"/usr/bin/python3", "/home/ckl/.local/bin/opencode-bridge.py"}}, false},
 		{"pa mcp-bridge daemon", HostProcess{Comm: "pa-harness", Argv: []string{"pa-harness", "mcp-bridge", "--socket", "/tmp/pa.sock"}}, false},
 	}
