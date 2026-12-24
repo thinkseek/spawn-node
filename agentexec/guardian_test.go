@@ -20,6 +20,7 @@ type fakeGuardianPane struct {
 	labels map[string]string
 	pid    int
 	alive  bool
+	screen string
 }
 
 type fakeGuardianHerdr struct {
@@ -49,6 +50,15 @@ func (f *fakeGuardianHerdr) ListTerminalLabels(context.Context) ([]LabeledTermin
 		out = append(out, LabeledTerminal{Address: p.addr, Labels: p.labels})
 	}
 	return out, nil
+}
+
+func (f *fakeGuardianHerdr) ReadTerminal(_ context.Context, addr string, _ int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p := f.panes[addr]; p != nil {
+		return p.screen, nil
+	}
+	return "", &HerdrRefusedError{Method: "terminal.read", Kind: "not_found", Message: "missing"}
 }
 
 func (f *fakeGuardianHerdr) GetTerminal(_ context.Context, addr string) (agentobs.HerdrTerminalInfo, error) {
@@ -369,5 +379,47 @@ func TestDeriveStatusDetectsAPIError502And503(t *testing.T) {
 	})
 	if stIdle != "idle" {
 		t.Fatalf("healthy prompt = %q, want idle", stIdle)
+	}
+}
+
+func TestGuardianDegradesOnAPIBlockedAndRecoversWithoutRespawn(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fh := &fakeGuardianHerdr{panes: map[string]*fakeGuardianPane{}}
+	changes := 0
+	mgr := NewGuardianManager(GuardianOptions{
+		NodeName:      "desktop",
+		Root:          t.TempDir(),
+		Herdr:         fh,
+		ReadAgentTail: func(string, string) string { return "" },
+		OnChange:      func() { changes++ },
+		Config:        &GuardianConfig{Enabled: true, Engine: "claude", Command: bin, Model: "opus"},
+	})
+	b1, err := mgr.EnsureNow(context.Background())
+	if err != nil || b1.State != proto.GuardianStateLive || b1.TerminalLocal != "g1" {
+		t.Fatalf("initial EnsureNow = (%+v, %v)", b1, err)
+	}
+
+	// Simulate upstream 503 on alive guardian screen: beat must degrade without killing/respawning the pane.
+	fh.mu.Lock()
+	fh.panes["g1"].screen = "❯ check health\n  ⎿ API Error: 503 no eligible upstream account is currently available\n❯ "
+	fh.mu.Unlock()
+	b2, err := mgr.reconcile(context.Background(), false)
+	if err != nil || b2.State != proto.GuardianStateDegraded || b2.TerminalLocal != "g1" || b2.PID == nil || !strings.Contains(b2.LastError, "503") || len(fh.runReqs) != 1 || len(fh.killed) != 0 {
+		t.Fatalf("api blocked reconcile = (%+v, %v), runReqs=%d killed=%v", b2, err, len(fh.runReqs), fh.killed)
+	}
+
+	// Simulate recovery: beat returns to live on the same pane with zero restarts.
+	fh.mu.Lock()
+	fh.panes["g1"].screen = "GUARDIAN_HEALTH_OK\n❯ "
+	fh.mu.Unlock()
+	b3, err := mgr.reconcile(context.Background(), false)
+	if err != nil || b3.State != proto.GuardianStateLive || b3.TerminalLocal != "g1" || b3.LastError != "" || b3.Restarts != 0 || len(fh.runReqs) != 1 {
+		t.Fatalf("recovered reconcile = (%+v, %v), runReqs=%d", b3, err, len(fh.runReqs))
+	}
+	if changes < 3 {
+		t.Fatalf("expected OnChange on spawn + degrade + recover, got %d", changes)
 	}
 }

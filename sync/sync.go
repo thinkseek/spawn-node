@@ -455,7 +455,7 @@ func (s *Syncer) syncRegistry(ctx context.Context, r string) error {
 		if err != nil {
 			return err
 		}
-		err = untar.Extract(f, staging, untar.Options{MaxBytes: 16 << 30, MaxFiles: 4_000_000})
+		err = untar.Extract(f, staging, untar.Options{MaxBytes: 16 << 30, MaxFiles: 4_000_000, AllowHardlinks: true})
 		f.Close()
 		if err != nil {
 			return err

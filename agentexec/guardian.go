@@ -98,6 +98,7 @@ type GuardianOptions struct {
 	Now                                   func() time.Time
 	OnChange                              func()
 	Logf                                  func(format string, a ...any)
+	ReadAgentTail                         func(agent, cwd string) string
 }
 
 // GuardianManager supervises the per-node Guardian agent inside herdr-core with
@@ -126,6 +127,9 @@ func NewGuardianManager(opts GuardianOptions) *GuardianManager {
 	}
 	if opts.Logf == nil {
 		opts.Logf = func(string, ...any) {}
+	}
+	if opts.ReadAgentTail == nil {
+		opts.ReadAgentTail = defaultReadAgentTail(nil)
 	}
 	m := &GuardianManager{opts: opts, wakeCh: make(chan struct{}, 1), agentEngines: maps.Clone(opts.AgentEngines)}
 	m.applyConfigLocked(opts.Config)
@@ -255,7 +259,7 @@ func (m *GuardianManager) reconcile(ctx context.Context, force bool) (proto.Guar
 	}
 	if curTerm != "" {
 		if info, gerr := client.GetTerminal(ctx, curTerm); gerr == nil && info.Alive {
-			return m.commitBeat(cfg, proto.GuardianStateLive, curTerm, nil, info, nil, false), nil
+			return m.assessAlivePane(ctx, client, cfg, curTerm, nil, info, false), nil
 		} else if gerr != nil && !IsNotFound(gerr) {
 			return degrade(gerr)
 		}
@@ -272,7 +276,7 @@ func (m *GuardianManager) reconcile(ctx context.Context, force bool) (proto.Guar
 			return degrade(lerr)
 		}
 		if addr, labels, info, ok := m.findLiveGuardianPane(ctx, client, panes, cfg.AdoptSessionID); ok {
-			return m.commitBeat(cfg, proto.GuardianStateLive, addr, labels, info, nil, false), nil
+			return m.assessAlivePane(ctx, client, cfg, addr, labels, info, false), nil
 		}
 	}
 	if !force && !nextRetry.IsZero() && m.opts.Now().Before(nextRetry) {
@@ -350,29 +354,62 @@ func (m *GuardianManager) findLiveGuardianPane(ctx context.Context, client Herdr
 	})
 }
 
+func (m *GuardianManager) assessAlivePane(ctx context.Context, client HerdrAPI, cfg *GuardianConfig, addr string, labels map[string]string, info agentobs.HerdrTerminalInfo, spawned bool) proto.GuardianBeat {
+	screen := ""
+	if client != nil {
+		readCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		if raw, err := client.ReadTerminal(readCtx, addr, 40); err == nil {
+			screen = raw
+		}
+		cancel()
+	}
+	workdir := cmp.Or(cfg.Workdir, filepath.Join(m.opts.Root, "guardian"))
+	_, st, actPtr := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: uint32(max(info.PID, 0)), Cwd: workdir, Title: info.Title,
+		KnownAgent: cfg.Engine, ScreenText: screen, ReadAgentTail: m.opts.ReadAgentTail,
+	})
+	act := ""
+	if actPtr != nil {
+		act = *actPtr
+	}
+	if st == "blocked" && strings.HasPrefix(act, "API 故障") {
+		return m.commitBeatWithActivity(cfg, proto.GuardianStateDegraded, addr, labels, info, act, errors.New("guardian api blocked: "+act), spawned)
+	}
+	return m.commitBeatWithActivity(cfg, proto.GuardianStateLive, addr, labels, info, act, nil, spawned)
+}
+
 func (m *GuardianManager) commitBeat(cfg *GuardianConfig, state, addr string, labels map[string]string, info agentobs.HerdrTerminalInfo, cause error, spawned bool) proto.GuardianBeat {
+	return m.commitBeatWithActivity(cfg, state, addr, labels, info, "", cause, spawned)
+}
+
+func (m *GuardianManager) commitBeatWithActivity(cfg *GuardianConfig, state, addr string, labels map[string]string, info agentobs.HerdrTerminalInfo, derivedAct string, cause error, spawned bool) proto.GuardianBeat {
 	var pidPtr *uint32
 	act, errMsg := "", ""
+	if info.Alive && info.PID > 0 {
+		u := uint32(info.PID)
+		pidPtr = &u
+	}
 	if cause != nil {
 		errMsg = agentobs.TruncateUTF8(agentobs.RedactString(cause.Error()), 240)
+		if derivedAct != "" {
+			act = sanitizeActivity(derivedAct)
+		}
 	} else {
-		if info.PID > 0 {
-			u := uint32(info.PID)
-			pidPtr = &u
+		if derivedAct == "" {
+			_, _, a := deriveTerminalStatusAndActivity(statusInput{Alive: true, Title: info.Title, KnownAgent: cfg.Engine})
+			if a != nil {
+				derivedAct = *a
+			}
 		}
-		_, _, a := deriveTerminalStatusAndActivity(statusInput{Alive: true, Title: info.Title, KnownAgent: cfg.Engine})
-		if a != nil {
-			act = *a
-		}
-		act = sanitizeActivity(cmp.Or(act, "待命"))
+		act = sanitizeActivity(cmp.Or(derivedAct, "待命"))
 	}
 	m.mu.Lock()
 	node, now, delay := m.opts.NodeName, m.opts.Now(), time.Duration(0)
-	prevState, prevAddr, agentID, sessionID := "", "", "agent_guardian_"+node, "session_guardian_"+node
+	prevState, prevAddr, prevErr, agentID, sessionID := "", "", "", "agent_guardian_"+node, "session_guardian_"+node
 	if m.beat != nil {
-		prevState, prevAddr, agentID, sessionID = m.beat.State, m.beat.TerminalLocal, cmp.Or(m.beat.AgentID, agentID), cmp.Or(m.beat.SessionID, sessionID)
+		prevState, prevAddr, prevErr, agentID, sessionID = m.beat.State, m.beat.TerminalLocal, m.beat.LastError, cmp.Or(m.beat.AgentID, agentID), cmp.Or(m.beat.SessionID, sessionID)
 	}
-	if state == proto.GuardianStateDegraded {
+	if state == proto.GuardianStateDegraded && !info.Alive {
 		m.failures++
 		minD, maxD := cmp.Or(time.Duration(cfg.BackoffMinMs)*time.Millisecond, DefaultGuardianBackoffMin), cmp.Or(time.Duration(cfg.BackoffMaxMs)*time.Millisecond, DefaultGuardianBackoffMax)
 		delay = min(max(minD<<min(m.failures-1, 20), minD), max(maxD, minD))
@@ -389,10 +426,14 @@ func (m *GuardianManager) commitBeat(cfg *GuardianConfig, state, addr string, la
 	m.beat = &proto.GuardianBeat{Enabled: true, State: state, AgentID: agentID, SessionID: sessionID, TerminalLocal: addr, Engine: cfg.Engine, Model: cfg.Model, PID: pidPtr, Restarts: m.restarts, LastError: errMsg, Activity: act, UpdatedAtMs: now.UnixMilli()}
 	res := *m.beat
 	m.mu.Unlock()
-	if state == proto.GuardianStateDegraded {
-		m.opts.Logf("guardian: degraded (%s); retry in %s", errMsg, delay.Round(time.Millisecond))
+	if state == proto.GuardianStateDegraded && (prevState != state || prevErr != errMsg) {
+		if delay > 0 {
+			m.opts.Logf("guardian: degraded (%s); retry in %s", errMsg, delay.Round(time.Millisecond))
+		} else {
+			m.opts.Logf("guardian: degraded (%s)", errMsg)
+		}
 	}
-	if (spawned || prevState != state || prevAddr != addr) && m.opts.OnChange != nil {
+	if (spawned || prevState != state || prevAddr != addr || prevErr != errMsg) && m.opts.OnChange != nil {
 		m.opts.OnChange()
 	}
 	return res
