@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -63,7 +65,7 @@ func (b *ObserveBackend) addProcesses(ctx context.Context, procs []HostProcess, 
 			continue
 		}
 		headless := isHeadlessAgent(p)
-		turns := b.boundTurns(p, fromT3, headless)
+		turns := b.boundTurns(ctx, p, fromT3, headless)
 		if len(turns) == 0 && !headless {
 			_, status, _ := deriveTerminalStatusAndActivity(statusInput{Alive: true, PID: p.PID, Cwd: p.Cwd, KnownAgent: p.Agent, Procs: idx, ReadAgentTail: b.opts.ReadAgentTail})
 			turns = []hostTurn{{p.Agent + "_cli", "", status}}
@@ -127,7 +129,7 @@ func hostProcessSource(agent string, fromT3, headless bool) string {
 	return agent + "_cli"
 }
 
-func (b *ObserveBackend) boundTurns(p HostProcess, fromT3, headless bool) []hostTurn {
+func (b *ObserveBackend) boundTurns(ctx context.Context, p HostProcess, fromT3, headless bool) []hostTurn {
 	if b.procRoot == "" {
 		return nil
 	}
@@ -135,9 +137,9 @@ func (b *ObserveBackend) boundTurns(p HostProcess, fromT3, headless bool) []host
 	source := hostProcessSource(p.Agent, fromT3, headless)
 	switch p.Agent {
 	case "codex", "pa":
-		return openFileTurns(dir, p.Agent, source)
+		return openFileTurns(ctx, b.procRoot, dir, p.PID, p.Agent, source)
 	case "claude", "agy", "antigravity":
-		env := processPaths(dir)
+		env := processPaths(ctx, b.procRoot, dir, p.PID)
 		if fromT3 && headless {
 			home, id := env["T3CODE_HOME"], env["T3CODE_THREAD_ID"]
 			if filepath.IsAbs(home) && id != "" {
@@ -213,19 +215,77 @@ func claudeSessionArg(args []string) string {
 	return ""
 }
 
-func processPaths(dir string) map[string]string {
+func processPaths(ctx context.Context, procRoot, dir string, pid uint32) map[string]string {
 	paths := map[string]string{}
 	f, err := os.Open(filepath.Join(dir, "environ"))
-	if err != nil {
+	if err == nil {
+		defer f.Close()
+		data, _ := io.ReadAll(io.LimitReader(f, 128<<10))
+		for _, pair := range bytes.Split(data, []byte{0}) {
+			k, v, _ := bytes.Cut(pair, []byte{'='})
+			switch string(k) {
+			case "HOME", "CLAUDE_CONFIG_DIR", "T3CODE_HOME", "T3CODE_THREAD_ID":
+				paths[string(k)] = string(v)
+			}
+		}
 		return paths
 	}
-	defer f.Close()
-	data, _ := io.ReadAll(io.LimitReader(f, 128<<10))
-	for _, pair := range bytes.Split(data, []byte{0}) {
-		k, v, _ := bytes.Cut(pair, []byte{'='})
-		switch string(k) {
+	if runtime.GOOS == "darwin" && procRoot == "/proc" && pid > 0 {
+		cCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		if out, err := exec.CommandContext(cCtx, "ps", "eww", "-p", strconv.FormatUint(uint64(pid), 10), "-o", "command=").Output(); err == nil {
+			return parseDarwinPsEnv(string(out))
+		}
+	}
+	return paths
+}
+
+func isEnvKey(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (i > 0 && c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseDarwinPsEnv(line string) map[string]string {
+	paths := map[string]string{}
+	var curKey string
+	var curVal strings.Builder
+	flush := func() {
+		switch curKey {
 		case "HOME", "CLAUDE_CONFIG_DIR", "T3CODE_HOME", "T3CODE_THREAD_ID":
-			paths[string(k)] = string(v)
+			paths[curKey] = strings.TrimSpace(curVal.String())
+		}
+		curKey = ""
+		curVal.Reset()
+	}
+	for _, tok := range strings.Fields(line) {
+		if k, v, ok := strings.Cut(tok, "="); ok && isEnvKey(k) {
+			flush()
+			curKey = k
+			curVal.WriteString(v)
+			continue
+		}
+		if curKey != "" {
+			curVal.WriteByte(' ')
+			curVal.WriteString(tok)
+		}
+	}
+	flush()
+	return paths
+}
+
+func parseLsofPaths(out string) []string {
+	var paths []string
+	for _, line := range strings.Split(out, "\n") {
+		if len(line) > 2 && line[0] == 'n' && line[1] == '/' {
+			paths = append(paths, line[1:])
 		}
 	}
 	return paths
@@ -233,28 +293,45 @@ func processPaths(dir string) map[string]string {
 
 // Match only files actually held by this process. A shared cwd or the newest
 // rollout in a user's home says nothing about a particular app-server.
-func openFileTurns(dir, agent, source string) []hostTurn {
+func openFileTurns(ctx context.Context, procRoot, dir string, pid uint32, agent, source string) []hostTurn {
+	var candidates []string
 	fdDir := filepath.Join(dir, "fd")
-	f, err := os.Open(fdDir)
-	if err != nil {
-		return nil
+	if f, err := os.Open(fdDir); err == nil {
+		names, _ := f.Readdirnames(1024)
+		f.Close()
+		for _, name := range names {
+			fd := filepath.Join(fdDir, name)
+			path, err := os.Readlink(fd)
+			if err != nil {
+				continue
+			}
+			if info, err := os.Stat(fd); err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			candidates = append(candidates, path)
+		}
+	} else if runtime.GOOS == "darwin" && procRoot == "/proc" && pid > 0 {
+		cCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer cancel()
+		if out, err := exec.CommandContext(cCtx, "lsof", "-Fn", "-p", strconv.FormatUint(uint64(pid), 10)).Output(); err == nil {
+			candidates = parseLsofPaths(string(out))
+		}
 	}
-	defer f.Close()
-	names, _ := f.Readdirnames(1024)
+	return turnsFromOpenPaths(candidates, agent, source)
+}
+
+func turnsFromOpenPaths(candidates []string, agent, source string) []hostTurn {
 	seenPaths := map[string]bool{}
 	var out []hostTurn
-	for _, name := range names {
-		fd := filepath.Join(fdDir, name)
-		path, err := os.Readlink(fd)
-		if err != nil || seenPaths[path] {
+	for _, path := range candidates {
+		if seenPaths[path] {
 			continue
 		}
 		base := filepath.Base(path)
 		if agent == "pa" && base != "events.wal.jsonl" || agent == "codex" && (!strings.HasPrefix(base, "rollout-") || !strings.HasSuffix(base, ".jsonl")) {
 			continue
 		}
-		info, err := os.Stat(fd)
-		if err != nil || !info.Mode().IsRegular() {
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		seenPaths[path] = true
