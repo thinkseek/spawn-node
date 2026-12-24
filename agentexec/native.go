@@ -298,7 +298,11 @@ func (j *Job) prepareNative() error {
 		j.in.NativeResume = nil
 		s.nativeActive, s.restored, s.restoredHex = false, 0, ""
 		if j.e.cfg.Logf != nil {
-			j.logf("native_resume skipped: model %s bypasses Keep route", j.in.Model)
+			if m := modelName(j.in.Model); m != "" {
+				j.logf("native_resume skipped: model %s bypasses Keep route", m)
+			} else {
+				j.logf("native_resume skipped: model bypasses Keep route")
+			}
 		}
 		return nil
 	}

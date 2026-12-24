@@ -277,8 +277,11 @@ func TestKeepACPDisguisedQuotaFailover(t *testing.T) {
 	j.mu.Lock()
 	log := string(j.logBuf.buf)
 	j.mu.Unlock()
-	if !strings.Contains(log, "failed over to e2") {
+	if !strings.Contains(log, "keep: entry refused (quota_exhausted); failed over") {
 		t.Fatalf("failover not logged: %q", log)
+	}
+	if strings.Contains(log, "e1") || strings.Contains(log, "e2") {
+		t.Fatalf("failover log leaked raw Keep entry id: %q", log)
 	}
 	// An unrelated failure on backup entry e2 must not inherit attempt 1's
 	// quota text or the "refused (quota_exhausted)" failover banner.

@@ -84,9 +84,7 @@ loop:
 			drainC = nil
 		case <-ticker.C:
 			ended, code := j.sampleAdoptedPane()
-			if _, err := j.tailUsage(false); err != nil {
-				j.logf("tail usage: %v", err) // the final drain decides
-			}
+			j.pollTailUsage()
 			j.persistTailCursor()
 			if ended {
 				exitCode = code

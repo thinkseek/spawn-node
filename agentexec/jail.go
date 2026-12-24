@@ -39,7 +39,7 @@ import (
 //     os.Lstat): a directory gets the empty directory bound read-only (no
 //     tmpfs: it would hold uncharged RAM), a regular file an
 //     empty 0444 file read-only (never /dev/null, which reads EACCES), a
-//     missing path is skipped and logged (bwrap cannot make a mount point
+//     missing path is skipped silently (bwrap cannot make a mount point
 //     on the read-only /), anything else (a socket) is skipped and logged.
 //     Known hole, documented by H5: a path missing at launch that appears
 //     later is visible to the running engine.
@@ -67,7 +67,7 @@ type Jail struct {
 	// (formerRootMasks), never skipped: a launch that cannot hide one is
 	// refused.
 	FormerRoots []string
-	// Logf records each skipped mask.
+	// Logf records invalid or unsupported masks.
 	Logf func(format string, a ...any)
 }
 
@@ -157,7 +157,7 @@ type mask struct {
 	dir  bool
 }
 
-// resolve resolves j.Masks now, skipping (and logging) one not there
+// resolve resolves j.Masks now, skipping one not there
 // (ENOENT, ENOTDIR, a dangling link) or one that is neither a directory
 // nor a regular file; one not reachable (EACCES on the way) fails it:
 // where its files are, and so what would show them, cannot be known.
@@ -186,7 +186,7 @@ func resolveMasks(paths []string, logf func(string, ...any)) ([]mask, error) {
 		}
 		switch {
 		case missing(err):
-			logf("jail: skip %s: %v", p, err)
+			continue // Optional paths are checked again at every launch.
 		case err != nil:
 			return nil, fmt.Errorf("agent jail: mask %s: %w", p, err)
 		case seen[real]:

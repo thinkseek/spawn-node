@@ -2,6 +2,7 @@ package agentexec
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"time"
 
@@ -23,12 +24,11 @@ const usageReportFlush = 3 * time.Second
 //
 // Nothing here is ever fatal: a report that cannot be queued is logged and
 // the result proceeds.
-func (j *Job) emitUsageReport(exitCode *int, wrapErr string) {
+func (j *Job) emitUsageReport(r proto.UsageReport) {
 	p := j.e.cfg.Pusher
 	if p == nil || !p.UsageReportEnabled() || j.g.Kind != proto.JobKindAgent {
 		return
 	}
-	r := j.usageReport(exitCode, wrapErr)
 	ev, err := proto.BuildUsageReportEvent(j.e.cfg.BootID, j.localTerm, j.in.Engine, j.nativeSessionID(), r)
 	if err != nil {
 		j.logf("usage report not built: %v", err)
@@ -53,13 +53,24 @@ func (j *Job) emitUsageReport(exitCode *int, wrapErr string) {
 	}
 }
 
+// Never copy an arbitrary grant, transcript or provider error into result
+// metadata. Allow model ids and routed names, excluding paths and secrets.
+var modelNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(?:[/:@][A-Za-z0-9][A-Za-z0-9._-]*)*$`)
+
+func modelName(v string) string {
+	if v == "" || len(v) > 128 || strings.Contains(v, "..") || strings.EqualFold(v, "unknown") || !modelNameRE.MatchString(v) || agentobs.RedactString(v) != v {
+		return ""
+	}
+	return v
+}
+
 // usageReport builds the report for the run that just ended.
 func (j *Job) usageReport(exitCode *int, wrapErr string) proto.UsageReport {
 	st := j.r2
 	now := j.e.cfg.Now().UnixMilli()
 	r := proto.UsageReport{
 		Attempt:        j.g.Attempt,
-		RequestedModel: j.in.Model,
+		RequestedModel: modelName(j.in.Model),
 		SampledAtMs:    now,
 	}
 	hasNativeUsage := st != nil && ((claudeEngine(j.in.Engine) && st.configDir != "") || (agyEngine(j.in.Engine) && st.agyHome != "") || (codexEngine(j.in.Engine) && st.codexHome != ""))
@@ -67,8 +78,6 @@ func (j *Job) usageReport(exitCode *int, wrapErr string) proto.UsageReport {
 	case st != nil && st.quotaS != "":
 		r.Source, r.Reason = proto.UsageReportUnavailable, proto.UsageReportNoEngine
 	case !hasNativeUsage:
-		// No native usage source this node can read (codex, or a runtime
-		// without a transcript): say so rather than omit it.
 		r.Source, r.Reason = proto.UsageReportUnavailable, proto.UsageReportNoNativeUsage
 	case j.usageFailed:
 		r.Source = proto.UsageReportUnavailable
@@ -83,7 +92,7 @@ func (j *Job) usageReport(exitCode *int, wrapErr string) proto.UsageReport {
 		r.Source, r.Reason = proto.UsageReportUnavailable, proto.UsageReportTranscriptEmpty
 	}
 	if st != nil {
-		r.ReportedModel = st.reportedModel
+		r.ReportedModel = modelName(st.reportedModel)
 		if st.keep != nil && st.keep.lease != nil {
 			r.Account = redactPoolEntry(st.keep.lease.EntryID)
 		}

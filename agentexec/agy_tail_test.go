@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -314,5 +315,88 @@ func TestExecutorRunTerminalSetsSpawnOwner(t *testing.T) {
 	origin := deriveOrigin(h.req.Labels)
 	if origin.Kind != "spawn_managed" || origin.OwnerSession != "spawn" || origin.TerminalName != "a-owner1" {
 		t.Fatalf("deriveOrigin(RunTerminalReq.Labels) = %+v", origin)
+	}
+}
+
+func TestJobTailAgyMultiModelKeepsPerCallUsageAndFirstSessionModel(t *testing.T) {
+	_, primary, _ := ed25519.GenerateKey(rand.Reader)
+	_, node, _ := ed25519.GenerateKey(rand.Reader)
+	gw := &reportGateway{}
+	srv := gw.server(t, primary)
+	defer srv.Close()
+	p := reportPusher(t, srv, primary, node)
+
+	home := t.TempDir()
+	convID := "33333333-3333-3333-3333-333333333333"
+	logsDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-23T10:00:00Z","model":"gemini-pro-orchestrator-neon","input_tokens":1000,"output_tokens":120}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-23T10:00:05Z","model":"gemini-flash-worker-agy","input_tokens":400,"output_tokens":50}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-23T10:00:10Z","model":"sk-ant-api03-secretvalue1234567890","input_tokens":10,"output_tokens":5}`,
+		`{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-23T10:00:15Z","model":"gemini-flash-worker-agy","input_tokens":300,"output_tokens":40}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(logsDir, "transcript.jsonl"), []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := &r2{}
+	st.stageHome("agy", home)
+	j := &Job{
+		e: &Executor{cfg: Config{
+			Pusher:          p,
+			BootID:          "boot12345678",
+			Now:             time.Now,
+			UsageAckTimeout: 5 * time.Second,
+			Logf:            func(string, ...any) {},
+		}},
+		g:         &proto.Grant{Kind: proto.JobKindAgent, JobID: "job-agy-multi", LeaseEpoch: 1, Attempt: 1},
+		in:        proto.AgentGrantInputs{Engine: "agy", Model: "gemini-pro-orchestrator-neon"},
+		localTerm: "a-agymulti",
+		ctx:       context.Background(),
+		started:   time.Now().Add(-time.Second),
+		r2:        st,
+	}
+	if !j.drainUsage() {
+		t.Fatal("drainUsage returned false")
+	}
+	if err := p.FlushTerminal(context.Background(), j.localTerm); err != nil {
+		t.Fatalf("FlushTerminal: %v", err)
+	}
+	if st.usageLines != 4 {
+		t.Fatalf("usageLines = %d, want 4", st.usageLines)
+	}
+	rep := j.usageReport(nil, "")
+	if rep.Source != proto.UsageReportNativeSession || rep.RequestedModel != "gemini-pro-orchestrator-neon" || rep.ReportedModel != "gemini-pro-orchestrator-neon" {
+		t.Fatalf("usageReport = %+v, want native_session with first orchestrator model", rep)
+	}
+
+	var gotModels []string
+	var gotIn []uint64
+	for _, body := range gw.sent() {
+		var push proto.AgentEventsPush
+		if err := json.Unmarshal(body, &push); err != nil {
+			t.Fatal(err)
+		}
+		usages, err := proto.UsageOf(push)
+		if err != nil {
+			t.Fatalf("UsageOf: %v", err)
+		}
+		for _, u := range usages {
+			gotModels = append(gotModels, u.Model)
+			gotIn = append(gotIn, u.InputTokens)
+		}
+	}
+	wantModels := []string{"gemini-pro-orchestrator-neon", "gemini-flash-worker-agy", "unknown", "gemini-flash-worker-agy"}
+	wantIn := []uint64{1000, 400, 10, 300}
+	if len(gotModels) != len(wantModels) {
+		t.Fatalf("per-call models = %v, want %v", gotModels, wantModels)
+	}
+	for i := range wantModels {
+		if gotModels[i] != wantModels[i] || gotIn[i] != wantIn[i] {
+			t.Fatalf("call %d: got (%q, %d), want (%q, %d)", i, gotModels[i], gotIn[i], wantModels[i], wantIn[i])
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package agentobs
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -50,5 +51,31 @@ func TestCodexTranscriptTailerResolvesTurnContextModelAndDedupCachedInput(t *tes
 	}
 	if got[0].Model != "gpt-6.3-astra" || got[0].InputTokens != 1630 || got[0].CacheReadTokens != 12701 || got[0].OutputTokens != 105 {
 		t.Fatalf("unexpected codex usage: %+v", got[0])
+	}
+}
+
+func TestCodexTranscriptTailerRefusesSymlinkHomeAndSessions(t *testing.T) {
+	base := t.TempDir()
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(filepath.Join(outside, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symHome := filepath.Join(base, "home-codex")
+	if err := os.Symlink(outside, symHome); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := NewCodexTranscriptTailer(symHome, time.Now().Add(-time.Hour), "").Poll(true); !errors.Is(err, ErrTranscript) {
+		t.Fatalf("symlinked codexHome err=%v, want ErrTranscript", err)
+	}
+
+	realHome := filepath.Join(base, "real-home")
+	if err := os.MkdirAll(realHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "sessions"), filepath.Join(realHome, "sessions")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := NewCodexTranscriptTailer(realHome, time.Now().Add(-time.Hour), "").Poll(true); !errors.Is(err, ErrTranscript) {
+		t.Fatalf("symlinked sessions dir err=%v, want ErrTranscript", err)
 	}
 }

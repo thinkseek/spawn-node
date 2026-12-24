@@ -63,6 +63,12 @@ type Env struct {
 	Toolchain string `json:"toolchain"`
 	Node      string `json:"node"`
 	Tier      string `json:"tier"`
+	// Agent attribution stays in v1's string-valued env. Gate results omit it.
+	Engine         string `json:"engine,omitempty"`
+	RequestedModel string `json:"requested_model,omitempty"`
+	ReportedModel  string `json:"reported_model,omitempty"`
+	UsageSource    string `json:"usage_source,omitempty"`
+	UsageReason    string `json:"usage_reason,omitempty"`
 	// QuotaRetryAfterS: the seconds a quota_exhausted result asks the gateway
 	// to wait (spawn's spawn_node_admits reads env["quota_retry_after_s"]).
 	QuotaRetryAfterS string `json:"quota_retry_after_s,omitempty"`

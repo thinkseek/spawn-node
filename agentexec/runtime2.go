@@ -153,13 +153,13 @@ type r2 struct {
 	pin          HomePin // its directory as staged (zero: no check)
 	jail         *Jail   // the jail in force at admission (nil: none)
 	configDir    string  // Claude's config directory ("": not a Claude engine)
-	setConfig    bool    // CLAUDE_CONFIG_DIR = configDir
 	// tailDir is configDir under the home as it resolves (an operator's
 	// symlinked home): the tailer follows no symlink of its own below
 	// the home's parent.
 	tailDir     string
 	agyHome     string // resolved agy engine home ("": not an agy engine)
-	codexHome   string // resolved codex engine home ("": not a codex engine)
+	codexDir    string // engine-visible CODEX_HOME ("": not a codex engine)
+	codexHome   string // host-resolved codex engine home ("": not a codex engine)
 	lastTailErr string // dedup repeated live tailUsage errors
 	session     string // the native session id the engine writes
 	unattended  bool
@@ -170,8 +170,7 @@ type r2 struct {
 	codexTailer *agentobs.CodexTranscriptTailer
 	usageSent   bool
 	// usageLines is how many native usage entries this job queued, and
-	// reportedModel the last model its transcript named: the usage report
-	// says whether the source was read and which model it reported.
+	// reportedModel is the session model, independent of the grant's alias.
 	usageLines    int
 	reportedModel string
 	// snapshotDir is the materialized snapshot_digest workspace staged
@@ -476,11 +475,12 @@ func (st *r2) stageHome(engine, home string) {
 	st.agyTailer = nil
 	st.agyHome = ""
 	st.codexTailer = nil
+	st.codexDir = ""
 	st.codexHome = ""
 	st.lastTailErr = ""
 	switch {
 	case claudeEngine(engine):
-		st.configDir, st.setConfig = ClaudeConfigDir(home)
+		st.configDir, _ = ClaudeConfigDir(home)
 		st.tailDir = st.configDir
 		if r, err := filepath.EvalSymlinks(home); err == nil {
 			st.tailDir, _ = ClaudeConfigDir(r)
@@ -491,20 +491,24 @@ func (st *r2) stageHome(engine, home string) {
 			st.agyHome = r
 		}
 	case codexEngine(engine):
-		codexDir := filepath.Join(home, ".codex")
-		if fi, err := os.Stat(filepath.Join(home, "sessions")); err == nil && fi.IsDir() {
-			codexDir = home
+		// Resolve the configured home only, never follow an engine-controlled
+		// .codex symlink out of it on the host.
+		resolved := home
+		if r, err := filepath.EvalSymlinks(home); err == nil {
+			resolved = r
 		}
-		st.codexHome = codexDir
-		if r, err := filepath.EvalSymlinks(codexDir); err == nil {
-			st.codexHome = r
+		if fi, err := os.Stat(filepath.Join(resolved, "sessions")); err == nil && fi.IsDir() {
+			st.codexDir = home
+			st.codexHome = resolved
+		} else {
+			st.codexDir = filepath.Join(home, ".codex")
+			st.codexHome = filepath.Join(resolved, ".codex")
 		}
 	}
 }
 
 // r2Env is the engine's environment: HOME its engine home, TMPDIR in its
-// scratch, a git identity, no system git config, CLAUDE_CONFIG_DIR when
-// the home is a Claude config directory.
+// scratch, and the same native config root the transcript reader uses.
 func (j *Job) r2Env(env map[string]string) {
 	st := j.r2
 	scratch := ScratchDir(st.dir, st.ask.Tier)
@@ -513,14 +517,20 @@ func (j *Job) r2Env(env map[string]string) {
 		ident = "spawn-agent@node"
 	}
 	env["HOME"] = st.home
-	env["TMPDIR"] = filepath.Join(scratch, "tmp")
+	tmp := filepath.Join(scratch, "tmp")
+	env["TMPDIR"], env["TMP"], env["TEMP"] = tmp, tmp, tmp
 	env["GIT_AUTHOR_NAME"] = "spawn-agent"
 	env["GIT_AUTHOR_EMAIL"] = ident
 	env["GIT_COMMITTER_NAME"] = "spawn-agent"
 	env["GIT_COMMITTER_EMAIL"] = ident
 	env["GIT_CONFIG_NOSYSTEM"] = "1"
-	if st.setConfig {
+	if st.configDir != "" {
+		// In particular, Keep routers must write to the same isolated
+		// .claude/projects that native resume restores and captures.
 		env["CLAUDE_CONFIG_DIR"] = st.configDir
+	}
+	if st.codexDir != "" {
+		env["CODEX_HOME"] = st.codexDir
 	}
 }
 
@@ -735,7 +745,12 @@ func (j *Job) enqueuePendingUsage(drain bool) (bool, error) {
 		usageEngine = "agy"
 	}
 	for len(st.pending) > 0 {
-		ev, berr := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, usageEngine, st.session, st.pending[0])
+		line := st.pending[0]
+		model := modelName(line.Model)
+		if model == "" {
+			line.Model = "unknown" // keep all six fields and the original counters
+		}
+		ev, berr := agentobs.BuildUsageEvent(j.e.cfg.BootID, j.localTerm, usageEngine, st.session, line)
 		var id uint64
 		ok := false
 		if berr == nil {
@@ -754,12 +769,13 @@ func (j *Job) enqueuePendingUsage(drain bool) (bool, error) {
 		if !ok {
 			continue // try the same line again
 		}
-		line := st.pending[0]
 		st.pending = st.pending[1:]
 		st.lastUsageID = id
 		st.usageLines++
-		if line.Model != "" {
-			st.reportedModel = line.Model
+		// agy interleaves orchestrator and worker calls. Keep the first
+		// identified model for the session and every model on its own event.
+		if model != "" && (usageEngine != "agy" || st.reportedModel == "") {
+			st.reportedModel = model
 		}
 		j.mu.Lock()
 		j.latestKey = ev.SourceEventID
@@ -925,6 +941,8 @@ func RecoverHandBack(jobDir, resultDir string, g *proto.Grant, env result.Env) (
 		_ = safedir.RemovePath(resultDir, nil)
 		return 0, err
 	}
+	// The durable marker proves delivery, not which model ran.
+	env.Engine, env.RequestedModel = in.Engine, modelName(in.Model)
 	logText := []byte(RecoveredLog)
 	if err := os.WriteFile(filepath.Join(resultDir, "log"), logText, 0o600); err != nil {
 		return 0, err
