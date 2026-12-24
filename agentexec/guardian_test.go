@@ -343,3 +343,31 @@ func TestGuardianAndWorkerClaudePromptSuggestionDefault(t *testing.T) {
 		})
 	}
 }
+
+func TestDeriveStatusDetectsAPIError502And503(t *testing.T) {
+	_, st503, act503 := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 100, KnownAgent: "claude",
+		ScreenText: "❯ graft 有告警修复下\n  ⎿ API Error: 503 no eligible upstream account is currently available\n❯ ",
+	})
+	if st503 != "blocked" || act503 == nil || !strings.Contains(*act503, "503") {
+		t.Fatalf("screen 503 = (%q, %v), want blocked with 503", st503, act503)
+	}
+
+	_, st502, act502 := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 101, KnownAgent: "claude", Cwd: "/repo",
+		ReadAgentTail: func(agent, cwd string) string {
+			return `{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"API Error: 502 Bad Gateway"}]}}` + "\n"
+		},
+	})
+	if st502 != "blocked" || act502 == nil || !strings.Contains(*act502, "502") {
+		t.Fatalf("transcript 502 = (%q, %v), want blocked with 502", st502, act502)
+	}
+
+	_, stIdle, _ := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 102, KnownAgent: "claude",
+		ScreenText: "GUARDIAN_HEALTH_OK\n❯ ",
+	})
+	if stIdle != "idle" {
+		t.Fatalf("healthy prompt = %q, want idle", stIdle)
+	}
+}
