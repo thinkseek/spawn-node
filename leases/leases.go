@@ -48,26 +48,34 @@ const SelfFenceGrace = SelfFenceMargin / 2
 const DrainAbortGrace = 5 * time.Second
 
 // EffectiveSelfFenceMargin returns the adaptive self-fence safety margin for
-// a lease TTL: `min(SelfFenceMargin, ttl/3)` when `ttl > 0`, ensuring both:
-//   - compressed PR #296 TTLs (15s..30s) keep >= 2 heartbeat windows before
-//     self-fencing so long-running agent Turns never false-timeout mid-step;
-//   - hard crashes/partitions still fence strictly before primary lease expiry.
+// a lease TTL: `min(SelfFenceMargin, ttl/3)` when `ttl > 0`, evaluated by the
+// Cairn-verified kernel shared with `thinkseek/spawn` (`spec/cairn/lease_fence.ca`).
 func EffectiveSelfFenceMargin(ttl time.Duration) time.Duration {
-	if ttl <= 0 {
-		return 0
-	}
-	m := ttl / 3
-	if m > SelfFenceMargin {
-		return SelfFenceMargin
-	}
-	return m
+	return time.Duration(SpawnLeaseFenceEffectiveSelfFenceMarginNs(int64(ttl)))
 }
 
 // EffectiveSelfFenceGrace returns the maximum SIGTERM->SIGKILL grace for a
 // self-fence under ttl (`EffectiveSelfFenceMargin(ttl) / 2`), fitting strictly
 // inside the adaptive safety margin before primary lease expiration.
 func EffectiveSelfFenceGrace(ttl time.Duration) time.Duration {
-	return EffectiveSelfFenceMargin(ttl) / 2
+	return time.Duration(SpawnLeaseFenceEffectiveSelfFenceGraceNs(int64(ttl)))
+}
+
+// ClassifyKillReason maps a wire kill-reason string onto its Cairn-verified
+// closed enum discriminant.
+func ClassifyKillReason(reason string) SpawnLeaseFenceKillReason {
+	switch reason {
+	case KillSelfFenced:
+		return SpawnLeaseFenceKillReasonSelfFenced
+	case KillFenced:
+		return SpawnLeaseFenceKillReasonFenced
+	case KillRevoked:
+		return SpawnLeaseFenceKillReasonRevoked
+	case KillDrainTimeout:
+		return SpawnLeaseFenceKillReasonDrainTimeout
+	default:
+		return SpawnLeaseFenceKillReasonUnknown
+	}
 }
 
 // KillGrace is the SIGTERM→SIGKILL grace for a kill of reason, given the
@@ -79,19 +87,7 @@ func KillGrace(reason string, configured time.Duration) time.Duration {
 
 // KillGraceForTTL returns the bounded SIGTERM->SIGKILL grace for reason under ttl.
 func KillGraceForTTL(reason string, configured, ttl time.Duration) time.Duration {
-	if reason == KillSelfFenced {
-		capGrace := SelfFenceGrace
-		if ttl > 0 {
-			capGrace = EffectiveSelfFenceGrace(ttl)
-		}
-		if configured > capGrace {
-			return capGrace
-		}
-	}
-	if reason == KillDrainTimeout && configured > DrainAbortGrace {
-		return DrainAbortGrace
-	}
-	return configured
+	return time.Duration(SpawnLeaseFenceKillGraceNs(ClassifyKillReason(reason), int64(configured), int64(ttl)))
 }
 
 // Entry states.
