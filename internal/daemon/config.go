@@ -109,6 +109,11 @@ type Config struct {
 	AgentEngineModels map[string][]string `json:"agent_engine_models,omitempty"`
 	// Guardian configures the optional per-node Guardian agent lifecycle. Reloadable.
 	Guardian *GuardianConfig `json:"guardian,omitempty"`
+	// AgentWrapUpGraceS is the lead before a long agent job's hard timeout
+	// at which one wrap-up prompt (commit, checkpoint/handoff, residual
+	// gaps) is injected. nil uses agentexec.DefaultWrapUpGraceS; an explicit
+	// 0 disables it. Applies to jobs started after a SIGHUP reload. Reloadable.
+	AgentWrapUpGraceS *int64 `json:"agent_wrap_up_grace_s,omitempty"`
 	// RawArchive configures source-encrypted (SRW1) verbatim raw session archival.
 	RawArchive         *rawarchive.Config `json:"raw_archive,omitempty"`
 	parsedDrainTimeout time.Duration      // populated by LoadConfig
@@ -228,6 +233,15 @@ func (c *Config) ParsedDrainTimeout() time.Duration {
 		return c.parsedDrainTimeout
 	}
 	return heartbeat.DefaultDrainTimeout
+}
+
+// WrapUpGrace resolves the agent wrap-up lead: omitted uses the node default
+// (agentexec.DefaultWrapUpGraceS), an explicit 0 disables the feature.
+func (c *Config) WrapUpGrace() time.Duration {
+	if c == nil || c.AgentWrapUpGraceS == nil {
+		return time.Duration(agentexec.DefaultWrapUpGraceS) * time.Second
+	}
+	return time.Duration(*c.AgentWrapUpGraceS) * time.Second
 }
 
 // maxQuotaBytes bounds one gc_quotas entry (1 PiB).
@@ -491,6 +505,13 @@ func (c *Config) validate() error {
 	}
 	if err := agentexec.ValidateGuardianConfig(c.Guardian); err != nil {
 		return invalidField("guardian", "%v", err)
+	}
+	if c.AgentWrapUpGraceS != nil {
+		graceS := *c.AgentWrapUpGraceS
+		if graceS < 0 || graceS > agentexec.MaxWrapUpGraceS {
+			return invalidField("agent_wrap_up_grace_s",
+				"agent_wrap_up_grace_s %d must be 0 (disabled) to %d seconds", graceS, agentexec.MaxWrapUpGraceS)
+		}
 	}
 	if c.GateToolchainDir != "" {
 		if !filepath.IsAbs(c.GateToolchainDir) || filepath.Clean(c.GateToolchainDir) != c.GateToolchainDir || c.GateToolchainDir == "/" {

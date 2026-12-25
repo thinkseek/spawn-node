@@ -355,6 +355,7 @@ func (e *Executor) attachAdoptedJob(client HerdrAPI, a hotreload.AdoptedSession)
 		drainCh:            make(chan struct{}),
 		done:               make(chan struct{}),
 		started:            started,
+		wrap:               newWrapUpGate(),
 		code:               -1,
 		phase:              proto.PhaseRunning,
 		logBuf:             boundedTailBuffer{max: e.cfg.MaxLogBytes},

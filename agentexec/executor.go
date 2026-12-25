@@ -160,6 +160,13 @@ type Config struct {
 	// job's usage (0: DefaultUsageAckTimeout): a usage endpoint that keeps
 	// failing never holds the slot; the usage is then not delivered.
 	UsageAckTimeout time.Duration
+	// WrapUpGrace is the lead before the hard timeout at which one wrap-up
+	// prompt is injected for jobs whose effective timeout is >= 600s. 0
+	// disables; the daemon resolves the config default. Reloadable.
+	WrapUpGrace time.Duration
+	// newWrapTimer is a test seam for the one-shot wrap-up schedule; nil
+	// uses time.NewTimer.
+	newWrapTimer func(d time.Duration) *wrapTimer
 	// fsOf replaces the filesystem and mount read of directories the
 	// executor removes (safedir; tests).
 	fsOf safedir.FSIDFunc
@@ -541,6 +548,7 @@ func (e *Executor) newJob(g *proto.Grant, in proto.AgentGrantInputs, resultDir, 
 		drainCh:    make(chan struct{}),
 		done:       make(chan struct{}),
 		started:    e.cfg.Now(),
+		wrap:       newWrapUpGate(),
 		code:       -1,
 		phase:      proto.PhaseFetching,
 		logBuf:     boundedTailBuffer{max: e.cfg.MaxLogBytes},
@@ -598,6 +606,10 @@ type Job struct {
 	drainCh   chan struct{}
 	done      chan struct{}
 	started   time.Time
+
+	// wrap is the one-shot pre-deadline wrap-up prompt state (not-armed /
+	// armed / sent), shared across supervision attempts of the job.
+	wrap *wrapUpGate
 
 	mu            sync.Mutex
 	reason        string
@@ -1247,6 +1259,8 @@ func (j *Job) runAttempt(tmpDir string) (exitCode *int, wrapErr string, handoff 
 	}
 	turnTimer := time.NewTimer(turnTimeout)
 	defer turnTimer.Stop()
+	wrapC, stopWrap := j.armWrapUp(turnTimeout)
+	defer stopWrap()
 
 	ticker := time.NewTicker(j.e.cfg.PollInterval)
 	defer ticker.Stop()
@@ -1394,6 +1408,9 @@ loop:
 		select {
 		case <-j.ctx.Done():
 			break loop
+
+		case <-wrapC:
+			j.sendWrapUpPTY(addr)
 
 		case <-turnTimer.C:
 			j.mu.Lock()
