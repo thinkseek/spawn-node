@@ -497,6 +497,20 @@ func (m *Manager) Fence(je proto.JobEpoch, reason string) {
 // ResultFenced handles a signed 409 lease_fenced for a result upload.
 func (m *Manager) ResultFenced(je proto.JobEpoch) { m.Fence(je, "lease_fenced") }
 
+// AbandonResult handles a permanently unsendable finished result (e.g.
+// self-fenced, NUL in meta.json, size mismatch, or signed 400/413): the
+// finished lease stops being advertised in `lease_results_pending` immediately
+// instead of extending the primary's grace timer, while its directory stays on
+// disk for the standard 24 h GC window.
+func (m *Manager) AbandonResult(je proto.JobEpoch, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l, ok := m.leases[key{je.JobID, je.LeaseEpoch}]; ok && l.State == Finished {
+		m.opt.Logf("leases: %s@%d result abandoned (%s); dropped from pending", je.JobID, je.LeaseEpoch, reason)
+		m.dropToGCLocked(l)
+	}
+}
+
 // AckResult handles an entry of `acked_results`: the job is completed in
 // the ledger; the result directory is kept for GC (24 h).
 func (m *Manager) AckResult(je proto.JobEpoch) {
