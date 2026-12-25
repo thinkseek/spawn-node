@@ -137,7 +137,9 @@ func (j *Job) structuredSummary(pid int) proto.NodeTerminalSummary {
 // startStructuredSession opens the TurnSession, drives the wire codec over
 // stream and bridges MCP/commands/events. It returns r.done, closed when the
 // whole session has stopped; r.failed is meaningful only after it closes.
-func (j *Job) startStructuredSession(stream engineStream, pid int, r *jobRuntime) <-chan struct{} {
+// d is created and owned by the attempt loop so its Steer/FollowUp can be
+// used for the pre-deadline wrap-up prompt.
+func (j *Job) startStructuredSession(stream engineStream, pid int, r *jobRuntime, d *streamDriver) <-chan struct{} {
 	r.done = make(chan struct{})
 	go func() {
 		defer close(r.done)
@@ -176,7 +178,6 @@ func (j *Job) startStructuredSession(stream engineStream, pid int, r *jobRuntime
 			OneShot:    j.r2.unattended,
 			Cwd:        cmp.Or(j.r2.snapshotDir, filepath.Join(ScratchDir(j.r2.dir, j.r2.ask.Tier), "ws")),
 		}
-		d := &streamDriver{}
 		if err := d.Start(ctx, spec); err != nil {
 			if wireLog != nil {
 				_ = wireLog.Close()
@@ -429,7 +430,8 @@ func (j *Job) runStructuredAttempt(tmpDir string, envMap map[string]string) (exi
 		}
 	}()
 
-	sessDone := j.startStructuredSession(&pipeStream{r: outR, w: inW}, pid, r)
+	driver := &streamDriver{}
+	sessDone := j.startStructuredSession(&pipeStream{r: outR, w: inW}, pid, r, driver)
 	waitCh := make(chan directWait, 1)
 	go func() {
 		waitCh <- waitDirectCmd(cmd, func() {
@@ -441,6 +443,8 @@ func (j *Job) runStructuredAttempt(tmpDir string, envMap map[string]string) (exi
 
 	turnTimer := time.NewTimer(j.turnTimeout())
 	defer turnTimer.Stop()
+	wrapC, stopWrap := j.armWrapUp(j.turnTimeout())
+	defer stopWrap()
 	ticker := time.NewTicker(j.e.cfg.PollInterval)
 	defer ticker.Stop()
 
@@ -459,6 +463,8 @@ loop:
 				handoff = j.drainHandoff("drain_completed")
 			}
 			break loop
+		case <-wrapC:
+			j.sendWrapUpStructured(driver)
 		case <-j.ctx.Done():
 			j.appendLog("lease ended while structured run active")
 			r.cancel()

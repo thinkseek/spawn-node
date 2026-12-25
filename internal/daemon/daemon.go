@@ -1048,6 +1048,7 @@ func Run(ctx context.Context, o Options) error {
 		HandoverGrants:       n.Leases.SignedGrants,
 		SnapshotMaterializer: snapMaterializer,
 		CheckpointPusher:     checkpointPusher,
+		WrapUpGrace:          c.WrapUpGrace(),
 		OnFinished: func(proto.JobEpoch) {
 			n.MarkTelemetryDirty()
 			n.Submitter.Notify()
