@@ -309,11 +309,7 @@ func (t *Tiers) sums() (r0, r1 int64) {
 }
 
 func clampFree(capMB, held int64, roomMB uint64) int64 {
-	free := capMB - held
-	if r := int64(min(roomMB, uint64(proto.MaxWireSize))) - held; r < free {
-		free = r
-	}
-	return max(free, 0)
+	return SpawnTierWatermarksClampTierFreeMb(capMB, held, clampInt64(roomMB))
 }
 
 // Free is the beat's tmpfs_budget_mb and scratch_budget_mb: each tier's

@@ -35,11 +35,11 @@ func DefaultMemFloor(total uint64) uint64 { return tiers.MemLowFloor(total) }
 // Recovery is where a low disk is ready again: 5/4 of its floor, so usage
 // hovering at the floor does not flap the node. Memory clears at twice its
 // floor (W2, tiers.MemLowClear).
-func Recovery(floor uint64) uint64 { return floor + floor/4 }
+func Recovery(floor uint64) uint64 { return tiers.DiskRecovery(floor) }
 
 // PressureLevel is under which a resource is under pressure: twice its
 // floor, where the GC reclaims so the node need not go unready.
-func PressureLevel(floor uint64) uint64 { return 2 * floor }
+func PressureLevel(floor uint64) uint64 { return tiers.PressureLevel(floor) }
 
 // Floors are the free-space floors in bytes; 0 selects the default.
 type Floors struct {
@@ -93,13 +93,7 @@ func (l *level) update(avail, floor, clear uint64) bool {
 
 // nextLow is the verdict after a reading, from low before it.
 func nextLow(low bool, avail, floor, clear uint64) bool {
-	switch {
-	case !low && avail < floor:
-		return true
-	case low && avail >= clear:
-		return false
-	}
-	return low
+	return tiers.NextHysteresisLow(low, avail, floor, clear)
 }
 
 // clearAt is where r's resource is ready again.
