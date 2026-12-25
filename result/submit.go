@@ -199,6 +199,13 @@ func (s *Submitter) Pass(ctx context.Context) {
 		case Fenced:
 			s.Leases.ResultFenced(je)
 			s.Edge(proto.EdgeSlotFree)
+		case Abandon:
+			reason := "abandoned"
+			if err != nil {
+				reason = err.Error()
+			}
+			s.Leases.AbandonResult(je, reason)
+			s.Edge(proto.EdgeSlotFree)
 		}
 	}
 }
