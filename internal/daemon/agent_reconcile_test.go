@@ -369,12 +369,18 @@ func TestStartupFailsOnCorruptLaunches(t *testing.T) {
 			// before the launches are read.
 			je := addFinished(t, m, "agent-0123456789", 2, dir)
 			var res []string
+			logBytes := []byte("done\n")
 			for _, e := range []uint64{1, 2} {
 				r := m.ResultDir("agent-0123456789", e)
 				if err := os.MkdirAll(r, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(r, "log"), []byte("done\n"), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(r, "log"), logBytes, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				meta := fmt.Sprintf(`{"job_id":"agent-0123456789","lease_epoch":%d,"exit_code":0,"seconds":1,"log_bytes":%d,"log_sha256":%q}`,
+					e, len(logBytes), proto.SHA256Hex(logBytes))
+				if err := os.WriteFile(filepath.Join(r, "meta.json"), []byte(meta), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				res = append(res, r)
@@ -403,11 +409,14 @@ func TestStartupFailsOnCorruptLaunches(t *testing.T) {
 			if _, err := os.Stat(dir); err != nil || beats != 0 {
 				t.Fatalf("swept %v, %d beats", err, beats)
 			}
-			// Repaired: the next boot starts, the result still pending.
+			// Repaired: the next boot starts, the result still pending (gateway transient 503 holds it unacked).
 			if err := os.WriteFile(filepath.Join(state, file), []byte("[]\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			n.gw.OnBeat = nil
+			n.gw.OnResult = func(proto.Envelope, []byte, []byte) fakegw.Reply {
+				return n.gw.Refusal(503, "busy")
+			}
 			d := n.start()
 			if _, pending := d.Leases.Snapshot(); len(pending) != 1 {
 				t.Fatalf("pending after the repair: %v", pending)
