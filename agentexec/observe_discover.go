@@ -84,18 +84,24 @@ type ObserveOptions struct {
 	EnsureGuardian func(context.Context) (proto.GuardianBeat, error)
 	// ResolveT3Binary overrides locating the `t3` executable for a T3CODE_HOME.
 	ResolveT3Binary func(t3Home string) string
+	// RunT3Command overrides executing the `t3` CLI (tests inject a stub).
+	RunT3Command func(ctx context.Context, bin string, args []string, stdin string) ([]byte, error)
+	// T3PollInterval overrides the live attach poll interval for t3_code threads.
+	T3PollInterval time.Duration
 }
 
 type t3ControlTarget struct {
-	bin, home, threadID string
+	bin, home, threadID, title, agent string
 }
 
 type ObserveBackend struct {
-	opts      ObserveOptions
-	procRoot  string // only real process listings may consult host /proc
-	tmuxTurn  atomic.Uint64
-	t3Mu      sync.RWMutex
-	t3Targets map[string]t3ControlTarget
+	opts        ObserveOptions
+	procRoot    string // only real process listings may consult host /proc
+	tmuxTurn    atomic.Uint64
+	t3Mu        sync.RWMutex
+	t3Targets   map[string]t3ControlTarget
+	t3ListMu    sync.Mutex
+	t3ListCache map[string]t3ListCacheEntry
 }
 
 func NewObserveBackend(herdrSocket string, disableHostScan bool) *ObserveBackend {
@@ -243,7 +249,7 @@ func (b *ObserveBackend) Snapshot(ctx context.Context, local string, scope proto
 		for _, row := range rows {
 			if row.Local == local && (row.Labels[carrierLabelKey] == "process" || row.Labels[carrierLabelKey] == "t3_code") {
 				if target, ok := b.getT3Target(local); ok {
-					return snapshotT3Thread(ctx, row, target), nil
+					return b.snapshotT3Thread(ctx, row, target), nil
 				}
 				return snapshotProc(row), nil
 			}
@@ -343,6 +349,9 @@ func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.B
 	if strings.HasPrefix(local, "proc-") {
 		if scope == proto.BridgeScopeSpawnManagedOnly {
 			return nil, false, rpcErr(403, "forbidden_external", "viewer cannot attach external process "+local)
+		}
+		if target, ok := b.lookupT3Target(ctx, local); ok {
+			return b.attachT3Thread(ctx, local, target, emit, interactive)
 		}
 		if interactive {
 			// Bare host processes are observation-only: never pretend a

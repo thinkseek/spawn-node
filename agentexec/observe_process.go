@@ -16,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -44,6 +43,10 @@ func (b *ObserveBackend) addProcesses(ctx context.Context, procs []HostProcess, 
 			t3[p.PID] = true
 		}
 	}
+	t3Catalog, coveredT3Homes, coveredT3IDs := b.discoverT3Catalog(ctx, procs, t3)
+	for _, s := range t3Catalog {
+		add(s)
+	}
 	for _, p := range procs {
 		if ctx.Err() != nil {
 			return
@@ -62,6 +65,11 @@ func (b *ObserveBackend) addProcesses(ctx context.Context, procs []HostProcess, 
 		if owned {
 			continue
 		}
+		if fromT3 && len(coveredT3Homes) > 0 {
+			// Active/unsettled threads under this t3 daemon are already exposed
+			// via discoverT3Catalog with real titles and bidirectional control.
+			continue
+		}
 		if isWrapperComm(p.Comm) && slices.ContainsFunc(idx.children[p.PID], func(ch HostProcess) bool { return ch.Agent == p.Agent && !isDefunctProc(ch) }) {
 			continue
 		}
@@ -72,6 +80,9 @@ func (b *ObserveBackend) addProcesses(ctx context.Context, procs []HostProcess, 
 			turns = []hostTurn{{source: p.Agent + "_cli", status: status}}
 		}
 		for _, turn := range turns {
+			if turn.source == "t3_code" && turn.id != "" && coveredT3IDs[turn.id] {
+				continue
+			}
 			if headless && turn.status != "working" && turn.status != "blocked" {
 				continue
 			}
@@ -148,55 +159,15 @@ func (b *ObserveBackend) processSummary(p HostProcess, t hostTurn) proto.NodeTer
 	labels := map[string]string{carrierLabelKey: "process", controlLabelKey: "observe_only", sourceLabelKey: t.source}
 	if t.source == "t3_code" && t.id != "" && t.t3Home != "" && b.opts.ResolveT3Binary != nil {
 		if bin := b.opts.ResolveT3Binary(t.t3Home); bin != "" {
-			b.setT3Target(local, t3ControlTarget{bin: bin, home: t.t3Home, threadID: t.id})
-			labels = map[string]string{carrierLabelKey: "t3_code", sourceLabelKey: t.source}
+			b.setT3Target(local, t3ControlTarget{bin: bin, home: t.t3Home, threadID: t.id, title: title, agent: agent})
+			labels = map[string]string{carrierLabelKey: "t3_code", sourceLabelKey: t.source, t3ThreadLabelKey: t.id}
 		}
 	}
 	return proto.NodeTerminalSummary{
 		Local: local, Origin: proto.TerminalOrigin{Kind: "external"}, State: liveStateFromFields(true, int(p.PID), nil, nil, ""),
 		Title: title, Argv: []string{}, Labels: labels,
-		Cols: 80, Rows: 24, Agent: &agent, AgentStatus: t.status, CurrentActivity: activityPtr(activity),
+		Cols: 120, Rows: 40, Agent: &agent, AgentStatus: t.status, CurrentActivity: activityPtr(activity),
 	}
-}
-
-func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3ControlTarget, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
-	if cmd.Method != "terminal.send" {
-		return nil, rpcErr(409, "unsupported_method", "t3_code thread supports terminal.send only")
-	}
-	text := strings.TrimSpace(cmd.Text)
-	if text == "" {
-		return nil, rpcErr(400, "invalid_params", "terminal.send requires non-empty text")
-	}
-	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	c := exec.CommandContext(runCtx, target.bin, "thread", "send", "--base-dir", target.home, target.threadID, "-")
-	c.Stdin = strings.NewReader(text)
-	var stderr bytes.Buffer
-	c.Stderr = &stderr
-	if err := c.Run(); err != nil {
-		detail := strings.TrimSpace(agentobs.RedactString(stderr.String()))
-		if detail == "" {
-			detail = agentobs.RedactString(err.Error())
-		}
-		return nil, rpcErr(502, "t3_send_failed", agentobs.TruncateUTF8(detail, 240))
-	}
-	turn := b.tmuxTurn.Add(1)
-	return &proto.BridgeRpcResult{Method: "terminal.send", Terminal: local, Turn: &turn}, nil
-}
-
-func snapshotT3Thread(ctx context.Context, s proto.NodeTerminalSummary, target t3ControlTarget) *proto.RemoteRawSnapshot {
-	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	c := exec.CommandContext(runCtx, target.bin, "thread", "show", "--base-dir", target.home, "--messages", "6", target.threadID)
-	out, err := c.Output()
-	txt := ""
-	if err == nil && len(bytes.TrimSpace(out)) > 0 {
-		txt = agentobs.TruncateUTF8(agentobs.RedactString(string(out)), 32<<10)
-	} else {
-		txt = s.Title + "\n" + s.Labels[sourceLabelKey] + " · " + s.AgentStatus + " · 可发送消息"
-	}
-	return &proto.RemoteRawSnapshot{Local: s.Local, Origin: s.Origin, State: s.State, Cols: s.Cols, Rows: s.Rows,
-		Title: &s.Title, RawText: &txt, How: ptrStr("t3_code"), Complete: false, Agent: s.Agent, AgentStatus: s.AgentStatus}
 }
 
 // Process snapshots contain only the same closed metadata as inventory. In
