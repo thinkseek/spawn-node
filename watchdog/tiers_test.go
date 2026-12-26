@@ -118,12 +118,32 @@ func TestTierRulesSkipUnwatchedReservation(t *testing.T) {
 		t.Fatalf("killed again while the victim dies: %q", got)
 	}
 	w.Watch("new-unwatched.1", 0, func(r string) { kills["new-unwatched.1"] = r })
-	if got := w.Tick(); got != "new-unwatched.1" {
-		t.Fatalf("once watched, the newest is the victim: %q %v", got, kills)
+	if got := w.Tick(); got != "" || kills["new-unwatched.1"] != "" {
+		t.Fatalf("second victim while old.1 is dying: %q %v", got, kills)
+	}
+	w.Unwatch("old.1")
+	if got := w.Tick(); got != "new-unwatched.1" || kills[got] != Reason {
+		t.Fatalf("after old.1 left, the newest is the victim: %q %v", got, kills)
 	}
 	ft.l0, ft.l0Older = "only-unwatched.1", nil
 	if got := w.Tick(); got != "" {
 		t.Fatalf("nothing to kill: %q", got)
+	}
+}
+
+func TestTierRulesWaitForShmemVictim(t *testing.T) {
+	sh := &shmem{}
+	w := New(sh)
+	w.Tick() // idle baseline
+	w.Add(Job{ID: "gate", Kill: func(string) {}})
+	sh.v++
+	if got := w.Tick(); got != "gate" {
+		t.Fatalf("Shmem victim: %q", got)
+	}
+	w.Tiers = &fakeTiers{preOOM: true, l0: "agent", l0Older: []string{"gate"}}
+	w.Watch("agent", 0, func(string) { t.Fatal("second victim while gate is dying") })
+	if got := w.Tick(); got != "" {
+		t.Fatalf("W3 victim: %q", got)
 	}
 }
 

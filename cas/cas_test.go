@@ -151,7 +151,7 @@ func TestGCCrashOnly(t *testing.T) {
 
 func TestGCResults(t *testing.T) {
 	dir := t.TempDir()
-	now := time.Now()
+	now := time.Now().Truncate(time.Second)
 	mk := func(name string, age time.Duration, acked time.Duration) {
 		p := filepath.Join(dir, name)
 		os.MkdirAll(p, 0o700)
@@ -166,9 +166,83 @@ func TestGCResults(t *testing.T) {
 	mk("unacked-old.1", 8*24*time.Hour, -1)
 	mk("unacked-new.1", 6*24*time.Hour, -1)
 	mk("held.1", 30*24*time.Hour, -1)
+	mk("acked-due.1", time.Hour, cas.AckedResultKeep)
+	mk("unacked-due.1", cas.UnackedResultKeep, -1)
+	// A self-referencing marker makes Stat fail with ELOOP, even as root.
+	broken := filepath.Join(dir, "broken.1")
+	if err := os.Mkdir(broken, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cas.AckedMarker, filepath.Join(broken, cas.AckedMarker)); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-2 * cas.UnackedResultKeep)
+	if err := os.Chtimes(broken, old, old); err != nil {
+		t.Fatal(err)
+	}
 	removed := cas.GCResults(dir, map[string]bool{"held.1": true}, now)
-	if strings.Join(removed, ",") != "acked-old.1,unacked-old.1" {
+	if strings.Join(removed, ",") != "acked-due.1,acked-old.1,unacked-due.1,unacked-old.1" {
 		t.Fatalf("removed %v", removed)
+	}
+}
+
+func TestGCVersionsMissingList(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().Truncate(time.Second)
+	for name, age := range map[string]time.Duration{
+		"r1": 2 * time.Hour, ".staging-active": 2 * time.Hour,
+		".staging-due": time.Hour, ".staging-new": time.Minute,
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, now.Add(-age), now.Add(-age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inUse := map[string]bool{".staging-active": true}
+	if got := cas.GCVersionsKeep(dir, inUse, now, 1); strings.Join(got, ",") != ".staging-due" {
+		t.Fatalf("missing list: removed %v", got)
+	}
+	if got := cas.GCVersionsKeep(dir, inUse, now, 0); strings.Join(got, ",") != "r1" {
+		t.Fatalf("keep=0: removed %v", got)
+	}
+}
+
+func TestVersionsReadFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		data string
+	}{
+		{"unreadable", 0, "r1\n"},
+		{"scanner error after valid entry", 0o600, "r1\n" + strings.Repeat("x", 1<<16)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.mode == 0 && os.Geteuid() == 0 {
+				t.Skip("root can read mode 0000")
+			}
+			dir := t.TempDir()
+			for _, name := range []string{"r2", ".staging-old"} {
+				if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := filepath.Join(dir, cas.VersionsFile)
+			if err := os.WriteFile(path, []byte(tc.data), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			if got := cas.ReadVersions(dir); got != nil {
+				t.Fatalf("partial versions %v", got)
+			}
+			if got := cas.GCVersionsKeep(dir, nil, time.Now().Add(2*time.Hour), 1); got != nil {
+				t.Fatalf("removed %v despite read error", got)
+			}
+			if err := cas.PushVersion(dir, "r2"); err == nil {
+				t.Fatal("overwrote unreadable version list")
+			}
+		})
 	}
 }
 

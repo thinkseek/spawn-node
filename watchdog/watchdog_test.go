@@ -32,6 +32,44 @@ func TestBudget(t *testing.T) {
 	}
 }
 
+func TestReserveOverflow(t *testing.T) {
+	b := NewBudget(proto.MaxTmpfsBudgetMB)
+	// Model many recovered holds without allocating a million entries.
+	b.used["holds"] = math.MaxInt64
+	if err := b.Reserve("new", 1); !errors.Is(err, ErrInsufficient) {
+		t.Fatalf("overflow adding request: %v", err)
+	}
+	b.Hold("extra", 1)
+	if err := b.Reserve("new", 1); !errors.Is(err, ErrInsufficient) {
+		t.Fatalf("overflow summing holds: %v", err)
+	}
+	if b.Used() != math.MaxInt64 || b.Free() != 0 {
+		t.Fatalf("used %d, free %d", b.Used(), b.Free())
+	}
+}
+
+func TestSlotOverflow(t *testing.T) {
+	const unit = math.MaxInt64 / 100
+	for _, tc := range []struct {
+		used, size int64
+		pct        int
+		over       bool
+	}{
+		{95 * unit, 100 * unit, 95, false},
+		{95*unit + 1, 100 * unit, 95, true},
+		{math.MaxInt64 - 1, math.MaxInt64, 99, true},
+		{math.MaxInt64, math.MaxInt64, 100, true},
+		{math.MaxInt64, 1, 100, true},
+		{math.MaxInt64, 0, 0, false},
+		{-1, math.MaxInt64, 0, false},
+	} {
+		pct, over := slotPct(tc.used, tc.size), slotOver95(tc.used, tc.size)
+		if pct != tc.pct || over != tc.over {
+			t.Errorf("%d/%d: got %d%% over=%v, want %d%% over=%v", tc.used, tc.size, pct, over, tc.pct, tc.over)
+		}
+	}
+}
+
 type fakeProbe struct {
 	mu       sync.Mutex
 	shmem    int64

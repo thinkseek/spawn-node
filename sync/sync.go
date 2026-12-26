@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -93,6 +94,10 @@ var (
 type Syncer struct {
 	cfg Config
 	mu  sync.Mutex
+
+	// Lock order: mu (Sync only), kind/.lock, stagingMu. GC never takes mu.
+	stagingMu     sync.Mutex
+	activeStaging map[string]map[string]int
 
 	// derivedMu guards derived, the snapshot of Config.Derived (platform
 	// holds computed from spec.Labels). It is a separate lock from mu
@@ -174,7 +179,7 @@ func New(cfg Config) (*Syncer, error) {
 			return nil, err
 		}
 	}
-	return &Syncer{cfg: cfg, derived: derived}, nil
+	return &Syncer{cfg: cfg, derived: derived, activeStaging: make(map[string]map[string]int)}, nil
 }
 
 // envAllowlist is the complete set of host variables inherited by sync
@@ -333,6 +338,40 @@ func (s *Syncer) currentToolchain() string {
 // InUse names the versions GC must keep besides current and previous.
 type InUse struct{ Registry, Web map[string]bool }
 
+func (s *Syncer) trackStaging(kind, stagingPath string) func() {
+	name := filepath.Base(stagingPath)
+	s.stagingMu.Lock()
+	active := s.activeStaging[kind]
+	if active == nil {
+		active = make(map[string]int)
+		s.activeStaging[kind] = active
+	}
+	active[name]++
+	s.stagingMu.Unlock()
+	return func() {
+		s.stagingMu.Lock()
+		defer s.stagingMu.Unlock()
+		active[name]--
+		if active[name] == 0 {
+			delete(active, name)
+		}
+		if len(active) == 0 {
+			delete(s.activeStaging, kind)
+		}
+	}
+}
+
+func (s *Syncer) inUseWithStaging(kind string, inUse map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(inUse))
+	maps.Copy(out, inUse)
+	s.stagingMu.Lock()
+	defer s.stagingMu.Unlock()
+	for name := range s.activeStaging[kind] {
+		out[name] = true
+	}
+	return out
+}
+
 // GC keeps the current and previous R and W, and those in use.
 func (s *Syncer) GC(inUse InUse) []string {
 	return s.GCWithKeep(inUse, 2)
@@ -344,10 +383,19 @@ func (s *Syncer) GC(inUse InUse) []string {
 func (s *Syncer) GCWithKeep(inUse InUse, keep int) []string {
 	var out []string
 	t := s.cfg.Store.Now()
-	out = append(out, cas.GCVersionsKeep(filepath.Join(s.cfg.Root, "cargo-homes"), inUse.Registry, t, keep)...)
-	out = append(out, cas.GCVersionsKeep(filepath.Join(s.cfg.Root, "web-deps"), inUse.Web, t, keep)...)
+	sweep := func(kind string, held map[string]bool) {
+		err := s.withKindLock(kind, false, func(dir string) error {
+			out = append(out, cas.GCVersionsKeep(dir, s.inUseWithStaging(kind, held), t, keep)...)
+			return nil
+		})
+		if err != nil {
+			s.cfg.Logf("gc: skipping %s: %v", kind, err)
+		}
+	}
+	sweep("cargo-homes", inUse.Registry)
+	sweep("web-deps", inUse.Web)
 	if keep <= 0 {
-		out = append(out, cas.GCVersionsKeep(filepath.Join(s.cfg.Root, "toolchains"), nil, t, 0)...)
+		sweep("toolchains", nil)
 	}
 	return out
 }
@@ -392,10 +440,19 @@ func (s *Syncer) Sync(ctx context.Context, need map[string]string) (bool, error)
 	return changed, errors.Join(errs...)
 }
 
-// install renames staging to kind/<v> under kind/.lock and makes v current.
-func (s *Syncer) install(kind, staging, v string) error {
+// withKindLock serializes local publication and GC. Downloads, extraction
+// and installer commands must run outside the lock.
+func (s *Syncer) withKindLock(kind string, createDir bool, fn func(dir string) error) error {
 	dir := filepath.Join(s.cfg.Root, kind)
+	if createDir {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	}
 	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if !createDir && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -404,76 +461,97 @@ func (s *Syncer) install(kind, staging, v string) error {
 		return err
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	dst := filepath.Join(dir, v)
-	if isDir(dst) {
-		cas.RemoveTree(staging) // already there (made by an earlier attempt): never replaced
-	} else {
-		// Rename, then make read-only (a read-only directory cannot be
-		// moved). A crash in between leaves a complete, writable copy.
-		if err := os.Rename(staging, dst); err != nil {
-			return err
+	return fn(dir)
+}
+
+// Check and promote under the same lock so GC cannot remove the version in between.
+func (s *Syncer) promoteExisting(kind, v, path string) (bool, error) {
+	found := false
+	err := s.withKindLock(kind, true, func(dir string) error {
+		found = isDir(path)
+		if !found {
+			return nil
 		}
-		if err := cas.MakeReadOnly(dst); err != nil {
-			return err
+		return cas.PushVersion(dir, v)
+	})
+	return found, err
+}
+
+// install renames staging to kind/<v> under kind/.lock and makes v current.
+func (s *Syncer) install(kind, staging, v string) error {
+	return s.withKindLock(kind, true, func(dir string) error {
+		dst := filepath.Join(dir, v)
+		if isDir(dst) {
+			cas.RemoveTree(staging) // already there (made by an earlier attempt): never replaced
+		} else {
+			// Rename, then make read-only (a read-only directory cannot be
+			// moved). A crash in between leaves a complete, writable copy.
+			if err := os.Rename(staging, dst); err != nil {
+				return err
+			}
+			if err := cas.MakeReadOnly(dst); err != nil {
+				return err
+			}
 		}
-	}
-	return cas.PushVersion(dir, v)
+		return cas.PushVersion(dir, v)
+	})
 }
 
 func (s *Syncer) syncRegistry(ctx context.Context, r string) error {
 	if !proto.IsLowerHex(r, 64) {
 		return fmt.Errorf("registry %q is not 64 hex", r)
 	}
-	if !isDir(s.RegistryDir(r)) {
-		m, err := s.cfg.Fetcher.RegistryManifest(ctx)
-		if err != nil {
-			return err
-		}
-		if m.Registry != r {
-			return fmt.Errorf("the gateway serves registry %s, not %s (the primary moved; retry later)", m.Registry, r)
-		}
-		packURL := m.Pack.URL
-		if packURL == "" {
-			packURL = "/node/v1/artifacts/" + m.Pack.Digest
-		}
-		pack, err := s.cfg.Fetcher.Fetch(ctx, cas.NSArtifacts, proto.ArtifactURL{
-			Role: "registry_pack", Digest: m.Pack.Digest, Size: m.Pack.Size, URL: packURL})
-		if err != nil {
-			return err
-		}
-		staging, err := os.MkdirTemp(filepath.Join(s.cfg.Root, "cargo-homes"), ".staging-")
-		if err != nil {
-			return err
-		}
-		ok := false
-		defer func() {
-			if !ok {
-				cas.RemoveTree(staging)
-			}
-		}()
-		f, err := os.Open(pack)
-		if err != nil {
-			return err
-		}
-		err = untar.Extract(f, staging, untar.Options{MaxBytes: 16 << 30, MaxFiles: 4_000_000, AllowHardlinks: true})
-		f.Close()
-		if err != nil {
-			return err
-		}
-		got, err := proto.TreeSHA256V1(staging, true)
-		if err != nil {
-			return err
-		}
-		if got != r {
-			return fmt.Errorf("registry pack unpacks to tree_sha256_v1 %s, not %s", got, r)
-		}
-		if err := s.install("cargo-homes", staging, r); err != nil {
-			return err
-		}
-		ok = true
-		return nil
+	if found, err := s.promoteExisting("cargo-homes", r, s.RegistryDir(r)); found || err != nil {
+		return err
 	}
-	return cas.PushVersion(filepath.Join(s.cfg.Root, "cargo-homes"), r)
+	m, err := s.cfg.Fetcher.RegistryManifest(ctx)
+	if err != nil {
+		return err
+	}
+	if m.Registry != r {
+		return fmt.Errorf("the gateway serves registry %s, not %s (the primary moved; retry later)", m.Registry, r)
+	}
+	packURL := m.Pack.URL
+	if packURL == "" {
+		packURL = "/node/v1/artifacts/" + m.Pack.Digest
+	}
+	pack, err := s.cfg.Fetcher.Fetch(ctx, cas.NSArtifacts, proto.ArtifactURL{
+		Role: "registry_pack", Digest: m.Pack.Digest, Size: m.Pack.Size, URL: packURL})
+	if err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(filepath.Join(s.cfg.Root, "cargo-homes"), ".staging-")
+	if err != nil {
+		return err
+	}
+	defer s.trackStaging("cargo-homes", staging)()
+	ok := false
+	defer func() {
+		if !ok {
+			cas.RemoveTree(staging)
+		}
+	}()
+	f, err := os.Open(pack)
+	if err != nil {
+		return err
+	}
+	err = untar.Extract(f, staging, untar.Options{MaxBytes: 16 << 30, MaxFiles: 4_000_000, AllowHardlinks: true})
+	f.Close()
+	if err != nil {
+		return err
+	}
+	got, err := proto.TreeSHA256V1(staging, true)
+	if err != nil {
+		return err
+	}
+	if got != r {
+		return fmt.Errorf("registry pack unpacks to tree_sha256_v1 %s, not %s", got, r)
+	}
+	if err := s.install("cargo-homes", staging, r); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // PackageJSONFromLock writes the package.json npm ci needs from the
@@ -517,8 +595,8 @@ func (s *Syncer) syncWeb(ctx context.Context, w string) error {
 	if !proto.IsLowerHex(w, 64) {
 		return fmt.Errorf("web_lock %q is not 64 hex", w)
 	}
-	if isDir(filepath.Join(s.WebDir(w), "node_modules")) {
-		return cas.PushVersion(filepath.Join(s.cfg.Root, "web-deps"), w)
+	if found, err := s.promoteExisting("web-deps", w, filepath.Join(s.WebDir(w), "node_modules")); found || err != nil {
+		return err
 	}
 	d := cas.Digest{Algo: cas.SHA256, Hex: w}
 	lockPath, err := s.cfg.Fetcher.Fetch(ctx, cas.NSArtifacts, proto.ArtifactURL{
@@ -541,6 +619,7 @@ func (s *Syncer) syncWeb(ctx context.Context, w string) error {
 	if err != nil {
 		return err
 	}
+	defer s.trackStaging("web-deps", staging)()
 	ok := false
 	defer func() {
 		if !ok {
@@ -651,15 +730,16 @@ func (s *Syncer) syncToolchain(ctx context.Context, ch string) error {
 	if err := s.runCmd(ctx, s.cfg.Root, argv); err != nil {
 		return err
 	}
-	dir := filepath.Join(s.cfg.Root, "toolchains")
-	chDir := filepath.Join(dir, ch)
-	if err := os.MkdirAll(chDir, 0o700); err != nil {
-		return err
-	}
-	if err := writeToolchainHomeStamp(chDir, s.effectiveRustupHome()); err != nil {
-		return err
-	}
-	return cas.PushVersion(dir, ch)
+	return s.withKindLock("toolchains", true, func(dir string) error {
+		chDir := filepath.Join(dir, ch)
+		if err := os.MkdirAll(chDir, 0o700); err != nil {
+			return err
+		}
+		if err := writeToolchainHomeStamp(chDir, s.effectiveRustupHome()); err != nil {
+			return err
+		}
+		return cas.PushVersion(dir, ch)
+	})
 }
 
 // writeToolchainHomeStamp atomically records the RUSTUP_HOME a toolchain

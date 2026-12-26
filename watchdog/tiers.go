@@ -73,9 +73,15 @@ func (w *Watchdog) tierTick() string {
 }
 
 // killTier kills the first of ids (newest first) with a kill registered,
-// unless it is dying already; it returns the job killed.
+// unless a victim anywhere in ids is still dying.
 func (w *Watchdog) killTier(ids []string, reason, what string) string {
 	w.mu.Lock()
+	for _, c := range ids {
+		if e, ok := w.jobs[c]; w.victims[c] || (ok && e.killed) {
+			w.mu.Unlock()
+			return ""
+		}
+	}
 	if w.victims == nil {
 		w.victims = map[string]bool{}
 	}
@@ -94,7 +100,7 @@ func (w *Watchdog) killTier(ids []string, reason, what string) string {
 		}
 		break
 	}
-	if kill == nil || w.victims[id] {
+	if kill == nil {
 		w.mu.Unlock()
 		return ""
 	}

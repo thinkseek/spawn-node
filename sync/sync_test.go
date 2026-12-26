@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -40,6 +41,67 @@ func setup(t *testing.T) (*Syncer, *fakegw.Gateway, string) {
 		t.Fatal(err)
 	}
 	return s, gw, root
+}
+
+func TestGCWithKeepLocksAndProtectsActiveStaging(t *testing.T) {
+	s, _, root := setup(t)
+	dir := filepath.Join(root, "cargo-homes")
+	staging, err := os.MkdirTemp(dir, ".staging-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(staging)
+	release := s.trackStaging("cargo-homes", staging)
+	s.trackStaging("cargo-homes", staging)() // one reference remains
+	if err := os.Mkdir(filepath.Join(root, "web-deps", name), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	now := time.Now().Add(2 * time.Hour)
+	s.cfg.Store.Now = func() time.Time {
+		close(started)
+		return now
+	}
+	// Simulate a slow Sync: GC must wait for the file lock only.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	held := InUse{Registry: map[string]bool{}}
+	done := make(chan []string, 1)
+	go func() { done <- s.GCWithKeep(held, 1) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("GC did not start during Sync")
+	}
+	select {
+	case got := <-done:
+		t.Fatalf("GC bypassed .lock: removed %v", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-done:
+		if len(got) != 1 || got[0] != name || !isDir(staging) || len(held.Registry) != 0 {
+			t.Fatalf("expected only the untracked web staging removed, got %v, holds %v", got, held)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("GC blocked after .lock was released")
+	}
+	release()
+	s.cfg.Store.Now = func() time.Time { return now }
+	if got := s.GCWithKeep(held, 1); len(got) != 1 || got[0] != name || isDir(staging) {
+		t.Fatalf("released staging not reclaimed: %v", got)
+	}
 }
 
 // A pack whose tree does not hash to R is refused, and nothing is

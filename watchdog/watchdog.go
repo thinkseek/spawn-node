@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,12 +66,9 @@ func (b *Budget) Reserve(id string, mb int64) error {
 	if _, ok := b.used[id]; ok {
 		return fmt.Errorf("tmpfs budget: %s already holds a reservation", id)
 	}
-	var sum int64
-	for _, v := range b.used {
-		sum += v
-	}
-	if sum+mb > b.total || sum+mb > proto.MaxTmpfsBudgetMB {
-		return fmt.Errorf("%w: %d MB asked, %d of %d free", ErrInsufficient, mb, b.total-sum, b.total)
+	sum := b.usedLocked()
+	if sum > b.total || mb > b.total-sum || sum > proto.MaxTmpfsBudgetMB || mb > proto.MaxTmpfsBudgetMB-sum {
+		return fmt.Errorf("%w: %d MB asked, %d of %d free", ErrInsufficient, mb, max(b.total-sum, 0), b.total)
 	}
 	b.used[id] = mb
 	return nil
@@ -120,9 +118,13 @@ func (b *Budget) Total() int64 {
 func (b *Budget) Used() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.usedLocked()
+}
+
+func (b *Budget) usedLocked() int64 {
 	var sum int64
 	for _, v := range b.used {
-		sum += v
+		sum = addBytes(sum, v)
 	}
 	return sum
 }
@@ -132,14 +134,10 @@ func (b *Budget) Used() int64 {
 func (b *Budget) Free() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	free := b.total
-	for _, v := range b.used {
-		free -= v
-	}
-	return max(free, 0)
+	return max(b.total-b.usedLocked(), 0)
 }
 
-// addBytes is a+b for non-negative byte counts, saturating at MaxInt64.
+// addBytes sums non-negative sizes, saturating at MaxInt64.
 func addBytes(a, b int64) int64 {
 	if b > math.MaxInt64-a {
 		return math.MaxInt64
@@ -296,6 +294,28 @@ func (w *Watchdog) Tick() string {
 	return w.shmemTick()
 }
 
+func slotPct(used, size int64) int {
+	if used <= 0 || size <= 0 {
+		return 0
+	}
+	if used >= size {
+		return 100
+	}
+	hi, lo := bits.Mul64(uint64(used), 100)
+	pct, _ := bits.Div64(hi, lo, uint64(size))
+	return int(pct)
+}
+
+func slotOver95(used, size int64) bool {
+	if used <= 0 || size <= 0 {
+		return false
+	}
+	// Compare bytes against floor(95% of size) so a single byte over counts.
+	hi, lo := bits.Mul64(uint64(size), 95)
+	limit, _ := bits.Div64(hi, lo, 100)
+	return uint64(used) > limit
+}
+
 func (w *Watchdog) shmemTick() string {
 	shmem, err := w.Probe.Shmem()
 	w.mu.Lock()
@@ -349,16 +369,17 @@ func (w *Watchdog) shmemTick() string {
 
 	for _, e := range jobs {
 		if used, size, err := w.Probe.Slot(e.Pid, e.Slot); err == nil && size > 0 {
-			pct := int(min(used*100/size, 100))
+			pct := slotPct(used, size)
+			full := slotOver95(used, size)
 			w.mu.Lock()
 			e.fill = max(e.fill, pct)
 			e.peakUsed = max(e.peakUsed, used)
-			w.mu.Unlock()
-			full := used*100 > size*95
-			if full && !e.full {
-				w.Logf("watchdog: %s: slot %d%% full; left alone (the gate sees ENOSPC)", e.ID, used*100/size)
-			}
+			wasFull := e.full
 			e.full = full
+			w.mu.Unlock()
+			if full && !wasFull {
+				w.Logf("watchdog: %s: slot %d%% full; left alone (the gate sees ENOSPC)", e.ID, pct)
+			}
 		}
 	}
 	if victim == nil {
