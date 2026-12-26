@@ -366,3 +366,66 @@ func TestQuickInspectActiveRecognizesPushedRelease(t *testing.T) {
 		t.Fatalf("expected QuickInspectActive to fail when active release lacks verified marker, got %+v", unverified)
 	}
 }
+
+func TestEnsureVerifiedFastPathChecksSeqAndContentDigest(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "tc")
+	archive, sha := makeTarGz(t, validBundleEntries("v1"))
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(archive)
+	}))
+	defer srv.Close()
+
+	spec := Spec{Version: "v1", URL: srv.URL + "/v1.tar.gz", SHA256: sha, Size: int64(len(archive)), Dir: dir}
+	okProbe := func(context.Context, string) (ProbeResult, error) { return ProbeResult{ProbeSHA256: "p"}, nil }
+
+	// 1. Initial sync at seq=1 downloads and records content digest + seq.
+	st, err := Ensure(context.Background(), spec, Options{HTTP: srv.Client(), Probe: okProbe, Seq: 1})
+	if err != nil || !st.Downloaded || hits.Load() != 1 {
+		t.Fatalf("seq=1 initial Ensure: st=%+v err=%v hits=%d", st, err, hits.Load())
+	}
+	if !VerifyFastPath(spec, "", 1) {
+		t.Fatal("VerifyFastPath(seq=1) = false on intact bundle, want true")
+	}
+
+	// 2. Same seq=1 on intact bundle hits fast path with zero download.
+	st2, err := Ensure(context.Background(), spec, Options{HTTP: srv.Client(), Probe: okProbe, Seq: 1})
+	if err != nil || st2.Downloaded || hits.Load() != 1 {
+		t.Fatalf("seq=1 fast-path Ensure: st=%+v err=%v hits=%d", st2, err, hits.Load())
+	}
+
+	// 3. Content drift (in-place overwrite of bin/jq) breaks fast path and forces redownload.
+	jqPath := filepath.Join(dir, "releases", "v1", "bin", "jq")
+	if err := os.WriteFile(jqPath, []byte("#!/bin/sh\necho CORRUPTED\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if VerifyFastPath(spec, "", 1) {
+		t.Fatal("VerifyFastPath(seq=1) = true on content-drifted bundle, want false")
+	}
+	st3, err := Ensure(context.Background(), spec, Options{HTTP: srv.Client(), Probe: okProbe, Seq: 1})
+	if err != nil || !st3.Downloaded || hits.Load() != 2 {
+		t.Fatalf("content-drifted Ensure should redownload: st=%+v err=%v hits=%d", st3, err, hits.Load())
+	}
+	if got, _ := os.ReadFile(jqPath); string(got) != "#!/bin/sh\n" {
+		t.Fatalf("bin/jq not restored after content-drift redownload: %q", string(got))
+	}
+
+	// 4. Higher seq=2 does not match seq=1 marker and forces redownload.
+	if VerifyFastPath(spec, "", 2) {
+		t.Fatal("VerifyFastPath(seq=2) = true against seq=1 marker, want false")
+	}
+	st4, err := Ensure(context.Background(), spec, Options{HTTP: srv.Client(), Probe: okProbe, Seq: 2})
+	if err != nil || !st4.Downloaded || hits.Load() != 3 {
+		t.Fatalf("higher-seq Ensure should redownload: st=%+v err=%v hits=%d", st4, err, hits.Load())
+	}
+	if !VerifyFastPath(spec, "", 2) {
+		t.Fatal("VerifyFastPath(seq=2) = false after seq=2 sync, want true")
+	}
+
+	// 5. Repeat seq=2 on intact bundle hits fast path with zero download.
+	st5, err := Ensure(context.Background(), spec, Options{HTTP: srv.Client(), Probe: okProbe, Seq: 2})
+	if err != nil || st5.Downloaded || hits.Load() != 3 {
+		t.Fatalf("seq=2 fast-path Ensure: st=%+v err=%v hits=%d", st5, err, hits.Load())
+	}
+}

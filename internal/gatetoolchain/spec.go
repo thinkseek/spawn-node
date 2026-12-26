@@ -87,7 +87,8 @@ type Options struct {
 	HTTP            *http.Client
 	Probe           func(ctx context.Context, bundleDir string) (ProbeResult, error)
 	Logf            func(format string, a ...any)
-	ForceRedownload bool // skip verified marker and manifest adoption (used on drift/probe repair)
+	ForceRedownload bool   // skip verified marker and manifest adoption (used on drift/probe repair)
+	Seq             uint64 // optional control-plane offer seq bound to the .verified fast path
 }
 
 type Status struct {
