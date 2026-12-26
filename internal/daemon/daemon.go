@@ -195,6 +195,7 @@ type Node struct {
 	cfg         *Config
 	enrolled    []byte
 	tier        string
+	zeroKeep    bool
 	agentRouted bool
 	dataDirs    []string // readiness's work dirs at boot
 	gateOffered atomic.Bool
@@ -449,7 +450,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 
 	n = &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir,
-		cfg: c, enrolled: enrolled, tier: tierOf(base, c), logf: logf, homePins: bootPins}
+		cfg: c, enrolled: enrolled, tier: tierOf(base, c), zeroKeep: keepSocket == "" && len(keepRoutes) == 0, logf: logf, homePins: bootPins}
 	n.nodeID = identity.NodeID(key)
 	n.bootID = bootID
 	// The L1 roots known last, read (strictly) before anything touches an
@@ -855,7 +856,8 @@ func Run(ctx context.Context, o Options) error {
 
 	n.Guardian = agentexec.NewGuardianManager(agentexec.GuardianOptions{
 		NodeName: effSpec.Name, Root: o.Root, Config: c.Guardian, HerdrSocket: c.HerdrSocket, Herdr: o.HerdrClient,
-		AgentEngines: mergeEngineMaps(c.AgentEngines, engines), GatePath: gatePath, PollInterval: o.GuardianPollInterval, Logf: logf,
+		AgentEngines: mergeEngineMaps(c.AgentEngines, engines), AgentEngineModels: c.AgentEngineModels, AgentEngineHomes: canon,
+		ZeroKeep: n.zeroKeep, LocalQuotas: n.localQuota.Beat, GatePath: gatePath, PollInterval: o.GuardianPollInterval, Logf: logf,
 		OnChange: func() {
 			n.TerminalBridge.RefreshInventory()
 			if n.Loop != nil {

@@ -162,22 +162,49 @@ const (
 	GuardianStateRestarting = "restarting"
 	GuardianStateDegraded   = "degraded"
 	GuardianStateDisabled   = "disabled"
+	GuardianStateStandby    = "standby"
+)
+
+// GuardianFallbackReason closed wire values for GuardianBeat.FallbackReason
+// and BridgeRpcResult.FallbackReason (1:1 lockstep with spawn-node-proto).
+const (
+	GuardianFallbackReasonAPIError       = "api_error"
+	GuardianFallbackReasonRateLimited    = "rate_limited"
+	GuardianFallbackReasonQuotaExhausted = "quota_exhausted"
+	GuardianFallbackReasonAuthError      = "auth_error"
+	GuardianFallbackReasonLaunchFailed   = "launch_failed"
+	GuardianFallbackReasonProcessCrashed = "process_crashed"
+)
+
+// GuardianMode closed wire values for GuardianBeat.Mode and GuardianConfig.Mode.
+const (
+	GuardianModeResident = "resident"
+	GuardianModeOnDemand = "on_demand"
 )
 
 // GuardianBeat reports the optional per-node Guardian agent status on Heartbeat.
 type GuardianBeat struct {
-	Enabled       bool    `json:"enabled"`
-	State         string  `json:"state"` // "live" | "starting" | "restarting" | "degraded" | "disabled"
-	AgentID       string  `json:"agent_id,omitempty"`
-	SessionID     string  `json:"session_id,omitempty"`
-	TerminalLocal string  `json:"terminal_local,omitempty"`
-	Engine        string  `json:"engine,omitempty"`
-	Model         string  `json:"model,omitempty"`
-	PID           *uint32 `json:"pid,omitempty"`
-	Restarts      uint32  `json:"restarts,omitempty"`
-	LastError     string  `json:"last_error,omitempty"`
-	Activity      string  `json:"activity,omitempty"`
-	UpdatedAtMs   int64   `json:"updated_at_ms,omitempty"`
+	Enabled           bool     `json:"enabled"`
+	State             string   `json:"state"` // "live" | "starting" | "restarting" | "degraded" | "disabled" | "standby"
+	Mode              string   `json:"mode,omitempty"`
+	AgentID           string   `json:"agent_id,omitempty"`
+	SessionID         string   `json:"session_id,omitempty"`
+	TerminalLocal     string   `json:"terminal_local,omitempty"`
+	Engine            string   `json:"engine,omitempty"`
+	Model             string   `json:"model,omitempty"`
+	PrimaryEngine     string   `json:"primary_engine,omitempty"`
+	PrimaryModel      string   `json:"primary_model,omitempty"`
+	Fallback          bool     `json:"fallback,omitempty"`
+	FallbackReason    string   `json:"fallback_reason,omitempty"`
+	Switches          uint32   `json:"switches,omitempty"`
+	PoolSize          uint16   `json:"pool_size,omitempty"`
+	HealthyCandidates uint16   `json:"healthy_candidates,omitempty"`
+	Candidates        []string `json:"candidates,omitempty"`
+	PID               *uint32  `json:"pid,omitempty"`
+	Restarts          uint32   `json:"restarts,omitempty"`
+	LastError         string   `json:"last_error,omitempty"`
+	Activity          string   `json:"activity,omitempty"`
+	UpdatedAtMs       int64    `json:"updated_at_ms,omitempty"`
 }
 
 // Heartbeat is the request body of POST /node/v1/heartbeat, fields in the

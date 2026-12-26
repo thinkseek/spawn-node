@@ -131,11 +131,11 @@ func TestGuardianLifecycleAdoptAndEnsureRPC(t *testing.T) {
 	if b2, err := bmgr.reconcile(context.Background(), false); err != nil || b2.State != proto.GuardianStateDegraded || len(fh2.runReqs) != 0 {
 		t.Fatalf("backoff should skip spawn: (%+v, %v)", b2, err)
 	}
-	bmgr.UpdateConfig(&GuardianConfig{Enabled: true, Engine: "codex", Command: bin2, Model: "gpt-5"}, nil)
+	bmgr.UpdateConfig(&GuardianConfig{Enabled: true, Engine: "codex", Command: bin2, Model: "gpt-5"}, nil, nil, nil)
 	if b3, err := bmgr.EnsureNow(context.Background()); err != nil || b3.State != proto.GuardianStateLive || b3.TerminalLocal != "g1" {
 		t.Fatalf("EnsureNow after fix = (%+v, %v)", b3, err)
 	}
-	bmgr.UpdateConfig(&GuardianConfig{Enabled: true, Engine: "codex", Command: bin2, Model: "gpt-5.2"}, nil)
+	bmgr.UpdateConfig(&GuardianConfig{Enabled: true, Engine: "codex", Command: bin2, Model: "gpt-5.2"}, nil, nil, nil)
 	if got := bmgr.Beat(); got == nil || got.State != proto.GuardianStateLive || got.Model != "gpt-5.2" || len(fh2.killed) != 0 {
 		t.Fatalf("hot-reload disturbed healthy guardian: beat=%+v killed=%v", got, fh2.killed)
 	}
@@ -174,7 +174,7 @@ func TestGuardianLifecycleAdoptAndEnsureRPC(t *testing.T) {
 	if res, rpcE := noTermBE.Rpc(context.Background(), proto.GuardianRPCLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{Method: "guardian.ensure"}); res != nil || rpcE == nil || rpcE.Status != 503 || rpcE.Kind != "guardian_unavailable" {
 		t.Fatalf("empty TerminalLocal want 503 guardian_unavailable, got (%+v, %+v)", res, rpcE)
 	}
-	bmgr.UpdateConfig(&GuardianConfig{Enabled: false, Engine: "codex"}, nil)
+	bmgr.UpdateConfig(&GuardianConfig{Enabled: false, Engine: "codex"}, nil, nil, nil)
 	if _, rpcE := be.Rpc(context.Background(), proto.GuardianRPCLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{Method: "guardian.ensure"}); rpcE == nil || rpcE.Kind != "guardian_disabled" {
 		t.Fatalf("disabled guardian want guardian_disabled, got %+v", rpcE)
 	}

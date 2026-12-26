@@ -507,7 +507,7 @@ func (c *Config) validate() error {
 	if err := spec.ValidateEngineModels(c.AgentEngineModels); err != nil {
 		return invalidField("agent_engine_models", "%v", err)
 	}
-	if err := agentexec.ValidateGuardianConfig(c.Guardian); err != nil {
+	if err := agentexec.ValidateGuardianConfigForNode(c.Guardian, c.KeepAgentSocket == "" && len(c.KeepRoutes) == 0); err != nil {
 		return invalidField("guardian", "%v", err)
 	}
 	if c.AgentWrapUpGraceS != nil {

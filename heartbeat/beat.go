@@ -405,14 +405,22 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
 	}
-	// Over budget: the leases' phase and elapsed go first (progress
-	// detail), then the disks (the storage evidence a scheduler and the
-	// root-disk alarm act on).
+	// Over budget: trim progress detail first, then display-only guardian
+	// candidate names (before evicting disk/quota telemetry), then disks and
+	// quotas, and finally guardian text diagnostics.
 	for i := range hb.Leases {
 		hb.Leases[i].Phase, hb.Leases[i].ElapsedS = "", nil
 	}
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
+	}
+	if hb.Guardian != nil && len(hb.Guardian.Candidates) > 0 {
+		trimmed := *hb.Guardian
+		trimmed.Candidates = nil
+		hb.Guardian = &trimmed
+		if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
+			return body, err == nil, err
+		}
 	}
 	hb.Disks, hb.RootDiskMisuse, hb.LocalQuotas = nil, nil, nil
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {

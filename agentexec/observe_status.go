@@ -27,10 +27,21 @@ var (
 	apiErrorCues  = [][2]string{
 		{"no eligible upstream account", "API 故障 (无可用账号/503)"},
 		{"\"no_account\"", "API 故障 (无可用账号/503)"},
+		{"api error: 429", "API 故障 (429 限流)"},
+		{"rate_limit_error", "API 故障 (429 限流)"},
+		{"rate limit exceeded", "API 故障 (429 限流)"},
+		{"too many requests", "API 故障 (429 限流)"},
+		{"resource_exhausted", "API 故障 (429 限流)"},
+		{"quota_exhausted", "API 故障 (配额耗尽)"},
+		{"quota reached", "API 故障 (配额耗尽)"},
+		{"insufficient_quota", "API 故障 (配额耗尽)"},
 		{"api error: 503", "API 故障 (503)"},
 		{"api error: 502", "API 故障 (502)"},
 		{"api error: 504", "API 故障 (504 超时)"},
 		{"api error: 529", "API 故障 (529 过载)"},
+		{"overloaded_error", "API 故障 (529 过载)"},
+		{"api error: 500", "API 故障 (500)"},
+		{"internal_server_error", "API 故障 (500)"},
 		{"api error: 402", "API 故障 (402 余额不足)"},
 		{"insufficient balance", "API 故障 (余额不足)"},
 		{"api error: 401", "API 故障 (401 鉴权失败)"},
@@ -48,6 +59,47 @@ func apiErrorActivity(text string) string {
 		}
 	}
 	return ""
+}
+
+// classifyGuardianAPIFault inspects bounded raw (unsummarized) screen and
+// transcript tail text and returns a closed 6-value GuardianFallbackReason
+// plus any trusted Retry-After/Resets-in wait duration.
+func classifyGuardianAPIFault(rawScreen, rawTail string, now func() time.Time) (reason string, retryAfter time.Duration, retryTrusted bool) {
+	combined := rawScreen
+	if rawTail != "" {
+		if combined != "" {
+			combined += "\n"
+		}
+		combined += rawTail
+	}
+	if len(combined) > 16<<10 {
+		combined = combined[len(combined)-(16<<10):]
+	}
+	if out, waitS, trusted := classifyKeepError(combined, now); out != "" {
+		switch out {
+		case "auth_broken":
+			return proto.GuardianFallbackReasonAuthError, 0, false
+		case "quota_exhausted":
+			return proto.GuardianFallbackReasonQuotaExhausted, time.Duration(waitS) * time.Second, trusted
+		case "rate_limited":
+			return proto.GuardianFallbackReasonRateLimited, time.Duration(waitS) * time.Second, trusted
+		case "endpoint_5xx":
+			return proto.GuardianFallbackReasonAPIError, 0, false
+		}
+	}
+	lo := strings.ToLower(combined)
+	switch {
+	case strings.Contains(lo, "insufficient balance"), strings.Contains(lo, "api error: 402"), strings.Contains(lo, "quota_exhausted"), strings.Contains(lo, "quota reached"), strings.Contains(lo, "insufficient_quota"):
+		n, trusted := keepRetryWindowTrusted(combined, now, 0)
+		return proto.GuardianFallbackReasonQuotaExhausted, time.Duration(n) * time.Second, trusted
+	case strings.Contains(lo, "rate_limit"), strings.Contains(lo, "rate limit exceeded"), strings.Contains(lo, "too many requests"), strings.Contains(lo, "resource_exhausted"), strings.Contains(lo, "api error: 429"):
+		n, trusted := keepRetryWindowTrusted(combined, now, 0)
+		return proto.GuardianFallbackReasonRateLimited, time.Duration(n) * time.Second, trusted
+	case strings.Contains(lo, "api error: 403"), strings.Contains(lo, "api error: 401"), strings.Contains(lo, "authentication_error"), strings.Contains(lo, "invalid x-api-key"):
+		return proto.GuardianFallbackReasonAuthError, 0, false
+	default:
+		return proto.GuardianFallbackReasonAPIError, 0, false
+	}
 }
 
 type procIndex struct{ children map[uint32][]HostProcess }
@@ -336,18 +388,31 @@ func parseTranscriptActivity(agent, tail string) (string, string) {
 			switch {
 			case hasAnySubstr(st, []string{"WAIT", "BLOCK", "APPROV"}):
 				return "blocked", "等待确认"
+			case st == "ERROR":
+				if errAct := apiErrorActivity(raw); errAct != "" {
+					return "blocked", errAct
+				}
+				return "blocked", "API 故障"
 			case len(e.ToolCalls) > 0 && (st != "DONE" && st != "ERROR" || e.Type == "PLANNER_RESPONSE"):
 				tc := e.ToolCalls[len(e.ToolCalls)-1]
 				return toolCallStatus(tc.Name, tc.Args)
 			case (st != "" && st != "DONE" && st != "ERROR") || e.Type == "USER_INPUT":
 				return "working", "思考中"
 			case e.Type == "PLANNER_RESPONSE":
+				if errAct := apiErrorActivity(string(e.Message.Content)); errAct != "" {
+					return "blocked", errAct
+				}
 				return "idle", "待命"
 			}
 		case "codex":
 			pt := strings.ToLower(strings.TrimSpace(e.Payload.Type))
 			switch {
-			case e.Type == "event_msg" && (pt == "turn_aborted" || pt == "task_failed" || pt == "turn_failed"):
+			case e.Type == "event_msg" && (pt == "task_failed" || pt == "turn_failed"):
+				if errAct := apiErrorActivity(raw); errAct != "" {
+					return "blocked", errAct
+				}
+				return "idle", "待命"
+			case e.Type == "event_msg" && pt == "turn_aborted":
 				return "idle", "待命"
 			case e.Type == "response_item" && (pt == "reasoning" || pt == "message" && e.Payload.Role == "assistant" && e.Payload.Phase == "commentary"):
 				return "working", "思考中"
@@ -476,12 +541,83 @@ func readFileTail(path string, maxAge time.Duration, limit int64) string {
 	return string(raw)
 }
 
+// readAgentTailScoped reads the newest JSONL transcript tail strictly inside
+// the active candidate's isolated (home, claudeConfigDir, codexDir) and ignores
+// any file modified before minModTime so model switches never trip on stale logs.
+func readAgentTailScoped(agent, cwd, home, claudeConfigDir, codexDir string, minModTime time.Time) string {
+	scoped := home != "" || claudeConfigDir != "" || codexDir != ""
+	if !scoped {
+		home, _ = os.UserHomeDir()
+	}
+	newest, newestT := "", time.Time{}
+	switch agent {
+	case "claude":
+		if cwd == "" {
+			return ""
+		}
+		cfgDir := claudeConfigDir
+		if cfgDir == "" && home != "" {
+			cfgDir = filepath.Join(home, ".claude")
+		}
+		if cfgDir == "" {
+			return ""
+		}
+		dir := filepath.Join(cfgDir, "projects", claudeProjectSlug(cwd))
+		newest, _ = newestRegularInDirMinTime(dir, minModTime, func(e os.DirEntry) string {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+				return ""
+			}
+			return filepath.Join(dir, e.Name())
+		})
+	case "agy", "antigravity":
+		if home == "" {
+			return ""
+		}
+		dir := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+		newest, _ = newestRegularInDirMinTime(dir, minModTime, func(e os.DirEntry) string {
+			if !e.IsDir() {
+				return ""
+			}
+			return filepath.Join(dir, e.Name(), ".system_generated", "logs", "transcript.jsonl")
+		})
+	case "codex":
+		base := codexDir
+		if base == "" && home != "" {
+			base = filepath.Join(home, ".codex")
+		}
+		if base == "" {
+			return ""
+		}
+		for _, day := range []time.Time{time.Now(), time.Now().Add(-24 * time.Hour)} {
+			dir := filepath.Join(base, "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
+			if p, mt := newestRegularInDirMinTime(dir, minModTime, func(e os.DirEntry) string {
+				if full := filepath.Join(dir, e.Name()); !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") && (cwd == "" || codexMatchesCwd(full, cwd)) {
+					return full
+				}
+				return ""
+			}); p != "" && mt.After(newestT) {
+				newest, newestT = p, mt
+			}
+		}
+	default:
+		return ""
+	}
+	if newest == "" {
+		return ""
+	}
+	return readFileTailIfFresh(newest, transcriptFreshWindow)
+}
+
 func newestRegularInDir(dir string, candidate func(os.DirEntry) string) (string, time.Time) {
+	return newestRegularInDirMinTime(dir, time.Time{}, candidate)
+}
+
+func newestRegularInDirMinTime(dir string, minModTime time.Time, candidate func(os.DirEntry) string) (string, time.Time) {
 	entries, _ := os.ReadDir(dir)
 	newest, newestT := "", time.Time{}
 	for i := 0; i < len(entries) && i < maxTranscriptScanDirs; i++ {
 		if p := candidate(entries[i]); p != "" {
-			if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.ModTime().After(newestT) {
+			if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && (minModTime.IsZero() || !fi.ModTime().Before(minModTime)) && fi.ModTime().After(newestT) {
 				newestT, newest = fi.ModTime(), p
 			}
 		}

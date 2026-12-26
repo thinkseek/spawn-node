@@ -83,4 +83,11 @@ func TestDaemonGuardianConfigHeartbeatAndHotReload(t *testing.T) {
 	if got := d.Guardian.Beat(); killed != 0 || spawned != 1 || got == nil || got.Model != "opus-5" || got.TerminalLocal != "dg1" {
 		t.Fatalf("after reload: killed=%d spawned=%d beat=%+v", killed, spawned, got)
 	}
+	writeConfig(t, cfgPath, fmt.Sprintf(`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"herdr_socket":%q,"guardian":{"enabled":true,"engine":"claude","command":%q,"model":"opus-6","env":{"SPAWN_KEEP_AGENT_SOCKET":"/tmp/keep.sock"}}}`, cfg.HerdrSocket, bin))
+	if res := d.Reload(context.Background(), cfgPath); res.Event != EventReloadFailed {
+		t.Fatalf("Reload(zeroKeep Keep socket env) = %+v, want %s", res, EventReloadFailed)
+	}
+	if got := d.Guardian.Beat(); got == nil || got.Model != "opus-5" || got.TerminalLocal != "dg1" {
+		t.Fatalf("rejected reload mutated guardian state: %+v", got)
+	}
 }
