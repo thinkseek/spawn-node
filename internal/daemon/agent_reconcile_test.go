@@ -414,10 +414,28 @@ func TestStartupFailsOnCorruptLaunches(t *testing.T) {
 				t.Fatal(err)
 			}
 			n.gw.OnBeat = nil
+			resultHit := make(chan struct{}, 1)
 			n.gw.OnResult = func(proto.Envelope, []byte, []byte) fakegw.Reply {
+				select {
+				case resultHit <- struct{}{}:
+				default:
+				}
 				return n.gw.Refusal(503, "busy")
 			}
 			d := n.start()
+			// Let the pending result finish one complete 503 upload round-trip
+			// before Cleanup stops the node: canceling the node context mid-POST
+			// would truncate the request body and look to the gateway like a
+			// protocol violation.
+			select {
+			case <-resultHit:
+			case <-time.After(10 * time.Second):
+				t.Fatal("pending result was not uploaded")
+			}
+			eventually(t, 5*time.Second, "submitter to apply the 503 backoff", func() bool {
+				snap := d.Submitter.TelemetrySnapshot()
+				return snap.Gateway503 > 0 && snap.BackoffEvents > 0
+			})
 			if _, pending := d.Leases.Snapshot(); len(pending) != 1 {
 				t.Fatalf("pending after the repair: %v", pending)
 			}
