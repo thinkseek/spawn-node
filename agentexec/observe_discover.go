@@ -84,6 +84,9 @@ type ObserveOptions struct {
 	EnsureGuardian func(context.Context) (proto.GuardianBeat, error)
 	// ResolveT3Binary overrides locating the `t3` executable for a T3CODE_HOME.
 	ResolveT3Binary func(t3Home string) string
+	// DiscoverT3Homes returns candidate T3CODE_HOME directories to probe via
+	// server-runtime.json (used on macOS and as a proc-independent fallback).
+	DiscoverT3Homes func() []string
 	// RunT3Command overrides executing the `t3` CLI (tests inject a stub).
 	RunT3Command func(ctx context.Context, bin string, args []string, stdin string) ([]byte, error)
 	// T3PollInterval overrides the live attach poll interval for t3_code threads.
@@ -102,6 +105,8 @@ type ObserveBackend struct {
 	t3Targets   map[string]t3ControlTarget
 	t3ListMu    sync.Mutex
 	t3ListCache map[string]t3ListCacheEntry
+	t3WSMu      sync.Mutex
+	t3Clients   map[string]*t3WSClient
 }
 
 func NewObserveBackend(herdrSocket string, disableHostScan bool) *ObserveBackend {
@@ -159,6 +164,13 @@ func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
 	}
 	if opts.ResolveT3Binary == nil {
 		opts.ResolveT3Binary = defaultResolveT3Binary
+	}
+	if opts.DiscoverT3Homes == nil {
+		if opts.DisableHostScan || procRoot == "" {
+			opts.DiscoverT3Homes = func() []string { return nil }
+		} else {
+			opts.DiscoverT3Homes = defaultDiscoverT3Homes
+		}
 	}
 	return &ObserveBackend{opts: opts, procRoot: procRoot, t3Targets: map[string]t3ControlTarget{}}
 }
