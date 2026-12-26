@@ -35,10 +35,12 @@ func GCResults(resultsDir string, held map[string]bool, now time.Time) []string 
 		keep, since := UnackedResultKeep, time.Time{}
 		if fi, err := os.Stat(filepath.Join(dir, AckedMarker)); err == nil {
 			keep, since = AckedResultKeep, fi.ModTime()
+		} else if !errors.Is(err, os.ErrNotExist) {
+			continue
 		} else if fi, err := e.Info(); err == nil {
 			since = fi.ModTime()
 		}
-		if !since.IsZero() && now.Sub(since) > keep {
+		if !since.IsZero() && now.Sub(since) >= keep {
 			if RemoveTree(dir) == nil {
 				removed = append(removed, e.Name())
 			}
@@ -53,9 +55,14 @@ const VersionsFile = ".versions"
 
 // ReadVersions reads dir/.versions, newest first.
 func ReadVersions(dir string) []string {
+	versions, _ := readVersionsChecked(dir)
+	return versions
+}
+
+func readVersionsChecked(dir string) ([]string, error) {
 	f, err := os.Open(filepath.Join(dir, VersionsFile))
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer f.Close()
 	var out []string
@@ -65,13 +72,20 @@ func ReadVersions(dir string) []string {
 			out = append(out, v)
 		}
 	}
-	return out
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // PushVersion makes v the current version of dir (tmp + rename).
 func PushVersion(dir, v string) error {
+	existing, err := readVersionsChecked(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	list := []string{v}
-	for _, o := range ReadVersions(dir) {
+	for _, o := range existing {
 		if o != v && len(list) < 16 {
 			list = append(list, o)
 		}
@@ -81,6 +95,9 @@ func PushVersion(dir, v string) error {
 		return err
 	}
 	_, werr := f.WriteString(strings.Join(list, "\n") + "\n")
+	if werr == nil {
+		werr = f.Sync()
+	}
 	cerr := f.Close()
 	if werr != nil || cerr != nil {
 		os.Remove(f.Name())
@@ -89,42 +106,41 @@ func PushVersion(dir, v string) error {
 	return os.Rename(f.Name(), filepath.Join(dir, VersionsFile))
 }
 
-// GCVersions keeps the current version of dir and the one before it, and
-// any version in inUse (a running job's R or W); every other version and
-// every abandoned staging directory (".staging-*" older than an hour) is
-// removed. It returns the names removed.
+// GCVersions calls GCVersionsKeep with room for the current and previous versions.
 func GCVersions(dir string, inUse map[string]bool, now time.Time) []string {
 	return GCVersionsKeep(dir, inUse, now, 2)
 }
 
 // GCVersionsKeep keeps the newest keep versions listed in .versions (none
 // when keep <= 0) plus any version in inUse, removing other version
-// directories and abandoned ".staging-*" directories older than an hour.
+// directories and abandoned ".staging-*" directories at least an hour old.
+// With positive keep, a missing list permits only staging cleanup, and
+// any other read error stops the entire sweep.
 func GCVersionsKeep(dir string, inUse map[string]bool, now time.Time, keep int) []string {
 	kept := map[string]bool{}
+	skipVersions := false
 	if keep > 0 {
-		for i, v := range ReadVersions(dir) {
-			if i < keep {
-				kept[v] = true
-			}
+		versions, err := readVersionsChecked(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		skipVersions = err != nil
+		for _, v := range versions[:min(keep, len(versions))] {
+			kept[v] = true
 		}
 	}
 	ents, _ := os.ReadDir(dir)
 	var removed []string
 	for _, e := range ents {
 		name := e.Name()
-		if !e.IsDir() {
+		if !e.IsDir() || inUse[name] {
 			continue
 		}
 		if strings.HasPrefix(name, ".staging-") {
-			if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) > time.Hour {
-				if RemoveTree(filepath.Join(dir, name)) == nil {
-					removed = append(removed, name)
-				}
+			if fi, err := e.Info(); err != nil || now.Sub(fi.ModTime()) < time.Hour {
+				continue
 			}
-			continue
-		}
-		if strings.HasPrefix(name, ".") || kept[name] || inUse[name] {
+		} else if strings.HasPrefix(name, ".") || skipVersions || kept[name] {
 			continue
 		}
 		if RemoveTree(filepath.Join(dir, name)) == nil {
