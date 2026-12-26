@@ -776,6 +776,9 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 		options   []t3ApprovalOption
 		questions []t3UserInputQuestion
 	}
+	scrub := func(s string, maxBytes int) string {
+		return agentobs.TruncateUTF8(agentobs.RedactString(strings.TrimSpace(s)), maxBytes)
+	}
 	details := map[string]turnReqDetail{}
 	for _, ti := range proj.TurnItems {
 		if ti.RequestID == "" {
@@ -785,37 +788,47 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 		case "approval_request":
 			opts := make([]t3ApprovalOption, 0, len(ti.Options))
 			for _, o := range ti.Options {
-				if o.Decision != "" {
-					opts = append(opts, t3ApprovalOption{Decision: o.Decision, Label: o.Label, Warning: o.Warning})
+				if o.Decision != "" && len(opts) < 16 {
+					opts = append(opts, t3ApprovalOption{
+						Decision: o.Decision,
+						Label:    scrub(o.Label, 256),
+						Warning:  scrub(o.Warning, 512),
+					})
 				}
 			}
 			details[ti.RequestID] = turnReqDetail{kind: ti.RequestKind, prompt: ti.Prompt, reason: ti.Reason, options: opts}
 		case "user_input_request":
 			qs := make([]t3UserInputQuestion, 0, len(ti.Questions))
 			for _, q := range ti.Questions {
-				if q.ID == "" {
+				if q.ID == "" || len(qs) >= 16 {
 					continue
 				}
 				qopts := make([]t3UserInputOption, 0, len(q.Options))
 				for _, o := range q.Options {
-					qopts = append(qopts, t3UserInputOption{Label: o.Label, Description: o.Description, Value: o.Value})
+					if len(qopts) < 16 {
+						qopts = append(qopts, t3UserInputOption{
+							Label:       scrub(o.Label, 256),
+							Description: scrub(o.Description, 512),
+							Value:       scrub(o.Value, 256),
+						})
+					}
 				}
 				qs = append(qs, t3UserInputQuestion{
 					ID:                q.ID,
-					Header:            q.Header,
-					Question:          q.Question,
+					Header:            scrub(q.Header, 128),
+					Question:          scrub(q.Question, 1024),
 					Options:           qopts,
 					MultiSelect:       q.MultiSelect,
 					AllowCustomAnswer: q.AllowCustomAnswer,
 				})
 			}
-			details[ti.RequestID] = turnReqDetail{kind: "user_input", questions: qs}
+			details[ti.RequestID] = turnReqDetail{kind: "user_input", prompt: ti.Prompt, reason: ti.Reason, questions: qs}
 		}
 	}
 	entry := proj.Thread.toEntry()
 	var pending []t3PendingRequest
 	for _, rr := range proj.RuntimeRequests {
-		if rr.Status != "pending" && rr.Status != "" {
+		if (rr.Status != "pending" && rr.Status != "") || len(pending) >= 16 {
 			continue
 		}
 		entry.WaitingForInput = true
@@ -831,8 +844,8 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 		pr := t3PendingRequest{
 			ID:        rr.ID,
 			Kind:      kind,
-			Prompt:    agentobs.TruncateUTF8(agentobs.RedactString(prompt), 2048),
-			Reason:    agentobs.TruncateUTF8(agentobs.RedactString(strings.TrimSpace(d.reason)), 1024),
+			Prompt:    scrub(prompt, 2048),
+			Reason:    scrub(d.reason, 1024),
 			Options:   d.options,
 			Questions: d.questions,
 		}

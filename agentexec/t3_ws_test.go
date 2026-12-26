@@ -224,7 +224,7 @@ func (s *mockT3WSServer) handleConn(c net.Conn) {
 								"prompt":      "Allow git push?",
 								"reason":      "Pushing PR branch",
 								"options": []any{
-									map[string]any{"decision": "accept", "label": "Allow once"},
+									map[string]any{"decision": "accept", "label": "Allow once password=e2esecret999"},
 									map[string]any{"decision": "decline", "label": "Deny"},
 								},
 							},
@@ -235,7 +235,7 @@ func (s *mockT3WSServer) handleConn(c net.Conn) {
 									map[string]any{
 										"id":                "q1",
 										"header":            "Deploy",
-										"question":          "Roll out now?",
+										"question":          "Roll out now? password=e2esecret999",
 										"allowCustomAnswer": true,
 										"options": []any{
 											map[string]any{"label": "Yes", "description": "Roll out immediately"},
@@ -337,8 +337,11 @@ func TestT3WSAdapterDiscoveryProjectionSendAndInterrupt(t *testing.T) {
 	if !strings.Contains(*snap.RawText, "正在接通 T3 /ws 通道") || !strings.Contains(*snap.RawText, "Allow git push?") {
 		t.Fatalf("Snapshot missing projection messages or pending request:\n%s", *snap.RawText)
 	}
-	if snap.T3JSON == nil || !strings.Contains(*snap.T3JSON, `"Allow git push?"`) || !strings.Contains(*snap.T3JSON, `"Roll out now?"`) {
+	if snap.T3JSON == nil || !strings.Contains(*snap.T3JSON, `"Allow git push?"`) || !strings.Contains(*snap.T3JSON, `Roll out now?`) {
 		t.Fatalf("Snapshot missing structured t3_json: %v", snap.T3JSON)
+	}
+	if strings.Contains(*snap.T3JSON, "e2esecret999") {
+		t.Fatalf("Snapshot t3_json leaked unredacted secret in pending_requests: %s", *snap.T3JSON)
 	}
 
 	if res, rpcE := be.Rpc(ctx, activeLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{
