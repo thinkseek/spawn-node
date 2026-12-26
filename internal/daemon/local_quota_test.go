@@ -17,11 +17,15 @@ func TestParseAgyUsageOutput(t *testing.T) {
 	if gem.Engine != "agy" || gem.Profile != "t3-ac0a3dfd" || gem.Family != "gemini" ||
 		gem.RemainingPct == nil || *gem.RemainingPct != 84 ||
 		gem.FiveHourPct == nil || *gem.FiveHourPct != 91 ||
-		gem.WeeklyPct == nil || *gem.WeeklyPct != 84 || gem.Disabled || gem.ResetAtMs == nil {
+		gem.WeeklyPct == nil || *gem.WeeklyPct != 84 || gem.Disabled ||
+		gem.ResetAtMs == nil || gem.FiveHourResetAtMs == nil || gem.WeeklyResetAtMs == nil {
 		t.Fatalf("unexpected gemini quota: %+v", gem)
 	}
+	if *gem.FiveHourResetAtMs >= *gem.WeeklyResetAtMs || *gem.ResetAtMs != *gem.FiveHourResetAtMs {
+		t.Fatalf("expected split 5h < weekly reset and min ResetAtMs: 5h=%d wk=%d min=%d", *gem.FiveHourResetAtMs, *gem.WeeklyResetAtMs, *gem.ResetAtMs)
+	}
 	cg := got[1]
-	if cg.Family != "claude_gpt" || !cg.Disabled || cg.RemainingPct == nil || *cg.RemainingPct != 0 || cg.ResetAtMs == nil {
+	if cg.Family != "claude_gpt" || !cg.Disabled || cg.RemainingPct == nil || *cg.RemainingPct != 0 || cg.WeeklyResetAtMs == nil || cg.FiveHourResetAtMs != nil {
 		t.Fatalf("unexpected claude_gpt quota: %+v", cg)
 	}
 }

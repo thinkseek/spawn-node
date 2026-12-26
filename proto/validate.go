@@ -258,6 +258,8 @@ func CapFor(method, target string) (int, bool) {
 		return MaxEnrollBody, true
 	case method == "POST" && path == AgentEventsPath:
 		return MaxAgentEventsBody, true
+	case method == "POST" && path == NodeUsagePath:
+		return MaxAgentEventsBody, true
 	case method == "POST" && path == CASHavePath:
 		return MaxCASHaveBody, true
 	case method == "POST" && path == CASBatchGetPath && query == "":

@@ -60,4 +60,21 @@ func TestHeartbeatLocalQuotasRoundTripAndValidation(t *testing.T) {
 	}}); err == nil {
 		t.Fatal("expected unknown engine to fail")
 	}
+	if err := ValidateLocalQuotas([]LocalQuotaBeat{{
+		Engine: "agy", Profile: "default", Family: "gemini", AccountFP: "NOTHEX", ProbedAtMs: 1,
+	}}); err == nil {
+		t.Fatal("expected bad account_fp to fail")
+	}
+	if err := ValidateLocalQuotas([]LocalQuotaBeat{{
+		Engine: "agy", Profile: "default", Family: "gemini", AccountLabel: "q1@gmail.com", ProbedAtMs: 1,
+	}}); err == nil {
+		t.Fatal("expected email in account_label to fail")
+	}
+	if err := ValidateLocalQuotas([]LocalQuotaBeat{{
+		Engine: "agy", Profile: "default", Family: "gemini",
+		FiveHourResetAtMs: &reset, WeeklyResetAtMs: &reset,
+		AccountFP: "0123456789abcdef", AccountLabel: "q1***", ProbedAtMs: 1,
+	}}); err != nil {
+		t.Fatalf("expected valid split resets & masked label: %v", err)
+	}
 }

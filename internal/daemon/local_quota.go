@@ -148,55 +148,113 @@ func agyProfileFromHomeKey(key string) (string, bool) {
 }
 
 // parseAgyUsageOutput decodes official `agy usage --json` tab-separated lines
-// into zero-secret per-family quota beats.
+// (with fallback to `command.data.groups[].buckets[]`) into zero-secret
+// per-family quota beats carrying split 5h/weekly reset timestamps.
 func parseAgyUsageOutput(raw []byte, profile string, probedAtMs int64) []proto.LocalQuotaBeat {
 	var payload struct {
 		Status   string `json:"status"`
 		Response string `json:"response"`
+		Command  *struct {
+			Data *struct {
+				Groups []struct {
+					Name    string `json:"name"`
+					Buckets []struct {
+						Window            string   `json:"window"`
+						RemainingFraction *float64 `json:"remaining_fraction"`
+						Disabled          bool     `json:"disabled"`
+						ResetTime         string   `json:"reset_time"`
+					} `json:"buckets"`
+				} `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil
 	}
-	if strings.TrimSpace(payload.Response) == "" {
-		return nil
-	}
 	type acc struct {
-		fiveHour *int
-		weekly   *int
-		disabled bool
-		resetMs  *int64
+		fiveHour        *int
+		weekly          *int
+		disabled        bool
+		fiveHourResetMs *int64
+		weeklyResetMs   *int64
 	}
 	byFamily := map[string]*acc{}
-	for _, line := range strings.Split(payload.Response, "\n") {
-		cols := strings.Split(strings.TrimSpace(line), "\t")
-		if len(cols) < 3 {
-			continue
-		}
-		family := classifyAgyFamily(cols[0])
-		if family == "" {
-			continue
-		}
+	ensure := func(family string) *acc {
 		a := byFamily[family]
 		if a == nil {
 			a = &acc{}
 			byFamily[family] = a
 		}
-		window := strings.ToLower(strings.TrimSpace(cols[1]))
-		val := strings.ToLower(strings.TrimSpace(cols[2]))
-		if val == "disabled" {
-			a.disabled = true
-		} else if pct, ok := parsePercent(val); ok {
-			if strings.Contains(window, "five hour") || strings.Contains(window, "5h") {
-				a.fiveHour = &pct
-			} else if strings.Contains(window, "weekly") {
-				a.weekly = &pct
+		return a
+	}
+	recordReset := func(dst **int64, rawTS string) {
+		if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(rawTS)); err == nil {
+			ms := ts.UnixMilli()
+			if ms > 0 && (*dst == nil || ms < **dst) {
+				*dst = &ms
 			}
 		}
-		if len(cols) >= 4 {
-			if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(cols[3])); err == nil {
-				ms := ts.UnixMilli()
-				if ms > 0 && (a.resetMs == nil || ms < *a.resetMs) {
-					a.resetMs = &ms
+	}
+	if strings.TrimSpace(payload.Response) != "" {
+		for _, line := range strings.Split(payload.Response, "\n") {
+			cols := strings.Split(strings.TrimSpace(line), "\t")
+			if len(cols) < 3 {
+				continue
+			}
+			family := classifyAgyFamily(cols[0])
+			if family == "" {
+				continue
+			}
+			a := ensure(family)
+			window := strings.ToLower(strings.TrimSpace(cols[1]))
+			val := strings.ToLower(strings.TrimSpace(cols[2]))
+			isFiveHour := strings.Contains(window, "five hour") || strings.Contains(window, "5h")
+			isWeekly := strings.Contains(window, "weekly")
+			if val == "disabled" {
+				a.disabled = true
+			} else if pct, ok := parsePercent(val); ok {
+				if isFiveHour {
+					a.fiveHour = &pct
+				} else if isWeekly {
+					a.weekly = &pct
+				}
+			}
+			if len(cols) >= 4 {
+				if isFiveHour {
+					recordReset(&a.fiveHourResetMs, cols[3])
+				} else if isWeekly {
+					recordReset(&a.weeklyResetMs, cols[3])
+				}
+			}
+		}
+	}
+	if payload.Command != nil && payload.Command.Data != nil {
+		for _, g := range payload.Command.Data.Groups {
+			family := classifyAgyFamily(g.Name)
+			if family == "" {
+				continue
+			}
+			a := ensure(family)
+			for _, b := range g.Buckets {
+				w := strings.ToLower(strings.TrimSpace(b.Window))
+				isFiveHour := w == "5h" || strings.Contains(w, "five")
+				isWeekly := strings.Contains(w, "week")
+				if b.Disabled {
+					a.disabled = true
+				} else if b.RemainingFraction != nil && *b.RemainingFraction >= 0 && *b.RemainingFraction <= 1 {
+					pct := int(*b.RemainingFraction*100 + 0.5)
+					if isFiveHour && a.fiveHour == nil {
+						a.fiveHour = &pct
+					} else if isWeekly && a.weekly == nil {
+						a.weekly = &pct
+					}
+				}
+				if b.ResetTime != "" {
+					if isFiveHour && a.fiveHourResetMs == nil {
+						recordReset(&a.fiveHourResetMs, b.ResetTime)
+					} else if isWeekly && a.weeklyResetMs == nil {
+						recordReset(&a.weeklyResetMs, b.ResetTime)
+					}
 				}
 			}
 		}
@@ -222,16 +280,29 @@ func parseAgyUsageOutput(raw []byte, profile string, probedAtMs int64) []proto.L
 			zero := 0
 			rem = &zero
 		}
+		var earliest *int64
+		if a.fiveHourResetMs != nil && a.weeklyResetMs != nil {
+			m := min(*a.fiveHourResetMs, *a.weeklyResetMs)
+			earliest = &m
+		} else if a.fiveHourResetMs != nil {
+			v := *a.fiveHourResetMs
+			earliest = &v
+		} else if a.weeklyResetMs != nil {
+			v := *a.weeklyResetMs
+			earliest = &v
+		}
 		out = append(out, proto.LocalQuotaBeat{
-			Engine:       "agy",
-			Profile:      profile,
-			Family:       family,
-			RemainingPct: rem,
-			FiveHourPct:  a.fiveHour,
-			WeeklyPct:    a.weekly,
-			Disabled:     a.disabled,
-			ResetAtMs:    a.resetMs,
-			ProbedAtMs:   probedAtMs,
+			Engine:            "agy",
+			Profile:           profile,
+			Family:            family,
+			RemainingPct:      rem,
+			FiveHourPct:       a.fiveHour,
+			WeeklyPct:         a.weekly,
+			Disabled:          a.disabled,
+			ResetAtMs:         earliest,
+			FiveHourResetAtMs: a.fiveHourResetMs,
+			WeeklyResetAtMs:   a.weeklyResetMs,
+			ProbedAtMs:        probedAtMs,
 		})
 	}
 	return out
@@ -270,7 +341,11 @@ func equalLocalQuotas(a, b []proto.LocalQuotaBeat) bool {
 		if !sameIntPtr(x.RemainingPct, y.RemainingPct) ||
 			!sameIntPtr(x.FiveHourPct, y.FiveHourPct) ||
 			!sameIntPtr(x.WeeklyPct, y.WeeklyPct) ||
-			!sameInt64Ptr(x.ResetAtMs, y.ResetAtMs) {
+			!sameInt64Ptr(x.ResetAtMs, y.ResetAtMs) ||
+			!sameInt64Ptr(x.FiveHourResetAtMs, y.FiveHourResetAtMs) ||
+			!sameInt64Ptr(x.WeeklyResetAtMs, y.WeeklyResetAtMs) ||
+			x.AccountFP != y.AccountFP ||
+			x.AccountLabel != y.AccountLabel {
 			return false
 		}
 	}
