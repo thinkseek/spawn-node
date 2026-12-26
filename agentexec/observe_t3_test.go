@@ -242,6 +242,34 @@ func TestT3SnapshotRawVTRetruncatedAfterCRLF(t *testing.T) {
 	}
 }
 
+func TestT3SnapshotPlainFallbackWorstCaseEscapingBound(t *testing.T) {
+	// Worst-case 6x JSON escaping ('<' -> "\u003c"): even 32 KiB RawText + 32 KiB RawVT would exceed 256 KiB.
+	denseEscapes := strings.Repeat("<", proto.MaxSnapshotVTBytes) + "TAIL_ESCAPE_MARKER"
+	be := NewObserveBackendWithOptions(ObserveOptions{
+		RunT3Command: func(ctx context.Context, bin string, args []string, stdin string) ([]byte, error) {
+			return []byte(denseEscapes), nil
+		},
+	})
+	row := proto.NodeTerminalSummary{
+		Local: "proc-t3esc", Origin: proto.TerminalOrigin{Kind: "external"},
+		State: proto.TerminalLiveState{State: "live"}, Title: "Escapes", Cols: 120, Rows: 40, AgentStatus: "idle",
+	}
+	snap := be.snapshotT3Thread(context.Background(), row, t3ControlTarget{bin: "t3", home: "/tmp", threadID: "th-esc"})
+	if snap == nil || snap.RawText == nil || snap.T3JSON != nil {
+		t.Fatalf("expected plain-text fallback snapshot, got %+v", snap)
+	}
+	if !strings.Contains(*snap.RawText, "TAIL_ESCAPE_MARKER") {
+		t.Fatalf("RawText lost newest tail marker")
+	}
+	rawFrame, err := json.Marshal(proto.BridgeFrame{Kind: "snapshot_resp", ID: strings.Repeat("a", proto.MaxStreamIDLen), Snapshot: snap})
+	if err != nil {
+		t.Fatalf("marshal BridgeFrame: %v", err)
+	}
+	if len(rawFrame) > proto.MaxBridgeWSPayload {
+		t.Fatalf("marshaled BridgeFrame len=%d exceeds MaxBridgeWSPayload=%d", len(rawFrame), proto.MaxBridgeWSPayload)
+	}
+}
+
 func TestT3AttachStreamCtrlCInvokesStopThread(t *testing.T) {
 	srv := startMockT3WSServer(t)
 	home := t.TempDir()

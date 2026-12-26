@@ -572,11 +572,6 @@ func (b *ObserveBackend) renderT3Thread(ctx context.Context, target t3ControlTar
 	return plain, vt, status, ok
 }
 
-func (b *ObserveBackend) renderT3ThreadFull(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, *string, bool) {
-	plain, vt, status, t3JSON, _, ok := b.renderT3ThreadSnapshot(ctx, target, fallbackTitle, fallbackStatus)
-	return plain, vt, status, t3JSON, ok
-}
-
 func (b *ObserveBackend) renderT3ThreadSnapshot(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, *string, *t3ThreadShowResponse, bool) {
 	if resp, err := b.t3WSClientFor(target.home, target.bin).GetThreadProjection(ctx, target.threadID); err == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0 || len(resp.PendingRequests) > 0 || len(resp.WorkItems) > 0) {
 		populateT3LiveActivity(&resp, target, fallbackStatus)
@@ -710,7 +705,7 @@ func fitT3SnapshotFrame(snap *proto.RemoteRawSnapshot, resp *t3ThreadShowRespons
 		return
 	}
 	// Plain-text fallback without t3_json: trim RawVT/RawText proportionally.
-	for _, capBytes := range []int{96 * 1024, 64 * 1024, 32 * 1024} {
+	for _, capBytes := range []int{96 * 1024, 64 * 1024, 32 * 1024, 16 * 1024, 8 * 1024} {
 		if snap.RawText != nil {
 			p := agentobs.TailUTF8(*snap.RawText, capBytes)
 			snap.RawText = &p
@@ -722,6 +717,12 @@ func fitT3SnapshotFrame(snap *proto.RemoteRawSnapshot, resp *t3ThreadShowRespons
 		if frameSize() <= proto.MaxBridgeWSPayload {
 			return
 		}
+	}
+	// Final force-fit fallback for worst-case dense JSON-escaping bytes.
+	snap.RawVT = nil
+	if snap.RawText != nil {
+		p := agentobs.TailUTF8(*snap.RawText, 4*1024)
+		snap.RawText = &p
 	}
 }
 
