@@ -121,10 +121,10 @@ func TestObserveBackendT3CatalogFullSnapshotAttachAndWait(t *testing.T) {
 		t.Fatalf("th-wait-3 = %+v", r)
 	}
 
-	// Snapshot returns full formatted JSON transcript with Complete=true & RawVT.
+	// Snapshot returns full formatted JSON transcript with Complete=true, structured T3JSON, and omits redundant RawVT.
 	runLocal := byThread["th-run-1"].Local
 	snap, rpcE := be.Snapshot(ctx, runLocal, proto.BridgeScopeAll)
-	if rpcE != nil || snap == nil || !snap.Complete || snap.RawText == nil || snap.RawVT == nil {
+	if rpcE != nil || snap == nil || !snap.Complete || snap.RawText == nil || snap.T3JSON == nil || snap.RawVT != nil {
 		t.Fatalf("Snapshot = (%+v, %+v)", snap, rpcE)
 	}
 	if !strings.Contains(*snap.RawText, "推进待处理线程") || !strings.Contains(*snap.RawText, "第一段输出已就绪") {
@@ -205,5 +205,141 @@ func TestSnapshotT3ThreadPreservesNewestTail(t *testing.T) {
 	}
 	if !strings.Contains(plain, newestMarker) || !strings.Contains(vt, newestMarker) {
 		t.Fatalf("tail truncated newest message! tail=%q", plain[max(0, len(plain)-80):])
+	}
+	if len(vt) > proto.MaxSnapshotVTBytes {
+		t.Fatalf("vt len=%d exceeds MaxSnapshotVTBytes=%d", len(vt), proto.MaxSnapshotVTBytes)
+	}
+}
+
+func TestT3SnapshotRawVTRetruncatedAfterCRLF(t *testing.T) {
+	// Plain-text (non-JSON) fallback with dense newlines: \n -> \r\n doubles line endings.
+	manyNewlines := strings.Repeat("x\n", proto.MaxSnapshotVTBytes/2+2048) + "TAIL_END_MARKER\n"
+	be := NewObserveBackendWithOptions(ObserveOptions{
+		RunT3Command: func(ctx context.Context, bin string, args []string, stdin string) ([]byte, error) {
+			return []byte(manyNewlines), nil
+		},
+	})
+	row := proto.NodeTerminalSummary{
+		Local: "proc-t3plain", Origin: proto.TerminalOrigin{Kind: "external"},
+		State: proto.TerminalLiveState{State: "live"}, Title: "Plain", Cols: 120, Rows: 40, AgentStatus: "idle",
+	}
+	snap := be.snapshotT3Thread(context.Background(), row, t3ControlTarget{bin: "t3", home: "/tmp", threadID: "th-plain"})
+	if snap == nil || snap.RawVT == nil || snap.RawText == nil || snap.T3JSON != nil {
+		t.Fatalf("expected plain-text fallback snapshot with RawVT, got %+v", snap)
+	}
+	if len(*snap.RawVT) > proto.MaxSnapshotVTBytes {
+		t.Fatalf("RawVT len=%d exceeds MaxSnapshotVTBytes=%d", len(*snap.RawVT), proto.MaxSnapshotVTBytes)
+	}
+	if !strings.Contains(*snap.RawVT, "TAIL_END_MARKER") {
+		t.Fatalf("RawVT lost newest tail marker")
+	}
+	rawFrame, err := json.Marshal(proto.BridgeFrame{Kind: "snapshot_resp", ID: strings.Repeat("a", proto.MaxStreamIDLen), Snapshot: snap})
+	if err != nil {
+		t.Fatalf("marshal BridgeFrame: %v", err)
+	}
+	if len(rawFrame) > proto.MaxBridgeWSPayload {
+		t.Fatalf("marshaled BridgeFrame len=%d exceeds MaxBridgeWSPayload=%d", len(rawFrame), proto.MaxBridgeWSPayload)
+	}
+}
+
+func TestT3SnapshotPlainFallbackWorstCaseEscapingBound(t *testing.T) {
+	// Worst-case 6x JSON escaping ('<' -> "\u003c"): even 32 KiB RawText + 32 KiB RawVT would exceed 256 KiB.
+	denseEscapes := strings.Repeat("<", proto.MaxSnapshotVTBytes) + "TAIL_ESCAPE_MARKER"
+	be := NewObserveBackendWithOptions(ObserveOptions{
+		RunT3Command: func(ctx context.Context, bin string, args []string, stdin string) ([]byte, error) {
+			return []byte(denseEscapes), nil
+		},
+	})
+	row := proto.NodeTerminalSummary{
+		Local: "proc-t3esc", Origin: proto.TerminalOrigin{Kind: "external"},
+		State: proto.TerminalLiveState{State: "live"}, Title: "Escapes", Cols: 120, Rows: 40, AgentStatus: "idle",
+	}
+	snap := be.snapshotT3Thread(context.Background(), row, t3ControlTarget{bin: "t3", home: "/tmp", threadID: "th-esc"})
+	if snap == nil || snap.RawText == nil || snap.T3JSON != nil {
+		t.Fatalf("expected plain-text fallback snapshot, got %+v", snap)
+	}
+	if !strings.Contains(*snap.RawText, "TAIL_ESCAPE_MARKER") {
+		t.Fatalf("RawText lost newest tail marker")
+	}
+	rawFrame, err := json.Marshal(proto.BridgeFrame{Kind: "snapshot_resp", ID: strings.Repeat("a", proto.MaxStreamIDLen), Snapshot: snap})
+	if err != nil {
+		t.Fatalf("marshal BridgeFrame: %v", err)
+	}
+	if len(rawFrame) > proto.MaxBridgeWSPayload {
+		t.Fatalf("marshaled BridgeFrame len=%d exceeds MaxBridgeWSPayload=%d", len(rawFrame), proto.MaxBridgeWSPayload)
+	}
+}
+
+func TestT3AttachStreamCtrlCInvokesStopThread(t *testing.T) {
+	srv := startMockT3WSServer(t)
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "userdata"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rtJSON, _ := json.Marshal(map[string]any{
+		"version": 1, "pid": os.Getpid(), "port": srv.port(),
+		"origin": "http://127.0.0.1:" + strings.TrimPrefix(srv.ln.Addr().String(), "127.0.0.1:"),
+	})
+	if err := os.WriteFile(filepath.Join(home, "userdata", "server-runtime.json"), rtJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	be := NewObserveBackendWithOptions(ObserveOptions{
+		DiscoverHerdr:   func() []string { return nil },
+		ListTmux:        func(context.Context) []TmuxPane { return nil },
+		ListProcesses:   func(context.Context) []HostProcess { return nil },
+		DiscoverT3Homes: func() []string { return []string{home} },
+		ResolveT3Binary: func(string) string { return "/fake/t3" },
+		RunT3Command: func(_ context.Context, _ string, args []string, _ string) ([]byte, error) {
+			if len(args) >= 3 && args[0] == "auth" && args[1] == "session" && args[2] == "issue" {
+				return []byte("mock-ctrlc-tok\n"), nil
+			}
+			return nil, nil
+		},
+	})
+
+	var emitMu sync.Mutex
+	var emitted strings.Builder
+	stream := &t3AttachStream{
+		b:           be,
+		local:       "proc-t3-ctrlc",
+		target:      t3ControlTarget{bin: "/fake/t3", home: home, threadID: "t3-active-1"},
+		interactive: true,
+		emit: func(_ byte, data []byte) bool {
+			emitMu.Lock()
+			emitted.Write(data)
+			emitMu.Unlock()
+			return true
+		},
+		cancel: func() {},
+	}
+	if err := stream.Write([]byte("partial input\x03")); err != nil {
+		t.Fatalf("Write Ctrl+C: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	foundStop := false
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		for _, c := range srv.commands {
+			if c["type"] == "thread.stop" && c["threadId"] == "t3-active-1" {
+				foundStop = true
+				break
+			}
+		}
+		srv.mu.Unlock()
+		if foundStop {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !foundStop {
+		t.Fatalf("Ctrl+C in t3AttachStream.Write did not invoke thread.stop")
+	}
+	emitMu.Lock()
+	out := emitted.String()
+	emitMu.Unlock()
+	if !strings.Contains(out, "^C") {
+		t.Fatalf("expected ^C echo, got %q", out)
 	}
 }

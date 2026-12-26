@@ -67,6 +67,7 @@ func (f *fakeAttach) Close() {
 type stubBackend struct {
 	attach *fakeAttach
 	listFn func() []proto.NodeTerminalSummary
+	snapFn func() (*proto.RemoteRawSnapshot, *proto.BridgeRpcError)
 	rpcFn  func(proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError)
 }
 
@@ -78,6 +79,9 @@ func (b *stubBackend) List(context.Context) ([]proto.NodeTerminalSummary, error)
 }
 
 func (b *stubBackend) Snapshot(context.Context, string, proto.BridgeScope) (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
+	if b.snapFn != nil {
+		return b.snapFn()
+	}
 	txt := "ok"
 	return &proto.RemoteRawSnapshot{Local: "t1", Origin: proto.TerminalOrigin{Kind: "external"}, State: proto.TerminalLiveState{State: "live"}, Cols: 80, Rows: 24, RawText: &txt, AgentStatus: "unknown"}, nil
 }
@@ -132,6 +136,27 @@ func TestTerminalBridgeSessionFlow(t *testing.T) {
 	if len(backend.attach.credits) != 1 || backend.attach.credits[0] != 64 || !backend.attach.closed {
 		t.Fatalf("attach credits/close mismatch: credits=%v closed=%v", backend.attach.credits, backend.attach.closed)
 	}
+}
+
+func TestTerminalBridgeSnapshotSendErrorReturnsCompactError(t *testing.T) {
+	huge := strings.Repeat("X", proto.MaxBridgeWSPayload+4096)
+	backend := &stubBackend{
+		attach: &fakeAttach{},
+		snapFn: func() (*proto.RemoteRawSnapshot, *proto.BridgeRpcError) {
+			return &proto.RemoteRawSnapshot{
+				Local: "t1", Origin: proto.TerminalOrigin{Kind: "external"},
+				State: proto.TerminalLiveState{State: "live"}, Cols: 80, Rows: 24,
+				RawText: &huge, AgentStatus: "idle",
+			}, nil
+		},
+	}
+	runBridgeSessionTest(t, backend, func(rw *bufio.ReadWriter) {
+		if !expectTextFrame(t, rw.Reader, "init", `"kind":"inventory"`) {
+			return
+		}
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"snapshot_req","id":"oversize1","local":"t1","scope":"all"}`))
+		expectTextFrame(t, rw.Reader, "oversize fallback error", `"kind":"snapshot_resp"`, `"id":"oversize1"`, `"snapshot_send_failed"`)
+	})
 }
 
 func TestTerminalBridge409BeatFirstWakesOnNotify(t *testing.T) {
