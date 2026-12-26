@@ -301,6 +301,8 @@
         "agentexec/gitdir.go",
         "agentexec/gitdir_test.go",
         "agentexec/guardian.go",
+        "agentexec/guardian_failover_test.go",
+        "agentexec/guardian_pool.go",
         "agentexec/guardian_test.go",
         "agentexec/heldpath_darwin.go",
         "agentexec/heldpath_other.go",

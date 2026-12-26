@@ -113,3 +113,40 @@ func TestGateToolchainValidationRefusesInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestGuardianBeatFailoverWireValidation(t *testing.T) {
+	hb := buildBeat(t)
+	hb.Guardian = &proto.GuardianBeat{
+		Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident,
+		Engine: "agy", Model: "gemini-helium-low", PrimaryEngine: "claude", PrimaryModel: "model_a",
+		Fallback: true, FallbackReason: proto.GuardianFallbackReasonRateLimited, Switches: 1,
+		PoolSize: 3, HealthyCandidates: 2, Candidates: []string{"claude/model_a", "agy/gemini-helium-low"}, LastError: "rate limited",
+	}
+	raw, err := hb.Marshal()
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if got, err := proto.ParseHeartbeat(raw); err != nil || !reflect.DeepEqual(got.Guardian, hb.Guardian) {
+		t.Fatalf("round-trip err=%v got=%+v want=%+v", err, got.Guardian, hb.Guardian)
+	}
+	for name, mut := range map[string]func(*proto.GuardianBeat){
+		"bad_mode":          func(g *proto.GuardianBeat) { g.Mode = "always" },
+		"bad_reason":        func(g *proto.GuardianBeat) { g.FallbackReason = "timeout" },
+		"reason_no_fb":      func(g *proto.GuardianBeat) { g.Fallback, g.State = false, proto.GuardianStateLive },
+		"healthy_gt_pool":   func(g *proto.GuardianBeat) { g.HealthyCandidates = 4 },
+		"pool_overflow":     func(g *proto.GuardianBeat) { g.PoolSize, g.HealthyCandidates = 17, 1 },
+		"too_many_cands":    func(g *proto.GuardianBeat) { g.Candidates = make([]string, 9) },
+		"ctrl_in_cand":      func(g *proto.GuardianBeat) { g.Candidates = []string{"a\nb"} },
+		"last_error_gt_256": func(g *proto.GuardianBeat) { g.LastError = string(bytes.Repeat([]byte("x"), 257)) },
+	} {
+		g := *hb.Guardian
+		g.Candidates = append([]string(nil), hb.Guardian.Candidates...)
+		mut(&g)
+		if err := proto.ValidateGuardian(&g); err == nil {
+			t.Errorf("%s: expected error", name)
+		}
+	}
+	if err := proto.ValidateGuardian(&proto.GuardianBeat{Enabled: true, State: proto.GuardianStateStandby, Mode: proto.GuardianModeOnDemand}); err != nil {
+		t.Fatalf("standby invalid: %v", err)
+	}
+}

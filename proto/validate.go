@@ -352,28 +352,80 @@ func ValidatePower(p *PowerTelemetry) error {
 // in bytes (mb << 20) fits int64: 2^43-1 MB, under MaxWireSize.
 const MaxTmpfsBudgetMB = math.MaxInt64 >> 20
 
-// MaxGuardianActivityChars bounds GuardianBeat.Activity and NodeTerminalSummary.CurrentActivity.
-const MaxGuardianActivityChars = 120
+// Guardian wire bounds (1:1 lockstep with spawn-node-proto).
+const (
+	MaxGuardianActivityChars  = 120
+	MaxGuardianErrorLen       = 256
+	MaxGuardianCandidates     = 16
+	MaxGuardianBeatCandidates = 8
+	MaxGuardianCandidateLen   = 128
+)
 
-// ValidateGuardian enforces closed state vocabulary and bounds on GuardianBeat.
+// ValidGuardianMode reports whether m is a closed Guardian mode value.
+func ValidGuardianMode(m string) bool { return m == GuardianModeResident || m == GuardianModeOnDemand }
+
+// ValidGuardianFallbackReason reports whether r is a closed fallback reason token.
+func ValidGuardianFallbackReason(r string) bool {
+	switch r {
+	case GuardianFallbackReasonAPIError, GuardianFallbackReasonRateLimited, GuardianFallbackReasonQuotaExhausted,
+		GuardianFallbackReasonAuthError, GuardianFallbackReasonLaunchFailed, GuardianFallbackReasonProcessCrashed:
+		return true
+	}
+	return false
+}
+
+func isPrintableASCII(s string, maxLen int) bool {
+	if len(s) == 0 || len(s) > maxLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateGuardian enforces closed state/mode/reason vocabularies and bounds on GuardianBeat.
 func ValidateGuardian(g *GuardianBeat) error {
 	if g == nil {
 		return nil
 	}
 	switch g.State {
-	case GuardianStateLive, GuardianStateStarting, GuardianStateRestarting, GuardianStateDegraded, GuardianStateDisabled:
+	case GuardianStateLive, GuardianStateStarting, GuardianStateRestarting, GuardianStateDegraded, GuardianStateDisabled, GuardianStateStandby:
 	default:
 		return fmt.Errorf("guardian.state %q invalid", g.State)
 	}
 	switch {
+	case g.Mode != "" && !ValidGuardianMode(g.Mode):
+		return fmt.Errorf("guardian.mode %q invalid", g.Mode)
 	case g.TerminalLocal != "" && !IsSafeLocalTerminal(g.TerminalLocal):
 		return fmt.Errorf("guardian.terminal_local %q invalid", g.TerminalLocal)
+	case len(g.PrimaryEngine) > 64 || strings.ContainsRune(g.PrimaryEngine, 0):
+		return errors.New("guardian.primary_engine invalid or too long")
+	case len(g.PrimaryModel) > MaxGuardianCandidateLen || strings.ContainsRune(g.PrimaryModel, 0):
+		return errors.New("guardian.primary_model invalid or too long")
+	case g.FallbackReason != "" && !ValidGuardianFallbackReason(g.FallbackReason):
+		return fmt.Errorf("guardian.fallback_reason %q invalid", g.FallbackReason)
+	case g.FallbackReason != "" && !g.Fallback && g.State != GuardianStateDegraded:
+		return errors.New("guardian.fallback_reason requires fallback=true or state=degraded")
+	case g.PoolSize > MaxGuardianCandidates:
+		return fmt.Errorf("guardian.pool_size %d exceeds %d", g.PoolSize, MaxGuardianCandidates)
+	case g.HealthyCandidates > g.PoolSize:
+		return errors.New("guardian.healthy_candidates exceeds pool_size")
+	case len(g.Candidates) > MaxGuardianBeatCandidates:
+		return fmt.Errorf("guardian.candidates has %d entries, max %d", len(g.Candidates), MaxGuardianBeatCandidates)
 	case g.UpdatedAtMs < 0:
 		return errors.New("guardian.updated_at_ms must be non-negative")
 	case strings.ContainsRune(g.Activity, 0) || utf8.RuneCountInString(g.Activity) > MaxGuardianActivityChars:
 		return errors.New("guardian.activity invalid or too long")
-	case strings.ContainsRune(g.LastError, 0) || len(g.LastError) > 512:
+	case strings.ContainsRune(g.LastError, 0) || len(g.LastError) > MaxGuardianErrorLen:
 		return errors.New("guardian.last_error invalid or too long")
+	}
+	for i, c := range g.Candidates {
+		if !isPrintableASCII(c, MaxGuardianCandidateLen) {
+			return fmt.Errorf("guardian.candidates[%d] invalid", i)
+		}
 	}
 	return nil
 }

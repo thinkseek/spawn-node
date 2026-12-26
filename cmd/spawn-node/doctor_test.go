@@ -596,3 +596,47 @@ func TestDoctorKeepAgentStatus(t *testing.T) {
 		t.Fatalf("doctor down: keep=%+v readiness=%+v", rep.KeepAgent, rep.AgentReadiness)
 	}
 }
+
+func TestDoctorGuardianPoolReport(t *testing.T) {
+	root, casDir := t.TempDir(), ""
+	casDir = filepath.Join(root, "cas")
+	if _, err := d6cas.Open(casDir); err != nil {
+		t.Fatal(err)
+	}
+	origBwrap, origHerdr, origEngine := probeBwrap, probeHerdr, probeEngine
+	t.Cleanup(func() { probeBwrap, probeHerdr, probeEngine = origBwrap, origHerdr, origEngine })
+	probeBwrap = func(_ context.Context, r bool) bwrapReport {
+		return bwrapReport{Found: true, Path: "/usr/bin/bwrap", Probed: r, Runnable: r}
+	}
+	probeHerdr = func(_ context.Context, s string) agentexec.HerdrProbeResult {
+		return agentexec.HerdrProbeResult{OK: true, Socket: s, Generation: 1}
+	}
+	probeEngine = func(_ context.Context, e, c string) agentexec.EngineProbeResult {
+		return agentexec.EngineProbeResult{Engine: e, OK: true, Binary: c}
+	}
+	fakeHome, cfgPath := filepath.Join(root, "claude-home"), filepath.Join(root, "node.json")
+	if err := os.MkdirAll(fakeHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"herdr_socket": filepath.Join(root, "hc.sock"), "agent_engines": map[string]string{"claude": "/bin/sh"},
+		"agent_engine_homes": map[string]string{"claude": fakeHome}, "agent_engine_models": map[string][]string{"claude": {"claude-sonnet-4-6", "glm-5.4", "claude-opus-4-6"}},
+		"capacities_total": map[string]int64{"gate_sandbox": 0, "agent_claude": 1},
+		"guardian":         map[string]any{"enabled": true, "mode": "on_demand", "engine": "claude", "model": "claude-sonnet-4-6"},
+	})
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgPath, "--json"}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("doctor json exit=%d err=%s", code, errb.String())
+	}
+	var rep diagnosticReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil || rep.GuardianPool == nil || !rep.GuardianPool.Enabled || rep.GuardianPool.Mode != "on_demand" || !rep.GuardianPool.ZeroKeep || rep.GuardianPool.Primary != "claude/claude-sonnet-4-6" || len(rep.GuardianPool.Candidates) < 2 || len(rep.GuardianPool.FilteredBanned) == 0 {
+		t.Fatalf("doctor guardian_pool=%+v err=%v", rep.GuardianPool, err)
+	}
+	out.Reset()
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgPath}, nil, &out, &errb); code != exitOK || !strings.Contains(out.String(), "guardian_pool: enabled=true mode=on_demand zero_keep=true primary=claude/claude-sonnet-4-6") {
+		t.Fatalf("doctor text exit=%d out=%s", code, out.String())
+	}
+}

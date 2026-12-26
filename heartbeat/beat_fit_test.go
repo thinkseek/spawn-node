@@ -39,3 +39,32 @@ func TestBeatFitsAgreesWithBuildBeatWithoutEffects(t *testing.T) {
 		t.Fatalf("the sweep never crossed the 4 KiB budget (fit %v, over %v)", sawFit, sawOver)
 	}
 }
+
+func TestGuardianCandidatesTrimmedBeforeDisksAndQuotas(t *testing.T) {
+	p, cands := 50, make([]string, 8)
+	for i := range cands {
+		cands[i] = fmt.Sprintf("claude/model-padding-%02d-%090d", i, i)
+	}
+	h := newHarness(t, opts{script: `sleep 300`, cfg: func(c *Config) {
+		c.GuardianReport = func() *proto.GuardianBeat {
+			return &proto.GuardianBeat{Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident, Engine: "claude", Model: "model-a", PoolSize: 8, HealthyCandidates: 8, Candidates: cands}
+		}
+		c.LocalQuotasReport = func() []proto.LocalQuotaBeat {
+			return []proto.LocalQuotaBeat{{Engine: "agy", Profile: "default", Family: "gemini", RemainingPct: &p, ProbedAtMs: 1795600000000}}
+		}
+	}})
+	defer h.mgr.StopAll()
+	pools := make(proto.Pools, 48)
+	for i := range pools {
+		pools[i] = proto.Pool{Name: fmt.Sprintf("pool_pad_%03d_xxxxxxxxxxxxxxxxxxxx", i), Free: 1, Total: 1}
+	}
+	h.loop.SetSpecPools(h.loop.Spec(), pools)
+	raw, fits, err := h.loop.BuildBeat(proto.EdgeTimer)
+	if err != nil || !fits {
+		t.Fatalf("BuildBeat=(fits=%v err=%v len=%d)", fits, err, len(raw))
+	}
+	got, err := proto.ParseHeartbeat(raw)
+	if err != nil || got.Guardian == nil || len(got.Guardian.Candidates) != 0 || got.Guardian.PoolSize != 8 || len(got.LocalQuotas) != 1 {
+		t.Fatalf("trim order failed: err=%v g=%+v quotas=%+v", err, got.Guardian, got.LocalQuotas)
+	}
+}

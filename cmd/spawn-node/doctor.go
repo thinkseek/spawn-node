@@ -132,18 +132,19 @@ type keepAgentReport struct {
 }
 
 type diagnosticReport struct {
-	Mode           string                `json:"mode"`
-	Root           string                `json:"root"`
-	StateDirExists bool                  `json:"state_dir_exists"`
-	ZeroDBEnv      zeroDBEnvReport       `json:"zero_db_env"`
-	Build          buildReport           `json:"build"`
-	Sandbox        sandboxReport         `json:"sandbox"`
-	CAS            d6cas.InspectReport   `json:"cas"`
-	Storage        *storageReport        `json:"storage"`
-	Telemetry      *daemon.NodeTelemetry `json:"telemetry,omitempty"`
-	KeepAgent      *keepAgentReport      `json:"keep_agent,omitempty"`
-	GateReadiness  *gateReadinessReport  `json:"gate_readiness,omitempty"`
-	AgentReadiness *agentReadinessReport `json:"agent_readiness,omitempty"`
+	Mode           string                        `json:"mode"`
+	Root           string                        `json:"root"`
+	StateDirExists bool                          `json:"state_dir_exists"`
+	ZeroDBEnv      zeroDBEnvReport               `json:"zero_db_env"`
+	Build          buildReport                   `json:"build"`
+	Sandbox        sandboxReport                 `json:"sandbox"`
+	CAS            d6cas.InspectReport           `json:"cas"`
+	Storage        *storageReport                `json:"storage"`
+	Telemetry      *daemon.NodeTelemetry         `json:"telemetry,omitempty"`
+	KeepAgent      *keepAgentReport              `json:"keep_agent,omitempty"`
+	GateReadiness  *gateReadinessReport          `json:"gate_readiness,omitempty"`
+	AgentReadiness *agentReadinessReport         `json:"agent_readiness,omitempty"`
+	GuardianPool   *agentexec.GuardianPoolReport `json:"guardian_pool,omitempty"`
 	// TmpfsBudgetIssue: the effective tmpfs_budget_mb (config over the
 	// enrolled spec) is out of range, so the daemon would refuse to start,
 	// gate or no gate.
@@ -314,6 +315,12 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		healthy = false // agents whose exit was never confirmed hold capacity
 	}
 
+	var guardianPool *agentexec.GuardianPoolReport
+	if cfg != nil && cfg.Guardian != nil {
+		zeroKeep := cfg.KeepAgentSocket == "" && len(cfg.KeepRoutes) == 0
+		gatePath, _, _, _ := cfg.EffectiveGatePaths(dir)
+		guardianPool = agentexec.BuildGuardianPoolReport(cfg.Guardian, cfg.AgentEngines, cfg.AgentEngineModels, cfg.AgentEngineHomes, gatePath, zeroKeep)
+	}
 	var liveReport *agentexec.LiveProbeResult
 	if liveProbe != nil && *liveProbe {
 		liveReport = runDoctorLiveProbe(cfg)
@@ -341,6 +348,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		KeepAgent:        keepReport,
 		GateReadiness:    readiness,
 		AgentReadiness:   agentReadiness,
+		GuardianPool:     guardianPool,
 		LiveProbe:        liveReport,
 		Healthy:          healthy,
 		TmpfsBudgetIssue: tmpfsIssue,
@@ -825,6 +833,10 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 			fmt.Fprintf(w, " error=%q", ka.Error)
 		}
 		fmt.Fprintln(w)
+	}
+	if gp := rep.GuardianPool; gp != nil {
+		fmt.Fprintf(w, "guardian_pool: enabled=%v mode=%s zero_keep=%v primary=%s candidates=%d filtered_banned=%d\n",
+			gp.Enabled, gp.Mode, gp.ZeroKeep, gp.Primary, len(gp.Candidates), len(gp.FilteredBanned))
 	}
 	writeLiveProbeText(w, rep.LiveProbe)
 }

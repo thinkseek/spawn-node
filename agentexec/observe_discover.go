@@ -345,7 +345,15 @@ func (b *ObserveBackend) execGuardianEnsureRPC(ctx context.Context, local string
 		return nil, rpcErr(503, "guardian_unavailable", cmp.Or(agentobs.RedactString(beat.LastError), "node guardian returned no terminal address"))
 	}
 	state := cmp.Or(beat.State, proto.GuardianStateStarting)
-	return &proto.BridgeRpcResult{Method: "guardian.ensure", Terminal: beat.TerminalLocal, Status: &state}, nil
+	return &proto.BridgeRpcResult{
+		Method:         "guardian.ensure",
+		Terminal:       beat.TerminalLocal,
+		Status:         &state,
+		Engine:         beat.Engine,
+		Model:          beat.Model,
+		Fallback:       beat.Fallback,
+		FallbackReason: beat.FallbackReason,
+	}, nil
 }
 
 func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.BridgeScope, interactive bool, cols, rows uint16, emit func(byte, []byte) bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
@@ -488,7 +496,8 @@ func herdrItemToSummaryWith(local string, it herdrListItem, pIdx *procIndex, rea
 	}
 	agent, status, activity := deriveTerminalStatusAndActivity(statusInput{
 		Alive: alive, PID: pidU32, Cwd: it.Cwd, Title: it.Title, Argv: argv,
-		OSC: it.Status, Procs: pIdx, ReadAgentTail: readTail,
+		KnownAgent: labels["spawn_engine"],
+		OSC:        it.Status, Procs: pIdx, ReadAgentTail: readTail,
 	})
 	return proto.NodeTerminalSummary{
 		Local: local, Name: it.Name, Origin: deriveOrigin(labels), State: liveStateFromFields(alive, pid, exitCode, it.Signal, reason),
@@ -580,7 +589,8 @@ func (b *ObserveBackend) snapshotHerdr(ctx context.Context, c *HerdrClient, loca
 	}
 	agent, status, _ := deriveTerminalStatusAndActivity(statusInput{
 		Alive: sum.State.State == "live", PID: pidU32, Cwd: item.Cwd, Title: item.Title,
-		Argv: item.Argv, OSC: item.Status, ScreenText: txtStr, Procs: b.procIdx(ctx), ReadAgentTail: b.opts.ReadAgentTail,
+		KnownAgent: item.Labels["spawn_engine"],
+		Argv:       item.Argv, OSC: item.Status, ScreenText: txtStr, Procs: b.procIdx(ctx), ReadAgentTail: b.opts.ReadAgentTail,
 	})
 	var titlePtr *string
 	if item.Title != "" {

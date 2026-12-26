@@ -187,19 +187,23 @@ type BridgeRpcCommand struct {
 }
 
 type BridgeRpcResult struct {
-	Method    string  `json:"method"`
-	Status    *string `json:"status,omitempty"`
-	Turn      *uint64 `json:"turn,omitempty"`
-	Started   *bool   `json:"started,omitempty"`
-	Outcome   string  `json:"outcome,omitempty"`
-	Key       *string `json:"key,omitempty"`
-	Terminal  string  `json:"terminal,omitempty"`
-	Ended     *bool   `json:"ended,omitempty"`
-	Reason    string  `json:"reason,omitempty"`
-	ExitCode  *int    `json:"exit_code,omitempty"`
-	Signal    *int    `json:"signal,omitempty"`
-	From      *string `json:"from,omitempty"`
-	RequestID string  `json:"request_id,omitempty"`
+	Method         string  `json:"method"`
+	Status         *string `json:"status,omitempty"`
+	Turn           *uint64 `json:"turn,omitempty"`
+	Started        *bool   `json:"started,omitempty"`
+	Outcome        string  `json:"outcome,omitempty"`
+	Key            *string `json:"key,omitempty"`
+	Terminal       string  `json:"terminal,omitempty"`
+	Ended          *bool   `json:"ended,omitempty"`
+	Reason         string  `json:"reason,omitempty"`
+	ExitCode       *int    `json:"exit_code,omitempty"`
+	Signal         *int    `json:"signal,omitempty"`
+	From           *string `json:"from,omitempty"`
+	RequestID      string  `json:"request_id,omitempty"`
+	Engine         string  `json:"engine,omitempty"`
+	Model          string  `json:"model,omitempty"`
+	Fallback       bool    `json:"fallback,omitempty"`
+	FallbackReason string  `json:"fallback_reason,omitempty"`
 }
 
 type BridgeRpcError struct {
