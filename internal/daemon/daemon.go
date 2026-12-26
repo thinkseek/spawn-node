@@ -141,6 +141,7 @@ type Node struct {
 	Readiness      *readiness.Monitor
 	gateToolchain  *gateToolchainController
 	localQuota     *localQuotaProber
+	usageCollector *usageCollector
 	baseMu         sync.Mutex
 	base           *spec.Spec
 	results        string
@@ -989,6 +990,32 @@ func Run(ctx context.Context, o Options) error {
 	if err := n.initRawArchiver(o, c, st.Dir, initCell, canon, primary, logf); err != nil {
 		return err
 	}
+	if o.ProbeEngine == nil && o.Gateway != nil {
+		n.usageCollector = newUsageCollector(
+			st.Dir,
+			o.Gateway,
+			n.Loop,
+			func() string { return initCell },
+			func() []string {
+				n.reloadMu.Lock()
+				defer n.reloadMu.Unlock()
+				return slices.Clone(c.UsageScanHomes)
+			},
+			func() []string {
+				n.reloadMu.Lock()
+				defer n.reloadMu.Unlock()
+				roots := []string{workRoot, agentWorkRoot, st.Dir}
+				for _, dir := range n.canonHomes {
+					roots = append(roots, dir)
+				}
+				for _, dir := range c.AgentEngineHomes {
+					roots = append(roots, dir)
+				}
+				return roots
+			},
+			logf,
+		)
+	}
 	snapMaterializer, checkpointPusher := newHotReloadAdapters(o, n, primary, logf)
 	// A node with no spawn-hc configured that never recorded a launch
 	// owns no detached pane: it must not discover the host's spawn-hc
@@ -1152,7 +1179,7 @@ func Run(ctx context.Context, o Options) error {
 	_ = n.PersistTelemetry()
 	logf("node %s boot %d (%s), primary %s, sandbox isolated=%v", identity.NodeID(key), counter, bootID, proto.KeyID(primary), launcher.Isolated())
 
-	wg.Add(12)
+	wg.Add(13)
 	go func() { defer wg.Done(); n.reloadLoop(bg, o.Reload, o.ConfigPath) }()
 	go func() { defer wg.Done(); n.handoverLoop(bg, o.Handover, o.OnHandover) }()
 	go func() { defer wg.Done(); n.Submitter.Run(bg) }()
@@ -1165,6 +1192,7 @@ func Run(ctx context.Context, o Options) error {
 	go func() { defer wg.Done(); n.telemetryLoop(bg, o.TelemetryFlushInterval) }()
 	go func() { defer wg.Done(); n.gateToolchain.Run(bg) }()
 	go func() { defer wg.Done(); n.localQuota.Run(bg) }()
+	go func() { defer wg.Done(); n.usageCollector.Run(bg) }()
 	if o.Ready != nil {
 		o.Ready(n)
 	}

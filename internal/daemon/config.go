@@ -115,8 +115,12 @@ type Config struct {
 	// 0 disables it. Applies to jobs started after a SIGHUP reload. Reloadable.
 	AgentWrapUpGraceS *int64 `json:"agent_wrap_up_grace_s,omitempty"`
 	// RawArchive configures source-encrypted (SRW1) verbatim raw session archival.
-	RawArchive         *rawarchive.Config `json:"raw_archive,omitempty"`
-	parsedDrainTimeout time.Duration      // populated by LoadConfig
+	RawArchive *rawarchive.Config `json:"raw_archive,omitempty"`
+	// UsageScanHomes opts in additional local user HOME directories to scan
+	// read-only for token usage buckets (excluding this node's own work/engine
+	// roots). When empty, defaults to os.UserHomeDir(). Never reads credentials.
+	UsageScanHomes     []string      `json:"usage_scan_homes,omitempty"`
+	parsedDrainTimeout time.Duration // populated by LoadConfig
 	// configuredHomes is the engine homes as configured when
 	// AgentEngineHomes holds them as resolved (withHomes).
 	configuredHomes map[string]string

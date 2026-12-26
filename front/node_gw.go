@@ -247,6 +247,7 @@ const (
 	verbBeat
 	verbSpec
 	verbAgentEvents
+	verbUsageBuckets
 	verbResult
 	verbManifest
 	verbArtifactGet
@@ -354,6 +355,8 @@ func (h *NodeGWHandler) route(w http.ResponseWriter, r *http.Request, nowMs uint
 		return h.handleSpec(w, r, env, sigRaw, contentLen, nowMs, rid)
 	case verbAgentEvents:
 		return h.handleAgentEvents(w, r, env, sigRaw, contentLen, nowMs, rid)
+	case verbUsageBuckets:
+		return h.handleUsageBuckets(w, r, env, sigRaw, contentLen, nowMs, rid)
 	case verbResult:
 		return h.handleResult(w, r, env, sigRaw, contentLen, param, nowMs, rid)
 	case verbArtifactGet:
@@ -377,6 +380,8 @@ func matchNodeVerb(method, path string) (verb routeVerb, param string, ok bool) 
 		return verbSpec, "", true
 	case method == http.MethodPost && path == proto.AgentEventsPath:
 		return verbAgentEvents, "", true
+	case method == http.MethodPost && path == proto.NodeUsagePath:
+		return verbUsageBuckets, "", true
 	case method == http.MethodPost && strings.HasPrefix(path, "/node/v1/jobs/") && strings.HasSuffix(path, "/result"):
 		jobID := strings.TrimSuffix(strings.TrimPrefix(path, "/node/v1/jobs/"), "/result")
 		if proto.ValidJobID(jobID) {
@@ -410,7 +415,7 @@ func (h *NodeGWHandler) capForVerb(verb routeVerb) uint64 {
 		return proto.MaxHeartbeatBody
 	case verbSpec:
 		return proto.MaxSpecBody
-	case verbAgentEvents:
+	case verbAgentEvents, verbUsageBuckets:
 		return proto.MaxAgentEventsBody
 	case verbResult:
 		return proto.MaxResultMeta + 1 + proto.MaxResultLog
@@ -449,7 +454,7 @@ func (h *NodeGWHandler) parseCanonicalContentLength(r *http.Request, verb routeV
 		return 0, refBadRequest
 	}
 	if cl > h.capForVerb(verb) {
-		if verb == verbResult || verb == verbArtifactPut || verb == verbAgentEvents {
+		if verb == verbResult || verb == verbArtifactPut || verb == verbAgentEvents || verb == verbUsageBuckets {
 			return 0, refTooLarge
 		}
 		return 0, refBadRequest
@@ -912,6 +917,87 @@ func (h *NodeGWHandler) handleSpec(w http.ResponseWriter, r *http.Request, env p
 		ServerTimeMs: nowMs,
 		Changed:      ipcAns.Changed,
 	})
+	h.writeSignedJSON(w, http.StatusOK, rid, nowMs, outBytes)
+	return nil
+}
+
+func (h *NodeGWHandler) handleUsageBuckets(w http.ResponseWriter, r *http.Request, env proto.Envelope, sigRaw []byte, cl uint64, nowMs uint64, rid nodeRid) *gwRefusal {
+	body, ok := readExactBytes(r.Body, cl)
+	if !ok {
+		return refBadRequest
+	}
+	push, err := proto.ParseNodeUsagePush(body)
+	if err != nil {
+		if errors.Is(err, proto.ErrBodyTooLarge) {
+			return refTooLarge
+		}
+		return refBadRequest
+	}
+	if !h.servesCell(push.CellID) {
+		return refBadRequest
+	}
+	env.BodySHA256Hex = proto.SHA256Hex(body)
+	pub, _, ref := h.resolveVerifiedNode(r.Context(), env, sigRaw)
+	if ref != nil {
+		return ref
+	}
+	ipcReq, err := marshalCompactNoEscape(struct {
+		NodeID  string                  `json:"node_id"`
+		BootID  string                  `json:"boot_id"`
+		Buckets []proto.NodeUsageBucket `json:"buckets"`
+	}{
+		NodeID:  env.NodeID,
+		BootID:  env.BootID,
+		Buckets: push.Buckets,
+	})
+	if err != nil {
+		return refUnavailable
+	}
+	status, rawResp, err := h.callCoreIPC(r.Context(), "/ipc/v1/node/usage", ipcReq)
+	if err != nil {
+		return refUnavailable
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		return refTooLarge
+	}
+	if status == http.StatusBadRequest {
+		return refBadRequest
+	}
+	if status != http.StatusOK {
+		return refUnavailable
+	}
+	var ipcAns struct {
+		OK       bool   `json:"ok"`
+		Error    string `json:"error"`
+		Pubkey   string `json:"pubkey"`
+		Accepted int64  `json:"accepted"`
+		Skipped  int64  `json:"skipped"`
+	}
+	if err := json.Unmarshal(rawResp, &ipcAns); err != nil {
+		return refUnavailable
+	}
+	if ipcAns.Pubkey != "" {
+		if ledgerPub, ok := decodeBase64Pubkey(ipcAns.Pubkey); ok {
+			if !verifyRawEnvelope(env, ledgerPub, sigRaw) {
+				h.keys.Evict(env.NodeID)
+				return refBadSignature
+			}
+			pub = ledgerPub
+		}
+	}
+	if !ipcAns.OK {
+		return h.mapLedgerRefusal(ipcAns.Error, env.NodeID, true)
+	}
+	h.keys.Put(env.NodeID, pub, env.BootID)
+	outBytes, err := marshalCompactNoEscape(proto.NodeUsageAnswer{
+		V:            1,
+		ServerTimeMs: nowMs,
+		Accepted:     ipcAns.Accepted,
+		Skipped:      ipcAns.Skipped,
+	})
+	if err != nil {
+		return refUnavailable
+	}
 	h.writeSignedJSON(w, http.StatusOK, rid, nowMs, outBytes)
 	return nil
 }
