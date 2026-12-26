@@ -36,10 +36,12 @@ func init() {
       Read-only summary of buildinfo, zero-DB boundary, sandbox capabilities,
       d6-cas-v1 store state, storage (disks, memory, root-disk advisory,
       readiness floors), and optional M2 gate config readiness.
-  spawn-node doctor [--root <dir>] [--cas <dir>] [--config <file>] [--keep-agent-socket <path>] [--json] [--strict]
+  spawn-node doctor [--root <dir>] [--cas <dir>] [--config <file>] [--keep-agent-socket <path>] [--json] [--strict] [--live-probe]
       Read-only diagnostics including bwrap probe, zero-DB check, CAS layout,
       storage readiness, M2 gate readiness checks, and the advisory Linux OOM
-      order (oom_protection); exits 1 under --strict when unhealthy.
+      order (oom_protection); exits 1 under --strict when unhealthy. The
+      opt-in --live-probe runs the loopback-only engine/schema and egress-leak
+      probe (never part of run/heartbeat/dispatch).
   spawn-node toolchain sync --config <file> [--root <dir>] [--json]
       Ensure, verify, probe, and atomically activate the configured gate_toolchain bundle.
   spawn-node toolchain doctor --config <file> [--root <dir>] [--json]
@@ -149,7 +151,9 @@ type diagnosticReport struct {
 	// OomProtection (doctor only) is advisory: it never makes the node
 	// unhealthy.
 	OomProtection *OomProtectionVerdict `json:"oom_protection,omitempty"`
-	Healthy       bool                  `json:"healthy"`
+	// LiveProbe is present only when --live-probe was explicitly passed.
+	LiveProbe *agentexec.LiveProbeResult `json:"live_probe,omitempty"`
+	Healthy   bool                       `json:"healthy"`
 }
 
 // Probe hooks overridden in unit tests for deterministic platform/agent scenarios.
@@ -180,6 +184,10 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 	var strict *bool
 	if allowStrict {
 		strict = fs.Bool("strict", false, "exit non-zero if unhealthy")
+	}
+	var liveProbe *bool
+	if mode == "doctor" {
+		liveProbe = fs.Bool("live-probe", false, "run opt-in loopback engine/schema and egress-leak probe")
 	}
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
@@ -306,6 +314,11 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		healthy = false // agents whose exit was never confirmed hold capacity
 	}
 
+	var liveReport *agentexec.LiveProbeResult
+	if liveProbe != nil && *liveProbe {
+		liveReport = runDoctorLiveProbe(cfg)
+	}
+
 	rep := diagnosticReport{
 		Mode:           mode,
 		Root:           dir,
@@ -328,6 +341,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		KeepAgent:        keepReport,
 		GateReadiness:    readiness,
 		AgentReadiness:   agentReadiness,
+		LiveProbe:        liveReport,
 		Healthy:          healthy,
 		TmpfsBudgetIssue: tmpfsIssue,
 	}
@@ -347,10 +361,14 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		writeDiagnosticText(stdout, rep)
 	}
 
-	if strict != nil && *strict && !rep.Healthy {
+	if strict != nil && *strict && (!rep.Healthy || liveProbeFailed(liveReport)) {
 		return exitFailure
 	}
 	return exitOK
+}
+
+func liveProbeFailed(rep *agentexec.LiveProbeResult) bool {
+	return rep != nil && rep.Status == agentexec.LiveProbeStatusFail
 }
 
 func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir string, stateExists, nsSupported bool, bwrapRes bwrapReport) *gateReadinessReport {
@@ -652,20 +670,7 @@ func evaluateAgentReadiness(ctx context.Context, cfg *daemon.Config) *agentReadi
 		rep.Issues = append(rep.Issues, "spawn-hc unavailable: "+errMsg)
 	}
 
-	engineSet := map[string]string{}
-	for eng, bin := range cfg.AgentEngines {
-		engineSet[eng] = bin
-	}
-	for _, kv := range cfg.Capacities {
-		if kv.V <= 0 {
-			continue
-		}
-		if eng, ok := strings.CutPrefix(kv.K, "agent_"); ok && eng != "session" {
-			if _, exists := engineSet[eng]; !exists {
-				engineSet[eng] = ""
-			}
-		}
-	}
+	engineSet := configuredLiveProbeEngines(cfg)
 
 	engineNames := make([]string, 0, len(engineSet))
 	for eng := range engineSet {
@@ -821,6 +826,7 @@ func writeDiagnosticText(w io.Writer, rep diagnosticReport) {
 		}
 		fmt.Fprintln(w)
 	}
+	writeLiveProbeText(w, rep.LiveProbe)
 }
 
 func defaultProbeKeepAgent(ctx context.Context, sock string) *keepAgentReport {
@@ -923,4 +929,59 @@ func firstLineLimited(s string, max int) string {
 		return s[:max]
 	}
 	return s
+}
+
+// probeLiveProbe is the deterministic seam overridden by doctor tests; only
+// the opt-in --live-probe branch calls it (never run/heartbeat/dispatch).
+var probeLiveProbe = agentexec.RunLiveProbe
+
+// configuredLiveProbeEngines mirrors agent scope from agent_engines plus
+// positive agent_* capacities used by evaluateAgentReadiness.
+func configuredLiveProbeEngines(cfg *daemon.Config) map[string]string {
+	engines := map[string]string{}
+	if cfg == nil {
+		return engines
+	}
+	for engine, bin := range cfg.AgentEngines {
+		engines[engine] = bin
+	}
+	for _, kv := range cfg.Capacities {
+		if kv.V <= 0 {
+			continue
+		}
+		if engine, ok := strings.CutPrefix(kv.K, "agent_"); ok && engine != "session" {
+			if _, exists := engines[engine]; !exists {
+				engines[engine] = ""
+			}
+		}
+	}
+	return engines
+}
+
+// runDoctorLiveProbe uses its own bounded context; it never opens the herdr UDS.
+func runDoctorLiveProbe(cfg *daemon.Config) *agentexec.LiveProbeResult {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return probeLiveProbe(ctx, configuredLiveProbeEngines(cfg))
+}
+
+func writeLiveProbeText(w io.Writer, r *agentexec.LiveProbeResult) {
+	if r == nil {
+		return
+	}
+	fmt.Fprintf(w, "live_probe: status=%s engines=%d hosts=%d findings=%d temp_files=%d duration_ms=%d\n",
+		r.Status, len(r.Engines), len(r.Hosts), len(r.Findings), len(r.TempFiles), r.DurationMS)
+	if r.Reason != "" {
+		fmt.Fprintf(w, "live_probe_reason: %s\n", r.Reason)
+	}
+	for _, e := range r.Engines {
+		fmt.Fprintf(w, "  engine %s: %s binary=%q tools=%d schema_ok=%t hosts=%d version=%q error=%q\n",
+			e.Engine, e.Status, e.Binary, e.Tools, e.SchemaOK, len(e.Hosts), e.Version, e.Error)
+	}
+	for _, f := range r.Findings {
+		fmt.Fprintf(w, "  finding: %s %s\n", f.Kind, f.Detail)
+	}
+	for _, h := range r.Hosts {
+		fmt.Fprintf(w, "  host: %s%s requests=%d\n", h.Host, h.Path, h.Requests)
+	}
 }
