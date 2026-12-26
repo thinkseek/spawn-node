@@ -285,4 +285,18 @@ func TestGuardianZeroKeepTranscriptAndDualWindowQuota(t *testing.T) {
 	if ex, _ := quotaExhaustedForCandidate(resolvedGuardianCandidate{engine: "codex", model: "gpt-6.3-astra"}, nil, now); ex {
 		t.Fatal("codex must fail open")
 	}
+	// Command-only Guardian emits a valid non-empty printable ASCII candidate label.
+	cmdBin := mkStubBin(t, "custom-guard")
+	cmdMgr := NewGuardianManager(GuardianOptions{NodeName: "n9", Root: t.TempDir(), Config: &GuardianConfig{Enabled: true, Command: cmdBin}})
+	if err := proto.ValidateGuardian(cmdMgr.Beat()); err != nil || len(cmdMgr.Beat().Candidates) != 1 || cmdMgr.Beat().Candidates[0] != "custom-guard" {
+		t.Fatalf("cmd-only beat=%+v err=%v", cmdMgr.Beat(), err)
+	}
+	// Degraded primary exiting clears FallbackReason so restarting beat stays wire-valid.
+	cmdMgr.mu.Lock()
+	cmdMgr.beat.State, cmdMgr.beat.Fallback, cmdMgr.beat.FallbackReason = proto.GuardianStateDegraded, false, proto.GuardianFallbackReasonRateLimited
+	cmdMgr.mu.Unlock()
+	cmdMgr.handleExitedPane(cmdMgr.cfg, GuardianPoolSnapshot{}, agentobs.HerdrTerminalInfo{}, now)
+	if err := proto.ValidateGuardian(cmdMgr.Beat()); err != nil || cmdMgr.Beat().State != proto.GuardianStateRestarting || cmdMgr.Beat().FallbackReason != "" {
+		t.Fatalf("restarting after degraded beat=%+v err=%v", cmdMgr.Beat(), err)
+	}
 }

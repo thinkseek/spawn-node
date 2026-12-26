@@ -208,9 +208,9 @@ func (m *GuardianManager) quotasNow() []proto.LocalQuotaBeat {
 
 func (m *GuardianManager) poolStatsLocked(snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, now time.Time) (poolSize, healthy uint16, preview []string) {
 	poolSize = uint16(min(len(snap.Candidates), proto.MaxGuardianCandidates))
-	for i, c := range snap.Candidates {
-		if i < proto.MaxGuardianBeatCandidates {
-			preview = append(preview, c.label())
+	for _, c := range snap.Candidates {
+		if lbl := c.label(); lbl != "" && len(preview) < proto.MaxGuardianBeatCandidates {
+			preview = append(preview, lbl)
 		}
 		if cd := m.cooldowns[c.key()]; cd != nil && now.Before(cd.until) {
 			continue
@@ -255,7 +255,9 @@ func (m *GuardianManager) applyConfigLocked(cfg *GuardianConfig) {
 	}
 	m.failures, m.nextRetry = 0, time.Time{}
 	initState, aID, sID := proto.GuardianStateDisabled, "", ""
-	if c.Enabled {
+	if !c.Enabled {
+		m.wakeActive = false
+	} else {
 		initState, aID, sID = proto.GuardianStateStarting, "agent_guardian_"+m.opts.NodeName, "session_guardian_"+m.opts.NodeName
 		if guardianModeOf(c) == proto.GuardianModeOnDemand && !m.wakeActive {
 			initState = proto.GuardianStateStandby
@@ -402,7 +404,7 @@ func (m *GuardianManager) reconcile(ctx context.Context, force bool) (proto.Guar
 		if gerr != nil && !IsNotFound(gerr) {
 			return degrade(gerr, "")
 		}
-		prevExitCause, prevExitLabel = m.handleExitedPaneLocked(cfg, snap, info, now)
+		prevExitCause, prevExitLabel = m.handleExitedPane(cfg, snap, info, now)
 	}
 	if lister, ok := client.(LabeledLister); ok {
 		panes, lerr := lister.ListTerminalLabels(ctx)
@@ -430,7 +432,7 @@ func (m *GuardianManager) reconcile(ctx context.Context, force bool) (proto.Guar
 	return m.launchFromPool(ctx, client, cfg, snap, quotas, engines, force, swReason, prevLabel, "", "", isSwitch)
 }
 
-func (m *GuardianManager) handleExitedPaneLocked(cfg *GuardianConfig, snap GuardianPoolSnapshot, info agentobs.HerdrTerminalInfo, now time.Time) (string, string) {
+func (m *GuardianManager) handleExitedPane(cfg *GuardianConfig, snap GuardianPoolSnapshot, info agentobs.HerdrTerminalInfo, now time.Time) (string, string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	uptime, prevLabel := time.Duration(0), ""
@@ -451,6 +453,9 @@ func (m *GuardianManager) handleExitedPaneLocked(cfg *GuardianConfig, snap Guard
 	}
 	if m.beat != nil {
 		m.beat.State, m.beat.PID, m.beat.TerminalLocal, m.beat.UpdatedAtMs = proto.GuardianStateRestarting, nil, "", now.UnixMilli()
+		if !m.beat.Fallback {
+			m.beat.FallbackReason = ""
+		}
 	}
 	return reason, prevLabel
 }
@@ -465,6 +470,9 @@ func (m *GuardianManager) adoptPaneState(cfg *GuardianConfig, labels, homes map[
 		m.activeFallback = fb == "true"
 	} else {
 		m.activeFallback = (cfg.Engine != "" && eng != cfg.Engine) || (cfg.Model != "" && model != cfg.Model)
+	}
+	if !m.activeFallback {
+		m.activeProfile = cfg.Profile
 	}
 	if r := labels["spawn_guardian_reason"]; r != "" && proto.ValidGuardianFallbackReason(r) {
 		m.activeReason = r

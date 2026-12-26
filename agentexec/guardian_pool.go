@@ -65,6 +65,13 @@ func (c resolvedGuardianCandidate) label() string {
 	if c.model != "" {
 		lbl += "/" + c.model
 	}
+	if lbl == "" {
+		if base := filepath.Base(strings.TrimSpace(c.command)); validGuardianModel(base) {
+			lbl = base
+		} else {
+			lbl = "custom"
+		}
+	}
 	if len(lbl) > proto.MaxGuardianCandidateLen {
 		return lbl[:proto.MaxGuardianCandidateLen]
 	}
