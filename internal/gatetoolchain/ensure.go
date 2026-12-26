@@ -21,10 +21,12 @@ import (
 )
 
 type verifiedMarker struct {
-	Version     string `json:"version"`
-	SHA256      string `json:"sha256"`
-	ProbeSHA256 string `json:"probe_sha256"`
-	VerifiedAt  string `json:"verified_at"`
+	Version       string `json:"version"`
+	SHA256        string `json:"sha256"`
+	Seq           uint64 `json:"seq,omitempty"`
+	ContentSHA256 string `json:"content_sha256,omitempty"`
+	ProbeSHA256   string `json:"probe_sha256"`
+	VerifiedAt    string `json:"verified_at"`
 }
 
 // InvalidateVerifiedMarker removes the release's .verified-<sha256> marker
@@ -81,8 +83,11 @@ func Ensure(ctx context.Context, spec Spec, opt Options) (Status, error) {
 	}
 
 	if !opt.ForceRedownload {
-		// Fast path (<1ms, zero network): verified marker present.
-		if m, ok := readVerifiedMarker(markerPath, spec.Version, spec.SHA256); ok {
+		_, markerStatErr := os.Lstat(markerPath)
+		// Fast path (zero network): verified marker present, matches requested
+		// seq (when opt.Seq > 0), and matches the on-disk bundle content digest.
+		if m, ok := readVerifiedMarker(markerPath, spec.Version, spec.SHA256); ok &&
+			verifiedMarkerMatchesFastPath(releaseDir, m, opt.Seq) {
 			if link, err := os.Readlink(curLink); err == nil && link == wantRel {
 				return Status{
 					Ready: true, Version: spec.Version, Dir: dir, ActiveDir: curLink,
@@ -92,10 +97,17 @@ func Ensure(ctx context.Context, spec Spec, opt Options) (Status, error) {
 			return activate(false, false, m.ProbeSHA256)
 		}
 
-		// Adoption path: pre-existing release with matching MANIFEST.json passing Probe.
-		if manifestMatchesVersion(filepath.Join(releaseDir, "MANIFEST.json"), spec.Version) {
+		// Adoption path: pre-existing un-marked release with matching
+		// MANIFEST.json passing Probe. Never adopt when a .verified marker
+		// already existed (content drift or seq mismatch must redownload).
+		if errors.Is(markerStatErr, os.ErrNotExist) &&
+			manifestMatchesVersion(filepath.Join(releaseDir, "MANIFEST.json"), spec.Version) {
 			if pr, perr := probeFn(ctx, releaseDir); perr == nil {
-				if err := writeVerifiedMarker(markerPath, spec, pr.ProbeSHA256); err != nil {
+				contentSHA, cerr := bundleContentSHA256(releaseDir)
+				if cerr != nil {
+					return Status{}, wrapErr(ReasonExtractFailed, fmt.Errorf("gatetoolchain: hash release %s: %w", spec.Version, cerr))
+				}
+				if err := writeVerifiedMarker(markerPath, spec, opt.Seq, contentSHA, pr.ProbeSHA256); err != nil {
 					return Status{}, wrapErr(ReasonExtractFailed, fmt.Errorf("gatetoolchain: write marker: %w", err))
 				}
 				return activate(false, true, pr.ProbeSHA256)
@@ -136,7 +148,11 @@ func Ensure(ctx context.Context, spec Spec, opt Options) (Status, error) {
 	if err != nil {
 		return Status{}, wrapErr(ReasonProbeFailed, fmt.Errorf("gatetoolchain: probe staged %s: %w", spec.Version, err))
 	}
-	if err := writeVerifiedMarker(filepath.Join(stagingDir, ".verified-"+spec.SHA256), spec, pr.ProbeSHA256); err != nil {
+	contentSHA, err := bundleContentSHA256(stagingDir)
+	if err != nil {
+		return Status{}, wrapErr(ReasonExtractFailed, fmt.Errorf("gatetoolchain: hash staged %s: %w", spec.Version, err))
+	}
+	if err := writeVerifiedMarker(filepath.Join(stagingDir, ".verified-"+spec.SHA256), spec, opt.Seq, contentSHA, pr.ProbeSHA256); err != nil {
 		return Status{}, wrapErr(ReasonExtractFailed, fmt.Errorf("gatetoolchain: write marker: %w", err))
 	}
 	if err := replaceReleaseDir(releasesDir, stagingDir, releaseDir, spec.Version); err != nil {
@@ -179,6 +195,82 @@ func replaceReleaseDir(releasesDir, stagingDir, releaseDir, version string) erro
 	return nil
 }
 
+// VerifyFastPath reports whether spec's installed release carries a valid
+// .verified-<sha256> marker whose recorded seq (when wantSeq > 0) and on-disk
+// bundle content digest match, with no forbidden llvmjit.so present.
+func VerifyFastPath(spec Spec, root string, wantSeq uint64) bool {
+	if err := spec.Validate(); err != nil {
+		return false
+	}
+	dir := spec.ResolveDir(root)
+	if dir == "" {
+		return false
+	}
+	releaseDir := filepath.Join(dir, "releases", spec.Version)
+	m, ok := readVerifiedMarker(filepath.Join(releaseDir, ".verified-"+spec.SHA256), spec.Version, spec.SHA256)
+	if !ok {
+		return false
+	}
+	return verifiedMarkerMatchesFastPath(releaseDir, m, wantSeq)
+}
+
+func verifiedMarkerMatchesFastPath(releaseDir string, m verifiedMarker, wantSeq uint64) bool {
+	if wantSeq > 0 && m.Seq != wantSeq {
+		return false
+	}
+	if m.ContentSHA256 == "" {
+		return false
+	}
+	got, err := bundleContentSHA256(releaseDir)
+	if err != nil || got != m.ContentSHA256 {
+		return false
+	}
+	bad, err := findLLVMJIT(releaseDir)
+	return err == nil && len(bad) == 0
+}
+
+func bundleContentSHA256(releaseDir string) (string, error) {
+	paths := make([]string, 0, 1+len(requiredBins)+len(requiredPGBins))
+	paths = append(paths, "MANIFEST.json")
+	for _, b := range requiredBins {
+		paths = append(paths, path.Join("bin", b))
+	}
+	for _, b := range requiredPGBins {
+		paths = append(paths, path.Join("pg", "bin", b))
+	}
+	h := sha256.New()
+	for _, rel := range paths {
+		p := filepath.Join(releaseDir, filepath.FromSlash(rel))
+		fi, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(h, "missing\x00%s\n", rel)
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if !fi.Mode().IsRegular() {
+			fmt.Fprintf(h, "nonreg\x00%s\n", rel)
+			continue
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return "", err
+		}
+		fh := sha256.New()
+		_, copyErr := io.Copy(fh, f)
+		if cerr := errors.Join(copyErr, f.Close()); cerr != nil {
+			return "", cerr
+		}
+		execBit := 0
+		if fi.Mode()&0o111 != 0 {
+			execBit = 1
+		}
+		fmt.Fprintf(h, "file\x00%s\x00%d\x00%d\x00%s\n", rel, execBit, fi.Size(), hex.EncodeToString(fh.Sum(nil)))
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 func readVerifiedMarker(p, version, sha string) (verifiedMarker, bool) {
 	b, err := os.ReadFile(p)
 	var m verifiedMarker
@@ -188,9 +280,9 @@ func readVerifiedMarker(p, version, sha string) (verifiedMarker, bool) {
 	return m, true
 }
 
-func writeVerifiedMarker(dest string, spec Spec, probeSHA string) error {
+func writeVerifiedMarker(dest string, spec Spec, seq uint64, contentSHA, probeSHA string) error {
 	raw, err := json.Marshal(verifiedMarker{
-		Version: spec.Version, SHA256: spec.SHA256, ProbeSHA256: probeSHA,
+		Version: spec.Version, SHA256: spec.SHA256, Seq: seq, ContentSHA256: contentSHA, ProbeSHA256: probeSHA,
 		VerifiedAt: time.Now().UTC().Format(time.RFC3339),
 	})
 	if err != nil {

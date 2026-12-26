@@ -138,6 +138,7 @@ func (c *gateToolchainController) CheckFast() bool {
 		return u
 	}
 	spec := c.activeSpec
+	seq := c.beat.Seq
 	c.mu.Unlock()
 
 	rep := c.opt.QuickInspect(spec, c.opt.Root)
@@ -145,7 +146,7 @@ func (c *gateToolchainController) CheckFast() bool {
 		return false
 	}
 	c.mu.Lock()
-	if c.syncing || !c.hasSpec || c.activeSpec != spec {
+	if c.syncing || !c.hasSpec || c.activeSpec != spec || c.beat.Seq != seq {
 		u := c.unhealthy
 		c.mu.Unlock()
 		return u
@@ -233,6 +234,7 @@ func (c *gateToolchainController) runDeepProbe(ctx context.Context, cause string
 	}
 	c.probing = true
 	spec := c.activeSpec
+	seq := c.beat.Seq
 	c.mu.Unlock()
 
 	pctx, cancel := context.WithTimeout(ctx, gateToolchainDeepProbeTimeout)
@@ -241,7 +243,8 @@ func (c *gateToolchainController) runDeepProbe(ctx context.Context, cause string
 
 	c.mu.Lock()
 	c.probing = false
-	if ctx.Err() != nil || c.syncing || !c.hasSpec || c.activeSpec != spec {
+	if ctx.Err() != nil || c.syncing || !c.hasSpec || c.activeSpec != spec ||
+		c.beat.Seq != seq || c.unhealthy || c.beat.State != proto.GateToolchainStateReady {
 		c.mu.Unlock()
 		return
 	}
@@ -293,15 +296,16 @@ func (c *gateToolchainController) OnOffer(ctx context.Context, offer proto.GateT
 		c.mu.Unlock()
 		return
 	}
-	sameReady := c.hasSpec && !c.unhealthy && c.beat.State == proto.GateToolchainStateReady &&
-		c.activeSpec.Version == offer.Version && c.activeSpec.SHA256 == offer.SHA256
+	sameSpec := c.hasSpec && c.activeSpec.Version == offer.Version && c.activeSpec.SHA256 == offer.SHA256
+	sameReady := sameSpec && !c.unhealthy && c.beat.State == proto.GateToolchainStateReady
 	if sameReady && c.beat.Seq == offer.Seq {
 		c.mu.Unlock()
 		return
 	}
 	if sameReady && offer.Seq > c.beat.Seq {
 		c.mu.Unlock()
-		if rep := c.opt.QuickInspect(spec, c.opt.Root); rep != nil && rep.Ready {
+		if rep := c.opt.QuickInspect(spec, c.opt.Root); rep != nil && rep.Ready &&
+			gatetoolchain.VerifyFastPath(spec, c.opt.Root, offer.Seq) {
 			c.mu.Lock()
 			if !c.syncing && !c.unhealthy && c.beat.State == proto.GateToolchainStateReady &&
 				c.activeSpec.Version == offer.Version && c.activeSpec.SHA256 == offer.SHA256 && offer.Seq > c.beat.Seq {
@@ -314,14 +318,19 @@ func (c *gateToolchainController) OnOffer(ctx context.Context, offer proto.GateT
 			return
 		}
 		c.mu.Lock()
-		if c.syncing {
+		if c.syncing || (c.hasBeat && offer.Seq < c.beat.Seq) {
+			c.mu.Unlock()
+			return
+		}
+		sameSpec = c.hasSpec && c.activeSpec.Version == offer.Version && c.activeSpec.SHA256 == offer.SHA256
+		if sameSpec && !c.unhealthy && c.beat.State == proto.GateToolchainStateReady && c.beat.Seq == offer.Seq {
 			c.mu.Unlock()
 			return
 		}
 	}
 	forceRedownload := c.unhealthy ||
-		(c.hasBeat && c.beat.State == proto.GateToolchainStateFailed && c.hasSpec &&
-			c.activeSpec.Version == offer.Version && c.activeSpec.SHA256 == offer.SHA256)
+		(sameSpec && offer.Seq > c.beat.Seq) ||
+		(c.hasBeat && c.beat.State == proto.GateToolchainStateFailed && sameSpec)
 	c.syncing, c.hasBeat = true, true
 	c.beat.State, c.beat.Seq, c.beat.Reason = proto.GateToolchainStateSyncing, offer.Seq, ""
 	c.wg.Add(1)
@@ -339,7 +348,8 @@ func (c *gateToolchainController) runSync(ctx context.Context, offer proto.GateT
 		_ = gatetoolchain.InvalidateVerifiedMarker(spec, c.opt.Root)
 	}
 	st, err := c.opt.Ensure(ctx, spec, gatetoolchain.Options{
-		Root: c.opt.Root, HTTP: c.opt.HTTP, Probe: c.opt.Probe, Logf: c.opt.Logf, ForceRedownload: forceRedownload,
+		Root: c.opt.Root, HTTP: c.opt.HTTP, Probe: c.opt.Probe, Logf: c.opt.Logf,
+		ForceRedownload: forceRedownload, Seq: offer.Seq,
 	})
 	if err == nil {
 		c.opt.OnHotSwap(spec, spec.EffectivePaths(c.opt.Root))

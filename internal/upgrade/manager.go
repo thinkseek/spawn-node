@@ -155,9 +155,10 @@ func (m *Manager) Bootstrap() int {
 	switch {
 	case rec.RolledBack != "":
 		// The restored (or any later) build keeps the marker and reports it;
-		// OnOffer refuses this seq until a newer publication arrives.
-		m.logf("rollback marker seq=%d target=%s reason=%s; not retrying this seq",
-			rec.Seq, rec.RolledBack, rec.Reason)
+		// OnOffer refuses offers with seq <= rolled-back seq until a strictly
+		// newer publication arrives.
+		m.logf("rollback marker seq=%d target=%s reason=%s; not retrying seq<=%d",
+			rec.Seq, rec.RolledBack, rec.Reason, rec.Seq)
 		return 0
 
 	case rec.To != "":
@@ -280,20 +281,22 @@ func (m *Manager) OnOffer(r *proto.Release) {
 		m.logf("offer seq=%d ignored: an upgrade is already in flight", r.Seq)
 		return
 	}
-	// This node already failed this exact publication: the persisted
-	// rolled-back marker (or in-memory report) blocks a retry until a new
-	// monotonic seq is offered.
-	if m.trial != nil && m.trial.RolledBack != "" && m.trial.Seq == r.Seq {
+	// This node already rolled back at or after this publication: the
+	// persisted rolled-back marker blocks any offer with seq <= rolled-back
+	// seq until a strictly newer monotonic seq is offered.
+	if m.trial != nil && m.trial.RolledBack != "" && r.Seq <= m.trial.Seq {
 		m.mu.Unlock()
-		m.logf("offer seq=%d already rolled back on this node; not retrying", r.Seq)
+		m.logf("offer seq=%d <= rolled back seq=%d on this node; not retrying", r.Seq, m.trial.Seq)
 		return
 	}
 	if proto.BuildSHASame(r.BuildSHA, m.cfg.CurrentSHA) {
 		m.mu.Unlock()
 		return // already the target build
 	}
-	// We are the trial image awaiting its first beat: do not start another.
-	if m.trial != nil && m.trial.To != "" && proto.BuildSHASame(m.trial.To, m.cfg.CurrentSHA) {
+	// Do not start another upgrade while a pending trial exists (either we
+	// are the trial image awaiting its first beat, or we already swapped
+	// and are draining to restart into it).
+	if m.trial != nil && m.trial.To != "" {
 		m.mu.Unlock()
 		return
 	}
@@ -374,7 +377,12 @@ func (m *Manager) watchNoBeat(ctx context.Context) {
 // version-probe, swap, then graceful drain. Any failure persists a
 // rolled-back marker with the closed reason and reports it.
 func (m *Manager) handleOffer(ctx context.Context, r *proto.Release) {
-	defer m.setBusy(false)
+	swapped := false
+	defer func() {
+		if !swapped {
+			m.setBusy(false)
+		}
+	}()
 	m.logf("following release seq=%d tag=%s sha=%s platform=%s", r.Seq, r.Tag, r.BuildSHA, m.cfg.Platform)
 
 	digest, ok := r.Assets[m.cfg.Platform]
@@ -426,6 +434,8 @@ func (m *Manager) handleOffer(ctx context.Context, r *proto.Release) {
 	m.mu.Lock()
 	m.trial = rec
 	m.report = &proto.Upgrade{Seq: rec.Seq, State: proto.UpgradeStateUpgrading, BuildSHA: rec.To}
+	m.busy = true // stay busy through asynchronous drain until process restart
+	swapped = true
 	m.mu.Unlock()
 	m.logf("release seq=%d installed as %s; requesting graceful drain for restart", r.Seq, BinFile)
 	if m.cfg.Drain != nil {

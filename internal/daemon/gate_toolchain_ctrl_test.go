@@ -291,3 +291,300 @@ func TestGateToolchainDirConfigAndRootWriteGuard(t *testing.T) {
 		t.Fatalf("expected non-reloadable FieldError(gate_toolchain_dir), got %v", err)
 	}
 }
+
+// TestGateToolchainStaleDeepProbeDoesNotClobberRepairedSeq verifies that an
+// in-flight deep probe started at seq=1 cannot clobber the state (or invalidate
+// the verified marker) after a same-spec repair sync completes at seq=2.
+func TestGateToolchainStaleDeepProbeDoesNotClobberRepairedSeq(t *testing.T) {
+	t.Run("stale failure ignored", func(t *testing.T) {
+		root := t.TempDir()
+		archive, sha := makeGateToolchainTarGz(t, "v1-race")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(archive)
+		}))
+		t.Cleanup(srv.Close)
+
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		probeDone := make(chan struct{})
+		var deepProbeIntercept atomic.Bool
+
+		c := newGateToolchainController(gateToolchainCtrlOptions{
+			Root:       root,
+			InstallDir: filepath.Join(root, "tc"),
+			HTTP:       srv.Client(),
+			Probe: func(_ context.Context, _ string) (gatetoolchain.ProbeResult, error) {
+				if deepProbeIntercept.CompareAndSwap(true, false) {
+					close(probeStarted)
+					<-releaseProbe
+					defer close(probeDone)
+					return gatetoolchain.ProbeResult{}, errors.New("stale seq1 probe failure")
+				}
+				return gatetoolchain.ProbeResult{ProbeSHA256: tcProbeHex}, nil
+			},
+			ProbeInterval: time.Hour,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var runWG sync.WaitGroup
+		runWG.Add(1)
+		go func() {
+			defer runWG.Done()
+			c.Run(ctx)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			runWG.Wait()
+		})
+
+		offer1 := proto.GateToolchainOffer{Seq: 1, Version: "v1-race", URL: srv.URL + "/v1.tar.gz", SHA256: sha, Size: int64(len(archive))}
+		c.OnOffer(ctx, offer1)
+		eventually(t, 5*time.Second, "seq 1 ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 1
+		})
+
+		// Start a deep probe bound to seq 1 and pause it in flight.
+		deepProbeIntercept.Store(true)
+		c.TriggerDeepProbe("exit_127")
+		select {
+		case <-probeStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for deep probe to start")
+		}
+
+		// While seq 1's deep probe is blocked, simulate a repair sync to seq 2
+		// for the exact same (Version, SHA256).
+		c.mu.Lock()
+		c.unhealthy = true
+		c.mu.Unlock()
+		offer2 := offer1
+		offer2.Seq = 2
+		c.OnOffer(ctx, offer2)
+		eventually(t, 5*time.Second, "seq 2 repaired ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 2
+		})
+
+		// Now let the stale seq 1 probe return its failure.
+		close(releaseProbe)
+		select {
+		case <-probeDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for stale probe to exit")
+		}
+		// Wait for runDeepProbe to release c.probing after Probe returns.
+		eventually(t, 2*time.Second, "probing flag cleared", func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return !c.probing
+		})
+
+		b := c.Beat()
+		if b == nil || b.State != proto.GateToolchainStateReady || b.Seq != 2 || b.Reason != "" {
+			t.Fatalf("stale seq 1 probe clobbered repaired seq 2 beat: %+v", b)
+		}
+		if c.CheckFast() {
+			t.Fatalf("CheckFast reported unhealthy after stale seq 1 probe finished")
+		}
+		markerPath := filepath.Join(root, "tc", "releases", "v1-race", ".verified-"+sha)
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("stale seq 1 probe invalidated repaired verified marker: %v", err)
+		}
+	})
+
+	t.Run("stale success ignored", func(t *testing.T) {
+		root := t.TempDir()
+		archive, sha := makeGateToolchainTarGz(t, "v1-race-ok")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(archive)
+		}))
+		t.Cleanup(srv.Close)
+
+		const staleProbeHex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var deepProbeIntercept atomic.Bool
+
+		c := newGateToolchainController(gateToolchainCtrlOptions{
+			Root:       root,
+			InstallDir: filepath.Join(root, "tc"),
+			HTTP:       srv.Client(),
+			Probe: func(_ context.Context, _ string) (gatetoolchain.ProbeResult, error) {
+				if deepProbeIntercept.CompareAndSwap(true, false) {
+					close(probeStarted)
+					<-releaseProbe
+					return gatetoolchain.ProbeResult{ProbeSHA256: staleProbeHex}, nil
+				}
+				return gatetoolchain.ProbeResult{ProbeSHA256: tcProbeHex}, nil
+			},
+			ProbeInterval: time.Hour,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var runWG sync.WaitGroup
+		runWG.Add(1)
+		go func() {
+			defer runWG.Done()
+			c.Run(ctx)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			runWG.Wait()
+		})
+
+		offer1 := proto.GateToolchainOffer{Seq: 1, Version: "v1-race-ok", URL: srv.URL + "/v1.tar.gz", SHA256: sha, Size: int64(len(archive))}
+		c.OnOffer(ctx, offer1)
+		eventually(t, 5*time.Second, "seq 1 ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 1
+		})
+
+		deepProbeIntercept.Store(true)
+		c.TriggerDeepProbe("periodic")
+		<-probeStarted
+
+		c.mu.Lock()
+		c.unhealthy = true
+		c.mu.Unlock()
+		offer2 := offer1
+		offer2.Seq = 2
+		c.OnOffer(ctx, offer2)
+		eventually(t, 5*time.Second, "seq 2 ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 2
+		})
+
+		close(releaseProbe)
+		eventually(t, 2*time.Second, "probing flag cleared", func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return !c.probing
+		})
+
+		b := c.Beat()
+		if b == nil || b.ProbeSHA256 != tcProbeHex {
+			t.Fatalf("stale seq 1 probe success overwrote seq 2 ProbeSHA256: %+v", b)
+		}
+	})
+}
+
+// TestGateToolchainHigherSeqSameSpecDriftedRedownloads verifies that a higher
+// seq offer for the same (Version, SHA256) never falsely takes the .verified
+// fast path on a drifted bundle (either missing file before CheckFast runs, or
+// in-place corrupted content while executable and .verified remain intact).
+func TestGateToolchainHigherSeqSameSpecDriftedRedownloads(t *testing.T) {
+	t.Run("missing binary before CheckFast redownloads instead of .verified fast path", func(t *testing.T) {
+		root := t.TempDir()
+		tcDir := filepath.Join(root, "tc")
+		archive, sha := makeGateToolchainTarGz(t, "v1-drift")
+		var dlHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			dlHits.Add(1)
+			_, _ = w.Write(archive)
+		}))
+		t.Cleanup(srv.Close)
+
+		c := newGateToolchainController(gateToolchainCtrlOptions{
+			Root:       root,
+			InstallDir: tcDir,
+			HTTP:       srv.Client(),
+			Probe: func(context.Context, string) (gatetoolchain.ProbeResult, error) {
+				return gatetoolchain.ProbeResult{ProbeSHA256: tcProbeHex}, nil
+			},
+			ProbeInterval: time.Hour,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		offer1 := proto.GateToolchainOffer{Seq: 1, Version: "v1-drift", URL: srv.URL + "/v1.tar.gz", SHA256: sha, Size: int64(len(archive))}
+		c.OnOffer(ctx, offer1)
+		eventually(t, 5*time.Second, "seq 1 ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 1
+		})
+		if dlHits.Load() != 1 {
+			t.Fatalf("initial dlHits = %d, want 1", dlHits.Load())
+		}
+
+		// Delete bin/jq WITHOUT calling CheckFast: .verified-<sha> still exists
+		// and controller still believes state is Ready / healthy.
+		jqPath := filepath.Join(tcDir, "releases", "v1-drift", "bin", "jq")
+		if err := os.Remove(jqPath); err != nil {
+			t.Fatal(err)
+		}
+
+		offer2 := offer1
+		offer2.Seq = 2
+		c.OnOffer(ctx, offer2)
+		eventually(t, 5*time.Second, "seq 2 ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 2
+		})
+		c.wg.Wait()
+
+		if dlHits.Load() != 2 {
+			t.Fatalf("expected re-download on drifted higher-seq offer (dlHits=%d, want 2)", dlHits.Load())
+		}
+		if _, err := os.Stat(jqPath); err != nil {
+			t.Fatalf("bin/jq was not self-healed by higher-seq offer: %v", err)
+		}
+	})
+
+	t.Run("in-place corrupted binary redownloads instead of fast path", func(t *testing.T) {
+		root := t.TempDir()
+		tcDir := filepath.Join(root, "tc")
+		archive, sha := makeGateToolchainTarGz(t, "v1-corrupt")
+		var dlHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			dlHits.Add(1)
+			_, _ = w.Write(archive)
+		}))
+		t.Cleanup(srv.Close)
+
+		c := newGateToolchainController(gateToolchainCtrlOptions{
+			Root:       root,
+			InstallDir: tcDir,
+			HTTP:       srv.Client(),
+			Probe: func(context.Context, string) (gatetoolchain.ProbeResult, error) {
+				return gatetoolchain.ProbeResult{ProbeSHA256: tcProbeHex}, nil
+			},
+			ProbeInterval: time.Hour,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		offer1 := proto.GateToolchainOffer{Seq: 1, Version: "v1-corrupt", URL: srv.URL + "/v1.tar.gz", SHA256: sha, Size: int64(len(archive))}
+		c.OnOffer(ctx, offer1)
+		eventually(t, 5*time.Second, "seq 1 ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 1
+		})
+
+		// Corrupt bin/jq in place while preserving mode 0755 and .verified-<sha>.
+		jqPath := filepath.Join(tcDir, "releases", "v1-corrupt", "bin", "jq")
+		if err := os.WriteFile(jqPath, []byte("#!/bin/sh\necho CORRUPTED\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		offer2 := offer1
+		offer2.Seq = 2
+		c.OnOffer(ctx, offer2)
+		eventually(t, 5*time.Second, "seq 2 ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 2
+		})
+		c.wg.Wait()
+
+		if dlHits.Load() != 2 {
+			t.Fatalf("expected re-download on content-drifted higher-seq offer (dlHits=%d, want 2)", dlHits.Load())
+		}
+		got, err := os.ReadFile(jqPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "#!/bin/sh\n" {
+			t.Fatalf("bin/jq still corrupted after higher-seq offer: got %q", string(got))
+		}
+	})
+}

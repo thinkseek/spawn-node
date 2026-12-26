@@ -16,7 +16,8 @@
 //   - the first signed 200 of a trial build deletes the trial (good end);
 //   - a rolled-back record {"seq","rolled_back","reason"} is kept and
 //     reported on every beat so the control plane's per-seq circuit
-//     breaker and this node's own offer filter never retry that seq;
+//     breaker and this node's own offer filter never retry that or any
+//     older seq;
 //   - a pending trial naming a build other than the running one is a hand
 //     install and wins (the trial is deleted).
 //

@@ -695,3 +695,178 @@ func TestTrialRecordAtomicRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// TestRollbackRejectsOlderSeqOffer verifies that a persisted rolled-back marker
+// at seq N blocks any offer with seq <= N (not just seq == N), preserving the
+// rollback breaker until a strictly newer seq > N arrives.
+func TestRollbackRejectsOlderSeqOffer(t *testing.T) {
+	dir, oldBytes := setupBinDir(t)
+	if err := WriteRecordAtomic(filepath.Join(dir, TrialFile), &Record{
+		Seq: 7, RolledBack: shaNew, Reason: proto.UpgradeReasonCrashLoop,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	handBytes := scriptBinary(shaHand)
+	handDigest := digestOf(t, handBytes)
+	handBlob := filepath.Join(t.TempDir(), "hand-blob")
+	writeFile(t, handBlob, handBytes, 0o600)
+
+	var fetchCalls atomic.Int32
+	drain := make(chan struct{}, 2)
+	m := testManager(dir, shaOld, true, func(c *Config) {
+		c.FetchBlob = func(context.Context, string) (string, error) {
+			fetchCalls.Add(1)
+			return handBlob, nil
+		}
+		c.Drain = func() { drain <- struct{}{} }
+	})
+	if code := m.Bootstrap(); code != 0 {
+		t.Fatalf("Bootstrap = %d, want 0", code)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+
+	// Older seq offers (seq < 7) and equal seq (seq == 7) must all be rejected
+	// without fetching, swapping, or overwriting the seq 7 rollback breaker.
+	for _, seq := range []int64{1, 6, 7} {
+		m.OnOffer(releaseOffer(seq, shaHand, handDigest))
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	if got := fetchCalls.Load(); got != 0 {
+		t.Fatalf("older/equal seq offers triggered %d fetches, want 0", got)
+	}
+	rep := m.Report()
+	if rep == nil || rep.State != proto.UpgradeStateRolledBack || rep.Seq != 7 ||
+		rep.BuildSHA != shaNew || rep.Reason != proto.UpgradeReasonCrashLoop {
+		t.Fatalf("rollback report overwritten: got %+v, want seq=7 rolled_back", rep)
+	}
+	rec, err := ReadRecord(filepath.Join(dir, TrialFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Seq != 7 || rec.RolledBack != shaNew || rec.Reason != proto.UpgradeReasonCrashLoop {
+		t.Fatalf("trial rollback marker overwritten: got %+v", rec)
+	}
+	if bin, _ := os.ReadFile(filepath.Join(dir, BinFile)); string(bin) != string(oldBytes) {
+		t.Fatalf("running binary modified by older seq offer")
+	}
+
+	// Strictly newer seq (8 > 7) must still be accepted.
+	m.OnOffer(releaseOffer(8, shaHand, handDigest))
+	select {
+	case <-drain:
+	case <-time.After(3 * time.Second):
+		t.Fatal("strictly newer seq 8 offer was not accepted after seq 7 rollback")
+	}
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("fetch calls after seq 8 = %d, want 1", got)
+	}
+}
+
+// TestSwapKeepsBusyDuringAsyncDrainPreservingPrev verifies that once Swap
+// succeeds and triggers an asynchronous Drain, m.busy stays held so a second
+// offer arriving before process exit cannot run Swap again and overwrite
+// spawn-node.prev with the unverified first image.
+func TestSwapKeepsBusyDuringAsyncDrainPreservingPrev(t *testing.T) {
+	dir, oldBytes := setupBinDir(t)
+	bytes1 := scriptBinary(shaNew)
+	digest1 := digestOf(t, bytes1)
+	blob1 := filepath.Join(t.TempDir(), "blob-1")
+	writeFile(t, blob1, bytes1, 0o600)
+
+	bytes2 := scriptBinary(shaHand)
+	digest2 := digestOf(t, bytes2)
+	blob2 := filepath.Join(t.TempDir(), "blob-2")
+	writeFile(t, blob2, bytes2, 0o600)
+
+	var fetchCalls atomic.Int32
+	drain := make(chan struct{}, 4)
+	m := testManager(dir, shaOld, true, func(c *Config) {
+		c.FetchBlob = func(_ context.Context, d string) (string, error) {
+			fetchCalls.Add(1)
+			if d == digest1 {
+				return blob1, nil
+			}
+			return blob2, nil
+		}
+		// Async drain: returns immediately while daemon drains in background.
+		c.Drain = func() { drain <- struct{}{} }
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+
+	m.OnOffer(releaseOffer(7, shaNew, digest1))
+	select {
+	case <-drain:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first offer did not complete swap and request drain")
+	}
+
+	// Second offer arrives while asynchronous drain is still in progress.
+	m.OnOffer(releaseOffer(8, shaHand, digest2))
+	time.Sleep(100 * time.Millisecond)
+
+	if got := fetchCalls.Load(); got != 1 {
+		t.Fatalf("second offer during post-swap drain triggered fetch (calls=%d, want 1)", got)
+	}
+	gotPrev, err := os.ReadFile(filepath.Join(dir, PrevFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotPrev) != string(oldBytes) {
+		t.Fatalf("spawn-node.prev overwritten during async drain: rollback point lost")
+	}
+	gotBin, err := os.ReadFile(filepath.Join(dir, BinFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBin) != string(bytes1) {
+		t.Fatalf("spawn-node binary unexpectedly replaced by second offer")
+	}
+	rec, err := ReadRecord(filepath.Join(dir, TrialFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Seq != 7 || rec.To != shaNew {
+		t.Fatalf("trial record = %+v, want seq=7 to=%s", rec, shaNew)
+	}
+
+	// Counterpart: a pre-swap failure must release m.busy so a strictly newer
+	// seq can still proceed.
+	dir2, _ := setupBinDir(t)
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+	drain2 := make(chan struct{}, 2)
+	m2 := testManager(dir2, shaOld, true, func(c *Config) {
+		c.FetchBlob = func(_ context.Context, _ string) (string, error) {
+			if failFirst.CompareAndSwap(true, false) {
+				return "", errors.New("transient 502")
+			}
+			return blob2, nil
+		}
+		c.Drain = func() { drain2 <- struct{}{} }
+	})
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	go m2.Run(ctx2)
+	m2.OnOffer(releaseOffer(7, shaNew, digest1))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r := m2.Report(); r != nil && r.State == proto.UpgradeStateRolledBack && r.Seq == 7 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	m2.OnOffer(releaseOffer(8, shaHand, digest2))
+	select {
+	case <-drain2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("pre-swap failure did not release busy for strictly newer seq 8")
+	}
+}
