@@ -53,13 +53,75 @@ type t3ThreadEntry struct {
 	UpdatedAt          string `json:"updatedAt"`
 }
 
+type t3MessageAttachment struct {
+	Name     string `json:"name,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+}
+
+type t3WireAttachment struct {
+	Name     string `json:"name,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+}
+
 type t3ThreadMessage struct {
-	ID        string `json:"id,omitempty"`
-	Role      string `json:"role"`
-	RunID     string `json:"runId,omitempty"`
-	Text      string `json:"text"`
-	Streaming bool   `json:"streaming,omitempty"`
-	UpdatedAt string `json:"updatedAt,omitempty"`
+	ID          string             `json:"id,omitempty"`
+	Role        string             `json:"role"`
+	RunID       string             `json:"runId,omitempty"`
+	Text        string             `json:"text"`
+	Streaming   bool               `json:"streaming,omitempty"`
+	CreatedAt   string             `json:"createdAt,omitempty"`
+	UpdatedAt   string             `json:"updatedAt,omitempty"`
+	Attachments []t3WireAttachment `json:"attachments,omitempty"`
+}
+
+type t3WorkItem struct {
+	ID          string `json:"id,omitempty"`
+	RunID       string `json:"run_id,omitempty"`
+	Type        string `json:"type"`
+	Status      string `json:"status,omitempty"`
+	Title       string `json:"title,omitempty"`
+	ToolName    string `json:"tool_name,omitempty"`
+	Command     string `json:"command,omitempty"`
+	FilePath    string `json:"file_path,omitempty"`
+	Additions   int    `json:"additions,omitempty"`
+	Deletions   int    `json:"deletions,omitempty"`
+	ExitCode    *int   `json:"exit_code,omitempty"`
+	Detail      string `json:"detail,omitempty"`
+	StartedAt   string `json:"started_at,omitempty"`
+	CompletedAt string `json:"completed_at,omitempty"`
+}
+
+type t3PlanStep struct {
+	ID     string `json:"id,omitempty"`
+	Text   string `json:"text"`
+	Status string `json:"status,omitempty"`
+}
+
+type t3Plan struct {
+	ID       string       `json:"id,omitempty"`
+	RunID    string       `json:"run_id,omitempty"`
+	Kind     string       `json:"kind"`
+	Status   string       `json:"status,omitempty"`
+	Title    string       `json:"title,omitempty"`
+	Markdown string       `json:"markdown,omitempty"`
+	Steps    []t3PlanStep `json:"steps,omitempty"`
+}
+
+type t3TurnDiffFile struct {
+	Path      string `json:"path"`
+	Additions int    `json:"additions,omitempty"`
+	Deletions int    `json:"deletions,omitempty"`
+}
+
+type t3TurnDiff struct {
+	RunID      string           `json:"run_id,omitempty"`
+	FilesCount int              `json:"files_count,omitempty"`
+	Additions  int              `json:"additions,omitempty"`
+	Deletions  int              `json:"deletions,omitempty"`
+	Files      []t3TurnDiffFile `json:"files,omitempty"`
 }
 
 type t3ApprovalOption struct {
@@ -95,7 +157,11 @@ type t3PendingRequest struct {
 type t3ThreadShowResponse struct {
 	Thread          t3ThreadEntry      `json:"thread"`
 	Messages        []t3ThreadMessage  `json:"messages"`
+	WorkItems       []t3WorkItem       `json:"work_items,omitempty"`
+	Plans           []t3Plan           `json:"plans,omitempty"`
+	TurnDiffs       []t3TurnDiff       `json:"turn_diffs,omitempty"`
 	PendingRequests []t3PendingRequest `json:"pending_requests,omitempty"`
+	LiveActivity    string             `json:"live_activity,omitempty"`
 	OmittedMessages int                `json:"omitted_messages,omitempty"`
 	Error           *string            `json:"error"`
 }
@@ -447,7 +513,11 @@ func (b *ObserveBackend) formatT3ShowResponse(resp t3ThreadShowResponse, target 
 	}
 	if status == "running" {
 		sb.WriteString("\n⏳ 运行中...")
-		if hint := t3LatestLogActivity(target.home, target.threadID); hint != "" {
+		hint := strings.TrimSpace(resp.LiveActivity)
+		if hint == "" {
+			hint = t3LatestLogActivity(target.home, target.threadID)
+		}
+		if hint != "" {
 			sb.WriteString(" (" + hint + ")")
 		}
 		sb.WriteString("\n")
@@ -458,13 +528,53 @@ func (b *ObserveBackend) formatT3ShowResponse(resp t3ThreadShowResponse, target 
 	return plain, vt, agentStatus
 }
 
+func populateT3LiveActivity(resp *t3ThreadShowResponse, target t3ControlTarget, fallbackStatus string) {
+	status := strings.TrimSpace(resp.Thread.Status)
+	if status == "" {
+		status = fallbackStatus
+	}
+	if !strings.EqualFold(status, "running") && !strings.EqualFold(status, "working") {
+		return
+	}
+	if strings.TrimSpace(resp.LiveActivity) != "" {
+		return
+	}
+	for i := len(resp.WorkItems) - 1; i >= 0; i-- {
+		wi := resp.WorkItems[i]
+		if wi.Status != "running" {
+			continue
+		}
+		act := strings.TrimSpace(wi.Title)
+		if act == "" {
+			act = strings.TrimSpace(wi.Command)
+		}
+		if act == "" {
+			act = strings.TrimSpace(wi.ToolName)
+		}
+		if act == "" {
+			act = strings.TrimSpace(wi.FilePath)
+		}
+		if act == "" {
+			act = wi.Type
+		}
+		if act != "" {
+			resp.LiveActivity = act
+			return
+		}
+	}
+	if hint := t3LatestLogActivity(target.home, target.threadID); hint != "" {
+		resp.LiveActivity = hint
+	}
+}
+
 func (b *ObserveBackend) renderT3Thread(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, bool) {
 	plain, vt, status, _, _, ok := b.renderT3ThreadSnapshot(ctx, target, fallbackTitle, fallbackStatus)
 	return plain, vt, status, ok
 }
 
 func (b *ObserveBackend) renderT3ThreadSnapshot(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, *string, *t3ThreadShowResponse, bool) {
-	if resp, err := b.t3WSClientFor(target.home, target.bin).GetThreadProjection(ctx, target.threadID); err == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0 || len(resp.PendingRequests) > 0) {
+	if resp, err := b.t3WSClientFor(target.home, target.bin).GetThreadProjection(ctx, target.threadID); err == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0 || len(resp.PendingRequests) > 0 || len(resp.WorkItems) > 0) {
+		populateT3LiveActivity(&resp, target, fallbackStatus)
 		plain, vt, status := b.formatT3ShowResponse(resp, target, fallbackTitle, fallbackStatus)
 		return plain, vt, status, buildT3SnapshotJSON(resp), &resp, true
 	}
@@ -479,6 +589,7 @@ func (b *ObserveBackend) renderT3ThreadSnapshot(ctx context.Context, target t3Co
 	trimmed := bytes.TrimSpace(out)
 	var resp t3ThreadShowResponse
 	if json.Unmarshal(trimmed, &resp) == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0) {
+		populateT3LiveActivity(&resp, target, fallbackStatus)
 		plain, vt, status := b.formatT3ShowResponse(resp, target, fallbackTitle, fallbackStatus)
 		return plain, vt, status, buildT3SnapshotJSON(resp), &resp, true
 	}
