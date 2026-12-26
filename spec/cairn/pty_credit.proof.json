@@ -1,0 +1,20 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
+  "sources": [
+    {"path": "pty_credit.ca", "sha256": "3f9a5e8ea55a4bb1e4e3253bdc3c76977159749a2459bc72cc739a8f3dfeed9d"}
+  ],
+  "canonical_ir_sha256": "b65fb9f58f10474179dd05ede3201e9821a1a11cd91dff031439ada000f4f76e",
+  "verify_llvm_ir_sha256": "0e178bb35476d0d790bb36608135fcfa2b68d7aa2e73163b97db43d9cf290f06",
+  "release_llvm_ir_sha256": "91dbb1f9a6e3d095bd5f347e38c4320c21884b16b096c7190b05e510e455a8ee",
+  "header_sha256": "2edf55631d49653525bd782af8f625e391cb9c4a725610e1894eb6ee514abd03",
+  "go_package": "agentexec",
+  "go_sha256": "81019dcae79950800b80623221f0f3e8276eb6d4c42766a78fcd1cf9a15704ca",
+  "native_archive_sha256": "81bea4dca293d8f393d6fa06a3ad7bff6755cd30f69d9673564c29488fa06b14",
+  "verified_cases": 22086,
+  "protocols": [{"bound":8,"inductive":true,"invariants":[{"bmc":"unsat","inductive":"unsat","name":"window_bounds"},{"bmc":"unsat","inductive":"unsat","name":"credit_accounting"},{"bmc":"unsat","inductive":"unsat","name":"credit_conservation"},{"bmc":"unsat","inductive":"unsat","name":"closed_blocks_send"},{"bmc":"unsat","inductive":"unsat","name":"counters_no_overflow"}],"logic":"QF_LIA","name":"PtyCreditProtocol","solver":"z3","unit":"spawn.pty_credit"}],
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_bindings": []
+}

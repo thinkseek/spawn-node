@@ -25,6 +25,17 @@ const (
 	// tmuxPTYWriteDeadline bounds a single master write so a full PTY input
 	// queue (a stalled attach client) cannot block the bridge read loop.
 	tmuxPTYWriteDeadline = 5 * time.Second
+
+	// tmuxPTYInitialCreditWindow is the initial send allowance (256 KiB) before
+	// the gateway must replenish credit via attach_credit frames.
+	tmuxPTYInitialCreditWindow int64 = 256 * 1024
+
+	// tmuxPTYMaxCreditWindow caps the credit window (1 MiB) to bound memory
+	// and backpressure bursts; matches spec/cairn/pty_credit.ca.
+	tmuxPTYMaxCreditWindow int64 = 1024 * 1024
+
+	// tmuxPTYReadChunkSize caps each individual PTY master read.
+	tmuxPTYReadChunkSize = 32 * 1024
 )
 
 var (
@@ -77,9 +88,44 @@ type tmuxPTYAttachStream struct {
 
 	mu     sync.Mutex
 	closed bool
+
+	creditMu   sync.Mutex
+	creditCond *sync.Cond
+	credit     SpawnPtyCreditCreditState
 }
 
-func (t *tmuxPTYAttachStream) Credit(uint32) error { return nil }
+func newTmuxPTYAttachStream(ptyDev ptyDevice, cmd *exec.Cmd, emit func(byte, []byte) bool, interactive bool, cols, rows uint16, initialCredit, maxCredit int64) *tmuxPTYAttachStream {
+	st := &tmuxPTYAttachStream{
+		pty:         ptyDev,
+		cmd:         cmd,
+		emit:        emit,
+		interactive: interactive,
+		initCols:    cols,
+		initRows:    rows,
+		waitCh:      make(chan error, 1),
+		credit:      SpawnPtyCreditInitWindow(initialCredit, maxCredit),
+	}
+	st.creditCond = sync.NewCond(&st.creditMu)
+	return st
+}
+
+// Credit replenishes the Cairn-verified send credit window and wakes a
+// backpressure-paused read loop. Returns os.ErrClosed once closed.
+func (t *tmuxPTYAttachStream) Credit(delta uint32) error {
+	t.creditMu.Lock()
+	defer t.creditMu.Unlock()
+	if t.credit.Closed {
+		return os.ErrClosed
+	}
+	if delta == 0 {
+		return nil
+	}
+	t.credit = SpawnPtyCreditGrantCredit(t.credit, int64(delta))
+	if t.creditCond != nil {
+		t.creditCond.Broadcast()
+	}
+	return nil
+}
 
 // Write injects raw keyboard bytes into the PTY master. The kernel delivers
 // them to the tmux attach client's controlling terminal exactly like a real
@@ -153,22 +199,62 @@ func (t *tmuxPTYAttachStream) Close() {
 	waitCh := t.waitCh
 	t.mu.Unlock()
 
-	_ = ptyDev.Close()
-	terminateAttachClient(cmd, waitCh)
+	t.creditMu.Lock()
+	t.credit = SpawnPtyCreditCloseStream(t.credit)
+	if t.creditCond != nil {
+		t.creditCond.Broadcast()
+	}
+	t.creditMu.Unlock()
+
+	if ptyDev != nil {
+		_ = ptyDev.Close()
+	}
+	if cmd != nil {
+		terminateAttachClient(cmd, waitCh)
+	}
+}
+
+func (t *tmuxPTYAttachStream) waitSendAllowance() int64 {
+	t.creditMu.Lock()
+	defer t.creditMu.Unlock()
+	for {
+		if t.credit.Closed {
+			return 0
+		}
+		if allowed := SpawnPtyCreditAllowedSend(t.credit); allowed > 0 {
+			return allowed
+		}
+		t.creditCond.Wait()
+	}
 }
 
 // runReadLoop streams PTY master output to the bridge as raw binary frames.
 // It announces the initial geometry first so the browser terminal can size
-// its grid before the first paint.
+// its grid before the first paint, then enforces Cairn-verified credit
+// backpressure before every read.
 func (t *tmuxPTYAttachStream) runReadLoop(emit func(byte, []byte) bool) {
 	initResize := proto.EncodeBridgeResizePayload(t.initCols, t.initRows)
 	if !emit(proto.WireResize, initResize[:]) {
 		return
 	}
-	buf := make([]byte, 32*1024)
+	buf := make([]byte, tmuxPTYReadChunkSize)
 	for {
-		n, err := t.pty.Read(buf)
+		allowed := t.waitSendAllowance()
+		if allowed <= 0 {
+			return
+		}
+		chunk := int(min(allowed, int64(len(buf))))
+		n, err := t.pty.Read(buf[:chunk])
 		if n > 0 {
+			t.creditMu.Lock()
+			closed := t.credit.Closed
+			if !closed {
+				t.credit = SpawnPtyCreditConsumeSend(t.credit, int64(n))
+			}
+			t.creditMu.Unlock()
+			if closed {
+				return
+			}
 			if !emit(proto.WireData, buf[:n]) {
 				return
 			}
@@ -226,15 +312,7 @@ func (b *ObserveBackend) attachTmuxPTY(ctx context.Context, p TmuxPane, cols, ro
 	// the parent's copy is no longer needed.
 	_ = slave.Close()
 
-	st := &tmuxPTYAttachStream{
-		pty:         ptyDev,
-		cmd:         cmd,
-		emit:        emit,
-		interactive: interactive,
-		initCols:    initCols,
-		initRows:    initRows,
-		waitCh:      make(chan error, 1),
-	}
+	st := newTmuxPTYAttachStream(ptyDev, cmd, emit, interactive, initCols, initRows, tmuxPTYInitialCreditWindow, tmuxPTYMaxCreditWindow)
 	go func() { st.waitCh <- cmd.Wait() }()
 	go st.runReadLoop(emit)
 	return st, true, nil
