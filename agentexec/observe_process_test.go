@@ -170,6 +170,9 @@ func TestObserveProcessHeadlessDiscoveryDedupAndRedaction(t *testing.T) {
 	be := NewObserveBackendWithOptions(ObserveOptions{
 		DiscoverHerdr: func() []string { return nil },
 		ListTmux:      func(context.Context) []TmuxPane { return nil },
+		// Every transcript fixture is wired through the fake proc table; never
+		// fall back to scanning the host's ~/.codex or ~/.claude directories.
+		ReadAgentTail: func(string, string) string { return "" },
 		ListProcesses: func(context.Context) []HostProcess {
 			return []HostProcess{
 				{PID: 1000, PPID: 1, Comm: "t3", Argv: []string{"t3", "__process-launcher"}},
@@ -289,6 +292,7 @@ func TestObserveProcessHeadlessDiscoveryDedupAndRedaction(t *testing.T) {
 
 func TestObserveProcessIdlePAAndIdleHeadlessSuppressed(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
 	procRoot := filepath.Join(tmp, "proc")
 	paDir := filepath.Join(tmp, "pa")
 	if err := os.MkdirAll(paDir, 0o700); err != nil {
@@ -305,6 +309,7 @@ func TestObserveProcessIdlePAAndIdleHeadlessSuppressed(t *testing.T) {
 	be := NewObserveBackendWithOptions(ObserveOptions{
 		DiscoverHerdr: func() []string { return nil },
 		ListTmux:      func(context.Context) []TmuxPane { return nil },
+		ReadAgentTail: func(string, string) string { return "" },
 		ListProcesses: func(context.Context) []HostProcess {
 			return []HostProcess{
 				{PID: 3001, PPID: 1, Comm: "pa-harness", Agent: "pa", Argv: []string{"pa-harness", "serve"}},
@@ -365,6 +370,7 @@ func TestObserveProcessDarwinHelpers(t *testing.T) {
 
 func TestT3CodeControllableBridgeSendAndSnapshot(t *testing.T) {
 	root := t.TempDir()
+	t.Setenv("HOME", root)
 	procRoot := filepath.Join(root, "proc")
 	t3Home := filepath.Join(root, "t3")
 	sentFile := filepath.Join(root, "sent.txt")
@@ -408,6 +414,7 @@ exit 1
 	be := NewObserveBackendWithOptions(ObserveOptions{
 		DiscoverHerdr: func() []string { return nil },
 		ListTmux:      func(context.Context) []TmuxPane { return nil },
+		ReadAgentTail: func(string, string) string { return "" },
 		ListProcesses: func(context.Context) []HostProcess {
 			return []HostProcess{
 				{PID: 3000, PPID: 1, Comm: "t3", Argv: []string{"t3", "serve"}},
