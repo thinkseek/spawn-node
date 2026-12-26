@@ -721,6 +721,8 @@ func sortT3Threads(threads []t3ThreadEntry) {
 	})
 }
 
+const t3SnapshotJSONMaxBytes = 96 * 1024
+
 func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (t3ThreadShowResponse, error) {
 	raw, err := c.call(ctx, "orchestration.getThreadProjection", map[string]any{"threadId": threadID})
 	if err != nil {
@@ -735,6 +737,30 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			Status string `json:"status"`
 			Prompt string `json:"prompt"`
 		} `json:"runtimeRequests"`
+		TurnItems []struct {
+			Type        string `json:"type"`
+			RequestID   string `json:"requestId"`
+			RequestKind string `json:"requestKind"`
+			Prompt      string `json:"prompt"`
+			Reason      string `json:"reason"`
+			Options     []struct {
+				Decision string `json:"decision"`
+				Label    string `json:"label"`
+				Warning  string `json:"warning"`
+			} `json:"options"`
+			Questions []struct {
+				ID                string `json:"id"`
+				Header            string `json:"header"`
+				Question          string `json:"question"`
+				MultiSelect       bool   `json:"multiSelect"`
+				AllowCustomAnswer bool   `json:"allowCustomAnswer"`
+				Options           []struct {
+					Label       string `json:"label"`
+					Description string `json:"description"`
+					Value       string `json:"value"`
+				} `json:"options"`
+			} `json:"questions"`
+		} `json:"turnItems"`
 	}
 	if err := json.Unmarshal(raw, &proj); err != nil {
 		return t3ThreadShowResponse{}, err
@@ -743,20 +769,166 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 	if len(msgs) > 50 {
 		msgs = msgs[len(msgs)-50:]
 	}
-	entry := proj.Thread.toEntry()
-	for _, rr := range proj.RuntimeRequests {
-		if rr.Status == "pending" || rr.Status == "" {
-			entry.WaitingForInput = true
-			if rr.Prompt != "" {
-				msgs = append(msgs, t3ThreadMessage{Role: "system", Text: fmt.Sprintf("[待确认 · %s] %s", rr.Kind, rr.Prompt)})
+	type turnReqDetail struct {
+		kind      string
+		prompt    string
+		reason    string
+		options   []t3ApprovalOption
+		questions []t3UserInputQuestion
+	}
+	scrub := func(s string, maxBytes int) string {
+		return agentobs.TruncateUTF8(agentobs.RedactString(strings.TrimSpace(s)), maxBytes)
+	}
+	details := map[string]turnReqDetail{}
+	for _, ti := range proj.TurnItems {
+		if ti.RequestID == "" {
+			continue
+		}
+		switch ti.Type {
+		case "approval_request":
+			opts := make([]t3ApprovalOption, 0, len(ti.Options))
+			for _, o := range ti.Options {
+				if o.Decision != "" && len(opts) < 16 {
+					opts = append(opts, t3ApprovalOption{
+						Decision: o.Decision,
+						Label:    scrub(o.Label, 256),
+						Warning:  scrub(o.Warning, 512),
+					})
+				}
 			}
+			details[ti.RequestID] = turnReqDetail{kind: ti.RequestKind, prompt: ti.Prompt, reason: ti.Reason, options: opts}
+		case "user_input_request":
+			qs := make([]t3UserInputQuestion, 0, len(ti.Questions))
+			for _, q := range ti.Questions {
+				if q.ID == "" || len(qs) >= 16 {
+					continue
+				}
+				qopts := make([]t3UserInputOption, 0, len(q.Options))
+				for _, o := range q.Options {
+					if len(qopts) < 16 {
+						qopts = append(qopts, t3UserInputOption{
+							Label:       scrub(o.Label, 256),
+							Description: scrub(o.Description, 512),
+							Value:       scrub(o.Value, 256),
+						})
+					}
+				}
+				qs = append(qs, t3UserInputQuestion{
+					ID:                q.ID,
+					Header:            scrub(q.Header, 128),
+					Question:          scrub(q.Question, 1024),
+					Options:           qopts,
+					MultiSelect:       q.MultiSelect,
+					AllowCustomAnswer: q.AllowCustomAnswer,
+				})
+			}
+			details[ti.RequestID] = turnReqDetail{kind: "user_input", prompt: ti.Prompt, reason: ti.Reason, questions: qs}
+		}
+	}
+	entry := proj.Thread.toEntry()
+	var pending []t3PendingRequest
+	for _, rr := range proj.RuntimeRequests {
+		if (rr.Status != "pending" && rr.Status != "") || len(pending) >= 16 {
+			continue
+		}
+		entry.WaitingForInput = true
+		d := details[rr.ID]
+		kind := rr.Kind
+		if kind == "" {
+			kind = d.kind
+		}
+		prompt := strings.TrimSpace(d.prompt)
+		if prompt == "" {
+			prompt = strings.TrimSpace(rr.Prompt)
+		}
+		pr := t3PendingRequest{
+			ID:        rr.ID,
+			Kind:      kind,
+			Prompt:    scrub(prompt, 2048),
+			Reason:    scrub(d.reason, 1024),
+			Options:   d.options,
+			Questions: d.questions,
+		}
+		pending = append(pending, pr)
+		if pr.Prompt != "" {
+			msgs = append(msgs, t3ThreadMessage{Role: "system", Text: fmt.Sprintf("[待确认 · %s] %s", pr.Kind, pr.Prompt)})
+		} else if len(pr.Questions) > 0 {
+			msgs = append(msgs, t3ThreadMessage{Role: "system", Text: fmt.Sprintf("[待回答 · %s] %s", pr.Kind, pr.Questions[0].Question)})
 		}
 	}
 	return t3ThreadShowResponse{
-		Thread:   entry,
-		Messages: msgs,
-		Error:    proj.Thread.LastError,
+		Thread:          entry,
+		Messages:        msgs,
+		PendingRequests: pending,
+		Error:           proj.Thread.LastError,
 	}, nil
+}
+
+func buildT3SnapshotJSON(resp t3ThreadShowResponse) *string {
+	type wireMsg struct {
+		ID        string `json:"id,omitempty"`
+		Role      string `json:"role"`
+		Text      string `json:"text"`
+		Streaming bool   `json:"streaming,omitempty"`
+		UpdatedAt string `json:"updated_at,omitempty"`
+	}
+	type wirePayload struct {
+		Title           string             `json:"title,omitempty"`
+		Status          string             `json:"status,omitempty"`
+		Model           string             `json:"model,omitempty"`
+		Error           string             `json:"error,omitempty"`
+		Messages        []wireMsg          `json:"messages"`
+		PendingRequests []t3PendingRequest `json:"pending_requests,omitempty"`
+	}
+	msgs := make([]wireMsg, 0, len(resp.Messages))
+	for _, m := range resp.Messages {
+		txt := strings.TrimSpace(agentobs.RedactString(m.Text))
+		if txt == "" {
+			continue
+		}
+		msgs = append(msgs, wireMsg{
+			ID:        m.ID,
+			Role:      m.Role,
+			Text:      agentobs.TruncateUTF8(txt, 8192),
+			Streaming: m.Streaming,
+			UpdatedAt: m.UpdatedAt,
+		})
+	}
+	model := resp.Thread.Model
+	if model != "" && resp.Thread.ProviderInstanceID != "" {
+		model = resp.Thread.ProviderInstanceID + "/" + model
+	}
+	errStr := ""
+	if resp.Error != nil {
+		errStr = agentobs.TruncateUTF8(agentobs.RedactString(strings.TrimSpace(*resp.Error)), 512)
+	}
+	p := wirePayload{
+		Title:           agentobs.TruncateUTF8(agentobs.RedactString(strings.TrimSpace(resp.Thread.Title)), 256),
+		Status:          resp.Thread.Status,
+		Model:           model,
+		Error:           errStr,
+		Messages:        msgs,
+		PendingRequests: resp.PendingRequests,
+	}
+	for {
+		b, err := json.Marshal(p)
+		if err != nil {
+			return nil
+		}
+		if len(b) <= t3SnapshotJSONMaxBytes {
+			s := string(b)
+			return &s
+		}
+		if len(p.Messages) > 1 {
+			p.Messages = p.Messages[len(p.Messages)/2:]
+			continue
+		}
+		if len(p.Messages) == 1 && len(p.Messages[0].Text) > 512 {
+			p.Messages[0].Text = agentobs.TailUTF8(p.Messages[0].Text, 512)
+			continue
+		}
+		return nil
+	}
 }
 
 func t3RandomID(prefix string) string {
@@ -787,6 +959,40 @@ func (c *t3WSClient) StopThread(ctx context.Context, threadID string) error {
 	}
 	_, err := c.call(ctx, "orchestration.dispatchCommand", cmd)
 	return err
+}
+
+func (c *t3WSClient) RespondRuntimeRequest(ctx context.Context, threadID, requestID, decision, feedback string, answers map[string]string) (string, error) {
+	if decision == "dismiss" && len(answers) == 0 {
+		cmd := map[string]any{
+			"type":      "thread.user-input.dismiss",
+			"commandId": t3RandomID("cmd:spawn:"),
+			"threadId":  threadID,
+			"requestId": requestID,
+		}
+		if _, err := c.call(ctx, "orchestration.dispatchCommand", cmd); err != nil {
+			return "", err
+		}
+		return "dismissed", nil
+	}
+	cmd := map[string]any{
+		"type":      "runtime-request.respond",
+		"commandId": t3RandomID("cmd:spawn:"),
+		"threadId":  threadID,
+		"requestId": requestID,
+	}
+	if decision != "" {
+		cmd["decision"] = decision
+	}
+	if feedback != "" {
+		cmd["feedback"] = feedback
+	}
+	if len(answers) > 0 {
+		cmd["answers"] = answers
+	}
+	if _, err := c.call(ctx, "orchestration.dispatchCommand", cmd); err != nil {
+		return "", err
+	}
+	return "responded", nil
 }
 
 func (b *ObserveBackend) t3WSClientFor(home, bin string) *t3WSClient {

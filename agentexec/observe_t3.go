@@ -46,15 +46,49 @@ type t3ThreadEntry struct {
 }
 
 type t3ThreadMessage struct {
-	Role  string `json:"role"`
-	RunID string `json:"runId"`
-	Text  string `json:"text"`
+	ID        string `json:"id,omitempty"`
+	Role      string `json:"role"`
+	RunID     string `json:"runId,omitempty"`
+	Text      string `json:"text"`
+	Streaming bool   `json:"streaming,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+
+type t3ApprovalOption struct {
+	Decision string `json:"decision"`
+	Label    string `json:"label"`
+	Warning  string `json:"warning,omitempty"`
+}
+
+type t3UserInputOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+	Value       string `json:"value,omitempty"`
+}
+
+type t3UserInputQuestion struct {
+	ID                string              `json:"id"`
+	Header            string              `json:"header,omitempty"`
+	Question          string              `json:"question"`
+	Options           []t3UserInputOption `json:"options,omitempty"`
+	MultiSelect       bool                `json:"multi_select,omitempty"`
+	AllowCustomAnswer bool                `json:"allow_custom_answer,omitempty"`
+}
+
+type t3PendingRequest struct {
+	ID        string                `json:"id"`
+	Kind      string                `json:"kind"`
+	Prompt    string                `json:"prompt,omitempty"`
+	Reason    string                `json:"reason,omitempty"`
+	Options   []t3ApprovalOption    `json:"options,omitempty"`
+	Questions []t3UserInputQuestion `json:"questions,omitempty"`
 }
 
 type t3ThreadShowResponse struct {
-	Thread   t3ThreadEntry     `json:"thread"`
-	Messages []t3ThreadMessage `json:"messages"`
-	Error    *string           `json:"error"`
+	Thread          t3ThreadEntry      `json:"thread"`
+	Messages        []t3ThreadMessage  `json:"messages"`
+	PendingRequests []t3PendingRequest `json:"pending_requests,omitempty"`
+	Error           *string            `json:"error"`
 }
 
 func defaultRunT3Command(ctx context.Context, bin string, args []string, stdin string) ([]byte, error) {
@@ -409,28 +443,33 @@ func (b *ObserveBackend) formatT3ShowResponse(resp t3ThreadShowResponse, target 
 }
 
 func (b *ObserveBackend) renderT3Thread(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, bool) {
-	if resp, err := b.t3WSClientFor(target.home, target.bin).GetThreadProjection(ctx, target.threadID); err == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0) {
+	plain, vt, status, _, ok := b.renderT3ThreadFull(ctx, target, fallbackTitle, fallbackStatus)
+	return plain, vt, status, ok
+}
+
+func (b *ObserveBackend) renderT3ThreadFull(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, *string, bool) {
+	if resp, err := b.t3WSClientFor(target.home, target.bin).GetThreadProjection(ctx, target.threadID); err == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0 || len(resp.PendingRequests) > 0) {
 		plain, vt, status := b.formatT3ShowResponse(resp, target, fallbackTitle, fallbackStatus)
-		return plain, vt, status, true
+		return plain, vt, status, buildT3SnapshotJSON(resp), true
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := b.runT3(runCtx, target.bin, []string{"thread", "show", "--base-dir", target.home, "--messages", t3ShowMessages, "--json", target.threadID}, "")
 	if err != nil || len(bytes.TrimSpace(out)) == 0 {
 		plain := fallbackTitle + "\n" + "t3_code · " + fallbackStatus + " · 可发送消息"
-		return plain, strings.ReplaceAll(plain, "\n", "\r\n"), fallbackStatus, false
+		return plain, strings.ReplaceAll(plain, "\n", "\r\n"), fallbackStatus, nil, false
 	}
 	trimmed := bytes.TrimSpace(out)
 	var resp t3ThreadShowResponse
 	if json.Unmarshal(trimmed, &resp) == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0) {
 		plain, vt, status := b.formatT3ShowResponse(resp, target, fallbackTitle, fallbackStatus)
-		return plain, vt, status, true
+		return plain, vt, status, buildT3SnapshotJSON(resp), true
 	}
 
 	// Fallback for plain text output (older t3 versions or mocks).
 	plain := agentobs.TailUTF8(agentobs.RedactString(string(out)), proto.MaxSnapshotVTBytes)
 	vt := strings.ReplaceAll(strings.ReplaceAll(plain, "\r\n", "\n"), "\n", "\r\n")
-	return plain, vt, fallbackStatus, true
+	return plain, vt, fallbackStatus, nil, true
 }
 
 func t3LatestLogActivity(t3Home, threadID string) string {
@@ -482,11 +521,11 @@ func t3LatestLogActivity(t3Home, threadID string) string {
 }
 
 func (b *ObserveBackend) snapshotT3Thread(ctx context.Context, s proto.NodeTerminalSummary, target t3ControlTarget) *proto.RemoteRawSnapshot {
-	plain, vt, status, ok := b.renderT3Thread(ctx, target, s.Title, s.AgentStatus)
+	plain, vt, status, t3JSON, ok := b.renderT3ThreadFull(ctx, target, s.Title, s.AgentStatus)
 	return &proto.RemoteRawSnapshot{
 		Local: s.Local, Origin: s.Origin, State: s.State, Cols: s.Cols, Rows: s.Rows,
 		Title: &s.Title, RawVT: &vt, RawText: &plain, How: ptrStr("t3_code"),
-		Complete: ok, Agent: s.Agent, AgentStatus: status,
+		Complete: ok, Agent: s.Agent, AgentStatus: status, T3JSON: t3JSON,
 	}
 }
 
@@ -583,8 +622,19 @@ func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3C
 		}
 		return &proto.BridgeRpcResult{Method: "terminal.interrupt", Terminal: local, Outcome: "stopped"}, nil
 
+	case "terminal.respond":
+		reqID := strings.TrimSpace(cmd.RequestID)
+		if reqID == "" || (strings.TrimSpace(cmd.Decision) == "" && len(cmd.Answers) == 0) {
+			return nil, rpcErr(400, "invalid_params", "terminal.respond requires request_id and decision or answers")
+		}
+		outcome, err := b.t3WSClientFor(target.home, target.bin).RespondRuntimeRequest(ctx, target.threadID, reqID, cmd.Decision, cmd.Feedback, cmd.Answers)
+		if err != nil {
+			return nil, rpcErr(502, "t3_respond_failed", agentobs.TruncateUTF8(err.Error(), 240))
+		}
+		return &proto.BridgeRpcResult{Method: "terminal.respond", RequestID: reqID, Outcome: outcome}, nil
+
 	default:
-		return nil, rpcErr(409, "unsupported_method", "t3_code thread supports terminal.send, terminal.interrupt, and terminal.wait")
+		return nil, rpcErr(409, "unsupported_method", "t3_code thread supports terminal.send, terminal.interrupt, terminal.respond, and terminal.wait")
 	}
 }
 

@@ -167,33 +167,39 @@ type RemoteRawSnapshot struct {
 	Agent       *string           `json:"agent,omitempty"`
 	AgentStatus string            `json:"agent_status"`
 	Turn        uint64            `json:"turn"`
+	T3JSON      *string           `json:"t3_json,omitempty"`
 }
 
 type BridgeRpcCommand struct {
-	Method         string   `json:"method"`
-	Text           string   `json:"text,omitempty"`
-	Force          bool     `json:"force,omitempty"`
-	OnlyIf         *string  `json:"only_if,omitempty"`
-	WaitTimeoutMs  *uint64  `json:"wait_timeout_ms,omitempty"`
-	Keys           []string `json:"keys,omitempty"`
-	TimeoutMs      *uint64  `json:"timeout_ms,omitempty"`
-	AfterTurn      *uint64  `json:"after_turn,omitempty"`
-	OutputContains *string  `json:"output_contains,omitempty"`
+	Method         string            `json:"method"`
+	Text           string            `json:"text,omitempty"`
+	Force          bool              `json:"force,omitempty"`
+	OnlyIf         *string           `json:"only_if,omitempty"`
+	WaitTimeoutMs  *uint64           `json:"wait_timeout_ms,omitempty"`
+	Keys           []string          `json:"keys,omitempty"`
+	TimeoutMs      *uint64           `json:"timeout_ms,omitempty"`
+	AfterTurn      *uint64           `json:"after_turn,omitempty"`
+	OutputContains *string           `json:"output_contains,omitempty"`
+	RequestID      string            `json:"request_id,omitempty"`
+	Decision       string            `json:"decision,omitempty"`
+	Feedback       string            `json:"feedback,omitempty"`
+	Answers        map[string]string `json:"answers,omitempty"`
 }
 
 type BridgeRpcResult struct {
-	Method   string  `json:"method"`
-	Status   *string `json:"status,omitempty"`
-	Turn     *uint64 `json:"turn,omitempty"`
-	Started  *bool   `json:"started,omitempty"`
-	Outcome  string  `json:"outcome,omitempty"`
-	Key      *string `json:"key,omitempty"`
-	Terminal string  `json:"terminal,omitempty"`
-	Ended    *bool   `json:"ended,omitempty"`
-	Reason   string  `json:"reason,omitempty"`
-	ExitCode *int    `json:"exit_code,omitempty"`
-	Signal   *int    `json:"signal,omitempty"`
-	From     *string `json:"from,omitempty"`
+	Method    string  `json:"method"`
+	Status    *string `json:"status,omitempty"`
+	Turn      *uint64 `json:"turn,omitempty"`
+	Started   *bool   `json:"started,omitempty"`
+	Outcome   string  `json:"outcome,omitempty"`
+	Key       *string `json:"key,omitempty"`
+	Terminal  string  `json:"terminal,omitempty"`
+	Ended     *bool   `json:"ended,omitempty"`
+	Reason    string  `json:"reason,omitempty"`
+	ExitCode  *int    `json:"exit_code,omitempty"`
+	Signal    *int    `json:"signal,omitempty"`
+	From      *string `json:"from,omitempty"`
+	RequestID string  `json:"request_id,omitempty"`
 }
 
 type BridgeRpcError struct {
