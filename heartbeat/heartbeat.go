@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -1186,16 +1187,26 @@ func (l *Loop) acceptGrant(sg proto.SignedGrant, sent time.Time, ttl time.Durati
 
 func (l *Loop) fits(cost map[string]int64) bool {
 	running, _ := l.cfg.Leases.Snapshot()
-	used := map[string]int64{}
+	used := map[string]*big.Int{}
+	addUsed := func(k string, v int64) {
+		if cur := used[k]; cur != nil {
+			cur.Add(cur, big.NewInt(v))
+		} else {
+			used[k] = big.NewInt(v)
+		}
+	}
 	for _, h := range running {
 		for k, v := range h.Cost {
-			used[k] += v
+			addUsed(k, v)
 		}
 	}
 	for k, v := range l.withheld(running) {
-		used[k] += v
+		addUsed(k, v)
 	}
-	used["tmpfs_mb"] = max(used["tmpfs_mb"], l.tmpfsUsed())
+	tmpfsUsed := l.tmpfsUsed()
+	if cur := used["tmpfs_mb"]; cur == nil || cur.Cmp(big.NewInt(tmpfsUsed)) < 0 {
+		used["tmpfs_mb"] = big.NewInt(tmpfsUsed)
+	}
 	pools, tmpfsTotal := l.getPools(), l.TmpfsTotalMB()
 	var l0, l1 proto.FreeTotal
 	if l.cfg.Tiers != nil {
@@ -1203,10 +1214,12 @@ func (l *Loop) fits(cost map[string]int64) bool {
 	}
 	for k, v := range cost {
 		if l.cfg.Tiers != nil && (k == "tmpfs_mb" || k == "scratch_mb") {
-			// The tiers' free amounts are net of every lease already.
-			free := l1.Free
+			// Match encodeBeat clamping so advertised free and fits() never diverge.
+			var free int64
 			if k == "tmpfs_mb" {
-				free = min(l0.Free, max(tmpfsTotal-l.tmpfsUsed(), 0))
+				free = min(max(l0.Free, 0), max(tmpfsTotal-tmpfsUsed, 0))
+			} else if l1.Total > 0 {
+				free = min(max(l1.Free, 0), l1.Total)
 			}
 			if v > free {
 				return false
@@ -1222,7 +1235,14 @@ func (l *Loop) fits(cost map[string]int64) bool {
 				total = p.Total
 			}
 		}
-		if total < 0 || used[k]+v > total {
+		if total < 0 {
+			return false
+		}
+		req := big.NewInt(v)
+		if cur := used[k]; cur != nil {
+			req.Add(req, cur)
+		}
+		if req.Cmp(big.NewInt(total)) > 0 {
 			return false
 		}
 	}

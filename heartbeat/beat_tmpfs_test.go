@@ -253,3 +253,37 @@ func TestBeatClampsDowngradedPoolToZero(t *testing.T) {
 		t.Fatalf("downgraded heartbeat failed validation: %v", err)
 	}
 }
+
+func TestFitsPreventsInt64WraparoundAndAlignsTierClamps(t *testing.T) {
+	h := newHarness(t, opts{})
+	h.loop.SetSpecPools(h.loop.Spec(), proto.Pools{{Name: "gate_sandbox", Free: 4, Total: 4}})
+	h.holdLease("gate-overflow-1", map[string]int64{"gate_sandbox": math.MaxInt64})
+	if h.loop.fits(map[string]int64{"gate_sandbox": 1}) {
+		t.Fatal("fits() wrapped MaxInt64+1 to negative and admitted over-capacity grant")
+	}
+
+	// Tier clamping must match encodeBeat: negative l0.Free clamps to 0 (cost=0 fits, cost=1 fails);
+	// l1.Total == 0 advertises no scratch budget so positive scratch_mb must fail; l1.Free > l1.Total clamps to l1.Total.
+	h2 := newHarness(t, opts{})
+	h2.loop.cfg.Tiers = func() (proto.FreeTotal, proto.FreeTotal) {
+		return proto.FreeTotal{Free: -10, Total: 1024}, proto.FreeTotal{Free: 500, Total: 0}
+	}
+	if !h2.loop.fits(map[string]int64{"tmpfs_mb": 0}) {
+		t.Fatal("fits() rejected tmpfs_mb=0 under negative l0.Free (diverges from encodeBeat clamp)")
+	}
+	if h2.loop.fits(map[string]int64{"tmpfs_mb": 1}) {
+		t.Fatal("fits() admitted tmpfs_mb=1 under negative l0.Free")
+	}
+	if h2.loop.fits(map[string]int64{"scratch_mb": 1}) {
+		t.Fatal("fits() admitted scratch_mb=1 when l1.Total == 0")
+	}
+	h2.loop.cfg.Tiers = func() (proto.FreeTotal, proto.FreeTotal) {
+		return proto.FreeTotal{Free: 2048, Total: 1024}, proto.FreeTotal{Free: 5000, Total: 1000}
+	}
+	if h2.loop.fits(map[string]int64{"scratch_mb": 1001}) {
+		t.Fatal("fits() admitted scratch_mb above clamped l1.Total")
+	}
+	if !h2.loop.fits(map[string]int64{"scratch_mb": 1000}) {
+		t.Fatal("fits() rejected scratch_mb equal to clamped l1.Total")
+	}
+}
