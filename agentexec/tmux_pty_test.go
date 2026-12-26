@@ -5,7 +5,11 @@ package agentexec
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +29,7 @@ type bridgeEmitRecorder struct {
 	mu      sync.Mutex
 	data    bytes.Buffer
 	resizes [][2]uint16
+	closed  bool
 }
 
 func (r *bridgeEmitRecorder) emit(wt byte, payload []byte) bool {
@@ -37,8 +42,22 @@ func (r *bridgeEmitRecorder) emit(wt byte, payload []byte) bool {
 		if cols, rows, ok := proto.DecodeBridgeResizePayload(payload); ok {
 			r.resizes = append(r.resizes, [2]uint16{cols, rows})
 		}
+	case proto.WireClose:
+		r.closed = true
 	}
 	return true
+}
+
+func (r *bridgeEmitRecorder) len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.data.Len()
+}
+
+func (r *bridgeEmitRecorder) wasClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
 }
 
 func (r *bridgeEmitRecorder) text() string {
@@ -491,4 +510,267 @@ func TestDefaultWriteTmuxRawAgainstRealSession(t *testing.T) {
 	waitUntil(t, 6*time.Second, "hex raw path marker missing", func() bool {
 		return strings.Contains(tmuxCapture(t, bin, sock, paneID), marker)
 	})
+}
+
+// Pinned go_sha256 from spec/cairn/pty_credit.proof.json.
+const expectedPtyCreditGoSHA256 = "81019dcae79950800b80623221f0f3e8276eb6d4c42766a78fcd1cf9a15704ca"
+
+func TestCairnPtyCreditArtifactSHA256(t *testing.T) {
+	data, err := os.ReadFile("pty_credit_verified.go")
+	if err != nil {
+		t.Fatalf("read pty_credit_verified.go: %v", err)
+	}
+	sum := sha256.Sum256(data)
+	got := hex.EncodeToString(sum[:])
+	if got != expectedPtyCreditGoSHA256 {
+		t.Fatalf("pty_credit_verified.go drifted: got %s, want %s", got, expectedPtyCreditGoSHA256)
+	}
+
+	proofRaw, err := os.ReadFile(filepath.Join("..", "spec", "cairn", "pty_credit.proof.json"))
+	if err != nil {
+		t.Fatalf("read spec/cairn/pty_credit.proof.json: %v", err)
+	}
+	var proof struct {
+		GoSHA256  string `json:"go_sha256"`
+		Protocols []struct {
+			Name      string `json:"name"`
+			Bound     int    `json:"bound"`
+			Inductive bool   `json:"inductive"`
+		} `json:"protocols"`
+	}
+	if err := json.Unmarshal(proofRaw, &proof); err != nil {
+		t.Fatalf("unmarshal pty_credit.proof.json: %v", err)
+	}
+	if proof.GoSHA256 != got {
+		t.Fatalf("proof go_sha256 = %s, want %s", proof.GoSHA256, got)
+	}
+	if len(proof.Protocols) != 1 || proof.Protocols[0].Name != "PtyCreditProtocol" || !proof.Protocols[0].Inductive || proof.Protocols[0].Bound != 8 {
+		t.Fatalf("unexpected protocol proof record: %+v", proof.Protocols)
+	}
+
+	// Verify kernel bounds and saturation directly.
+	st := SpawnPtyCreditInitWindow(tmuxPTYInitialCreditWindow, tmuxPTYMaxCreditWindow)
+	if st.Window != tmuxPTYInitialCreditWindow || st.MaxWindow != tmuxPTYMaxCreditWindow || st.Closed {
+		t.Fatalf("init state = %+v", st)
+	}
+	st = SpawnPtyCreditGrantCredit(st, 10*tmuxPTYMaxCreditWindow)
+	if st.Window != tmuxPTYMaxCreditWindow {
+		t.Fatalf("grant cap window = %d, want %d", st.Window, tmuxPTYMaxCreditWindow)
+	}
+	st = SpawnPtyCreditConsumeSend(st, 1000)
+	if st.Window != tmuxPTYMaxCreditWindow-1000 || st.TotalSent != 1000 {
+		t.Fatalf("after consume state = %+v", st)
+	}
+	st = SpawnPtyCreditCloseStream(st)
+	if !st.Closed || SpawnPtyCreditAllowedSend(st) != 0 {
+		t.Fatalf("after close state = %+v, allowed=%d", st, SpawnPtyCreditAllowedSend(st))
+	}
+}
+
+type pipePTYDevice struct {
+	r *io.PipeReader
+	w *io.PipeWriter
+}
+
+func newPipePTYDevice() *pipePTYDevice {
+	r, w := io.Pipe()
+	return &pipePTYDevice{r: r, w: w}
+}
+
+func (p *pipePTYDevice) Read(b []byte) (int, error)  { return p.r.Read(b) }
+func (p *pipePTYDevice) Write(b []byte) (int, error) { return p.w.Write(b) }
+func (p *pipePTYDevice) Resize(uint16, uint16) error { return nil }
+func (p *pipePTYDevice) Close() error {
+	_ = p.r.Close()
+	_ = p.w.Close()
+	return nil
+}
+
+// TestTmuxPTYCreditBackpressurePauseAndResume verifies that output exceeding
+// the initial 256 KiB credit window pauses cleanly until Credit(delta) arrives,
+// and that incremental Credit calls resume streaming to exact completion.
+func TestTmuxPTYCreditBackpressurePauseAndResume(t *testing.T) {
+	ptyDev := newPipePTYDevice()
+	defer ptyDev.Close()
+
+	rec := &bridgeEmitRecorder{}
+	st := newTmuxPTYAttachStream(ptyDev, nil, rec.emit, true, 80, 24, tmuxPTYInitialCreditWindow, tmuxPTYMaxCreditWindow)
+	defer st.Close()
+
+	totalBytes := int(tmuxPTYInitialCreditWindow) + 128*1024
+	payload := make([]byte, totalBytes)
+	for i := range payload {
+		payload[i] = byte('a' + (i % 26))
+	}
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		st.runReadLoop(rec.emit)
+	}()
+
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, err := ptyDev.w.Write(payload)
+		_ = ptyDev.w.Close()
+		writeErrCh <- err
+	}()
+
+	// Initial 256 KiB drains without needing Credit(), then pauses at exact window.
+	waitUntil(t, 3*time.Second, "initial 256 KiB window did not drain", func() bool {
+		return rec.len() >= int(tmuxPTYInitialCreditWindow)
+	})
+	time.Sleep(50 * time.Millisecond)
+	if got := rec.len(); got != int(tmuxPTYInitialCreditWindow) {
+		t.Fatalf("emitted %d bytes without credit, want exact pause at %d", got, tmuxPTYInitialCreditWindow)
+	}
+	select {
+	case <-loopDone:
+		t.Fatal("read loop exited prematurely while paused at zero credit")
+	default:
+	}
+
+	// First partial credit (64 KiB) advances by exact delta and pauses again.
+	if err := st.Credit(64 * 1024); err != nil {
+		t.Fatalf("first Credit(64 KiB): %v", err)
+	}
+	wantMid := int(tmuxPTYInitialCreditWindow) + 64*1024
+	waitUntil(t, 3*time.Second, "stream did not advance after first Credit", func() bool {
+		return rec.len() >= wantMid
+	})
+	time.Sleep(50 * time.Millisecond)
+	if got := rec.len(); got != wantMid {
+		t.Fatalf("emitted %d bytes after 64 KiB credit, want exact pause at %d", got, wantMid)
+	}
+
+	// Second credit resumes streaming through EOF.
+	if err := st.Credit(128 * 1024); err != nil {
+		t.Fatalf("second Credit(128 KiB): %v", err)
+	}
+	select {
+	case <-loopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("read loop did not finish after replenishing remaining credit")
+	}
+	if err := <-writeErrCh; err != nil {
+		t.Fatalf("pipe writer error: %v", err)
+	}
+	if !rec.wasClosed() {
+		t.Fatal("expected WireClose frame on PTY EOF")
+	}
+	if got := rec.text(); got != string(payload) {
+		t.Fatalf("streamed payload mismatch: len=%d, want %d", len(got), len(payload))
+	}
+
+	st.creditMu.Lock()
+	cs := st.credit
+	st.creditMu.Unlock()
+	if cs.TotalSent != int64(totalBytes) {
+		t.Fatalf("TotalSent = %d, want %d", cs.TotalSent, totalBytes)
+	}
+	if cs.TotalSent > tmuxPTYInitialCreditWindow+cs.TotalCredited {
+		t.Fatalf("credit accounting violated: sent=%d > init+credited=%d", cs.TotalSent, tmuxPTYInitialCreditWindow+cs.TotalCredited)
+	}
+}
+
+// TestTmuxPTYCreditCloseUnblocksStalledStream verifies Close() immediately
+// wakes a read loop parked at zero credit with zero goroutine leak, and that
+// Credit() after Close() returns os.ErrClosed.
+func TestTmuxPTYCreditCloseUnblocksStalledStream(t *testing.T) {
+	ptyDev := newPipePTYDevice()
+	rec := &bridgeEmitRecorder{}
+	const smallInitial int64 = 4096
+	st := newTmuxPTYAttachStream(ptyDev, nil, rec.emit, true, 80, 24, smallInitial, tmuxPTYMaxCreditWindow)
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		st.runReadLoop(rec.emit)
+	}()
+
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		_, _ = ptyDev.w.Write(bytes.Repeat([]byte("X"), 16*1024))
+	}()
+
+	waitUntil(t, 3*time.Second, "small initial credit window did not drain", func() bool {
+		return rec.len() == int(smallInitial)
+	})
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case <-loopDone:
+		t.Fatal("read loop exited before Close() while stalled at zero credit")
+	default:
+	}
+
+	// Close must wake the zero-credit condvar waiter immediately.
+	st.Close()
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() failed to unblock zero-credit stalled read loop (goroutine leak)")
+	}
+	select {
+	case <-writerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close() failed to unblock pipe writer")
+	}
+
+	// Idempotent second Close() and post-Close Credit() error contract.
+	st.Close()
+	if err := st.Credit(4096); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Credit(4096) after Close() = %v, want os.ErrClosed", err)
+	}
+	if err := st.Credit(0); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Credit(0) after Close() = %v, want os.ErrClosed", err)
+	}
+}
+
+// TestTmuxPTYCreditConcurrentGrantsAndClose exercises concurrent Credit calls,
+// streaming reads, and Close under -race to verify lock discipline and window cap.
+func TestTmuxPTYCreditConcurrentGrantsAndClose(t *testing.T) {
+	ptyDev := newPipePTYDevice()
+	rec := &bridgeEmitRecorder{}
+	st := newTmuxPTYAttachStream(ptyDev, nil, rec.emit, true, 80, 24, 1024, tmuxPTYMaxCreditWindow)
+
+	const totalBytes = 64 * 1024
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		st.runReadLoop(rec.emit)
+	}()
+
+	go func() {
+		_, _ = ptyDev.w.Write(bytes.Repeat([]byte("Z"), totalBytes))
+		_ = ptyDev.w.Close()
+	}()
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 16 {
+				_ = st.Credit(1024)
+				time.Sleep(time.Millisecond)
+			}
+		}()
+	}
+
+	select {
+	case <-loopDone:
+	case <-time.After(5 * time.Second):
+		st.Close()
+		t.Fatal("concurrent credit stream did not complete")
+	}
+	wg.Wait()
+
+	if got := rec.len(); got != totalBytes {
+		t.Fatalf("emitted %d bytes, want %d", got, totalBytes)
+	}
+	st.Close()
+	if err := st.Credit(1); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Credit after Close = %v, want os.ErrClosed", err)
+	}
 }

@@ -1,0 +1,150 @@
+// Formally verified Cairn v2.0 zero-FFI PTY credit backpressure kernel
+// for `thinkseek/spawn-node` (`agentexec/tmux_pty.go`).
+//
+// Models the terminal bridge credit window (256 KiB initial credit, 1 MiB max
+// window cap) and proves via Z3 BMC (bound=8) + 1-step unbounded induction:
+//   1. 0 <= window <= max_window <= 1 MiB
+//   2. total_sent <= initial (256 KiB) + total_credited
+//   3. window + total_sent <= initial (256 KiB) + total_credited
+//   4. closed => window == 0 && allowed_send(state) == 0
+//   5. zero signed 64-bit integer overflow across all transitions
+
+unit spawn.pty_credit v1
+
+type CreditState = {
+  window: i64,
+  max_window: i64,
+  total_sent: i64,
+  total_credited: i64,
+  closed: bool
+}
+
+// Initialize a credit window clamped to [0, min(max_window, 256 KiB)] and
+// max_window clamped to [1, 1 MiB] (non-positive max_window defaults to 1 MiB).
+op init_window(initial: i64, max_window: i64) -> CreditState
+  budget mem <= 64B, steps <= 24
+  trace  forbid io
+  rule   when true => out.window >= 0i64 && out.window <= out.max_window && out.window <= 262144i64 && out.max_window >= 1i64 && out.max_window <= 1048576i64 && out.total_sent == 0i64 && out.total_credited == 0i64 && !out.closed
+{
+  let cap: i64 = max_window;
+  if cap <= 0i64 || cap > 1048576i64 {
+    cap = 1048576i64;
+  }
+  let win: i64 = initial;
+  if win < 0i64 {
+    win = 0i64;
+  }
+  if win > 262144i64 {
+    win = 262144i64;
+  }
+  if win > cap {
+    win = cap;
+  }
+  return CreditState {
+    window: win,
+    max_window: cap,
+    total_sent: 0i64,
+    total_credited: 0i64,
+    closed: false
+  };
+}
+
+// Return the number of bytes currently permitted to be read and emitted.
+op allowed_send(s: CreditState) -> i64
+  budget mem <= 32B, steps <= 16
+  trace  forbid io
+  rule   when s.closed => out == 0i64
+  rule   when !s.closed && s.window <= 0i64 => out == 0i64
+  rule   when !s.closed && s.window > 0i64 && s.max_window > 0i64 && s.max_window <= 1048576i64 && s.window <= s.max_window => out == s.window
+  rule   when true => out >= 0i64 && out <= 1048576i64
+{
+  if s.closed || s.window <= 0i64 || s.max_window <= 0i64 {
+    return 0i64;
+  }
+  let w: i64 = s.window;
+  if w > s.max_window {
+    w = s.max_window;
+  }
+  if w > 1048576i64 {
+    w = 1048576i64;
+  }
+  return w;
+}
+
+// Apply an inbound credit delta (saturating at max_window; overflow-guarded at ~4.6 EiB).
+op grant_credit(s: CreditState, delta: i64) -> CreditState
+  budget mem <= 64B, steps <= 24
+  trace  forbid io
+  rule   when s.closed => out.window == s.window && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited && out.closed
+  rule   when delta <= 0i64 => out.window == s.window && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited && out.closed == s.closed
+  rule   when !s.closed && delta > 0i64 && s.window >= 0i64 && s.max_window >= 1i64 && s.max_window <= 1048576i64 && s.window <= s.max_window && s.total_credited >= 0i64 && s.total_credited <= 4611686018426339327i64 => out.window >= s.window && out.window <= s.max_window && out.total_credited >= s.total_credited && out.total_credited <= 4611686018427387903i64 && (out.window - s.window) == (out.total_credited - s.total_credited) && !out.closed
+{
+  if s.closed || delta <= 0i64 || s.window < 0i64 || s.max_window <= 0i64 || s.max_window > 1048576i64 || s.window >= s.max_window || s.total_credited < 0i64 || s.total_credited > 4611686018426339327i64 {
+    return s;
+  }
+  let room: i64 = s.max_window - s.window;
+  let eff: i64 = delta;
+  if eff > room {
+    eff = room;
+  }
+  return CreditState {
+    window: s.window + eff,
+    max_window: s.max_window,
+    total_sent: s.total_sent,
+    total_credited: s.total_credited + eff,
+    closed: false
+  };
+}
+
+// Deduct bytes emitted on WireData from the available credit window.
+op consume_send(s: CreditState, sent: i64) -> CreditState
+  budget mem <= 64B, steps <= 24
+  trace  forbid io
+  rule   when s.closed => out.window == s.window && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited && out.closed
+  rule   when sent <= 0i64 => out.window == s.window && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited && out.closed == s.closed
+  rule   when !s.closed && sent > 0i64 && s.window >= 0i64 && s.max_window >= 1i64 && s.max_window <= 1048576i64 && s.window <= s.max_window && s.total_sent >= 0i64 && s.total_sent <= 4611686018426601471i64 => out.window >= 0i64 && out.window <= s.window && out.total_sent >= s.total_sent && out.total_sent <= 4611686018427650047i64 && (s.window - out.window) == (out.total_sent - s.total_sent) && !out.closed
+{
+  if s.closed || sent <= 0i64 || s.window <= 0i64 || s.max_window <= 0i64 || s.max_window > 1048576i64 || s.window > s.max_window || s.total_sent < 0i64 || s.total_sent > 4611686018426601471i64 {
+    return s;
+  }
+  let used: i64 = sent;
+  if used > s.window {
+    used = s.window;
+  }
+  return CreditState {
+    window: s.window - used,
+    max_window: s.max_window,
+    total_sent: s.total_sent + used,
+    total_credited: s.total_credited,
+    closed: false
+  };
+}
+
+// Permanently close the stream, zeroing the send window so no further sends occur.
+op close_stream(s: CreditState) -> CreditState
+  budget mem <= 64B, steps <= 16
+  trace  forbid io
+  rule   when true => out.closed && out.window == 0i64 && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited
+{
+  return CreditState {
+    window: 0i64,
+    max_window: s.max_window,
+    total_sent: s.total_sent,
+    total_credited: s.total_credited,
+    closed: true
+  };
+}
+
+protocol PtyCreditProtocol {
+  state: CreditState
+  init: init_window
+  bound: 8
+  step: grant_credit
+  step: consume_send
+  step: close_stream
+  invariant window_bounds: state.window >= 0i64 && state.window <= state.max_window && state.max_window >= 1i64 && state.max_window <= 1048576i64
+  invariant credit_accounting: state.total_sent <= 262144i64 + state.total_credited
+  invariant credit_conservation: state.window + state.total_sent <= 262144i64 + state.total_credited
+  invariant closed_blocks_send: !state.closed || state.window == 0i64
+  invariant counters_no_overflow: state.total_sent >= 0i64 && state.total_credited >= 0i64 && state.total_credited <= 4611686018427387903i64 && state.total_sent <= 4611686018427650047i64
+}
