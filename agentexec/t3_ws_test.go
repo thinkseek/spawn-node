@@ -209,11 +209,41 @@ func (s *mockT3WSServer) handleConn(c net.Conn) {
 							"itemCount":          7,
 						},
 						"messages": []any{
-							map[string]any{"role": "user", "text": "推进推进"},
-							map[string]any{"role": "assistant", "text": "正在接通 T3 /ws 通道"},
+							map[string]any{"id": "m1", "role": "user", "text": "推进推进"},
+							map[string]any{"id": "m2", "role": "assistant", "text": "正在接通 T3 /ws 通道"},
 						},
 						"runtimeRequests": []any{
-							map[string]any{"id": "req-1", "kind": "permission", "status": "pending", "prompt": "Allow git push?"},
+							map[string]any{"id": "req-1", "kind": "permission", "status": "pending"},
+							map[string]any{"id": "req-2", "kind": "user_input", "status": "pending"},
+						},
+						"turnItems": []any{
+							map[string]any{
+								"type":        "approval_request",
+								"requestId":   "req-1",
+								"requestKind": "command",
+								"prompt":      "Allow git push?",
+								"reason":      "Pushing PR branch",
+								"options": []any{
+									map[string]any{"decision": "accept", "label": "Allow once"},
+									map[string]any{"decision": "decline", "label": "Deny"},
+								},
+							},
+							map[string]any{
+								"type":      "user_input_request",
+								"requestId": "req-2",
+								"questions": []any{
+									map[string]any{
+										"id":                "q1",
+										"header":            "Deploy",
+										"question":          "Roll out now?",
+										"allowCustomAnswer": true,
+										"options": []any{
+											map[string]any{"label": "Yes", "description": "Roll out immediately"},
+											map[string]any{"label": "Later", "description": "Wait for nightly"},
+										},
+									},
+								},
+							},
 						},
 					},
 				},
@@ -307,6 +337,9 @@ func TestT3WSAdapterDiscoveryProjectionSendAndInterrupt(t *testing.T) {
 	if !strings.Contains(*snap.RawText, "正在接通 T3 /ws 通道") || !strings.Contains(*snap.RawText, "Allow git push?") {
 		t.Fatalf("Snapshot missing projection messages or pending request:\n%s", *snap.RawText)
 	}
+	if snap.T3JSON == nil || !strings.Contains(*snap.T3JSON, `"Allow git push?"`) || !strings.Contains(*snap.T3JSON, `"Roll out now?"`) {
+		t.Fatalf("Snapshot missing structured t3_json: %v", snap.T3JSON)
+	}
 
 	if res, rpcE := be.Rpc(ctx, activeLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{
 		Method: "terminal.send",
@@ -321,15 +354,49 @@ func TestT3WSAdapterDiscoveryProjectionSendAndInterrupt(t *testing.T) {
 		t.Fatalf("terminal.interrupt via WS failed: res=%+v err=%+v", res, rpcE)
 	}
 
+	if res, rpcE := be.Rpc(ctx, activeLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{
+		Method:    "terminal.respond",
+		RequestID: "req-1",
+		Decision:  "accept",
+		Feedback:  "looks good",
+	}); rpcE != nil || res == nil || res.Outcome != "responded" || res.RequestID != "req-1" {
+		t.Fatalf("terminal.respond approval failed: res=%+v err=%+v", res, rpcE)
+	}
+
+	if res, rpcE := be.Rpc(ctx, activeLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{
+		Method:    "terminal.respond",
+		RequestID: "req-2",
+		Answers:   map[string]string{"q1": "Yes"},
+	}); rpcE != nil || res == nil || res.Outcome != "responded" {
+		t.Fatalf("terminal.respond user_input failed: res=%+v err=%+v", res, rpcE)
+	}
+
+	if res, rpcE := be.Rpc(ctx, activeLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{
+		Method:    "terminal.respond",
+		RequestID: "req-2",
+		Decision:  "dismiss",
+	}); rpcE != nil || res == nil || res.Outcome != "dismissed" {
+		t.Fatalf("terminal.respond dismiss failed: res=%+v err=%+v", res, rpcE)
+	}
+
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	if len(srv.commands) != 2 {
-		t.Fatalf("want 2 dispatchCommands, got %d: %+v", len(srv.commands), srv.commands)
+	if len(srv.commands) != 5 {
+		t.Fatalf("want 5 dispatchCommands, got %d: %+v", len(srv.commands), srv.commands)
 	}
 	if srv.commands[0]["type"] != "message.dispatch" || srv.commands[0]["text"] != "继续执行" {
 		t.Fatalf("cmd[0] = %+v, want message.dispatch", srv.commands[0])
 	}
 	if srv.commands[1]["type"] != "thread.stop" || srv.commands[1]["threadId"] != "t3-active-1" {
 		t.Fatalf("cmd[1] = %+v, want thread.stop", srv.commands[1])
+	}
+	if srv.commands[2]["type"] != "runtime-request.respond" || srv.commands[2]["requestId"] != "req-1" || srv.commands[2]["decision"] != "accept" || srv.commands[2]["feedback"] != "looks good" {
+		t.Fatalf("cmd[2] = %+v, want runtime-request.respond approval", srv.commands[2])
+	}
+	if srv.commands[3]["type"] != "runtime-request.respond" || srv.commands[3]["requestId"] != "req-2" {
+		t.Fatalf("cmd[3] = %+v, want runtime-request.respond user_input", srv.commands[3])
+	}
+	if srv.commands[4]["type"] != "thread.user-input.dismiss" || srv.commands[4]["requestId"] != "req-2" {
+		t.Fatalf("cmd[4] = %+v, want thread.user-input.dismiss", srv.commands[4])
 	}
 }
