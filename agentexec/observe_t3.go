@@ -19,12 +19,13 @@ import (
 )
 
 const (
-	t3ShowMessages       = "50"
-	t3ListCacheTTL       = 15 * time.Second
-	t3AttachPollInterval = 1500 * time.Millisecond
-	t3MaxListedThreads   = 48
-	t3ModelLabelKey      = "spawn.t3_model"
-	t3ThreadLabelKey     = "spawn.t3_thread"
+	t3ShowMessages                    = "50"
+	t3ListCacheTTL                    = 15 * time.Second
+	t3AttachPollInterval              = 1500 * time.Millisecond
+	t3MaxListedThreads                = 48
+	t3SnapshotRawTextWithJSONMaxBytes = 24 * 1024
+	t3ModelLabelKey                   = "spawn.t3_model"
+	t3ThreadLabelKey                  = "spawn.t3_thread"
 )
 
 type t3ListCacheEntry struct {
@@ -38,6 +39,13 @@ type t3ThreadEntry struct {
 	Status             string `json:"status"`
 	ProviderInstanceID string `json:"providerInstanceId"`
 	Model              string `json:"model"`
+	Branch             string `json:"branch,omitempty"`
+	WorktreePath       string `json:"worktreePath,omitempty"`
+	RuntimeMode        string `json:"runtimeMode,omitempty"`
+	InteractionMode    string `json:"interactionMode,omitempty"`
+	ActiveRunID        string `json:"activeRunId,omitempty"`
+	ActiveRunStartedAt string `json:"activeRunStartedAt,omitempty"`
+	LastError          string `json:"lastError,omitempty"`
 	WaitingForInput    bool   `json:"waitingForInput"`
 	Settled            bool   `json:"settled"`
 	Archived           bool   `json:"archived"`
@@ -45,13 +53,75 @@ type t3ThreadEntry struct {
 	UpdatedAt          string `json:"updatedAt"`
 }
 
+type t3MessageAttachment struct {
+	Name     string `json:"name,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+}
+
+type t3WireAttachment struct {
+	Name     string `json:"name,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+}
+
 type t3ThreadMessage struct {
-	ID        string `json:"id,omitempty"`
-	Role      string `json:"role"`
-	RunID     string `json:"runId,omitempty"`
-	Text      string `json:"text"`
-	Streaming bool   `json:"streaming,omitempty"`
-	UpdatedAt string `json:"updatedAt,omitempty"`
+	ID          string             `json:"id,omitempty"`
+	Role        string             `json:"role"`
+	RunID       string             `json:"runId,omitempty"`
+	Text        string             `json:"text"`
+	Streaming   bool               `json:"streaming,omitempty"`
+	CreatedAt   string             `json:"createdAt,omitempty"`
+	UpdatedAt   string             `json:"updatedAt,omitempty"`
+	Attachments []t3WireAttachment `json:"attachments,omitempty"`
+}
+
+type t3WorkItem struct {
+	ID          string `json:"id,omitempty"`
+	RunID       string `json:"run_id,omitempty"`
+	Type        string `json:"type"`
+	Status      string `json:"status,omitempty"`
+	Title       string `json:"title,omitempty"`
+	ToolName    string `json:"tool_name,omitempty"`
+	Command     string `json:"command,omitempty"`
+	FilePath    string `json:"file_path,omitempty"`
+	Additions   int    `json:"additions,omitempty"`
+	Deletions   int    `json:"deletions,omitempty"`
+	ExitCode    *int   `json:"exit_code,omitempty"`
+	Detail      string `json:"detail,omitempty"`
+	StartedAt   string `json:"started_at,omitempty"`
+	CompletedAt string `json:"completed_at,omitempty"`
+}
+
+type t3PlanStep struct {
+	ID     string `json:"id,omitempty"`
+	Text   string `json:"text"`
+	Status string `json:"status,omitempty"`
+}
+
+type t3Plan struct {
+	ID       string       `json:"id,omitempty"`
+	RunID    string       `json:"run_id,omitempty"`
+	Kind     string       `json:"kind"`
+	Status   string       `json:"status,omitempty"`
+	Title    string       `json:"title,omitempty"`
+	Markdown string       `json:"markdown,omitempty"`
+	Steps    []t3PlanStep `json:"steps,omitempty"`
+}
+
+type t3TurnDiffFile struct {
+	Path      string `json:"path"`
+	Additions int    `json:"additions,omitempty"`
+	Deletions int    `json:"deletions,omitempty"`
+}
+
+type t3TurnDiff struct {
+	RunID      string           `json:"run_id,omitempty"`
+	FilesCount int              `json:"files_count,omitempty"`
+	Additions  int              `json:"additions,omitempty"`
+	Deletions  int              `json:"deletions,omitempty"`
+	Files      []t3TurnDiffFile `json:"files,omitempty"`
 }
 
 type t3ApprovalOption struct {
@@ -87,7 +157,12 @@ type t3PendingRequest struct {
 type t3ThreadShowResponse struct {
 	Thread          t3ThreadEntry      `json:"thread"`
 	Messages        []t3ThreadMessage  `json:"messages"`
+	WorkItems       []t3WorkItem       `json:"work_items,omitempty"`
+	Plans           []t3Plan           `json:"plans,omitempty"`
+	TurnDiffs       []t3TurnDiff       `json:"turn_diffs,omitempty"`
 	PendingRequests []t3PendingRequest `json:"pending_requests,omitempty"`
+	LiveActivity    string             `json:"live_activity,omitempty"`
+	OmittedMessages int                `json:"omitted_messages,omitempty"`
 	Error           *string            `json:"error"`
 }
 
@@ -429,47 +504,105 @@ func (b *ObserveBackend) formatT3ShowResponse(resp t3ThreadShowResponse, target 
 		}
 		fmt.Fprintf(&sb, "\n[%s]\n%s\n", role, text)
 	}
+	for _, pr := range resp.PendingRequests {
+		if pr.Prompt != "" {
+			fmt.Fprintf(&sb, "\n[系统]\n[待确认 · %s] %s\n", pr.Kind, pr.Prompt)
+		} else if len(pr.Questions) > 0 {
+			fmt.Fprintf(&sb, "\n[系统]\n[待回答 · %s] %s\n", pr.Kind, pr.Questions[0].Question)
+		}
+	}
 	if status == "running" {
 		sb.WriteString("\n⏳ 运行中...")
-		if hint := t3LatestLogActivity(target.home, target.threadID); hint != "" {
+		hint := strings.TrimSpace(resp.LiveActivity)
+		if hint == "" {
+			hint = t3LatestLogActivity(target.home, target.threadID)
+		}
+		if hint != "" {
 			sb.WriteString(" (" + hint + ")")
 		}
 		sb.WriteString("\n")
 	}
 	plain := agentobs.TailUTF8(agentobs.RedactString(sb.String()), proto.MaxSnapshotVTBytes)
-	vt := strings.ReplaceAll(strings.ReplaceAll(plain, "\r\n", "\n"), "\n", "\r\n")
+	vt := agentobs.TailUTF8(strings.ReplaceAll(strings.ReplaceAll(plain, "\r\n", "\n"), "\n", "\r\n"), proto.MaxSnapshotVTBytes)
 	agentStatus, _ := t3StatusToAgentStatus(status, resp.Thread.WaitingForInput)
 	return plain, vt, agentStatus
 }
 
+func populateT3LiveActivity(resp *t3ThreadShowResponse, target t3ControlTarget, fallbackStatus string) {
+	status := strings.TrimSpace(resp.Thread.Status)
+	if status == "" {
+		status = fallbackStatus
+	}
+	if !strings.EqualFold(status, "running") && !strings.EqualFold(status, "working") {
+		return
+	}
+	if strings.TrimSpace(resp.LiveActivity) != "" {
+		return
+	}
+	for i := len(resp.WorkItems) - 1; i >= 0; i-- {
+		wi := resp.WorkItems[i]
+		if wi.Status != "running" {
+			continue
+		}
+		act := strings.TrimSpace(wi.Title)
+		if act == "" {
+			act = strings.TrimSpace(wi.Command)
+		}
+		if act == "" {
+			act = strings.TrimSpace(wi.ToolName)
+		}
+		if act == "" {
+			act = strings.TrimSpace(wi.FilePath)
+		}
+		if act == "" {
+			act = wi.Type
+		}
+		if act != "" {
+			resp.LiveActivity = act
+			return
+		}
+	}
+	if hint := t3LatestLogActivity(target.home, target.threadID); hint != "" {
+		resp.LiveActivity = hint
+	}
+}
+
 func (b *ObserveBackend) renderT3Thread(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, bool) {
-	plain, vt, status, _, ok := b.renderT3ThreadFull(ctx, target, fallbackTitle, fallbackStatus)
+	plain, vt, status, _, _, ok := b.renderT3ThreadSnapshot(ctx, target, fallbackTitle, fallbackStatus)
 	return plain, vt, status, ok
 }
 
 func (b *ObserveBackend) renderT3ThreadFull(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, *string, bool) {
-	if resp, err := b.t3WSClientFor(target.home, target.bin).GetThreadProjection(ctx, target.threadID); err == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0 || len(resp.PendingRequests) > 0) {
+	plain, vt, status, t3JSON, _, ok := b.renderT3ThreadSnapshot(ctx, target, fallbackTitle, fallbackStatus)
+	return plain, vt, status, t3JSON, ok
+}
+
+func (b *ObserveBackend) renderT3ThreadSnapshot(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, *string, *t3ThreadShowResponse, bool) {
+	if resp, err := b.t3WSClientFor(target.home, target.bin).GetThreadProjection(ctx, target.threadID); err == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0 || len(resp.PendingRequests) > 0 || len(resp.WorkItems) > 0) {
+		populateT3LiveActivity(&resp, target, fallbackStatus)
 		plain, vt, status := b.formatT3ShowResponse(resp, target, fallbackTitle, fallbackStatus)
-		return plain, vt, status, buildT3SnapshotJSON(resp), true
+		return plain, vt, status, buildT3SnapshotJSON(resp), &resp, true
 	}
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := b.runT3(runCtx, target.bin, []string{"thread", "show", "--base-dir", target.home, "--messages", t3ShowMessages, "--json", target.threadID}, "")
 	if err != nil || len(bytes.TrimSpace(out)) == 0 {
 		plain := fallbackTitle + "\n" + "t3_code · " + fallbackStatus + " · 可发送消息"
-		return plain, strings.ReplaceAll(plain, "\n", "\r\n"), fallbackStatus, nil, false
+		vt := agentobs.TailUTF8(strings.ReplaceAll(strings.ReplaceAll(plain, "\r\n", "\n"), "\n", "\r\n"), proto.MaxSnapshotVTBytes)
+		return plain, vt, fallbackStatus, nil, nil, false
 	}
 	trimmed := bytes.TrimSpace(out)
 	var resp t3ThreadShowResponse
 	if json.Unmarshal(trimmed, &resp) == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0) {
+		populateT3LiveActivity(&resp, target, fallbackStatus)
 		plain, vt, status := b.formatT3ShowResponse(resp, target, fallbackTitle, fallbackStatus)
-		return plain, vt, status, buildT3SnapshotJSON(resp), true
+		return plain, vt, status, buildT3SnapshotJSON(resp), &resp, true
 	}
 
 	// Fallback for plain text output (older t3 versions or mocks).
 	plain := agentobs.TailUTF8(agentobs.RedactString(string(out)), proto.MaxSnapshotVTBytes)
-	vt := strings.ReplaceAll(strings.ReplaceAll(plain, "\r\n", "\n"), "\n", "\r\n")
-	return plain, vt, fallbackStatus, nil, true
+	vt := agentobs.TailUTF8(strings.ReplaceAll(strings.ReplaceAll(plain, "\r\n", "\n"), "\n", "\r\n"), proto.MaxSnapshotVTBytes)
+	return plain, vt, fallbackStatus, nil, nil, true
 }
 
 func t3LatestLogActivity(t3Home, threadID string) string {
@@ -521,11 +654,74 @@ func t3LatestLogActivity(t3Home, threadID string) string {
 }
 
 func (b *ObserveBackend) snapshotT3Thread(ctx context.Context, s proto.NodeTerminalSummary, target t3ControlTarget) *proto.RemoteRawSnapshot {
-	plain, vt, status, t3JSON, ok := b.renderT3ThreadFull(ctx, target, s.Title, s.AgentStatus)
-	return &proto.RemoteRawSnapshot{
+	plain, vt, status, t3JSON, resp, ok := b.renderT3ThreadSnapshot(ctx, target, s.Title, s.AgentStatus)
+	var rawVT *string
+	if t3JSON != nil {
+		plain = agentobs.TailUTF8(plain, t3SnapshotRawTextWithJSONMaxBytes)
+	} else {
+		rawVT = &vt
+	}
+	snap := &proto.RemoteRawSnapshot{
 		Local: s.Local, Origin: s.Origin, State: s.State, Cols: s.Cols, Rows: s.Rows,
-		Title: &s.Title, RawVT: &vt, RawText: &plain, How: ptrStr("t3_code"),
+		Title: &s.Title, RawVT: rawVT, RawText: &plain, How: ptrStr("t3_code"),
 		Complete: ok, Agent: s.Agent, AgentStatus: status, T3JSON: t3JSON,
+	}
+	fitT3SnapshotFrame(snap, resp)
+	return snap
+}
+
+// fitT3SnapshotFrame guarantees that the full marshaled snapshot_resp BridgeFrame
+// fits cleanly under proto.MaxBridgeWSPayload (256 KiB) even under heavy JSON escaping.
+func fitT3SnapshotFrame(snap *proto.RemoteRawSnapshot, resp *t3ThreadShowResponse) {
+	if snap == nil {
+		return
+	}
+	maxID := strings.Repeat("x", proto.MaxStreamIDLen)
+	frameSize := func() int {
+		b, err := json.Marshal(proto.BridgeFrame{Kind: "snapshot_resp", ID: maxID, Snapshot: snap})
+		if err != nil {
+			return proto.MaxBridgeWSPayload + 1
+		}
+		return len(b)
+	}
+	if frameSize() <= proto.MaxBridgeWSPayload {
+		return
+	}
+	if snap.T3JSON != nil {
+		for _, rawCap := range []int{8 * 1024, 2 * 1024, 0} {
+			if rawCap == 0 {
+				snap.RawText = nil
+			} else if snap.RawText != nil {
+				trimmed := agentobs.TailUTF8(*snap.RawText, rawCap)
+				snap.RawText = &trimmed
+			}
+			if frameSize() <= proto.MaxBridgeWSPayload {
+				return
+			}
+		}
+		if resp != nil {
+			for _, jsonCap := range []int{88 * 1024, 64 * 1024, 48 * 1024, 32 * 1024, 16 * 1024} {
+				snap.T3JSON = buildT3SnapshotJSONWithLimit(*resp, jsonCap)
+				if frameSize() <= proto.MaxBridgeWSPayload {
+					return
+				}
+			}
+		}
+		return
+	}
+	// Plain-text fallback without t3_json: trim RawVT/RawText proportionally.
+	for _, capBytes := range []int{96 * 1024, 64 * 1024, 32 * 1024} {
+		if snap.RawText != nil {
+			p := agentobs.TailUTF8(*snap.RawText, capBytes)
+			snap.RawText = &p
+		}
+		if snap.RawVT != nil {
+			v := agentobs.TailUTF8(*snap.RawVT, capBytes)
+			snap.RawVT = &v
+		}
+		if frameSize() <= proto.MaxBridgeWSPayload {
+			return
+		}
 	}
 }
 
@@ -617,7 +813,7 @@ func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3C
 		return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: local, Ended: &ended, Reason: "timeout", Status: ptrStr("working"), Turn: &turn}, nil
 
 	case "terminal.interrupt":
-		if err := b.t3WSClientFor(target.home, target.bin).StopThread(ctx, target.threadID); err != nil {
+		if err := b.t3WSClientFor(target.home, target.bin).StopThreadWithOptions(ctx, target.threadID, cmd.Force); err != nil {
 			return nil, rpcErr(502, "t3_stop_failed", agentobs.TruncateUTF8(err.Error(), 240))
 		}
 		return &proto.BridgeRpcResult{Method: "terminal.interrupt", Terminal: local, Outcome: "stopped"}, nil
@@ -668,9 +864,14 @@ func (s *t3AttachStream) Write(data []byte) error {
 	}
 	var toSend []string
 	var echo bytes.Buffer
+	interrupt := false
 	s.mu.Lock()
 	for _, b := range data {
 		switch b {
+		case 0x03: // Ctrl+C
+			s.lineBuf.Reset()
+			echo.WriteString("^C\r\n")
+			interrupt = true
 		case '\r', '\n':
 			msg := strings.TrimSpace(s.lineBuf.String())
 			s.lineBuf.Reset()
@@ -697,11 +898,26 @@ func (s *t3AttachStream) Write(data []byte) error {
 	if echo.Len() > 0 && s.emit != nil {
 		s.emit(herdrWireData, echo.Bytes())
 	}
+	if interrupt {
+		go func() {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := s.b.t3WSClientFor(s.target.home, s.target.bin).StopThread(stopCtx, s.target.threadID); err != nil {
+				if s.emit != nil {
+					s.emit(herdrWireData, []byte("[T3 Code 中断失败: "+agentobs.TruncateUTF8(agentobs.RedactString(err.Error()), 160)+"]\r\n"))
+				}
+				return
+			}
+			if s.emit != nil {
+				s.emit(herdrWireData, []byte("[→ T3 Code 已请求中断]\r\n"))
+			}
+		}()
+	}
 	for _, msg := range toSend {
 		err := s.b.sendT3Message(context.Background(), s.target, msg)
 		if err != nil {
 			if s.emit != nil {
-				s.emit(herdrWireData, []byte("\r\n[T3 Code 发送失败: "+agentobs.TruncateUTF8(err.Error(), 160)+"]\r\n"))
+				s.emit(herdrWireData, []byte("\r\n[T3 Code 发送失败: "+agentobs.TruncateUTF8(agentobs.RedactString(err.Error()), 160)+"]\r\n"))
 			}
 			return err
 		}
