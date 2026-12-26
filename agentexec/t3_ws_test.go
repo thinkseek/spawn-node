@@ -482,6 +482,206 @@ func setupMockT3Backend(t *testing.T, srv *mockT3WSServer) (*ObserveBackend, str
 	return be, home
 }
 
+func TestT3WSV2ProjectionRichSchemaAndDerivation(t *testing.T) {
+	srv := startMockT3WSServer(t)
+	exitZero := 0
+	srv.projValue = map[string]any{
+		// V2 proj.Thread intentionally omits status/lastError/itemCount.
+		"thread": map[string]any{
+			"id":                 "t3-active-1",
+			"title":              "Rich V2 Thread",
+			"providerInstanceId": "codex",
+			"modelSelection":     map[string]any{"instanceId": "codex", "model": "gpt-6.3-astra"},
+			"branch":             "feat/t3-rich",
+			"worktreePath":       "/data01/wt-rich",
+			"runtimeMode":        "full-access",
+			"interactionMode":    "default",
+		},
+		"runs": []any{
+			map[string]any{"id": "run-1", "status": "completed", "startedAt": "2026-12-26T04:00:00Z"},
+			map[string]any{"id": "run-2", "status": "running", "workStartedAt": "2026-12-26T04:45:00Z"},
+		},
+		"messages": []any{
+			map[string]any{
+				"id": "m1", "runId": "run-1", "role": "user", "text": "Inspect the codebase",
+				"createdAt": "2026-12-26T04:00:00Z", "updatedAt": "2026-12-26T04:00:00Z",
+				"attachments": []any{map[string]any{"type": "image", "name": "shot.png", "mimeType": "image/png"}},
+			},
+			map[string]any{
+				"id": "m2", "runId": "run-2", "role": "assistant", "text": "Working on it", "streaming": true,
+				"createdAt": "2026-12-26T04:45:01Z", "updatedAt": "2026-12-26T04:45:05Z",
+			},
+		},
+		"plans": []any{
+			map[string]any{
+				"id": "plan-1", "runId": "run-1", "kind": "proposed_plan", "status": "active",
+				"markdown": "## Plan\n- Step 1",
+			},
+			map[string]any{
+				"id": "plan-2", "runId": "run-2", "kind": "todo_list", "status": "active", "explanation": "Checklist",
+				"steps": []any{
+					map[string]any{"id": "s1", "text": "Parse V2", "status": "completed"},
+					map[string]any{"id": "s2", "text": "Run tests", "status": "running"},
+				},
+			},
+		},
+		"checkpoints": []any{
+			map[string]any{
+				"id": "cp-1", "runId": "run-1", "status": "ready",
+				"files":      []any{map[string]any{"path": "agentexec/t3_ws.go", "additions": 42, "deletions": 7}},
+				"filesTotal": map[string]any{"count": 2, "additions": 50, "deletions": 10},
+			},
+		},
+		"turnItems": []any{
+			map[string]any{
+				"id": "wi-1", "runId": "run-1", "type": "reasoning", "status": "completed",
+				"title": "Analyze schema", "text": "Checking fields",
+			},
+			map[string]any{
+				"id": "wi-2", "runId": "run-1", "type": "command_execution", "status": "completed",
+				"title": "Run tests", "input": "go test ./...", "output": "ok all", "exitCode": exitZero,
+			},
+			map[string]any{
+				"id": "wi-3", "runId": "run-1", "type": "file_change", "status": "completed",
+				"fileName": "agentexec/t3_ws.go", "additions": 10, "deletions": 2, "diffStr": "+ok",
+			},
+			map[string]any{
+				"id": "wi-4", "runId": "run-2", "type": "dynamic_tool", "status": "running",
+				"title": "Running tool search", "toolName": "grep_search",
+				"input": map[string]any{"query": "getThreadProjection"},
+			},
+			map[string]any{
+				"id": "wi-5", "runId": "run-1", "type": "subagent", "status": "completed",
+				"providerInstanceId": "codex", "result": "subagent done",
+			},
+		},
+		"runtimeRequests": []any{
+			map[string]any{"id": "req-9", "kind": "permission", "status": "pending", "prompt": "Allow push?"},
+		},
+	}
+
+	be, home := setupMockT3Backend(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Test snapshot via ObserveBackend so live_activity + t3_json + frame size are all exercised.
+	rows, err := be.List(ctx)
+	if err != nil || len(rows) == 0 {
+		t.Fatalf("List = (%d, %v)", len(rows), err)
+	}
+	var local string
+	for _, r := range rows {
+		if r.Labels[t3ThreadLabelKey] == "t3-active-1" {
+			local = r.Local
+		}
+	}
+	snap, rpcE := be.Snapshot(ctx, local, proto.BridgeScopeAll)
+	if rpcE != nil || snap == nil || snap.T3JSON == nil {
+		t.Fatalf("Snapshot failed: %+v %+v", snap, rpcE)
+	}
+
+	// Verify getThreadProjection sent explicit V2 fields + flags.
+	srv.mu.Lock()
+	if len(srv.projReqs) == 0 {
+		srv.mu.Unlock()
+		t.Fatal("expected getThreadProjection request")
+	}
+	req := srv.projReqs[len(srv.projReqs)-1]
+	srv.mu.Unlock()
+	if req["acceptPrunedOffWindowMessages"] != true || req["omitCheckpointFiles"] != true {
+		t.Fatalf("getThreadProjection missing V2 flags: %+v", req)
+	}
+	fields, _ := req["fields"].([]any)
+	if len(fields) != len(t3ProjectionFields) {
+		t.Fatalf("getThreadProjection fields = %v, want %v", fields, t3ProjectionFields)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal([]byte(*snap.T3JSON), &got); err != nil {
+		t.Fatalf("unmarshal t3_json: %v", err)
+	}
+	if got["schema_version"] != float64(2) {
+		t.Fatalf("schema_version = %v, want 2", got["schema_version"])
+	}
+	if got["status"] != "waiting" { // active run + pending runtimeRequest => waiting
+		t.Fatalf("status = %v, want waiting", got["status"])
+	}
+	if got["active_run_started_at"] != "2026-12-26T04:45:00Z" {
+		t.Fatalf("active_run_started_at = %v", got["active_run_started_at"])
+	}
+	if got["branch"] != "feat/t3-rich" || got["worktree_path"] != "/data01/wt-rich" || got["runtime_mode"] != "full-access" || got["interaction_mode"] != "default" {
+		t.Fatalf("missing V2 metadata fields: %+v", got)
+	}
+	msgs, _ := got["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("want exactly 2 real messages (no synthetic pending_request system message), got %d: %+v", len(msgs), msgs)
+	}
+	m0, _ := msgs[0].(map[string]any)
+	if m0["run_id"] != "run-1" || m0["created_at"] != "2026-12-26T04:00:00Z" {
+		t.Fatalf("message[0] metadata mismatch: %+v", m0)
+	}
+	atts, _ := m0["attachments"].([]any)
+	if len(atts) != 1 || atts[0].(map[string]any)["kind"] != "image" {
+		t.Fatalf("message[0] attachments mismatch: %+v", atts)
+	}
+	wis, _ := got["work_items"].([]any)
+	if len(wis) != 5 {
+		t.Fatalf("work_items len = %d, want 5: %+v", len(wis), wis)
+	}
+	cmdItem := wis[1].(map[string]any)
+	if cmdItem["type"] != "command_execution" || cmdItem["command"] != "go test ./..." || cmdItem["exit_code"] != float64(0) {
+		t.Fatalf("command_execution work_item mismatch: %+v", cmdItem)
+	}
+	dynItem := wis[3].(map[string]any)
+	if dynItem["type"] != "dynamic_tool" || dynItem["tool_name"] != "grep_search" {
+		t.Fatalf("dynamic_tool work_item mismatch: %+v", dynItem)
+	}
+	plans, _ := got["plans"].([]any)
+	if len(plans) != 2 {
+		t.Fatalf("plans len = %d, want 2", len(plans))
+	}
+	diffs, _ := got["turn_diffs"].([]any)
+	if len(diffs) != 1 || diffs[0].(map[string]any)["files_count"] != float64(2) || diffs[0].(map[string]any)["additions"] != float64(50) {
+		t.Fatalf("turn_diffs mismatch: %+v", diffs)
+	}
+
+	// Verify failed run derives status="failed" and error from turnItems error failure.message,
+	// and running without pending requests populates live_activity from running work_item.
+	srv.mu.Lock()
+	srv.projValue["runtimeRequests"] = []any{}
+	srv.mu.Unlock()
+	snapRun, rpcE := be.Snapshot(ctx, local, proto.BridgeScopeAll)
+	if rpcE != nil || snapRun == nil || snapRun.T3JSON == nil {
+		t.Fatalf("Snapshot running failed: %+v", rpcE)
+	}
+	var gotRun map[string]any
+	_ = json.Unmarshal([]byte(*snapRun.T3JSON), &gotRun)
+	if gotRun["status"] != "running" || gotRun["live_activity"] != "Running tool search" {
+		t.Fatalf("expected status=running & live_activity='Running tool search', got status=%v live_activity=%v", gotRun["status"], gotRun["live_activity"])
+	}
+
+	srv.mu.Lock()
+	srv.projValue["runs"] = []any{map[string]any{"id": "run-3", "status": "failed"}}
+	srv.projValue["turnItems"] = []any{
+		map[string]any{
+			"id": "err-1", "runId": "run-3", "type": "error", "status": "failed",
+			"failure": map[string]any{"class": "provider_error", "message": "upstream boom password=secretfail"},
+		},
+	}
+	srv.mu.Unlock()
+	respFail, err := be.t3WSClientFor(home, "/fake/t3").GetThreadProjection(ctx, "t3-active-1")
+	if err != nil {
+		t.Fatalf("GetThreadProjection failed run: %v", err)
+	}
+	if respFail.Thread.Status != "failed" || respFail.Error == nil || !strings.Contains(*respFail.Error, "upstream boom") {
+		t.Fatalf("failed run derivation mismatch: status=%q err=%v", respFail.Thread.Status, respFail.Error)
+	}
+	failJSON := buildT3SnapshotJSON(respFail)
+	if failJSON == nil || strings.Contains(*failJSON, "secretfail") {
+		t.Fatalf("failed run error leaked secret or nil json: %v", failJSON)
+	}
+}
+
 func TestT3WSV2ApplyShellChunks(t *testing.T) {
 	c := newT3WSClient(nil, "/tmp", "/fake/t3")
 	ready := false
@@ -644,13 +844,48 @@ func TestT3SnapshotJSONRedactionAllFields(t *testing.T) {
 			Status:             "running",
 			ProviderInstanceID: "codex",
 			Model:              "gpt-6.3",
+			Branch:             "feat/password=sec_branch_003",
+			WorktreePath:       "/tmp/wt/token=sec_wt_004",
 		},
-		Error: &errStr,
+		LiveActivity: "running password=sec_act_005",
+		Error:        &errStr,
 		Messages: []t3ThreadMessage{
 			{
 				ID:   "m1",
 				Role: "assistant",
 				Text: "key sk-proj-secret1234567890abcdef012345",
+				Attachments: []t3WireAttachment{
+					{Name: "file_password=sec_att_006.txt", Type: "file", MimeType: "text/plain"},
+				},
+			},
+		},
+		WorkItems: []t3WorkItem{
+			{
+				ID:       "w1",
+				Type:     "command_execution",
+				Status:   "completed",
+				Title:    "run password=sec_wititle_007",
+				ToolName: "tool password=sec_witool_008",
+				Command:  "curl -H 'Authorization: Bearer sec_wicmd_009'",
+				FilePath: "/etc/password=sec_wipath_010",
+				Detail:   "output password=sec_widetail_011",
+			},
+		},
+		Plans: []t3Plan{
+			{
+				ID:       "p1",
+				Kind:     "todo_list",
+				Status:   "active",
+				Title:    "plan password=sec_ptitle_012",
+				Markdown: "md password=sec_pmd_013",
+				Steps:    []t3PlanStep{{ID: "s1", Text: "step password=sec_pstep_014", Status: "running"}},
+			},
+		},
+		TurnDiffs: []t3TurnDiff{
+			{
+				RunID:      "r1",
+				FilesCount: 1,
+				Files:      []t3TurnDiffFile{{Path: "dir/password=sec_diff_015.go", Additions: 1}},
 			},
 		},
 		PendingRequests: []t3PendingRequest{
@@ -679,8 +914,10 @@ func TestT3SnapshotJSONRedactionAllFields(t *testing.T) {
 		t.Fatal("buildT3SnapshotJSON returned nil")
 	}
 	leaks := []string{
-		"sec_err_001", "sec_title_002", "sk-proj-secret1234567890abcdef012345",
-		"sec_prprompt_016", "sec_prreason_017", "sec_propt_018",
+		"sec_err_001", "sec_title_002", "sec_branch_003", "sec_wt_004", "sec_act_005",
+		"sk-proj-secret1234567890abcdef012345", "sec_att_006", "sec_wititle_007", "sec_witool_008",
+		"sec_wicmd_009", "sec_wipath_010", "sec_widetail_011", "sec_ptitle_012", "sec_pmd_013",
+		"sec_pstep_014", "sec_diff_015", "sec_prprompt_016", "sec_prreason_017", "sec_propt_018",
 		"sec_prwarn_019", "sec_qhdr_020", "sec_qtxt_021", "sec_qopt_022", "sec_qdesc_023",
 	}
 	for _, s := range leaks {
@@ -691,7 +928,7 @@ func TestT3SnapshotJSONRedactionAllFields(t *testing.T) {
 }
 
 func TestT3SnapshotCompactionLadderAndBridgeFrameLimit(t *testing.T) {
-	// Huge thread: 45 messages + pending request + streaming message.
+	// Huge thread: 45 messages + 45 work items + 8 plans + 12 diffs + pending request + streaming message.
 	resp := t3ThreadShowResponse{
 		Thread: t3ThreadEntry{
 			ThreadID:    "th-huge",
@@ -718,6 +955,37 @@ func TestT3SnapshotCompactionLadderAndBridgeFrameLimit(t *testing.T) {
 		Streaming: true,
 		Text:      "LATEST_STREAMING_MARKER\n```go\n" + strings.Repeat("line := true\n", 100) + "\n```",
 	})
+	for i := 0; i < 45; i++ {
+		runID := fmt.Sprintf("run-%d", i)
+		if i >= 42 {
+			runID = "run-latest"
+		}
+		resp.WorkItems = append(resp.WorkItems, t3WorkItem{
+			ID:     fmt.Sprintf("wi-%d", i),
+			RunID:  runID,
+			Type:   "command_execution",
+			Status: "completed",
+			Title:  fmt.Sprintf("cmd %d", i),
+			Detail: "```sh\n" + strings.Repeat("echo line\n", 300) + "\n```",
+		})
+	}
+	for i := 0; i < 8; i++ {
+		resp.Plans = append(resp.Plans, t3Plan{
+			ID:       fmt.Sprintf("p-%d", i),
+			RunID:    fmt.Sprintf("run-%d", i),
+			Kind:     "proposed_plan",
+			Status:   "active",
+			Markdown: "## Plan\n" + strings.Repeat("- item\n", 600),
+		})
+	}
+	for i := 0; i < 12; i++ {
+		resp.TurnDiffs = append(resp.TurnDiffs, t3TurnDiff{
+			RunID:      fmt.Sprintf("run-%d", i),
+			FilesCount: 3,
+			Additions:  30,
+			Files:      []t3TurnDiffFile{{Path: fmt.Sprintf("pkg/f%d.go", i), Additions: 30}},
+		})
+	}
 
 	got := buildT3SnapshotJSON(resp)
 	if got == nil {
