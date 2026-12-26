@@ -362,19 +362,13 @@ const (
 )
 
 // ValidGuardianMode reports whether m is a closed Guardian mode value.
-func ValidGuardianMode(m string) bool {
-	return m == GuardianModeResident || m == GuardianModeOnDemand
-}
+func ValidGuardianMode(m string) bool { return m == GuardianModeResident || m == GuardianModeOnDemand }
 
 // ValidGuardianFallbackReason reports whether r is a closed fallback reason token.
 func ValidGuardianFallbackReason(r string) bool {
 	switch r {
-	case GuardianFallbackReasonAPIError,
-		GuardianFallbackReasonRateLimited,
-		GuardianFallbackReasonQuotaExhausted,
-		GuardianFallbackReasonAuthError,
-		GuardianFallbackReasonLaunchFailed,
-		GuardianFallbackReasonProcessCrashed:
+	case GuardianFallbackReasonAPIError, GuardianFallbackReasonRateLimited, GuardianFallbackReasonQuotaExhausted,
+		GuardianFallbackReasonAuthError, GuardianFallbackReasonLaunchFailed, GuardianFallbackReasonProcessCrashed:
 		return true
 	}
 	return false

@@ -16,36 +16,19 @@ import (
 )
 
 const (
-	// DefaultGuardianCooldownMin / Max bound per-candidate failover cooldowns.
 	DefaultGuardianCooldownMin = 60 * time.Second
 	DefaultGuardianCooldownMax = 30 * time.Minute
 	maxGuardianHandoffBytes    = 8 * 1024
 )
 
 var (
-	// guardianStripEnvVars are removed from candidate env maps and actively
-	// unset via `env -u` when launching auto-pooled or zero-Keep guardians,
-	// because herdr-core overlays params.env onto spawn-hc's own environment.
-	guardianStripEnvVars = []string{
-		"SPAWN_KEEP_AGENT_SOCKET",
-		"KEEP_AGENT_SOCKET",
-		"ANTHROPIC_BASE_URL",
-		"ANTHROPIC_AUTH_TOKEN",
-		"ANTHROPIC_API_KEY",
-		"OPENAI_BASE_URL",
-		"OPENAI_API_KEY",
-	}
-	guardianKeepEnvVars = map[string]bool{
-		"SPAWN_KEEP_AGENT_SOCKET": true,
-		"KEEP_AGENT_SOCKET":       true,
-	}
-	guardianVendorPrefixes = []string{
-		"passthrough/", "ark/", "opensource/", "deepseek/", "google/", "anthropic/", "openai/", "volc-",
-	}
+	// Stripped via `env -u` on auto-pooled/zero-Keep launches (herdr-core overlays params.env).
+	guardianStripEnvVars       = []string{"SPAWN_KEEP_AGENT_SOCKET", "KEEP_AGENT_SOCKET", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_KEY"}
+	guardianKeepEnvVars        = map[string]bool{"SPAWN_KEEP_AGENT_SOCKET": true, "KEEP_AGENT_SOCKET": true}
+	guardianVendorPrefixes     = []string{"passthrough/", "ark/", "opensource/", "deepseek/", "google/", "anthropic/", "openai/", "volc-"}
 	defaultGuardianEngineOrder = []string{"claude", "agy", "codex"}
 )
 
-// GuardianCandidate configures one explicit fallback engine/model entry.
 type GuardianCandidate struct {
 	Engine  string            `json:"engine"`
 	Model   string            `json:"model,omitempty"`
@@ -55,7 +38,6 @@ type GuardianCandidate struct {
 	Env     map[string]string `json:"env,omitempty"`
 }
 
-// GuardianPoolReport is the read-only summary emitted by `doctor --json`.
 type GuardianPoolReport struct {
 	Enabled         bool     `json:"enabled"`
 	Mode            string   `json:"mode"`
@@ -67,27 +49,21 @@ type GuardianPoolReport struct {
 }
 
 type resolvedGuardianCandidate struct {
-	engine          string
-	model           string
-	profile         string
-	command         string
-	args            []string
-	env             map[string]string
-	home            string
-	claudeConfigDir string
-	codexDir        string
-	autoPooled      bool
-	primary         bool
+	engine, model, profile, command string
+	args                            []string
+	env                             map[string]string
+	home, claudeConfigDir, codexDir string
+	autoPooled, primary             bool
 }
 
+func (c resolvedGuardianCandidate) effectiveProfile() string { return cmp.Or(c.profile, "default") }
 func (c resolvedGuardianCandidate) key() string {
 	return c.engine + "\x00" + c.model + "\x00" + c.effectiveProfile()
 }
-
 func (c resolvedGuardianCandidate) label() string {
 	lbl := c.engine
 	if c.model != "" {
-		lbl = c.engine + "/" + c.model
+		lbl += "/" + c.model
 	}
 	if len(lbl) > proto.MaxGuardianCandidateLen {
 		return lbl[:proto.MaxGuardianCandidateLen]
@@ -95,18 +71,9 @@ func (c resolvedGuardianCandidate) label() string {
 	return lbl
 }
 
-func (c resolvedGuardianCandidate) effectiveProfile() string {
-	if c.profile != "" {
-		return c.profile
-	}
-	return "default"
-}
-
-// GuardianPoolSnapshot holds the resolved candidate pool and diagnostics.
 type GuardianPoolSnapshot struct {
-	Candidates      []resolvedGuardianCandidate
-	FilteredBanned  []string
-	RunnableEngines []string
+	Candidates                      []resolvedGuardianCandidate
+	FilteredBanned, RunnableEngines []string
 }
 
 func validGuardianModel(model string) bool {
@@ -121,8 +88,6 @@ func validGuardianModel(model string) bool {
 	return true
 }
 
-// isBannedGuardianModel enforces the centralized normalized denylist for
-// permanently retired/broken model channels while keeping active models usable.
 func isBannedGuardianModel(model string) bool {
 	raw := strings.ToLower(strings.TrimSpace(model))
 	if raw == "" {
@@ -136,8 +101,7 @@ func isBannedGuardianModel(model string) bool {
 		stripped = false
 		for _, p := range guardianVendorPrefixes {
 			if strings.HasPrefix(norm, p) {
-				norm = strings.TrimPrefix(norm, p)
-				stripped = true
+				norm, stripped = strings.TrimPrefix(norm, p), true
 			}
 		}
 	}
@@ -145,51 +109,35 @@ func isBannedGuardianModel(model string) bool {
 	if strings.HasPrefix(raw, "opensource/") && (strings.Contains(norm, "deepseek-v4-1-flash") || strings.Contains(norm, "deepseek-v4p1-flash")) {
 		return true
 	}
-	switch {
-	case strings.Contains(norm, "kimi"):
-		return true
-	case strings.HasPrefix(norm, "glm-5-4"), strings.HasPrefix(norm, "glm-5p4"):
-		return true
-	case norm == "gemini-4-carbon-high":
-		return true
-	case norm == "seed-evolving":
-		return true
-	case norm == "deepseek-v4-1-flash-261017":
-		return true
-	case norm == "deepseek-v4-pro":
-		return true
-	case strings.HasPrefix(norm, "grok-4-7"):
-		return true
-	}
-	return false
+	return strings.Contains(norm, "kimi") || strings.HasPrefix(norm, "glm-5-4") || strings.HasPrefix(norm, "glm-5p4") || strings.HasPrefix(norm, "grok-4-7") ||
+		norm == "gemini-4-carbon-high" || norm == "seed-evolving" || norm == "deepseek-v4-1-flash-261017" || norm == "deepseek-v4-pro"
 }
 
-func validateGuardianEnv(prefix string, env map[string]string, zeroKeep bool) error {
+func validateGuardianEntry(pfx, engine, model, profile, cmd string, env map[string]string, reqEngine, zeroKeep bool) error {
+	switch {
+	case (reqEngine && engine == "") || (engine != "" && !proto.ValidEngine(engine)):
+		return fmt.Errorf("%s.engine %q is invalid", pfx, engine)
+	case model != "" && !validGuardianModel(model):
+		return fmt.Errorf("%s.model %q is invalid", pfx, model)
+	case profile != "" && profile != "default" && !proto.ValidExecutionProfile(profile):
+		return fmt.Errorf("%s.profile %q is invalid", pfx, profile)
+	case cmd != "" && (strings.ContainsRune(cmd, 0) || (strings.Contains(cmd, "/") && (!filepath.IsAbs(cmd) || filepath.Clean(cmd) != cmd || cmd == "/"))):
+		return fmt.Errorf("%s.command %q is invalid", pfx, cmd)
+	}
 	for k, v := range env {
 		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, 0) {
-			return fmt.Errorf("%s.env contains invalid key or value", prefix)
+			return fmt.Errorf("%s.env contains invalid key or value", pfx)
 		}
-		u := strings.ToUpper(k)
-		if strings.Contains(u, "DATABASE_URL") || u == "PGPASSWORD" || u == "PGPASSFILE" {
-			return fmt.Errorf("%s.env forbids database variable %s", prefix, k)
-		}
-		if zeroKeep && guardianKeepEnvVars[u] {
-			return fmt.Errorf("%s.env forbids Keep variable %s on zero-Keep node", prefix, k)
+		if u := strings.ToUpper(k); strings.Contains(u, "DATABASE_URL") || u == "PGPASSWORD" || u == "PGPASSFILE" {
+			return fmt.Errorf("%s.env forbids database variable %s", pfx, k)
+		} else if zeroKeep && guardianKeepEnvVars[u] {
+			return fmt.Errorf("%s.env forbids Keep variable %s on zero-Keep node", pfx, k)
 		}
 	}
 	return nil
 }
 
-func validateGuardianCommand(prefix, cmd string) error {
-	cleanAbs := func(p string) bool { return filepath.IsAbs(p) && filepath.Clean(p) == p && p != "/" }
-	if cmd != "" && (strings.ContainsRune(cmd, 0) || (strings.Contains(cmd, "/") && !cleanAbs(cmd))) {
-		return fmt.Errorf("%s.command %q is invalid", prefix, cmd)
-	}
-	return nil
-}
-
-// ValidateGuardianConfigForNode validates Guardian syntax, paths, fallback entries,
-// backoff/cooldown bounds, zero-DB env, and (when zeroKeep is true) zero-Keep env.
+// ValidateGuardianConfigForNode validates Guardian config and enforces zero-Keep env rules.
 func ValidateGuardianConfigForNode(g *GuardianConfig, zeroKeep bool) error {
 	if g == nil {
 		return nil
@@ -198,12 +146,6 @@ func ValidateGuardianConfigForNode(g *GuardianConfig, zeroKeep bool) error {
 	switch {
 	case g.Mode != "" && !proto.ValidGuardianMode(g.Mode):
 		return fmt.Errorf("guardian.mode %q is invalid", g.Mode)
-	case g.Engine != "" && !proto.ValidEngine(g.Engine):
-		return fmt.Errorf("guardian.engine %q is invalid", g.Engine)
-	case g.Profile != "" && g.Profile != "default" && !proto.ValidExecutionProfile(g.Profile):
-		return fmt.Errorf("guardian.profile %q is invalid", g.Profile)
-	case g.Model != "" && !validGuardianModel(g.Model):
-		return fmt.Errorf("guardian.model %q is invalid", g.Model)
 	case g.Enabled && g.Engine == "" && g.Command == "" && g.AdoptSessionID == "":
 		return errors.New("guardian.engine is required when guardian is enabled")
 	case (g.Workdir != "" && !cleanAbs(g.Workdir)) || (g.CharterFile != "" && !cleanAbs(g.CharterFile)):
@@ -215,10 +157,7 @@ func ValidateGuardianConfigForNode(g *GuardianConfig, zeroKeep bool) error {
 	case len(g.Fallbacks) > proto.MaxGuardianCandidates:
 		return fmt.Errorf("guardian.fallbacks exceeds %d entries", proto.MaxGuardianCandidates)
 	}
-	if err := validateGuardianCommand("guardian", g.Command); err != nil {
-		return err
-	}
-	if err := validateGuardianEnv("guardian", g.Env, zeroKeep); err != nil {
+	if err := validateGuardianEntry("guardian", g.Engine, g.Model, g.Profile, g.Command, g.Env, false, zeroKeep); err != nil {
 		return err
 	}
 	for i, eng := range g.EngineOrder {
@@ -227,20 +166,7 @@ func ValidateGuardianConfigForNode(g *GuardianConfig, zeroKeep bool) error {
 		}
 	}
 	for i, fb := range g.Fallbacks {
-		pfx := fmt.Sprintf("guardian.fallbacks[%d]", i)
-		if !proto.ValidEngine(fb.Engine) {
-			return fmt.Errorf("%s.engine %q is invalid", pfx, fb.Engine)
-		}
-		if fb.Model != "" && !validGuardianModel(fb.Model) {
-			return fmt.Errorf("%s.model %q is invalid", pfx, fb.Model)
-		}
-		if fb.Profile != "" && fb.Profile != "default" && !proto.ValidExecutionProfile(fb.Profile) {
-			return fmt.Errorf("%s.profile %q is invalid", pfx, fb.Profile)
-		}
-		if err := validateGuardianCommand(pfx, fb.Command); err != nil {
-			return err
-		}
-		if err := validateGuardianEnv(pfx, fb.Env, zeroKeep); err != nil {
+		if err := validateGuardianEntry(fmt.Sprintf("guardian.fallbacks[%d]", i), fb.Engine, fb.Model, fb.Profile, fb.Command, fb.Env, true, zeroKeep); err != nil {
 			return err
 		}
 	}
@@ -254,26 +180,20 @@ func guardianModeOf(cfg *GuardianConfig) string {
 	return proto.GuardianModeResident
 }
 
-func guardianAutoPoolEnabled(cfg *GuardianConfig) bool {
-	return cfg == nil || cfg.AutoPool == nil || *cfg.AutoPool
-}
-
 func resolveGuardianEngineHome(engine, profile string, homes map[string]string) (home, claudeCfg, codexDir string) {
 	if len(homes) == 0 {
 		return "", "", ""
 	}
+	key := engine
 	if profile != "" && profile != "default" {
-		home = strings.TrimSpace(homes[engine+":"+profile])
-	} else {
-		home = strings.TrimSpace(homes[engine])
+		key = engine + ":" + profile
 	}
-	if home == "" {
+	if home = strings.TrimSpace(homes[key]); home == "" {
 		return "", "", ""
 	}
-	switch {
-	case claudeEngine(engine):
+	if claudeEngine(engine) {
 		claudeCfg, _ = ClaudeConfigDir(home)
-	case codexEngine(engine):
+	} else if codexEngine(engine) {
 		if fi, err := os.Stat(filepath.Join(home, "sessions")); err == nil && fi.IsDir() {
 			codexDir = home
 		} else {
@@ -284,72 +204,53 @@ func resolveGuardianEngineHome(engine, profile string, homes map[string]string) 
 }
 
 func orderedGuardianEngines(cfg *GuardianConfig, models map[string][]string) []string {
-	seen := map[string]bool{}
-	var out []string
-	add := func(eng string) {
-		if eng != "" && !seen[eng] && len(models[eng]) > 0 {
-			seen[eng] = true
-			out = append(out, eng)
+	seen, out := map[string]bool{}, []string(nil)
+	add := func(e string) {
+		if e != "" && !seen[e] && len(models[e]) > 0 {
+			seen[e], out = true, append(out, e)
 		}
 	}
 	if cfg != nil && len(cfg.EngineOrder) > 0 {
-		for _, eng := range cfg.EngineOrder {
-			add(eng)
+		for _, e := range cfg.EngineOrder {
+			add(e)
 		}
 	} else {
-		if cfg != nil && cfg.Engine != "" {
+		if cfg != nil {
 			add(cfg.Engine)
 		}
-		for _, eng := range defaultGuardianEngineOrder {
-			add(eng)
+		for _, e := range defaultGuardianEngineOrder {
+			add(e)
 		}
 	}
 	rest := make([]string, 0, len(models))
-	for eng := range models {
-		if !seen[eng] && len(models[eng]) > 0 {
-			rest = append(rest, eng)
+	for e := range models {
+		if !seen[e] && len(models[e]) > 0 {
+			rest = append(rest, e)
 		}
 	}
 	sort.Strings(rest)
-	for _, eng := range rest {
-		add(eng)
+	for _, e := range rest {
+		add(e)
 	}
 	return out
 }
 
-// ResolveGuardianCandidates deterministically builds the node-local Guardian
-// candidate pool: primary -> explicit fallbacks -> auto-pooled local models in
-// exact configured slice order, deduplicated by (engine, model, profile) and
-// capped at proto.MaxGuardianCandidates (16).
-func ResolveGuardianCandidates(
-	cfg *GuardianConfig,
-	agentEngines map[string]string,
-	agentEngineModels map[string][]string,
-	agentEngineHomes map[string]string,
-	gatePath string,
-	zeroKeep bool,
-) GuardianPoolSnapshot {
+// ResolveGuardianCandidates builds the deterministic local candidate pool:
+// primary -> explicit fallbacks -> auto-pooled node models in slice order.
+func ResolveGuardianCandidates(cfg *GuardianConfig, agentEngines map[string]string, agentEngineModels map[string][]string, agentEngineHomes map[string]string, gatePath string, zeroKeep bool) GuardianPoolSnapshot {
 	var snap GuardianPoolSnapshot
 	if cfg == nil {
 		return snap
 	}
-	wp := WorkerPath(gatePath)
-	seen := map[string]bool{}
-	bannedSeen := map[string]bool{}
-	runnableSeen := map[string]bool{}
-	recordBanned := func(eng, model string) {
-		lbl := eng + "/" + model
-		if !bannedSeen[lbl] {
-			bannedSeen[lbl] = true
-			snap.FilteredBanned = append(snap.FilteredBanned, lbl)
-		}
-	}
-	addCand := func(c resolvedGuardianCandidate) {
-		if len(snap.Candidates) >= proto.MaxGuardianCandidates {
+	wp, seen, banned, runSeen := WorkerPath(gatePath), map[string]bool{}, map[string]bool{}, map[string]bool{}
+	add := func(c resolvedGuardianCandidate) {
+		if c.model != "" && isBannedGuardianModel(c.model) {
+			if lbl := c.engine + "/" + c.model; !banned[lbl] {
+				banned[lbl], snap.FilteredBanned = true, append(snap.FilteredBanned, lbl)
+			}
 			return
 		}
-		k := c.key()
-		if seen[k] {
+		if len(snap.Candidates) >= proto.MaxGuardianCandidates || seen[c.key()] {
 			return
 		}
 		home, claudeCfg, codexDir := resolveGuardianEngineHome(c.engine, c.profile, agentEngineHomes)
@@ -357,60 +258,26 @@ func ResolveGuardianCandidates(
 			return
 		}
 		c.home, c.claudeConfigDir, c.codexDir = home, claudeCfg, codexDir
-		seen[k] = true
-		snap.Candidates = append(snap.Candidates, c)
-		if c.engine != "" && !runnableSeen[c.engine] {
-			runnableSeen[c.engine] = true
-			snap.RunnableEngines = append(snap.RunnableEngines, c.engine)
+		seen[c.key()], snap.Candidates = true, append(snap.Candidates, c)
+		if c.engine != "" && !runSeen[c.engine] {
+			runSeen[c.engine], snap.RunnableEngines = true, append(snap.RunnableEngines, c.engine)
 		}
 	}
 	if cfg.Engine != "" || cfg.Command != "" {
-		if cfg.Model != "" && isBannedGuardianModel(cfg.Model) {
-			recordBanned(cfg.Engine, cfg.Model)
-		} else {
-			addCand(resolvedGuardianCandidate{
-				engine:  cfg.Engine,
-				model:   cfg.Model,
-				profile: cfg.Profile,
-				command: cfg.Command,
-				args:    slices.Clone(cfg.Args),
-				env:     maps.Clone(cfg.Env),
-				primary: true,
-			})
-		}
+		add(resolvedGuardianCandidate{engine: cfg.Engine, model: cfg.Model, profile: cfg.Profile, command: cfg.Command, args: slices.Clone(cfg.Args), env: maps.Clone(cfg.Env), primary: true})
 	}
 	for _, fb := range cfg.Fallbacks {
-		if fb.Model != "" && isBannedGuardianModel(fb.Model) {
-			recordBanned(fb.Engine, fb.Model)
-			continue
-		}
-		addCand(resolvedGuardianCandidate{
-			engine:  fb.Engine,
-			model:   fb.Model,
-			profile: fb.Profile,
-			command: fb.Command,
-			args:    slices.Clone(fb.Args),
-			env:     maps.Clone(fb.Env),
-		})
+		add(resolvedGuardianCandidate{engine: fb.Engine, model: fb.Model, profile: fb.Profile, command: fb.Command, args: slices.Clone(fb.Args), env: maps.Clone(fb.Env)})
 	}
-	if guardianAutoPoolEnabled(cfg) {
+	if cfg.AutoPool == nil || *cfg.AutoPool {
 		for _, eng := range orderedGuardianEngines(cfg, agentEngineModels) {
 			if _, err := ResolveEngine(eng, strings.TrimSpace(agentEngines[eng]), wp); err != nil {
 				continue
 			}
 			for _, model := range agentEngineModels[eng] {
-				if !validGuardianModel(model) {
-					continue
+				if validGuardianModel(model) {
+					add(resolvedGuardianCandidate{engine: eng, model: model, autoPooled: true})
 				}
-				if isBannedGuardianModel(model) {
-					recordBanned(eng, model)
-					continue
-				}
-				addCand(resolvedGuardianCandidate{
-					engine:     eng,
-					model:      model,
-					autoPooled: true,
-				})
 			}
 		}
 	}
@@ -419,65 +286,36 @@ func ResolveGuardianCandidates(
 }
 
 // BuildGuardianPoolReport returns the read-only doctor summary for cfg.
-func BuildGuardianPoolReport(
-	cfg *GuardianConfig,
-	agentEngines map[string]string,
-	agentEngineModels map[string][]string,
-	agentEngineHomes map[string]string,
-	gatePath string,
-	zeroKeep bool,
-) *GuardianPoolReport {
+func BuildGuardianPoolReport(cfg *GuardianConfig, agentEngines map[string]string, agentEngineModels map[string][]string, agentEngineHomes map[string]string, gatePath string, zeroKeep bool) *GuardianPoolReport {
 	if cfg == nil {
 		return nil
 	}
 	snap := ResolveGuardianCandidates(cfg, agentEngines, agentEngineModels, agentEngineHomes, gatePath, zeroKeep)
-	labels := make([]string, 0, len(snap.Candidates))
-	for _, c := range snap.Candidates {
-		labels = append(labels, c.label())
+	labels := make([]string, len(snap.Candidates))
+	for i, c := range snap.Candidates {
+		labels[i] = c.label()
 	}
-	primary := ""
-	if cfg.Engine != "" {
-		primary = cfg.Engine
-		if cfg.Model != "" {
-			primary += "/" + cfg.Model
-		}
+	primary := cfg.Engine
+	if cfg.Engine != "" && cfg.Model != "" {
+		primary += "/" + cfg.Model
 	}
-	return &GuardianPoolReport{
-		Enabled:         cfg.Enabled,
-		Mode:            guardianModeOf(cfg),
-		ZeroKeep:        zeroKeep,
-		Primary:         primary,
-		Candidates:      labels,
-		FilteredBanned:  snap.FilteredBanned,
-		RunnableEngines: snap.RunnableEngines,
-	}
-}
-
-func argsContainModelFlag(args []string) bool {
-	for _, a := range args {
-		if a == "--model" || a == "-m" || strings.HasPrefix(a, "--model=") {
-			return true
-		}
-	}
-	return false
+	return &GuardianPoolReport{Enabled: cfg.Enabled, Mode: guardianModeOf(cfg), ZeroKeep: zeroKeep, Primary: primary, Candidates: labels, FilteredBanned: snap.FilteredBanned, RunnableEngines: snap.RunnableEngines}
 }
 
 func replaceOrInjectModelArg(base []string, model string) []string {
-	out := make([]string, 0, len(base)+2)
-	skipNext := false
+	out, skip := make([]string, 0, len(base)+2), false
 	for _, a := range base {
-		if skipNext {
-			skipNext = false
+		if skip {
+			skip = false
 			continue
 		}
 		if a == "--model" || a == "-m" {
-			skipNext = true
+			skip = true
 			continue
 		}
-		if strings.HasPrefix(a, "--model=") {
-			continue
+		if !strings.HasPrefix(a, "--model=") {
+			out = append(out, a)
 		}
-		out = append(out, a)
 	}
 	if model != "" {
 		return append([]string{"--model", model}, out...)
@@ -485,43 +323,13 @@ func replaceOrInjectModelArg(base []string, model string) []string {
 	return out
 }
 
-func defaultArgsForEngine(engine, model string) []string {
-	var args []string
-	if model != "" {
-		args = append(args, "--model", model)
-	}
-	switch {
-	case claudeEngine(engine):
-		args = append(args, "--allow-dangerously-skip-permissions", "--settings", `{"skipDangerousModePermissionPrompt":true}`)
-	case agyEngine(engine):
-		args = append(args, "--dangerously-skip-permissions")
-	}
-	return args
-}
-
-func resolveEnvUnsetBinary(gatePath string) string {
-	if p, err := lookEngine("env", WorkerPath(gatePath)); err == nil && p != "" {
-		return p
-	}
-	return "/usr/bin/env"
-}
-
-func buildGuardianLaunch(
-	cfg *GuardianConfig,
-	cand resolvedGuardianCandidate,
-	agentEngines map[string]string,
-	gatePath string,
-	zeroKeep bool,
-	node, charterPath, handoffPath, agentID, sessionID string,
-) (argv []string, env map[string]string, err error) {
-	wp := WorkerPath(gatePath)
-	var bin string
-	switch {
-	case cand.command != "":
+func buildGuardianLaunch(cfg *GuardianConfig, cand resolvedGuardianCandidate, agentEngines map[string]string, gatePath string, zeroKeep bool, node, charterPath, handoffPath, agentID, sessionID string) ([]string, map[string]string, error) {
+	wp, bin, err := WorkerPath(gatePath), "", error(nil)
+	if cand.command != "" {
 		bin, err = ResolveEngine(cmp.Or(cand.engine, "guardian"), cand.command, wp)
-	case cand.engine == "":
+	} else if cand.engine == "" {
 		err = errors.New("guardian: engine not configured")
-	default:
+	} else {
 		bin, err = ResolveEngine(cand.engine, strings.TrimSpace(agentEngines[cand.engine]), wp)
 	}
 	if err != nil {
@@ -529,35 +337,37 @@ func buildGuardianLaunch(
 	}
 	var args []string
 	switch {
-	case cand.primary && cfg.Command != "" && len(cfg.Args) > 0 && !argsContainModelFlag(cfg.Args):
+	case cand.primary && cfg.Command != "" && len(cfg.Args) > 0 && !slices.ContainsFunc(cfg.Args, func(a string) bool { return a == "--model" || a == "-m" || strings.HasPrefix(a, "--model=") }):
 		args = slices.Clone(cfg.Args)
 	case len(cand.args) > 0:
 		args = replaceOrInjectModelArg(cand.args, cand.model)
 	case cand.engine == cfg.Engine && len(cfg.Args) > 0:
 		args = replaceOrInjectModelArg(cfg.Args, cand.model)
 	default:
-		args = defaultArgsForEngine(cand.engine, cand.model)
+		if cand.model != "" {
+			args = append(args, "--model", cand.model)
+		}
+		if claudeEngine(cand.engine) {
+			args = append(args, "--allow-dangerously-skip-permissions", "--settings", `{"skipDangerousModePermissionPrompt":true}`)
+		} else if agyEngine(cand.engine) {
+			args = append(args, "--dangerously-skip-permissions")
+		}
 	}
-	env = map[string]string{}
+	env, stripEnv := map[string]string{}, cand.autoPooled || zeroKeep
 	if !cand.autoPooled {
 		maps.Copy(env, cand.env)
 	}
-	stripEnv := cand.autoPooled || zeroKeep
 	if stripEnv {
 		for _, k := range guardianStripEnvVars {
 			delete(env, k)
 		}
 	}
-	if cand.home != "" && (cand.autoPooled || !cand.primary || zeroKeep) {
+	if cand.home != "" && (cand.autoPooled || !cand.primary || zeroKeep || cand.profile != "") {
 		env["HOME"] = cand.home
-		if _, ok := env["XDG_CONFIG_HOME"]; !ok {
-			env["XDG_CONFIG_HOME"] = filepath.Join(cand.home, ".config")
-		}
-		if _, ok := env["XDG_CACHE_HOME"]; !ok {
-			env["XDG_CACHE_HOME"] = filepath.Join(cand.home, ".cache")
-		}
-		if _, ok := env["XDG_DATA_HOME"]; !ok {
-			env["XDG_DATA_HOME"] = filepath.Join(cand.home, ".local", "share")
+		for k, rel := range map[string]string{"XDG_CONFIG_HOME": ".config", "XDG_CACHE_HOME": ".cache", "XDG_DATA_HOME": ".local/share"} {
+			if _, ok := env[k]; !ok {
+				env[k] = filepath.Join(cand.home, rel)
+			}
 		}
 		if cand.claudeConfigDir != "" {
 			env["CLAUDE_CONFIG_DIR"] = cand.claudeConfigDir
@@ -567,57 +377,47 @@ func buildGuardianLaunch(
 		}
 	}
 	applyClaudeEnvDefaults(env, cand.engine, bin)
-	env["SPAWN_NODE_NAME"] = node
-	env["SPAWN_GUARDIAN_CHARTER"] = charterPath
-	env["SPAWN_AGENT_ID"] = agentID
-	env["SPAWN_SESSION_ID"] = sessionID
+	env["SPAWN_NODE_NAME"], env["SPAWN_GUARDIAN_CHARTER"], env["SPAWN_AGENT_ID"], env["SPAWN_SESSION_ID"] = node, charterPath, agentID, sessionID
 	if cand.model != "" {
 		env["SPAWN_GUARDIAN_MODEL"] = cand.model
 	}
 	if handoffPath != "" {
 		env["SPAWN_GUARDIAN_HANDOFF"] = handoffPath
 	}
-	argv = append([]string{bin}, args...)
+	argv := append([]string{bin}, args...)
 	if stripEnv {
+		envBin := "/usr/bin/env"
+		if p, lerr := lookEngine("env", wp); lerr == nil && p != "" {
+			envBin = p
+		}
 		prefix := make([]string, 0, 2+len(guardianStripEnvVars)*2)
-		prefix = append(prefix, resolveEnvUnsetBinary(gatePath))
+		prefix = append(prefix, envBin)
 		for _, k := range guardianStripEnvVars {
 			prefix = append(prefix, "-u", k)
 		}
-		prefix = append(prefix, "--")
-		argv = append(prefix, argv...)
+		argv = append(append(prefix, "--"), argv...)
 	}
 	return argv, env, nil
 }
 
-func guardianQuotaFamily(engine, model string) string {
-	switch {
-	case agyEngine(engine):
-		lo := strings.ToLower(model)
-		switch {
-		case strings.Contains(lo, "gemini"):
-			return "gemini"
-		case strings.Contains(lo, "claude"), strings.Contains(lo, "gpt"):
-			return "claude_gpt"
-		}
-	case codexEngine(engine):
-		return "codex"
-	}
-	return ""
-}
-
-// quotaExhaustedForCandidate checks LocalQuotaBeat for exact (engine, profile, family).
-// Missing entries (including codex, which currently has no local collector) fail open.
-// When both 5h and weekly windows hit 0%, the cooldown waits until max(fiveHourReset, weeklyReset).
-// LocalQuotaBeat.ResetAtMs itself retains its existing earliest-reset semantics untouched.
+// quotaExhaustedForCandidate checks exact (engine, profile, family) windows;
+// missing entries (incl. codex) fail open and dual 0% windows wait for max reset.
 func quotaExhaustedForCandidate(c resolvedGuardianCandidate, quotas []proto.LocalQuotaBeat, now time.Time) (bool, time.Time) {
-	family := guardianQuotaFamily(c.engine, c.model)
+	family := ""
+	if agyEngine(c.engine) {
+		if lo := strings.ToLower(c.model); strings.Contains(lo, "gemini") {
+			family = "gemini"
+		} else if strings.Contains(lo, "claude") || strings.Contains(lo, "gpt") {
+			family = "claude_gpt"
+		}
+	} else if codexEngine(c.engine) {
+		family = "codex"
+	}
 	if family == "" || len(quotas) == 0 {
 		return false, time.Time{}
 	}
-	nowMs := now.UnixMilli()
-	prof := c.effectiveProfile()
-	pickFuture := func(p *int64) int64 {
+	nowMs, prof := now.UnixMilli(), c.effectiveProfile()
+	fut := func(p *int64) int64 {
 		if p != nil && *p > nowMs {
 			return *p
 		}
@@ -628,30 +428,26 @@ func quotaExhaustedForCandidate(c resolvedGuardianCandidate, quotas []proto.Loca
 			continue
 		}
 		if q.Disabled {
-			reset := max(pickFuture(q.FiveHourResetAtMs), pickFuture(q.WeeklyResetAtMs), pickFuture(q.ResetAtMs))
-			if reset > 0 {
-				return true, time.UnixMilli(reset)
+			if r := max(fut(q.FiveHourResetAtMs), fut(q.WeeklyResetAtMs), fut(q.ResetAtMs)); r > 0 {
+				return true, time.UnixMilli(r)
 			}
 			return true, now.Add(DefaultGuardianCooldownMin)
 		}
-		fiveZero := q.FiveHourPct != nil && *q.FiveHourPct == 0
-		weekZero := q.WeeklyPct != nil && *q.WeeklyPct == 0
-		remZero := q.RemainingPct != nil && *q.RemainingPct == 0
-		if !fiveZero && !weekZero && !remZero {
+		z5, zw, zr := q.FiveHourPct != nil && *q.FiveHourPct == 0, q.WeeklyPct != nil && *q.WeeklyPct == 0, q.RemainingPct != nil && *q.RemainingPct == 0
+		if !z5 && !zw && !zr {
 			return false, time.Time{}
 		}
+		r5, rw := cmp.Or(fut(q.FiveHourResetAtMs), fut(q.ResetAtMs)), cmp.Or(fut(q.WeeklyResetAtMs), fut(q.ResetAtMs))
 		var untilMs int64
 		switch {
-		case fiveZero && weekZero:
-			r5 := cmp.Or(pickFuture(q.FiveHourResetAtMs), pickFuture(q.ResetAtMs))
-			rw := cmp.Or(pickFuture(q.WeeklyResetAtMs), pickFuture(q.ResetAtMs))
+		case z5 && zw:
 			untilMs = max(r5, rw)
-		case fiveZero:
-			untilMs = cmp.Or(pickFuture(q.FiveHourResetAtMs), pickFuture(q.ResetAtMs))
-		case weekZero:
-			untilMs = cmp.Or(pickFuture(q.WeeklyResetAtMs), pickFuture(q.ResetAtMs))
+		case z5:
+			untilMs = r5
+		case zw:
+			untilMs = rw
 		default:
-			untilMs = max(pickFuture(q.ResetAtMs), pickFuture(q.FiveHourResetAtMs), pickFuture(q.WeeklyResetAtMs))
+			untilMs = max(fut(q.ResetAtMs), fut(q.FiveHourResetAtMs), fut(q.WeeklyResetAtMs))
 		}
 		if untilMs > nowMs {
 			return true, time.UnixMilli(untilMs)

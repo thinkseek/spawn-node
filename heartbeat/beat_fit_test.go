@@ -41,40 +41,30 @@ func TestBeatFitsAgreesWithBuildBeatWithoutEffects(t *testing.T) {
 }
 
 func TestGuardianCandidatesTrimmedBeforeDisksAndQuotas(t *testing.T) {
-	p := 50
+	p, cands := 50, make([]string, 8)
+	for i := range cands {
+		cands[i] = fmt.Sprintf("claude/model-padding-%02d-%090d", i, i)
+	}
 	h := newHarness(t, opts{script: `sleep 300`, cfg: func(c *Config) {
 		c.GuardianReport = func() *proto.GuardianBeat {
-			cands := make([]string, 0, 8)
-			for i := range 8 {
-				cands = append(cands, fmt.Sprintf("claude/model-padding-%02d-%090d", i, i))
-			}
-			return &proto.GuardianBeat{
-				Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident,
-				Engine: "claude", Model: "model-a", PoolSize: 8, HealthyCandidates: 8, Candidates: cands,
-			}
+			return &proto.GuardianBeat{Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident, Engine: "claude", Model: "model-a", PoolSize: 8, HealthyCandidates: 8, Candidates: cands}
 		}
 		c.LocalQuotasReport = func() []proto.LocalQuotaBeat {
 			return []proto.LocalQuotaBeat{{Engine: "agy", Profile: "default", Family: "gemini", RemainingPct: &p, ProbedAtMs: 1795600000000}}
 		}
 	}})
 	defer h.mgr.StopAll()
-	pools := proto.Pools{}
-	for i := range 48 {
-		pools = append(pools, proto.Pool{Name: fmt.Sprintf("pool_pad_%03d_xxxxxxxxxxxxxxxxxxxx", i), Free: 1, Total: 1})
+	pools := make(proto.Pools, 48)
+	for i := range pools {
+		pools[i] = proto.Pool{Name: fmt.Sprintf("pool_pad_%03d_xxxxxxxxxxxxxxxxxxxx", i), Free: 1, Total: 1}
 	}
 	h.loop.SetSpecPools(h.loop.Spec(), pools)
 	raw, fits, err := h.loop.BuildBeat(proto.EdgeTimer)
 	if err != nil || !fits {
-		t.Fatalf("BuildBeat = (fits=%v, err=%v), len=%d", fits, err, len(raw))
+		t.Fatalf("BuildBeat=(fits=%v err=%v len=%d)", fits, err, len(raw))
 	}
 	got, err := proto.ParseHeartbeat(raw)
-	if err != nil {
-		t.Fatalf("ParseHeartbeat: %v", err)
-	}
-	if got.Guardian == nil || len(got.Guardian.Candidates) != 0 || got.Guardian.PoolSize != 8 {
-		t.Fatalf("expected guardian.candidates trimmed while keeping pool_size=8, got %+v", got.Guardian)
-	}
-	if len(got.LocalQuotas) != 1 {
-		t.Fatalf("guardian.candidates must be trimmed before local_quotas, got %+v", got.LocalQuotas)
+	if err != nil || got.Guardian == nil || len(got.Guardian.Candidates) != 0 || got.Guardian.PoolSize != 8 || len(got.LocalQuotas) != 1 {
+		t.Fatalf("trim order failed: err=%v g=%+v quotas=%+v", err, got.Guardian, got.LocalQuotas)
 	}
 }

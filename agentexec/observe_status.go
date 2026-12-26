@@ -61,17 +61,10 @@ func apiErrorActivity(text string) string {
 	return ""
 }
 
-// classifyGuardianAPIFault inspects bounded raw (unsummarized) screen and
-// transcript tail text and returns a closed 6-value GuardianFallbackReason
-// plus any trusted Retry-After/Resets-in wait duration.
-func classifyGuardianAPIFault(rawScreen, rawTail string, now func() time.Time) (reason string, retryAfter time.Duration, retryTrusted bool) {
-	combined := rawScreen
-	if rawTail != "" {
-		if combined != "" {
-			combined += "\n"
-		}
-		combined += rawTail
-	}
+// classifyGuardianAPIFault maps bounded raw screen/transcript text to a closed
+// 6-value GuardianFallbackReason plus any trusted retry wait duration.
+func classifyGuardianAPIFault(rawScreen, rawTail string, now func() time.Time) (string, time.Duration, bool) {
+	combined := strings.TrimSpace(rawScreen + "\n" + rawTail)
 	if len(combined) > 16<<10 {
 		combined = combined[len(combined)-(16<<10):]
 	}
@@ -89,13 +82,13 @@ func classifyGuardianAPIFault(rawScreen, rawTail string, now func() time.Time) (
 	}
 	lo := strings.ToLower(combined)
 	switch {
-	case strings.Contains(lo, "insufficient balance"), strings.Contains(lo, "api error: 402"), strings.Contains(lo, "quota_exhausted"), strings.Contains(lo, "quota reached"), strings.Contains(lo, "insufficient_quota"):
+	case hasAnySubstr(lo, []string{"insufficient balance", "api error: 402", "quota_exhausted", "quota reached", "insufficient_quota"}):
 		n, trusted := keepRetryWindowTrusted(combined, now, 0)
 		return proto.GuardianFallbackReasonQuotaExhausted, time.Duration(n) * time.Second, trusted
-	case strings.Contains(lo, "rate_limit"), strings.Contains(lo, "rate limit exceeded"), strings.Contains(lo, "too many requests"), strings.Contains(lo, "resource_exhausted"), strings.Contains(lo, "api error: 429"):
+	case hasAnySubstr(lo, []string{"rate_limit", "rate limit exceeded", "too many requests", "resource_exhausted", "api error: 429"}):
 		n, trusted := keepRetryWindowTrusted(combined, now, 0)
 		return proto.GuardianFallbackReasonRateLimited, time.Duration(n) * time.Second, trusted
-	case strings.Contains(lo, "api error: 403"), strings.Contains(lo, "api error: 401"), strings.Contains(lo, "authentication_error"), strings.Contains(lo, "invalid x-api-key"):
+	case hasAnySubstr(lo, []string{"api error: 403", "api error: 401", "authentication_error", "invalid x-api-key"}):
 		return proto.GuardianFallbackReasonAuthError, 0, false
 	default:
 		return proto.GuardianFallbackReasonAPIError, 0, false
@@ -477,34 +470,7 @@ func defaultReadAgentTail(claudeFn func(string) string) func(agent, cwd string) 
 			}
 			return readClaudeTailMaxAge(cwd, transcriptFreshWindow)
 		}
-		home, _ := os.UserHomeDir()
-		if home == "" {
-			return ""
-		}
-		newest, newestT := "", time.Time{}
-		switch agent {
-		case "agy", "antigravity":
-			dir := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
-			newest, _ = newestRegularInDir(dir, func(e os.DirEntry) string {
-				if !e.IsDir() {
-					return ""
-				}
-				return filepath.Join(dir, e.Name(), ".system_generated", "logs", "transcript.jsonl")
-			})
-		case "codex":
-			for _, day := range []time.Time{time.Now(), time.Now().Add(-24 * time.Hour)} {
-				dir := filepath.Join(home, ".codex", "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
-				if p, mt := newestRegularInDir(dir, func(e os.DirEntry) string {
-					if full := filepath.Join(dir, e.Name()); !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") && (cwd == "" || codexMatchesCwd(full, cwd)) {
-						return full
-					}
-					return ""
-				}); p != "" && mt.After(newestT) {
-					newest, newestT = p, mt
-				}
-			}
-		}
-		return readFileTailIfFresh(newest, transcriptFreshWindow)
+		return readAgentTailScoped(agent, cwd, "", "", "", time.Time{})
 	}
 }
 
@@ -541,66 +507,48 @@ func readFileTail(path string, maxAge time.Duration, limit int64) string {
 	return string(raw)
 }
 
-// readAgentTailScoped reads the newest JSONL transcript tail strictly inside
-// the active candidate's isolated (home, claudeConfigDir, codexDir) and ignores
-// any file modified before minModTime so model switches never trip on stale logs.
-func readAgentTailScoped(agent, cwd, home, claudeConfigDir, codexDir string, minModTime time.Time) string {
-	scoped := home != "" || claudeConfigDir != "" || codexDir != ""
-	if !scoped {
+// readAgentTailScoped reads the newest JSONL transcript tail inside the active
+// candidate's isolated dirs and ignores files modified before minModTime.
+func readAgentTailScoped(agent, cwd, home, claudeCfg, codexDir string, minMod time.Time) string {
+	if home == "" && claudeCfg == "" && codexDir == "" {
 		home, _ = os.UserHomeDir()
 	}
 	newest, newestT := "", time.Time{}
 	switch agent {
 	case "claude":
-		if cwd == "" {
-			return ""
-		}
-		cfgDir := claudeConfigDir
-		if cfgDir == "" && home != "" {
-			cfgDir = filepath.Join(home, ".claude")
-		}
-		if cfgDir == "" {
-			return ""
-		}
-		dir := filepath.Join(cfgDir, "projects", claudeProjectSlug(cwd))
-		newest, _ = newestRegularInDirMinTime(dir, minModTime, func(e os.DirEntry) string {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
-				return ""
-			}
-			return filepath.Join(dir, e.Name())
-		})
-	case "agy", "antigravity":
-		if home == "" {
-			return ""
-		}
-		dir := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
-		newest, _ = newestRegularInDirMinTime(dir, minModTime, func(e os.DirEntry) string {
-			if !e.IsDir() {
-				return ""
-			}
-			return filepath.Join(dir, e.Name(), ".system_generated", "logs", "transcript.jsonl")
-		})
-	case "codex":
-		base := codexDir
-		if base == "" && home != "" {
-			base = filepath.Join(home, ".codex")
-		}
-		if base == "" {
-			return ""
-		}
-		for _, day := range []time.Time{time.Now(), time.Now().Add(-24 * time.Hour)} {
-			dir := filepath.Join(base, "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
-			if p, mt := newestRegularInDirMinTime(dir, minModTime, func(e os.DirEntry) string {
-				if full := filepath.Join(dir, e.Name()); !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") && (cwd == "" || codexMatchesCwd(full, cwd)) {
-					return full
+		if cfgDir := cmp.Or(claudeCfg, filepath.Join(home, ".claude")); cwd != "" && (claudeCfg != "" || home != "") {
+			dir := filepath.Join(cfgDir, "projects", claudeProjectSlug(cwd))
+			newest, _ = newestRegularInDirMinTime(dir, minMod, func(e os.DirEntry) string {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+					return ""
 				}
-				return ""
-			}); p != "" && mt.After(newestT) {
-				newest, newestT = p, mt
+				return filepath.Join(dir, e.Name())
+			})
+		}
+	case "agy", "antigravity":
+		if home != "" {
+			dir := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+			newest, _ = newestRegularInDirMinTime(dir, minMod, func(e os.DirEntry) string {
+				if !e.IsDir() {
+					return ""
+				}
+				return filepath.Join(dir, e.Name(), ".system_generated", "logs", "transcript.jsonl")
+			})
+		}
+	case "codex":
+		if base := cmp.Or(codexDir, filepath.Join(home, ".codex")); codexDir != "" || home != "" {
+			for _, day := range []time.Time{time.Now(), time.Now().Add(-24 * time.Hour)} {
+				dir := filepath.Join(base, "sessions", day.Format("2006"), day.Format("01"), day.Format("02"))
+				if p, mt := newestRegularInDirMinTime(dir, minMod, func(e os.DirEntry) string {
+					if full := filepath.Join(dir, e.Name()); !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") && (cwd == "" || codexMatchesCwd(full, cwd)) {
+						return full
+					}
+					return ""
+				}); p != "" && mt.After(newestT) {
+					newest, newestT = p, mt
+				}
 			}
 		}
-	default:
-		return ""
 	}
 	if newest == "" {
 		return ""
