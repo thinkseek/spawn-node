@@ -279,7 +279,7 @@ func (u *usageCollector) scanPass(ctx context.Context, now time.Time) bool {
 	budget := int64(usagePassMaxBytes)
 	excludes := u.canonicalExcludes()
 	candidates := u.discoverCandidates(excludes)
-	cutoff := now.Add(-time.Duration(usageKeepWindowMs))
+	cutoff := now.Add(-time.Duration(usageKeepWindowMs) * time.Millisecond)
 	changed := false
 	for _, c := range candidates {
 		if ctx.Err() != nil || budget <= 0 || u.now().After(deadline) {
