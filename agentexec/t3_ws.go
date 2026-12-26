@@ -268,6 +268,13 @@ type t3ShellThreadWire struct {
 	Status                string          `json:"status"`
 	ProviderInstanceID    string          `json:"providerInstanceId"`
 	ModelSelection        *t3ModelSelWire `json:"modelSelection"`
+	RuntimeMode           string          `json:"runtimeMode"`
+	InteractionMode       string          `json:"interactionMode"`
+	Branch                *string         `json:"branch"`
+	WorktreePath          *string         `json:"worktreePath"`
+	ActiveRunID           *string         `json:"activeRunId"`
+	ActivityRunStartedAt  *string         `json:"activityRunStartedAt"`
+	LatestRunStartedAt    *string         `json:"latestRunStartedAt"`
 	SettledAt             *string         `json:"settledAt"`
 	ArchivedAt            *string         `json:"archivedAt"`
 	DeletedAt             *string         `json:"deletedAt"`
@@ -282,6 +289,13 @@ type t3ModelSelWire struct {
 	Model      string `json:"model"`
 }
 
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
 func (w t3ShellThreadWire) toEntry() t3ThreadEntry {
 	prov := w.ProviderInstanceID
 	model := ""
@@ -292,17 +306,38 @@ func (w t3ShellThreadWire) toEntry() t3ThreadEntry {
 		model = w.ModelSelection.Model
 	}
 	waiting := len(bytes.TrimSpace(w.PendingRuntimeRequest)) > 0 && string(bytes.TrimSpace(w.PendingRuntimeRequest)) != "null"
+	activeRunID := derefStr(w.ActiveRunID)
+	activeStarted := derefStr(w.ActivityRunStartedAt)
+	if activeStarted == "" && activeRunID != "" {
+		activeStarted = derefStr(w.LatestRunStartedAt)
+	}
 	return t3ThreadEntry{
 		ThreadID:           w.ID,
 		Title:              w.Title,
 		Status:             w.Status,
 		ProviderInstanceID: prov,
 		Model:              model,
+		Branch:             derefStr(w.Branch),
+		WorktreePath:       derefStr(w.WorktreePath),
+		RuntimeMode:        w.RuntimeMode,
+		InteractionMode:    w.InteractionMode,
+		ActiveRunID:        activeRunID,
+		ActiveRunStartedAt: activeStarted,
+		LastError:          derefStr(w.LastError),
 		WaitingForInput:    waiting,
 		Settled:            w.SettledAt != nil && *w.SettledAt != "",
 		Archived:           (w.ArchivedAt != nil && *w.ArchivedAt != "") || (w.DeletedAt != nil && *w.DeletedAt != ""),
 		ItemCount:          w.ItemCount,
 		UpdatedAt:          w.UpdatedAt,
+	}
+}
+
+func isActiveT3RunStatus(status string) bool {
+	switch status {
+	case "preparing", "queued", "starting", "running", "waiting":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -335,6 +370,7 @@ type t3WSClient struct {
 	shellReqID  string
 	shellReady  chan struct{}
 	threads     map[string]t3ThreadEntry
+	activeRuns  map[string]string
 	lastAttempt time.Time
 
 	pendingMu sync.Mutex
@@ -344,12 +380,32 @@ type t3WSClient struct {
 
 func newT3WSClient(b *ObserveBackend, home, bin string) *t3WSClient {
 	return &t3WSClient{
-		backend: b,
-		home:    home,
-		bin:     bin,
-		threads: map[string]t3ThreadEntry{},
-		pending: map[string]chan t3RPCFrame{},
+		backend:    b,
+		home:       home,
+		bin:        bin,
+		threads:    map[string]t3ThreadEntry{},
+		activeRuns: map[string]string{},
+		pending:    map[string]chan t3RPCFrame{},
 	}
+}
+
+func (c *t3WSClient) cachedThread(threadID string) (t3ThreadEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.threads[threadID]
+	return ent, ok
+}
+
+func (c *t3WSClient) knownActiveRunID(threadID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id := c.activeRuns[threadID]; id != "" {
+		return id
+	}
+	if ent, ok := c.threads[threadID]; ok && ent.ActiveRunID != "" {
+		return ent.ActiveRunID
+	}
+	return ""
 }
 
 func (c *t3WSClient) issueToken(ctx context.Context) (string, error) {
@@ -527,11 +583,14 @@ func (c *t3WSClient) applyShellChunks(values []json.RawMessage, markReady func()
 	for _, raw := range values {
 		var env struct {
 			Kind              string          `json:"kind"`
+			Location          string          `json:"location"`
+			ThreadID          string          `json:"threadId"`
 			ResolvedRepoRoots json.RawMessage `json:"resolvedRepositoryIdentityRoots"`
 			Snapshot          *struct {
 				Threads []t3ShellThreadWire `json:"threads"`
 			} `json:"snapshot"`
-			Thread *t3ShellThreadWire `json:"thread"`
+			Thread *t3ShellThreadWire         `json:"thread"`
+			Patch  map[string]json.RawMessage `json:"patch"`
 			Event  *struct {
 				Type    string          `json:"type"`
 				Payload json.RawMessage `json:"payload"`
@@ -551,35 +610,159 @@ func (c *t3WSClient) applyShellChunks(values []json.RawMessage, markReady func()
 					continue
 				}
 				next := make(map[string]t3ThreadEntry, len(env.Snapshot.Threads))
+				nextRuns := make(map[string]string)
 				for _, tw := range env.Snapshot.Threads {
 					if tw.ID == "" {
 						continue
 					}
-					next[tw.ID] = tw.toEntry()
+					ent := tw.toEntry()
+					next[tw.ID] = ent
+					if ent.ActiveRunID != "" {
+						nextRuns[tw.ID] = ent.ActiveRunID
+					}
 				}
 				c.mu.Lock()
 				c.threads = next
+				c.activeRuns = nextRuns
 				c.mu.Unlock()
 				markReady()
 			}
 		case "synchronized":
 			markReady()
-		case "threadUpserted":
+		case "threadUpserted", "thread.updated":
 			if env.Thread != nil && env.Thread.ID != "" {
+				ent := env.Thread.toEntry()
+				if env.Location == "archive" {
+					ent.Archived = true
+				}
 				c.mu.Lock()
-				c.threads[env.Thread.ID] = env.Thread.toEntry()
+				c.threads[ent.ThreadID] = ent
+				if ent.ActiveRunID != "" {
+					c.activeRuns[ent.ThreadID] = ent.ActiveRunID
+				} else {
+					delete(c.activeRuns, ent.ThreadID)
+				}
 				c.mu.Unlock()
 			}
-		case "threadRemoved":
-			if env.Thread != nil && env.Thread.ID != "" {
+		case "thread.patched":
+			id := env.ThreadID
+			if id == "" && env.Thread != nil {
+				id = env.Thread.ID
+			}
+			if id != "" && len(env.Patch) > 0 {
 				c.mu.Lock()
-				delete(c.threads, env.Thread.ID)
+				cur, ok := c.threads[id]
+				if !ok {
+					cur = t3ThreadEntry{ThreadID: id}
+				}
+				applyT3ThreadPatch(&cur, env.Patch, env.Location)
+				c.threads[id] = cur
+				if cur.ActiveRunID != "" {
+					c.activeRuns[id] = cur.ActiveRunID
+				} else if _, hasKey := env.Patch["activeRunId"]; hasKey {
+					delete(c.activeRuns, id)
+				}
+				c.mu.Unlock()
+			}
+		case "threadRemoved", "thread.removed":
+			id := env.ThreadID
+			if id == "" && env.Thread != nil {
+				id = env.Thread.ID
+			}
+			if id != "" {
+				c.mu.Lock()
+				delete(c.threads, id)
+				delete(c.activeRuns, id)
 				c.mu.Unlock()
 			}
 		default:
 			if env.Event != nil && len(env.Event.Payload) > 0 {
 				c.applyShellEvent(env.Event.Type, env.Event.Payload)
 			}
+		}
+	}
+}
+
+func jsonRawIsNull(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	return len(t) == 0 || bytes.Equal(t, []byte("null"))
+}
+
+func patchStr(patch map[string]json.RawMessage, key string, dst *string, clearOnNull bool) {
+	raw, ok := patch[key]
+	if !ok {
+		return
+	}
+	if jsonRawIsNull(raw) {
+		if clearOnNull {
+			*dst = ""
+		}
+		return
+	}
+	var v string
+	if json.Unmarshal(raw, &v) == nil {
+		*dst = v
+	}
+}
+
+func applyT3ThreadPatch(cur *t3ThreadEntry, patch map[string]json.RawMessage, location string) {
+	if location == "archive" {
+		cur.Archived = true
+	}
+	patchStr(patch, "title", &cur.Title, false)
+	patchStr(patch, "status", &cur.Status, false)
+	patchStr(patch, "providerInstanceId", &cur.ProviderInstanceID, false)
+	patchStr(patch, "runtimeMode", &cur.RuntimeMode, true)
+	patchStr(patch, "interactionMode", &cur.InteractionMode, true)
+	patchStr(patch, "branch", &cur.Branch, true)
+	patchStr(patch, "worktreePath", &cur.WorktreePath, true)
+	patchStr(patch, "activeRunId", &cur.ActiveRunID, true)
+	patchStr(patch, "activityRunStartedAt", &cur.ActiveRunStartedAt, true)
+	patchStr(patch, "lastError", &cur.LastError, true)
+	patchStr(patch, "updatedAt", &cur.UpdatedAt, false)
+	if cur.ActiveRunStartedAt == "" && cur.ActiveRunID != "" {
+		patchStr(patch, "latestRunStartedAt", &cur.ActiveRunStartedAt, false)
+	}
+	if raw, ok := patch["modelSelection"]; ok {
+		if jsonRawIsNull(raw) {
+			cur.Model = ""
+		} else {
+			var ms t3ModelSelWire
+			if json.Unmarshal(raw, &ms) == nil {
+				if ms.InstanceID != "" {
+					cur.ProviderInstanceID = ms.InstanceID
+				}
+				cur.Model = ms.Model
+			}
+		}
+	}
+	if raw, ok := patch["pendingRuntimeRequest"]; ok {
+		cur.WaitingForInput = !jsonRawIsNull(raw)
+	}
+	if raw, ok := patch["itemCount"]; ok && !jsonRawIsNull(raw) {
+		var v int
+		if json.Unmarshal(raw, &v) == nil {
+			cur.ItemCount = v
+		}
+	}
+	if raw, ok := patch["settledAt"]; ok {
+		var v string
+		cur.Settled = !jsonRawIsNull(raw) && json.Unmarshal(raw, &v) == nil && v != ""
+	}
+	if raw, ok := patch["archivedAt"]; ok {
+		var v string
+		if jsonRawIsNull(raw) {
+			if location != "archive" {
+				cur.Archived = false
+			}
+		} else if json.Unmarshal(raw, &v) == nil && v != "" {
+			cur.Archived = true
+		}
+	}
+	if raw, ok := patch["deletedAt"]; ok && !jsonRawIsNull(raw) {
+		var v string
+		if json.Unmarshal(raw, &v) == nil && v != "" {
+			cur.Archived = true
 		}
 	}
 }
@@ -721,8 +904,6 @@ func sortT3Threads(threads []t3ThreadEntry) {
 	})
 }
 
-const t3SnapshotJSONMaxBytes = 96 * 1024
-
 func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (t3ThreadShowResponse, error) {
 	raw, err := c.call(ctx, "orchestration.getThreadProjection", map[string]any{"threadId": threadID})
 	if err != nil {
@@ -765,8 +946,10 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 	if err := json.Unmarshal(raw, &proj); err != nil {
 		return t3ThreadShowResponse{}, err
 	}
+	omittedMsgs := 0
 	msgs := proj.Messages
 	if len(msgs) > 50 {
+		omittedMsgs = len(msgs) - 50
 		msgs = msgs[len(msgs)-50:]
 	}
 	type turnReqDetail struct {
@@ -775,9 +958,6 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 		reason    string
 		options   []t3ApprovalOption
 		questions []t3UserInputQuestion
-	}
-	scrub := func(s string, maxBytes int) string {
-		return agentobs.TruncateUTF8(agentobs.RedactString(strings.TrimSpace(s)), maxBytes)
 	}
 	details := map[string]turnReqDetail{}
 	for _, ti := range proj.TurnItems {
@@ -791,8 +971,8 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 				if o.Decision != "" && len(opts) < 16 {
 					opts = append(opts, t3ApprovalOption{
 						Decision: o.Decision,
-						Label:    scrub(o.Label, 256),
-						Warning:  scrub(o.Warning, 512),
+						Label:    t3Scrub(o.Label, 256),
+						Warning:  t3Scrub(o.Warning, 512),
 					})
 				}
 			}
@@ -807,16 +987,16 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 				for _, o := range q.Options {
 					if len(qopts) < 16 {
 						qopts = append(qopts, t3UserInputOption{
-							Label:       scrub(o.Label, 256),
-							Description: scrub(o.Description, 512),
-							Value:       scrub(o.Value, 256),
+							Label:       t3Scrub(o.Label, 256),
+							Description: t3Scrub(o.Description, 512),
+							Value:       t3Scrub(o.Value, 256),
 						})
 					}
 				}
 				qs = append(qs, t3UserInputQuestion{
 					ID:                q.ID,
-					Header:            scrub(q.Header, 128),
-					Question:          scrub(q.Question, 1024),
+					Header:            t3Scrub(q.Header, 128),
+					Question:          t3Scrub(q.Question, 1024),
 					Options:           qopts,
 					MultiSelect:       q.MultiSelect,
 					AllowCustomAnswer: q.AllowCustomAnswer,
@@ -841,94 +1021,22 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 		if prompt == "" {
 			prompt = strings.TrimSpace(rr.Prompt)
 		}
-		pr := t3PendingRequest{
+		pending = append(pending, t3PendingRequest{
 			ID:        rr.ID,
 			Kind:      kind,
-			Prompt:    scrub(prompt, 2048),
-			Reason:    scrub(d.reason, 1024),
+			Prompt:    t3Scrub(prompt, 2048),
+			Reason:    t3Scrub(d.reason, 1024),
 			Options:   d.options,
 			Questions: d.questions,
-		}
-		pending = append(pending, pr)
-		if pr.Prompt != "" {
-			msgs = append(msgs, t3ThreadMessage{Role: "system", Text: fmt.Sprintf("[待确认 · %s] %s", pr.Kind, pr.Prompt)})
-		} else if len(pr.Questions) > 0 {
-			msgs = append(msgs, t3ThreadMessage{Role: "system", Text: fmt.Sprintf("[待回答 · %s] %s", pr.Kind, pr.Questions[0].Question)})
-		}
+		})
 	}
 	return t3ThreadShowResponse{
 		Thread:          entry,
 		Messages:        msgs,
 		PendingRequests: pending,
+		OmittedMessages: omittedMsgs,
 		Error:           proj.Thread.LastError,
 	}, nil
-}
-
-func buildT3SnapshotJSON(resp t3ThreadShowResponse) *string {
-	type wireMsg struct {
-		ID        string `json:"id,omitempty"`
-		Role      string `json:"role"`
-		Text      string `json:"text"`
-		Streaming bool   `json:"streaming,omitempty"`
-		UpdatedAt string `json:"updated_at,omitempty"`
-	}
-	type wirePayload struct {
-		Title           string             `json:"title,omitempty"`
-		Status          string             `json:"status,omitempty"`
-		Model           string             `json:"model,omitempty"`
-		Error           string             `json:"error,omitempty"`
-		Messages        []wireMsg          `json:"messages"`
-		PendingRequests []t3PendingRequest `json:"pending_requests,omitempty"`
-	}
-	msgs := make([]wireMsg, 0, len(resp.Messages))
-	for _, m := range resp.Messages {
-		txt := strings.TrimSpace(agentobs.RedactString(m.Text))
-		if txt == "" {
-			continue
-		}
-		msgs = append(msgs, wireMsg{
-			ID:        m.ID,
-			Role:      m.Role,
-			Text:      agentobs.TruncateUTF8(txt, 8192),
-			Streaming: m.Streaming,
-			UpdatedAt: m.UpdatedAt,
-		})
-	}
-	model := resp.Thread.Model
-	if model != "" && resp.Thread.ProviderInstanceID != "" {
-		model = resp.Thread.ProviderInstanceID + "/" + model
-	}
-	errStr := ""
-	if resp.Error != nil {
-		errStr = agentobs.TruncateUTF8(agentobs.RedactString(strings.TrimSpace(*resp.Error)), 512)
-	}
-	p := wirePayload{
-		Title:           agentobs.TruncateUTF8(agentobs.RedactString(strings.TrimSpace(resp.Thread.Title)), 256),
-		Status:          resp.Thread.Status,
-		Model:           model,
-		Error:           errStr,
-		Messages:        msgs,
-		PendingRequests: resp.PendingRequests,
-	}
-	for {
-		b, err := json.Marshal(p)
-		if err != nil {
-			return nil
-		}
-		if len(b) <= t3SnapshotJSONMaxBytes {
-			s := string(b)
-			return &s
-		}
-		if len(p.Messages) > 1 {
-			p.Messages = p.Messages[len(p.Messages)/2:]
-			continue
-		}
-		if len(p.Messages) == 1 && len(p.Messages[0].Text) > 512 {
-			p.Messages[0].Text = agentobs.TailUTF8(p.Messages[0].Text, 512)
-			continue
-		}
-		return nil
-	}
 }
 
 func t3RandomID(prefix string) string {
@@ -939,26 +1047,90 @@ func t3RandomID(prefix string) string {
 
 func (c *t3WSClient) SendMessage(ctx context.Context, threadID, text string) error {
 	cmd := map[string]any{
-		"type":        "message.dispatch",
-		"commandId":   t3RandomID("cmd:spawn:"),
-		"threadId":    threadID,
-		"messageId":   t3RandomID("msg:spawn:"),
-		"text":        text,
-		"attachments": []any{},
+		"type":           "message.dispatch",
+		"commandId":      t3RandomID("cmd:spawn:"),
+		"threadId":       threadID,
+		"messageId":      t3RandomID("msg:spawn:"),
+		"text":           text,
+		"attachments":    []any{},
+		"createdBy":      "user",
+		"creationSource": "web",
+		"dispatchMode":   map[string]any{"type": "start_immediately"},
 	}
 	_, err := c.call(ctx, "orchestration.dispatchCommand", cmd)
 	return err
 }
 
+func (c *t3WSClient) lookupActiveRunID(ctx context.Context, threadID string) string {
+	if id := c.knownActiveRunID(threadID); id != "" {
+		return id
+	}
+	raw, err := c.call(ctx, "orchestration.getThreadProjection", map[string]any{
+		"threadId": threadID,
+		"fields":   []string{"runs"},
+	})
+	if err != nil {
+		return ""
+	}
+	var proj struct {
+		Runs []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"runs"`
+	}
+	if json.Unmarshal(raw, &proj) != nil {
+		return ""
+	}
+	var active string
+	for _, r := range proj.Runs {
+		if isActiveT3RunStatus(r.Status) && r.ID != "" {
+			active = r.ID
+		}
+	}
+	if active != "" {
+		c.mu.Lock()
+		c.activeRuns[threadID] = active
+		c.mu.Unlock()
+	}
+	return active
+}
+
 func (c *t3WSClient) StopThread(ctx context.Context, threadID string) error {
+	return c.StopThreadWithOptions(ctx, threadID, false)
+}
+
+func (c *t3WSClient) StopThreadWithOptions(ctx context.Context, threadID string, force bool) error {
+	if force {
+		payload := map[string]any{"threadId": threadID}
+		if runID := c.lookupActiveRunID(ctx, threadID); runID != "" {
+			payload["runId"] = runID
+		}
+		_, err := c.call(ctx, "orchestration.forceStopThread", payload)
+		return err
+	}
 	cmd := map[string]any{
 		"type":      "thread.stop",
 		"commandId": t3RandomID("cmd:spawn:"),
 		"threadId":  threadID,
 		"reason":    "Stopped from Spawn",
 	}
-	_, err := c.call(ctx, "orchestration.dispatchCommand", cmd)
-	return err
+	_, stopErr := c.call(ctx, "orchestration.dispatchCommand", cmd)
+	if stopErr == nil {
+		return nil
+	}
+	if runID := c.lookupActiveRunID(ctx, threadID); runID != "" {
+		intCmd := map[string]any{
+			"type":      "run.interrupt",
+			"commandId": t3RandomID("cmd:spawn:"),
+			"threadId":  threadID,
+			"runId":     runID,
+			"reason":    "Stopped from Spawn",
+		}
+		if _, err := c.call(ctx, "orchestration.dispatchCommand", intCmd); err == nil {
+			return nil
+		}
+	}
+	return stopErr
 }
 
 func (c *t3WSClient) RespondRuntimeRequest(ctx context.Context, threadID, requestID, decision, feedback string, answers map[string]string) (string, error) {

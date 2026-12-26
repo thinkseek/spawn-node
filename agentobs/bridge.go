@@ -345,6 +345,22 @@ func (s *bridgeSession) sendJSON(frame any) error {
 	return s.ws.WriteText(raw)
 }
 
+func (s *bridgeSession) sendSnapshotResp(id string, snap *proto.RemoteRawSnapshot, rpcErr *proto.BridgeRpcError) {
+	err := s.sendJSON(proto.BridgeFrame{Kind: "snapshot_resp", ID: id, Snapshot: snap, Error: rpcErr})
+	if err == nil {
+		return
+	}
+	s.b.cfg.Logf("terminal-bridge: snapshot_resp %s send failed: %v", id, err)
+	fallbackErr := &proto.BridgeRpcError{
+		Status:  502,
+		Kind:    "snapshot_send_failed",
+		Message: TruncateUTF8(RedactString(err.Error()), 240),
+	}
+	if err2 := s.sendJSON(proto.BridgeFrame{Kind: "snapshot_resp", ID: id, Error: fallbackErr}); err2 != nil {
+		s.b.cfg.Logf("terminal-bridge: snapshot_resp %s fallback error send failed: %v", id, err2)
+	}
+}
+
 func (s *bridgeSession) handleFrame(ctx context.Context, f proto.BridgeFrame) {
 	switch f.Kind {
 	case "snapshot_req":
@@ -357,11 +373,11 @@ func (s *bridgeSession) handleFrame(ctx context.Context, f proto.BridgeFrame) {
 			// snapshot is served locally under both scopes, never a
 			// ObserveBackend 404.
 			if sess := s.b.sessionByLocal(f.Local); sess != nil {
-				s.sendJSON(proto.BridgeFrame{Kind: "snapshot_resp", ID: f.ID, Snapshot: sess.Snapshot()})
+				s.sendSnapshotResp(f.ID, sess.Snapshot(), nil)
 				return
 			}
 			snap, rpcErr := s.b.cfg.Backend.Snapshot(ctx, f.Local, f.Scope)
-			s.sendJSON(proto.BridgeFrame{Kind: "snapshot_resp", ID: f.ID, Snapshot: snap, Error: rpcErr})
+			s.sendSnapshotResp(f.ID, snap, rpcErr)
 		}()
 	case "rpc_req":
 		go func() {

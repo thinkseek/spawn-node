@@ -55,6 +55,7 @@ func TestT3ProviderLogNameMatchesDelegatedAndStandardThreads(t *testing.T) {
 
 func TestObserveProcessHeadlessDiscoveryDedupAndRedaction(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
 	procRoot := filepath.Join(tmp, "proc")
 	t3Home := filepath.Join(tmp, "t3")
 	t3Logs := filepath.Join(t3Home, "userdata", "logs", "provider")

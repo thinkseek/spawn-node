@@ -22,11 +22,15 @@ import (
 )
 
 type mockT3WSServer struct {
-	ln       net.Listener
-	mu       sync.Mutex
-	commands []map[string]any
-	authHdr  string
-	protoVer string
+	ln         net.Listener
+	mu         sync.Mutex
+	commands   []map[string]any
+	forceStops []map[string]any
+	projReqs   []map[string]any
+	projValue  map[string]any
+	failStop   bool
+	authHdr    string
+	protoVer   string
 }
 
 func startMockT3WSServer(t *testing.T) *mockT3WSServer {
@@ -194,58 +198,68 @@ func (s *mockT3WSServer) handleConn(c net.Conn) {
 			_ = writeServerTextFrame(c, chunk)
 
 		case "orchestration.getThreadProjection":
-			reply, _ := json.Marshal(map[string]any{
-				"_tag":      "Exit",
-				"requestId": rpc.ID,
-				"exit": map[string]any{
-					"_tag": "Success",
-					"value": map[string]any{
-						"thread": map[string]any{
-							"id":                 "t3-active-1",
-							"title":              "Ship T3 WS Adapter",
-							"status":             "running",
-							"providerInstanceId": "ano",
-							"modelSelection":     map[string]any{"instanceId": "ano", "model": "gemini-4-neon"},
-							"itemCount":          7,
-						},
-						"messages": []any{
-							map[string]any{"id": "m1", "role": "user", "text": "推进推进"},
-							map[string]any{"id": "m2", "role": "assistant", "text": "正在接通 T3 /ws 通道"},
-						},
-						"runtimeRequests": []any{
-							map[string]any{"id": "req-1", "kind": "permission", "status": "pending"},
-							map[string]any{"id": "req-2", "kind": "user_input", "status": "pending"},
-						},
-						"turnItems": []any{
-							map[string]any{
-								"type":        "approval_request",
-								"requestId":   "req-1",
-								"requestKind": "command",
-								"prompt":      "Allow git push?",
-								"reason":      "Pushing PR branch",
-								"options": []any{
-									map[string]any{"decision": "accept", "label": "Allow once password=e2esecret999"},
-									map[string]any{"decision": "decline", "label": "Deny"},
-								},
+			var reqPayload map[string]any
+			_ = json.Unmarshal(rpc.Payload, &reqPayload)
+			s.mu.Lock()
+			s.projReqs = append(s.projReqs, reqPayload)
+			customProj := s.projValue
+			s.mu.Unlock()
+			val := customProj
+			if val == nil {
+				val = map[string]any{
+					"thread": map[string]any{
+						"id":                 "t3-active-1",
+						"title":              "Ship T3 WS Adapter",
+						"status":             "running",
+						"providerInstanceId": "ano",
+						"modelSelection":     map[string]any{"instanceId": "ano", "model": "gemini-4-neon"},
+						"itemCount":          7,
+					},
+					"messages": []any{
+						map[string]any{"id": "m1", "role": "user", "text": "推进推进"},
+						map[string]any{"id": "m2", "role": "assistant", "text": "正在接通 T3 /ws 通道"},
+					},
+					"runtimeRequests": []any{
+						map[string]any{"id": "req-1", "kind": "permission", "status": "pending"},
+						map[string]any{"id": "req-2", "kind": "user_input", "status": "pending"},
+					},
+					"turnItems": []any{
+						map[string]any{
+							"type":        "approval_request",
+							"requestId":   "req-1",
+							"requestKind": "command",
+							"prompt":      "Allow git push?",
+							"reason":      "Pushing PR branch",
+							"options": []any{
+								map[string]any{"decision": "accept", "label": "Allow once password=e2esecret999"},
+								map[string]any{"decision": "decline", "label": "Deny"},
 							},
-							map[string]any{
-								"type":      "user_input_request",
-								"requestId": "req-2",
-								"questions": []any{
-									map[string]any{
-										"id":                "q1",
-										"header":            "Deploy",
-										"question":          "Roll out now? password=e2esecret999",
-										"allowCustomAnswer": true,
-										"options": []any{
-											map[string]any{"label": "Yes", "description": "Roll out immediately"},
-											map[string]any{"label": "Later", "description": "Wait for nightly"},
-										},
+						},
+						map[string]any{
+							"type":      "user_input_request",
+							"requestId": "req-2",
+							"questions": []any{
+								map[string]any{
+									"id":                "q1",
+									"header":            "Deploy",
+									"question":          "Roll out now? password=e2esecret999",
+									"allowCustomAnswer": true,
+									"options": []any{
+										map[string]any{"label": "Yes", "description": "Roll out immediately"},
+										map[string]any{"label": "Later", "description": "Wait for nightly"},
 									},
 								},
 							},
 						},
 					},
+				}
+			}
+			reply, _ := json.Marshal(map[string]any{
+				"_tag":      "Exit",
+				"requestId": rpc.ID,
+				"exit": map[string]any{
+					"_tag":  "Success",
+					"value": val,
 				},
 			})
 			_ = writeServerTextFrame(c, reply)
@@ -255,11 +269,31 @@ func (s *mockT3WSServer) handleConn(c net.Conn) {
 			_ = json.Unmarshal(rpc.Payload, &cmd)
 			s.mu.Lock()
 			s.commands = append(s.commands, cmd)
+			failStop := s.failStop && cmd["type"] == "thread.stop"
+			s.mu.Unlock()
+			var exitObj map[string]any
+			if failStop {
+				exitObj = map[string]any{"_tag": "Failure", "cause": map[string]any{"message": "thread.stop unsupported"}}
+			} else {
+				exitObj = map[string]any{"_tag": "Success", "value": map[string]any{"ok": true}}
+			}
+			reply, _ := json.Marshal(map[string]any{
+				"_tag":      "Exit",
+				"requestId": rpc.ID,
+				"exit":      exitObj,
+			})
+			_ = writeServerTextFrame(c, reply)
+
+		case "orchestration.forceStopThread":
+			var payload map[string]any
+			_ = json.Unmarshal(rpc.Payload, &payload)
+			s.mu.Lock()
+			s.forceStops = append(s.forceStops, payload)
 			s.mu.Unlock()
 			reply, _ := json.Marshal(map[string]any{
 				"_tag":      "Exit",
 				"requestId": rpc.ID,
-				"exit":      map[string]any{"_tag": "Success", "value": map[string]any{"ok": true}},
+				"exit":      map[string]any{"_tag": "Success", "value": map[string]any{"outcome": "killed"}},
 			})
 			_ = writeServerTextFrame(c, reply)
 		}
@@ -340,6 +374,12 @@ func TestT3WSAdapterDiscoveryProjectionSendAndInterrupt(t *testing.T) {
 	if snap.T3JSON == nil || !strings.Contains(*snap.T3JSON, `"Allow git push?"`) || !strings.Contains(*snap.T3JSON, `Roll out now?`) {
 		t.Fatalf("Snapshot missing structured t3_json: %v", snap.T3JSON)
 	}
+	if snap.RawVT != nil {
+		t.Fatalf("Snapshot should omit redundant RawVT when t3_json is populated")
+	}
+	if strings.Contains(*snap.T3JSON, "[待确认") || strings.Contains(*snap.T3JSON, "[待回答") {
+		t.Fatalf("t3_json.messages must NOT inject duplicate synthetic pending request messages: %s", *snap.T3JSON)
+	}
 	if strings.Contains(*snap.T3JSON, "e2esecret999") {
 		t.Fatalf("Snapshot t3_json leaked unredacted secret in pending_requests: %s", *snap.T3JSON)
 	}
@@ -390,6 +430,13 @@ func TestT3WSAdapterDiscoveryProjectionSendAndInterrupt(t *testing.T) {
 	if srv.commands[0]["type"] != "message.dispatch" || srv.commands[0]["text"] != "继续执行" {
 		t.Fatalf("cmd[0] = %+v, want message.dispatch", srv.commands[0])
 	}
+	if srv.commands[0]["createdBy"] != "user" || srv.commands[0]["creationSource"] != "web" {
+		t.Fatalf("cmd[0] missing V2 createdBy/creationSource: %+v", srv.commands[0])
+	}
+	dm, _ := srv.commands[0]["dispatchMode"].(map[string]any)
+	if dm == nil || dm["type"] != "start_immediately" {
+		t.Fatalf("cmd[0] missing V2 dispatchMode start_immediately: %+v", srv.commands[0])
+	}
 	if srv.commands[1]["type"] != "thread.stop" || srv.commands[1]["threadId"] != "t3-active-1" {
 		t.Fatalf("cmd[1] = %+v, want thread.stop", srv.commands[1])
 	}
@@ -401,5 +448,333 @@ func TestT3WSAdapterDiscoveryProjectionSendAndInterrupt(t *testing.T) {
 	}
 	if srv.commands[4]["type"] != "thread.user-input.dismiss" || srv.commands[4]["requestId"] != "req-2" {
 		t.Fatalf("cmd[4] = %+v, want thread.user-input.dismiss", srv.commands[4])
+	}
+}
+
+func setupMockT3Backend(t *testing.T, srv *mockT3WSServer) (*ObserveBackend, string) {
+	t.Helper()
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "userdata"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rtJSON, _ := json.Marshal(map[string]any{
+		"version": 1,
+		"pid":     os.Getpid(),
+		"port":    srv.port(),
+		"origin":  fmt.Sprintf("http://127.0.0.1:%d", srv.port()),
+	})
+	if err := os.WriteFile(filepath.Join(home, "userdata", "server-runtime.json"), rtJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	be := NewObserveBackendWithOptions(ObserveOptions{
+		DiscoverHerdr:   func() []string { return nil },
+		ListTmux:        func(context.Context) []TmuxPane { return nil },
+		ListProcesses:   func(context.Context) []HostProcess { return nil },
+		DiscoverT3Homes: func() []string { return []string{home} },
+		ResolveT3Binary: func(string) string { return "/fake/t3" },
+		RunT3Command: func(_ context.Context, _ string, args []string, _ string) ([]byte, error) {
+			if len(args) >= 3 && args[0] == "auth" && args[1] == "session" && args[2] == "issue" {
+				return []byte("mock-v2-tok\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected CLI call %v", args)
+		},
+	})
+	return be, home
+}
+
+func TestT3WSV2ApplyShellChunks(t *testing.T) {
+	c := newT3WSClient(nil, "/tmp", "/fake/t3")
+	ready := false
+	markReady := func() { ready = true }
+
+	rawChunks := func(objs ...any) []json.RawMessage {
+		out := make([]json.RawMessage, 0, len(objs))
+		for _, o := range objs {
+			b, _ := json.Marshal(o)
+			out = append(out, b)
+		}
+		return out
+	}
+
+	c.applyShellChunks(rawChunks(
+		map[string]any{
+			"kind":     "thread.updated",
+			"location": "active",
+			"thread": map[string]any{
+				"id":          "th-1",
+				"title":       "Initial Title",
+				"status":      "running",
+				"branch":      "main",
+				"activeRunId": "run-10",
+			},
+		},
+		map[string]any{
+			"kind":     "thread.patched",
+			"location": "active",
+			"threadId": "th-1",
+			"patch": map[string]any{
+				"title":                 "Patched Title",
+				"status":                "waiting",
+				"branch":                "feat/v2",
+				"pendingRuntimeRequest": map[string]any{"id": "req-1"},
+			},
+		},
+		map[string]any{
+			"kind":     "thread.updated",
+			"location": "archive",
+			"thread":   map[string]any{"id": "th-arch", "title": "Archived One"},
+		},
+		map[string]any{"kind": "synchronized"},
+	), markReady)
+
+	if !ready {
+		t.Fatal("synchronized did not mark ready")
+	}
+	th1, ok := c.cachedThread("th-1")
+	if !ok || th1.Title != "Patched Title" || th1.Status != "waiting" || th1.Branch != "feat/v2" || !th1.WaitingForInput || th1.ActiveRunID != "run-10" {
+		t.Fatalf("th-1 after thread.updated + thread.patched = %+v", th1)
+	}
+	if arch, ok := c.cachedThread("th-arch"); !ok || !arch.Archived {
+		t.Fatalf("th-arch should be archived: %+v", arch)
+	}
+
+	// Patch clearing nullable fields and removing thread.
+	c.applyShellChunks(rawChunks(
+		map[string]any{
+			"kind":     "thread.patched",
+			"location": "active",
+			"threadId": "th-1",
+			"patch": map[string]any{
+				"activeRunId":           nil,
+				"pendingRuntimeRequest": nil,
+				"status":                "idle",
+			},
+		},
+		map[string]any{
+			"kind":     "thread.removed",
+			"location": "archive",
+			"threadId": "th-arch",
+		},
+	), markReady)
+
+	th1, _ = c.cachedThread("th-1")
+	if th1.ActiveRunID != "" || th1.WaitingForInput || th1.Status != "idle" {
+		t.Fatalf("th-1 after null patch = %+v", th1)
+	}
+	if _, exists := c.cachedThread("th-arch"); exists {
+		t.Fatal("th-arch should have been removed by thread.removed")
+	}
+}
+
+func TestT3WSV2StopThreadFallbackAndForce(t *testing.T) {
+	srv := startMockT3WSServer(t)
+	srv.failStop = true
+	srv.projValue = map[string]any{
+		"thread": map[string]any{"id": "t3-active-1", "title": "Active"},
+		"runs":   []any{map[string]any{"id": "run-live-77", "status": "running"}},
+	}
+	be, home := setupMockT3Backend(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := be.t3WSClientFor(home, "/fake/t3")
+
+	// Normal StopThread fails thread.stop and falls back to run.interrupt with run-live-77.
+	if err := client.StopThread(ctx, "t3-active-1"); err != nil {
+		t.Fatalf("StopThread fallback failed: %v", err)
+	}
+	// Force stop calls orchestration.forceStopThread directly with cached run-live-77.
+	if err := client.StopThreadWithOptions(ctx, "t3-active-1", true); err != nil {
+		t.Fatalf("StopThreadWithOptions(force=true) failed: %v", err)
+	}
+
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if len(srv.commands) != 2 || srv.commands[0]["type"] != "thread.stop" || srv.commands[1]["type"] != "run.interrupt" || srv.commands[1]["runId"] != "run-live-77" {
+		t.Fatalf("unexpected stop fallback commands: %+v", srv.commands)
+	}
+	if len(srv.forceStops) != 1 || srv.forceStops[0]["threadId"] != "t3-active-1" || srv.forceStops[0]["runId"] != "run-live-77" {
+		t.Fatalf("unexpected forceStopThread calls: %+v", srv.forceStops)
+	}
+}
+
+func TestTruncateMarkdownFenceSafe(t *testing.T) {
+	backtickDoc := "Intro\n```go\nfunc main() {\n\tfmt.Println(\"hello\")\n\tfmt.Println(\"world\")\n}\n```\nAfter"
+	out := TruncateMarkdownFenceSafe(backtickDoc, 52)
+	if len(out) > 52 {
+		t.Fatalf("len=%d exceeds 52: %q", len(out), out)
+	}
+	if !strings.HasSuffix(out, "\n…(truncated)\n```") {
+		t.Fatalf("backtick fence not closed cleanly: %q", out)
+	}
+
+	tildeDoc := "Diff:\n~~~diff\n+line 1\n+line 2\n+line 3\n+line 4\n~~~"
+	outTilde := TruncateMarkdownFenceSafe(tildeDoc, 45)
+	if len(outTilde) > 45 || !strings.HasSuffix(outTilde, "\n…(truncated)\n~~~") {
+		t.Fatalf("tilde fence not closed cleanly (len=%d): %q", len(outTilde), outTilde)
+	}
+
+	fourTickDoc := "Outer:\n````md\n```go\nx := 1\n```\nmore text line 1\nmore text line 2\n````"
+	out4 := TruncateMarkdownFenceSafe(fourTickDoc, 52)
+	if len(out4) > 52 || !strings.HasSuffix(out4, "\n…(truncated)\n````") {
+		t.Fatalf("4-backtick fence not closed cleanly (len=%d): %q", len(out4), out4)
+	}
+
+	// UTF-8 multi-byte safety + single huge line inside open fence.
+	utf8Doc := "```txt\n" + strings.Repeat("中文🚀", 40) + "\n```"
+	outUTF8 := TruncateMarkdownFenceSafe(utf8Doc, 64)
+	if len(outUTF8) > 64 || !strings.HasSuffix(outUTF8, "\n…(truncated)\n```") {
+		t.Fatalf("UTF-8 single-line fence truncation failed (len=%d): %q", len(outUTF8), outUTF8)
+	}
+	for i := 0; i < len(outUTF8); {
+		r, size := []rune(outUTF8[i:])[0], len(string([]rune(outUTF8[i:])[0]))
+		if r == '\uFFFD' {
+			t.Fatalf("invalid UTF-8 rune at %d in %q", i, outUTF8)
+		}
+		i += size
+	}
+}
+
+func TestT3SnapshotJSONRedactionAllFields(t *testing.T) {
+	errStr := "boom password=sec_err_001"
+	resp := t3ThreadShowResponse{
+		Thread: t3ThreadEntry{
+			ThreadID:           "th-sec",
+			Title:              "Title password=sec_title_002",
+			Status:             "running",
+			ProviderInstanceID: "codex",
+			Model:              "gpt-6.3",
+		},
+		Error: &errStr,
+		Messages: []t3ThreadMessage{
+			{
+				ID:   "m1",
+				Role: "assistant",
+				Text: "key sk-proj-secret1234567890abcdef012345",
+			},
+		},
+		PendingRequests: []t3PendingRequest{
+			{
+				ID:     "req-1",
+				Kind:   "permission",
+				Prompt: "Allow password=sec_prprompt_016",
+				Reason: "Reason password=sec_prreason_017",
+				Options: []t3ApprovalOption{
+					{Decision: "accept", Label: "Yes password=sec_propt_018", Warning: "Warn password=sec_prwarn_019"},
+				},
+				Questions: []t3UserInputQuestion{
+					{
+						ID:       "q1",
+						Header:   "Hdr password=sec_qhdr_020",
+						Question: "Q password=sec_qtxt_021",
+						Options:  []t3UserInputOption{{Label: "L password=sec_qopt_022", Description: "D password=sec_qdesc_023"}},
+					},
+				},
+			},
+		},
+	}
+
+	got := buildT3SnapshotJSON(resp)
+	if got == nil {
+		t.Fatal("buildT3SnapshotJSON returned nil")
+	}
+	leaks := []string{
+		"sec_err_001", "sec_title_002", "sk-proj-secret1234567890abcdef012345",
+		"sec_prprompt_016", "sec_prreason_017", "sec_propt_018",
+		"sec_prwarn_019", "sec_qhdr_020", "sec_qtxt_021", "sec_qopt_022", "sec_qdesc_023",
+	}
+	for _, s := range leaks {
+		if strings.Contains(*got, s) {
+			t.Fatalf("t3_json leaked unredacted secret %q", s)
+		}
+	}
+}
+
+func TestT3SnapshotCompactionLadderAndBridgeFrameLimit(t *testing.T) {
+	// Huge thread: 45 messages + pending request + streaming message.
+	resp := t3ThreadShowResponse{
+		Thread: t3ThreadEntry{
+			ThreadID:    "th-huge",
+			Title:       "Huge Thread",
+			Status:      "running",
+			ActiveRunID: "run-latest",
+		},
+		PendingRequests: []t3PendingRequest{
+			{ID: "req-keep", Kind: "permission", Prompt: "MUST_SURVIVE_PENDING_REQUEST"},
+		},
+	}
+	for i := 0; i < 44; i++ {
+		resp.Messages = append(resp.Messages, t3ThreadMessage{
+			ID:    fmt.Sprintf("m-%d", i),
+			RunID: fmt.Sprintf("run-%d", i),
+			Role:  "assistant",
+			Text:  fmt.Sprintf("msg %d\n```go\n%s\n```", i, strings.Repeat("x := 1\n", 400)),
+		})
+	}
+	resp.Messages = append(resp.Messages, t3ThreadMessage{
+		ID:        "m-stream",
+		RunID:     "run-latest",
+		Role:      "assistant",
+		Streaming: true,
+		Text:      "LATEST_STREAMING_MARKER\n```go\n" + strings.Repeat("line := true\n", 100) + "\n```",
+	})
+
+	got := buildT3SnapshotJSON(resp)
+	if got == nil {
+		t.Fatal("compaction ladder returned nil instead of compacting")
+	}
+	if len(*got) > t3SnapshotJSONMaxBytes {
+		t.Fatalf("len(t3_json) = %d exceeds %d", len(*got), t3SnapshotJSONMaxBytes)
+	}
+	if !strings.Contains(*got, "MUST_SURVIVE_PENDING_REQUEST") {
+		t.Fatal("compaction dropped pending_requests")
+	}
+	if !strings.Contains(*got, "LATEST_STREAMING_MARKER") {
+		t.Fatal("compaction dropped active streaming message")
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(*got), &parsed); err != nil {
+		t.Fatalf("unmarshal compacted t3_json: %v", err)
+	}
+	if omitted, _ := parsed["omitted_messages"].(float64); omitted <= 0 {
+		t.Fatalf("expected omitted_messages > 0 after dropping old messages, got %v", parsed["omitted_messages"])
+	}
+
+	// Adversarial JSON-escaping case: payload filled with quotes and newlines that expand when double-encoded inside BridgeFrame.
+	quoteResp := t3ThreadShowResponse{
+		Thread: t3ThreadEntry{ThreadID: "th-quotes", Title: "Quotes", Status: "completed"},
+	}
+	for i := 0; i < 16; i++ {
+		quoteResp.Messages = append(quoteResp.Messages, t3ThreadMessage{
+			ID:   fmt.Sprintf("q-%d", i),
+			Role: "assistant",
+			Text: strings.Repeat(`"quoted\"line"`+"\n", 500),
+		})
+	}
+	be := NewObserveBackendWithOptions(ObserveOptions{
+		RunT3Command: func(_ context.Context, _ string, _ []string, _ string) ([]byte, error) {
+			return json.Marshal(quoteResp)
+		},
+	})
+	row := proto.NodeTerminalSummary{
+		Local: "proc-t3-quotes", Origin: proto.TerminalOrigin{Kind: "external"},
+		State: proto.TerminalLiveState{State: "live"}, Title: "Quotes", Cols: 120, Rows: 40, AgentStatus: "idle",
+	}
+	snap := be.snapshotT3Thread(context.Background(), row, t3ControlTarget{bin: "t3", home: "/tmp", threadID: "th-quotes"})
+	if snap == nil || snap.T3JSON == nil {
+		t.Fatalf("snapshotT3Thread failed on quote-heavy thread: %+v", snap)
+	}
+	if snap.RawVT != nil {
+		t.Fatal("expected RawVT == nil when T3JSON != nil")
+	}
+	if snap.RawText != nil && len(*snap.RawText) > t3SnapshotRawTextWithJSONMaxBytes {
+		t.Fatalf("RawText len=%d exceeds cap %d", len(*snap.RawText), t3SnapshotRawTextWithJSONMaxBytes)
+	}
+	frameRaw, err := json.Marshal(proto.BridgeFrame{Kind: "snapshot_resp", ID: strings.Repeat("z", proto.MaxStreamIDLen), Snapshot: snap})
+	if err != nil {
+		t.Fatalf("marshal snapshot_resp: %v", err)
+	}
+	if len(frameRaw) > proto.MaxBridgeWSPayload {
+		t.Fatalf("full snapshot_resp BridgeFrame len=%d exceeds 256 KiB cap (%d)", len(frameRaw), proto.MaxBridgeWSPayload)
 	}
 }
