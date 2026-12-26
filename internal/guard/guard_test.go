@@ -72,12 +72,14 @@ func TestDepsStandardLibraryOnly(t *testing.T) {
 
 // TestNoListenerOutsideTests: no non-test file outside cmd/gwstub, front, and
 // coord calls a Listen* or Serve* function of net, net/http or crypto/tls, or
-// imports httptest. The per-job Unix sockets are the sole local IPC exception.
+// imports httptest. Exceptions: per-job Unix sockets (mcp_bridge.go) and the
+// opt-in offline doctor --live-probe loopback-only proxy (live_probe.go).
 func TestNoListenerOutsideTests(t *testing.T) {
 	root := repoRoot(t)
 	gwstubDir := filepath.Join(root, "cmd", "gwstub")
 	frontDir := filepath.Join(root, "front")
 	coordDir := filepath.Join(root, "coord")
+	liveProbePath := filepath.Join(root, "agentexec", "live_probe.go")
 	files := 0
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -98,6 +100,15 @@ func TestNoListenerOutsideTests(t *testing.T) {
 		f, err := parser.ParseFile(token.NewFileSet(), p, nil, parser.SkipObjectResolution)
 		if err != nil {
 			return err
+		}
+		if p == liveProbePath {
+			src, rerr := os.ReadFile(p)
+			if rerr != nil {
+				return rerr
+			}
+			if !strings.Contains(string(src), `net.Listen("tcp", "127.0.0.1:0")`) {
+				t.Errorf("%s must bind strictly to 127.0.0.1:0", p)
+			}
 		}
 		names := map[string]string{} // local name -> import path
 		for _, imp := range f.Imports {
@@ -127,6 +138,10 @@ func TestNoListenerOutsideTests(t *testing.T) {
 			case "net", "net/http", "crypto/tls":
 				// Local job IPC only. ListenUnix cannot open an IP listener.
 				if names[x.Name] == "net" && sel.Sel.Name == "ListenUnix" && p == filepath.Join(root, "agentexec", "mcp_bridge.go") {
+					return true
+				}
+				// Opt-in offline doctor --live-probe capture proxy (verified 127.0.0.1:0 above).
+				if p == liveProbePath && ((names[x.Name] == "net" && sel.Sel.Name == "Listen") || (names[x.Name] == "net/http" && sel.Sel.Name == "Server")) {
 					return true
 				}
 				if strings.HasPrefix(sel.Sel.Name, "Listen") || strings.HasPrefix(sel.Sel.Name, "Serve") || sel.Sel.Name == "Server" {
