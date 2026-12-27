@@ -332,22 +332,12 @@ func Run(ctx context.Context, o Options) error {
 	if err := CheckTmpfsBudget(base.TmpfsBudgetMB); err != nil {
 		return fmt.Errorf("enrolled spec or config: %w", err)
 	}
-	keepSocket := strings.TrimSpace(o.KeepAgentSocket)
-	if keepSocket == "" {
-		keepSocket = strings.TrimSpace(os.Getenv("SPAWN_KEEP_AGENT_SOCKET"))
-	}
-	if keepSocket == "" {
-		keepSocket = c.KeepAgentSocket
-	}
-	if keepSocket == "" {
-		keepSocket = base.KeepAgentSocket
-	}
-	keepRoutes := c.KeepRoutes
-	if len(keepRoutes) == 0 && len(base.KeepRoutes) > 0 {
-		keepRoutes = base.KeepRoutes
-	}
+	keepSocket, keepRoutes, zeroKeep := EffectiveKeep(o.KeepAgentSocket, os.Getenv("SPAWN_KEEP_AGENT_SOCKET"), c, base)
 	if err := spec.ValidateKeepConfig(keepSocket, keepRoutes); err != nil {
 		return fmt.Errorf("config: %w", err)
+	}
+	if err := agentexec.ValidateGuardianConfigForNode(c.Guardian, zeroKeep); err != nil {
+		return fmt.Errorf("config: guardian: %w", err)
 	}
 	sandboxSupportedFn := o.SandboxSupported
 	if sandboxSupportedFn == nil {
@@ -450,7 +440,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 
 	n = &Node{Store: store, base: base, results: filepath.Join(o.Root, "results"), stateDir: st.Dir,
-		cfg: c, enrolled: enrolled, tier: tierOf(base, c), zeroKeep: keepSocket == "" && len(keepRoutes) == 0, logf: logf, homePins: bootPins}
+		cfg: c, enrolled: enrolled, tier: tierOf(base, c), zeroKeep: zeroKeep, logf: logf, homePins: bootPins}
 	n.nodeID = identity.NodeID(key)
 	n.bootID = bootID
 	// The L1 roots known last, read (strictly) before anything touches an

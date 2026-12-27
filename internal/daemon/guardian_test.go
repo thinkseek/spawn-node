@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentexec"
+	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/fakegw"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/spec"
 )
 
 type daemonGuardianHerdr struct {
@@ -89,5 +92,39 @@ func TestDaemonGuardianConfigHeartbeatAndHotReload(t *testing.T) {
 	}
 	if got := d.Guardian.Beat(); got == nil || got.Model != "opus-5" || got.TerminalLocal != "dg1" {
 		t.Fatalf("rejected reload mutated guardian state: %+v", got)
+	}
+}
+
+func TestEffectiveKeepPrecedenceAndBootValidation(t *testing.T) {
+	base := &spec.Spec{KeepAgentSocket: "/base.sock", KeepRoutes: map[string]string{"claude": "base-route"}}
+	cfg := &Config{KeepAgentSocket: "/cfg.sock", KeepRoutes: map[string]string{"claude": "cfg-route"}}
+	if s, r, z := EffectiveKeep("/flag.sock", "/env.sock", cfg, base); s != "/flag.sock" || r["claude"] != "cfg-route" || z {
+		t.Fatalf("flag precedence=(%q,%v,%v)", s, r, z)
+	}
+	if s, r, z := EffectiveKeep("", "/env.sock", nil, base); s != "/env.sock" || r["claude"] != "base-route" || z {
+		t.Fatalf("env+base precedence=(%q,%v,%v)", s, r, z)
+	}
+	if s, r, z := EffectiveKeep("", "", &Config{}, base); s != "/base.sock" || r["claude"] != "base-route" || z {
+		t.Fatalf("base fallback=(%q,%v,%v)", s, r, z)
+	}
+	if s, r, z := EffectiveKeep("", "", &Config{}, nil); s != "" || len(r) != 0 || !z {
+		t.Fatalf("zeroKeep=(%q,%v,%v)", s, r, z)
+	}
+	// LoadConfig allows Guardian Keep env vars so boot/reload decides via effective zeroKeep.
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "keep-env.json")
+	writeConfig(t, cfgPath, `{"guardian":{"enabled":true,"engine":"claude","env":{"SPAWN_KEEP_AGENT_SOCKET":"/run/keep.sock"}}}`)
+	loaded, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig should defer Keep env rule to effective zeroKeep, got %v", err)
+	}
+	n := newNode(t)
+	st, err := identity.Open(filepath.Join(n.root, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := Run(context.Background(), Options{State: st, Root: n.root, Config: loaded, ConfigPath: cfgPath, SandboxSupported: func() bool { return false }}); err == nil || !strings.Contains(err.Error(), "zero-Keep") {
+		t.Fatalf("Run() = %v, want zero-Keep Guardian error", err)
 	}
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/gatetoolchain"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/sandbox"
+	"github.com/thinkseek/spawn-node/spec"
 )
 
 func init() {
@@ -260,16 +261,17 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 	var agentReadiness *agentReadinessReport
 	var keepReport *keepAgentReport
 	tmpfsIssue := tmpfsBudgetIssue(cfg, stateDir) // with or without --config
-	keepSock := ""
-	if cfg != nil {
-		keepSock = cfg.KeepAgentSocket
+	var baseSpec *spec.Spec
+	if enrolled, rerr := readEnrolledSpec(stateDir); rerr == nil && enrolled != nil {
+		c := cfg
+		if c == nil {
+			c = &daemon.Config{}
+		}
+		if b, berr := daemon.BaseSpec(enrolled, c); berr == nil {
+			baseSpec = b
+		}
 	}
-	if envSock := strings.TrimSpace(os.Getenv("SPAWN_KEEP_AGENT_SOCKET")); envSock != "" {
-		keepSock = envSock
-	}
-	if flagWasSet(fs, "keep-agent-socket") {
-		keepSock = strings.TrimSpace(*keepAgentSocketFlag)
-	}
+	keepSock, keepRoutes, zeroKeep := daemon.EffectiveKeep(*keepAgentSocketFlag, os.Getenv("SPAWN_KEEP_AGENT_SOCKET"), cfg, baseSpec)
 	if keepSock != "" {
 		keepReport = probeKeepAgent(ctx, keepSock)
 	}
@@ -280,11 +282,11 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		}
 		if hasAgent {
 			agentReadiness = evaluateAgentReadiness(ctx, cfg)
-			if len(cfg.KeepRoutes) > 0 && keepReport == nil {
+			if len(keepRoutes) > 0 && keepReport == nil {
 				agentReadiness.Issues = append(agentReadiness.Issues, "keep_routes configured without keep_agent_socket")
 				sort.Strings(agentReadiness.Issues)
 				agentReadiness.Ready = false
-			} else if len(cfg.KeepRoutes) > 0 && keepReport != nil && keepReport.State == "down" {
+			} else if len(keepRoutes) > 0 && keepReport != nil && keepReport.State == "down" {
 				errMsg := keepReport.Error
 				if errMsg == "" {
 					errMsg = "down"
@@ -317,7 +319,6 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 
 	var guardianPool *agentexec.GuardianPoolReport
 	if cfg != nil && cfg.Guardian != nil {
-		zeroKeep := cfg.KeepAgentSocket == "" && len(cfg.KeepRoutes) == 0
 		gatePath, _, _, _ := cfg.EffectiveGatePaths(dir)
 		guardianPool = agentexec.BuildGuardianPoolReport(cfg.Guardian, cfg.AgentEngines, cfg.AgentEngineModels, cfg.AgentEngineHomes, gatePath, zeroKeep)
 	}
