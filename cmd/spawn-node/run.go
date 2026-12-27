@@ -9,9 +9,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/identity"
 	"github.com/thinkseek/spawn-node/internal/buildinfo"
 	"github.com/thinkseek/spawn-node/internal/daemon"
@@ -118,17 +118,6 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "spawn-node run:", err)
 		return exitUsage
 	}
-	keepAgentSocket := cfg.KeepAgentSocket
-	if envSock := strings.TrimSpace(os.Getenv("SPAWN_KEEP_AGENT_SOCKET")); envSock != "" {
-		keepAgentSocket = envSock
-	}
-	if flagWasSet(fs, "keep-agent-socket") {
-		keepAgentSocket = strings.TrimSpace(*keepAgentSocketFlag)
-	}
-	if err := spec.ValidateKeepConfig(keepAgentSocket, cfg.KeepRoutes); err != nil {
-		fmt.Fprintln(stderr, "spawn-node run:", err)
-		return exitUsage
-	}
 	g, err := transport.ParseGateway(*gateway, nil)
 	if err != nil {
 		return fail(err)
@@ -136,6 +125,16 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	dir, err := rootDir(*root)
 	if err != nil {
 		return fail(err)
+	}
+	baseSpec := loadEffectiveBaseSpec(filepath.Join(dir, "state"), cfg)
+	keepAgentSocket, keepRoutes, zeroKeep := daemon.EffectiveKeep(*keepAgentSocketFlag, os.Getenv("SPAWN_KEEP_AGENT_SOCKET"), cfg, baseSpec)
+	if err := spec.ValidateKeepConfig(keepAgentSocket, keepRoutes); err != nil {
+		fmt.Fprintln(stderr, "spawn-node run:", err)
+		return exitUsage
+	}
+	if err := agentexec.ValidateGuardianConfigForNode(cfg.Guardian, zeroKeep); err != nil {
+		fmt.Fprintln(stderr, "spawn-node run:", err)
+		return exitUsage
 	}
 	st, err := identity.Open(filepath.Join(dir, "state"))
 	if err != nil {

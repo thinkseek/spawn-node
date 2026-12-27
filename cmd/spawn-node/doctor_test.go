@@ -598,6 +598,7 @@ func TestDoctorKeepAgentStatus(t *testing.T) {
 }
 
 func TestDoctorGuardianPoolReport(t *testing.T) {
+	t.Setenv("SPAWN_KEEP_AGENT_SOCKET", "")
 	root, casDir := t.TempDir(), ""
 	casDir = filepath.Join(root, "cas")
 	if _, err := d6cas.Open(casDir); err != nil {
@@ -648,5 +649,34 @@ func TestDoctorGuardianPoolReport(t *testing.T) {
 	var repKeep diagnosticReport
 	if err := json.Unmarshal(out.Bytes(), &repKeep); err != nil || repKeep.GuardianPool == nil || repKeep.GuardianPool.ZeroKeep {
 		t.Fatalf("doctor override guardian_pool=%+v err=%v", repKeep.GuardianPool, err)
+	}
+	// 0-Keep node with guardian.env.SPAWN_KEEP_AGENT_SOCKET fails doctor --strict; supplying --keep-agent-socket passes.
+	badCfgPath := filepath.Join(root, "node-bad-keep.json")
+	badRaw, _ := json.Marshal(map[string]any{
+		"herdr_socket": filepath.Join(root, "hc.sock"), "agent_engines": map[string]string{"claude": "/bin/sh"},
+		"agent_engine_homes": map[string]string{"claude": fakeHome}, "agent_engine_models": map[string][]string{"claude": {"claude-sonnet-4-6"}},
+		"capacities_total": map[string]int64{"gate_sandbox": 0, "agent_claude": 1},
+		"guardian":         map[string]any{"enabled": true, "mode": "on_demand", "engine": "claude", "model": "claude-sonnet-4-6", "env": map[string]string{"SPAWN_KEEP_AGENT_SOCKET": "/run/keep.sock"}},
+	})
+	if err := os.WriteFile(badCfgPath, badRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", badCfgPath, "--json", "--strict"}, nil, &out, &errb); code != exitFailure {
+		t.Fatalf("doctor zero-Keep bad guardian env exit=%d want=%d out=%s err=%s", code, exitFailure, out.String(), errb.String())
+	}
+	var repBad diagnosticReport
+	if err := json.Unmarshal(out.Bytes(), &repBad); err != nil || repBad.Healthy || repBad.AgentReadiness == nil || repBad.AgentReadiness.Ready || !strings.Contains(strings.Join(repBad.AgentReadiness.Issues, "; "), "guardian:") {
+		t.Fatalf("doctor zero-Keep bad guardian env rep=%+v err=%v", repBad, err)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", badCfgPath, "--keep-agent-socket", filepath.Join(root, "keep.sock"), "--json", "--strict"}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("doctor with --keep-agent-socket override exit=%d err=%s out=%s", code, errb.String(), out.String())
+	}
+	var repBadWithKeep diagnosticReport
+	if err := json.Unmarshal(out.Bytes(), &repBadWithKeep); err != nil || !repBadWithKeep.Healthy || repBadWithKeep.GuardianPool == nil || repBadWithKeep.GuardianPool.ZeroKeep {
+		t.Fatalf("doctor with --keep-agent-socket override rep=%+v err=%v", repBadWithKeep, err)
 	}
 }
