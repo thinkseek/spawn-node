@@ -23,7 +23,9 @@ func probeProxyClient(t *testing.T, proxyURL string) *http.Client {
 	if err != nil {
 		t.Fatalf("parse proxy url %q: %v", proxyURL, err)
 	}
-	return &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(u)}}
+	tr := &http.Transport{Proxy: http.ProxyURL(u)}
+	t.Cleanup(tr.CloseIdleConnections)
+	return &http.Client{Transport: tr}
 }
 
 func probePost(t *testing.T, client *http.Client, target string, headers map[string]string, body string) (int, []byte) {
@@ -271,8 +273,30 @@ func TestLiveProbeMissingBinaryFailsClosed(t *testing.T) {
 	if eng.Status != LiveProbeStatusFail || eng.Error == "" {
 		t.Fatalf("engine result=%+v", eng)
 	}
-	if _, err := net.DialTimeout("tcp", eng.ProxyAddr, time.Second); err == nil {
+	if conn, err := net.DialTimeout("tcp", eng.ProxyAddr, time.Second); err == nil {
+		_ = conn.Close()
 		t.Fatalf("proxy still listening after failed run")
+	}
+}
+
+// Immediate close must tear down the kernel listener and wait for Serve to
+// exit even when called before the serve goroutine registers the listener.
+func TestLiveCaptureProxyImmediateCloseClosesListenerAndExits(t *testing.T) {
+	for i := range 50 {
+		px, err := startLiveCaptureProxy()
+		if err != nil {
+			t.Fatalf("iter %d: startLiveCaptureProxy: %v", i, err)
+		}
+		px.close()
+		select {
+		case <-px.done:
+		default:
+			t.Fatalf("iter %d: serve goroutine still running after close", i)
+		}
+		if conn, err := net.DialTimeout("tcp", px.addr, time.Second); err == nil {
+			_ = conn.Close()
+			t.Fatalf("iter %d: proxy %s still listening after close", i, px.addr)
+		}
 	}
 }
 
