@@ -299,4 +299,45 @@ func TestGuardianZeroKeepTranscriptAndDualWindowQuota(t *testing.T) {
 	if err := proto.ValidateGuardian(cmdMgr.Beat()); err != nil || cmdMgr.Beat().State != proto.GuardianStateRestarting || cmdMgr.Beat().FallbackReason != "" {
 		t.Fatalf("restarting after degraded beat=%+v err=%v", cmdMgr.Beat(), err)
 	}
+	// Empty command yields "custom" (never "."); spawn_profile label survives adoptPaneState; EnsureNow wakes clean_standby.
+	if got := (resolvedGuardianCandidate{}).label(); got != "custom" {
+		t.Fatalf("empty candidate label=%q want custom", got)
+	}
+	altHome, agyHome, fhProf := t.TempDir(), t.TempDir(), newFailoverFakeHerdr()
+	profOpts := GuardianOptions{
+		NodeName: "np", Root: t.TempDir(), Herdr: fhProf, Now: func() time.Time { return now },
+		AgentEngines:      map[string]string{"claude": claudeBin, "agy": agyBin},
+		AgentEngineModels: map[string][]string{"claude": {"model_a"}, "agy": {"gemini-helium-low"}},
+		AgentEngineHomes:  map[string]string{"claude": claudeHome, "agy:work": altHome},
+		Config:            &GuardianConfig{Enabled: true, Mode: proto.GuardianModeOnDemand, Engine: "claude", Model: "model_a", Fallbacks: []GuardianCandidate{{Engine: "agy", Model: "gemini-helium-low", Profile: "work"}}},
+	}
+	fhProf.runErrByModel = map[string]error{"model_a": errors.New("primary down")}
+	pm := NewGuardianManager(profOpts)
+	bp, err := pm.EnsureNow(context.Background())
+	if err != nil || fhProf.panes[bp.TerminalLocal].labels["spawn_profile"] != "work" {
+		t.Fatalf("profile launch=(%+v,%v) labels=%+v", bp, err, fhProf.panes[bp.TerminalLocal].labels)
+	}
+	pm2 := NewGuardianManager(profOpts)
+	pm2.adoptPaneState(profOpts.Config, fhProf.panes[bp.TerminalLocal].labels, profOpts.AgentEngineHomes, now)
+	if pm2.activeProfile != "work" || pm2.activeHome != altHome {
+		t.Fatalf("adopt profile=%q home=%q want work/%q", pm2.activeProfile, pm2.activeHome, altHome)
+	}
+	// Legacy fallback pane without spawn_profile must not inherit cfg.Profile.
+	pm3 := NewGuardianManager(profOpts)
+	cfgWithProf := cloneGuardianCfg(profOpts.Config)
+	cfgWithProf.Profile = "primary-prof"
+	pm3.adoptPaneState(cfgWithProf, map[string]string{"spawn_engine": "agy", "spawn_model": "gemini-helium-low", "spawn_guardian_fallback": "true"}, map[string]string{"agy": agyHome, "agy:primary-prof": altHome}, now)
+	if pm3.activeProfile != "" || pm3.activeHome != agyHome {
+		t.Fatalf("legacy fallback adopt profile=%q home=%q want \"\"/%q", pm3.activeProfile, pm3.activeHome, agyHome)
+	}
+	zero := 0
+	fhProf.mu.Lock()
+	fhProf.exitCode, fhProf.panes[bp.TerminalLocal].alive = &zero, false
+	fhProf.mu.Unlock()
+	delete(fhProf.runErrByModel, "model_a")
+	profOpts.Now = func() time.Time { return now.Add(45 * time.Second) }
+	pm.opts.Now = profOpts.Now
+	if bw, werr := pm.reconcile(context.Background(), true); werr != nil || bw.State != proto.GuardianStateLive {
+		t.Fatalf("force wake on clean_standby=(%+v,%v) want live", bw, werr)
+	}
 }

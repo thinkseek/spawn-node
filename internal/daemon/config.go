@@ -507,7 +507,7 @@ func (c *Config) validate() error {
 	if err := spec.ValidateEngineModels(c.AgentEngineModels); err != nil {
 		return invalidField("agent_engine_models", "%v", err)
 	}
-	if err := agentexec.ValidateGuardianConfigForNode(c.Guardian, c.KeepAgentSocket == "" && len(c.KeepRoutes) == 0); err != nil {
+	if err := agentexec.ValidateGuardianConfig(c.Guardian); err != nil {
 		return invalidField("guardian", "%v", err)
 	}
 	if c.AgentWrapUpGraceS != nil {
@@ -528,6 +528,28 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// EffectiveKeep resolves the active keep-agent socket, routes, and zero-Keep
+// boundary with precedence flagSock > envSock > cfg.KeepAgentSocket > base.KeepAgentSocket
+// and cfg.KeepRoutes over base.KeepRoutes.
+func EffectiveKeep(flagSock, envSock string, cfg *Config, base *spec.Spec) (sock string, routes map[string]string, zeroKeep bool) {
+	sock = strings.TrimSpace(flagSock)
+	if sock == "" {
+		sock = strings.TrimSpace(envSock)
+	}
+	if sock == "" && cfg != nil {
+		sock = cfg.KeepAgentSocket
+	}
+	if sock == "" && base != nil {
+		sock = base.KeepAgentSocket
+	}
+	if cfg != nil && len(cfg.KeepRoutes) > 0 {
+		routes = cfg.KeepRoutes
+	} else if base != nil && len(base.KeepRoutes) > 0 {
+		routes = base.KeepRoutes
+	}
+	return sock, routes, sock == "" && len(routes) == 0
 }
 
 // ValidateKeep checks keep_agent_socket and keep_routes together (after any

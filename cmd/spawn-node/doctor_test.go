@@ -639,4 +639,14 @@ func TestDoctorGuardianPoolReport(t *testing.T) {
 	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgPath}, nil, &out, &errb); code != exitOK || !strings.Contains(out.String(), "guardian_pool: enabled=true mode=on_demand zero_keep=true primary=claude/claude-sonnet-4-6") {
 		t.Fatalf("doctor text exit=%d out=%s", code, out.String())
 	}
+	// Runtime --keep-agent-socket override flips guardian_pool.zero_keep to false.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"doctor", "--root", root, "--cas", casDir, "--config", cfgPath, "--keep-agent-socket", filepath.Join(root, "keep.sock"), "--json"}, nil, &out, &errb); code != exitOK {
+		t.Fatalf("doctor override exit=%d err=%s", code, errb.String())
+	}
+	var repKeep diagnosticReport
+	if err := json.Unmarshal(out.Bytes(), &repKeep); err != nil || repKeep.GuardianPool == nil || repKeep.GuardianPool.ZeroKeep {
+		t.Fatalf("doctor override guardian_pool=%+v err=%v", repKeep.GuardianPool, err)
+	}
 }

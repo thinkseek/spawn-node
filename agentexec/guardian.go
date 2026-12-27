@@ -416,7 +416,7 @@ func (m *GuardianManager) reconcile(ctx context.Context, force bool) (proto.Guar
 			return m.assessOrFailoverPane(ctx, client, cfg, snap, quotas, engines, addr, labels, info), nil
 		}
 	}
-	if guardianModeOf(cfg) == proto.GuardianModeOnDemand && ((prevExitCause == "" && !wakeActive && !force) || prevExitCause == "clean_standby") {
+	if guardianModeOf(cfg) == proto.GuardianModeOnDemand && !force && ((prevExitCause == "" && !wakeActive) || prevExitCause == "clean_standby") {
 		return m.commitStandbyBeat(cfg, snap, quotas, now), nil
 	}
 	if prevExitCause == "" && !force && !nextRetry.IsZero() && now.Before(nextRetry) {
@@ -464,16 +464,17 @@ func (m *GuardianManager) adoptPaneState(cfg *GuardianConfig, labels, homes map[
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	eng, model := cmp.Or(labels["spawn_engine"], m.activeEngine, cfg.Engine), cmp.Or(labels["spawn_model"], m.activeModel, cfg.Model)
-	m.activeEngine, m.activeModel = eng, model
-	m.activeHome, m.activeClaudeCfgDir, m.activeCodexDir = resolveGuardianEngineHome(eng, cfg.Profile, homes)
 	if fb, ok := labels["spawn_guardian_fallback"]; ok {
 		m.activeFallback = fb == "true"
 	} else {
 		m.activeFallback = (cfg.Engine != "" && eng != cfg.Engine) || (cfg.Model != "" && model != cfg.Model)
 	}
-	if !m.activeFallback {
-		m.activeProfile = cfg.Profile
+	prof := strings.TrimSpace(labels["spawn_profile"])
+	if prof == "" && !m.activeFallback {
+		prof = cfg.Profile
 	}
+	m.activeEngine, m.activeModel, m.activeProfile = eng, model, prof
+	m.activeHome, m.activeClaudeCfgDir, m.activeCodexDir = resolveGuardianEngineHome(eng, prof, homes)
 	if r := labels["spawn_guardian_reason"]; r != "" && proto.ValidGuardianFallbackReason(r) {
 		m.activeReason = r
 	} else if !m.activeFallback {
@@ -659,6 +660,9 @@ func (m *GuardianManager) launchFromPool(ctx context.Context, client HerdrAPI, c
 			"spawn_owner": "spawn", "spawn_role": "node_guardian", "spawn_node": node, "spawn_agent_id": agentID, "spawn_session_id": sessionID,
 			"spawn_terminal": "guardian-" + sanitizeLocal(node), "spawn_workspace": agentID + ":" + workdir,
 			"spawn_engine": cand.engine, "spawn_model": cand.model, "spawn_guardian_fallback": fmt.Sprintf("%t", fallback),
+		}
+		if cand.profile != "" {
+			labels["spawn_profile"] = cand.profile
 		}
 		if reason != "" {
 			labels["spawn_guardian_reason"] = reason
