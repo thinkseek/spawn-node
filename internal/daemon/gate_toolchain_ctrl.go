@@ -46,6 +46,7 @@ type gateToolchainController struct {
 	mu                sync.Mutex
 	hasSpec, hasBeat  bool
 	activeSpec        gatetoolchain.Spec
+	activeSeq         uint64
 	beat              proto.GateToolchainBeat
 	unhealthy         bool
 	syncing, probing  bool
@@ -125,6 +126,18 @@ func (c *gateToolchainController) ActiveVersion() string {
 	return c.activeSpec.Version
 }
 
+// markActiveUnhealthyLocked marks the active serving toolchain unhealthy so the
+// node drains immediately. When c.beat already reports a Failed backoff state
+// for a newer offer (c.beat.Seq > c.activeSeq), preserve that offer's failure
+// fields so control-plane backoff is neither distorted nor misattributed.
+func (c *gateToolchainController) markActiveUnhealthyLocked(reason string) {
+	c.unhealthy, c.hasBeat = true, true
+	if c.beat.State != proto.GateToolchainStateFailed || c.beat.Seq == c.activeSeq {
+		c.beat.State, c.beat.Reason = proto.GateToolchainStateFailed, reason
+		c.beat.Attempts++
+	}
+}
+
 // CheckFast performs Tier-1 fast inspection (<5ms) on every readiness check.
 // Returns true when UnreadyGateToolchainUnhealthy should be reported.
 func (c *gateToolchainController) CheckFast() bool {
@@ -138,7 +151,7 @@ func (c *gateToolchainController) CheckFast() bool {
 		return u
 	}
 	spec := c.activeSpec
-	seq := c.beat.Seq
+	activeSeq := c.activeSeq
 	c.mu.Unlock()
 
 	rep := c.opt.QuickInspect(spec, c.opt.Root)
@@ -146,18 +159,16 @@ func (c *gateToolchainController) CheckFast() bool {
 		return false
 	}
 	c.mu.Lock()
-	if c.syncing || !c.hasSpec || c.activeSpec != spec || c.beat.Seq != seq {
+	if c.syncing || !c.hasSpec || c.activeSpec != spec || c.activeSeq != activeSeq {
 		u := c.unhealthy
 		c.mu.Unlock()
 		return u
 	}
-	if c.unhealthy && c.beat.State == proto.GateToolchainStateFailed && c.beat.Reason == proto.GateToolchainReasonDriftDetected {
+	if c.unhealthy {
 		c.mu.Unlock()
 		return true
 	}
-	c.unhealthy, c.hasBeat = true, true
-	c.beat.State, c.beat.Reason = proto.GateToolchainStateFailed, proto.GateToolchainReasonDriftDetected
-	c.beat.Attempts++
+	c.markActiveUnhealthyLocked(proto.GateToolchainReasonDriftDetected)
 	c.mu.Unlock()
 
 	_ = gatetoolchain.InvalidateVerifiedMarker(spec, c.opt.Root)
@@ -177,7 +188,7 @@ func (c *gateToolchainController) TriggerDeepProbe(cause string) {
 		return
 	}
 	c.mu.Lock()
-	if !c.hasSpec || c.syncing || c.unhealthy || c.beat.State != proto.GateToolchainStateReady {
+	if !c.hasSpec || c.syncing || c.unhealthy {
 		c.mu.Unlock()
 		return
 	}
@@ -207,7 +218,6 @@ func (c *gateToolchainController) Run(ctx context.Context) {
 			}
 			c.mu.Lock()
 			due := c.hasSpec && !c.syncing && !c.unhealthy &&
-				c.beat.State == proto.GateToolchainStateReady &&
 				c.opt.Now().Sub(c.lastProbe) >= c.opt.ProbeInterval
 			c.mu.Unlock()
 			if due {
@@ -228,13 +238,13 @@ func (c *gateToolchainController) Run(ctx context.Context) {
 
 func (c *gateToolchainController) runDeepProbe(ctx context.Context, cause string) {
 	c.mu.Lock()
-	if !c.hasSpec || c.syncing || c.unhealthy || c.probing || c.beat.State != proto.GateToolchainStateReady {
+	if !c.hasSpec || c.syncing || c.unhealthy || c.probing {
 		c.mu.Unlock()
 		return
 	}
 	c.probing = true
 	spec := c.activeSpec
-	seq := c.beat.Seq
+	activeSeq := c.activeSeq
 	c.mu.Unlock()
 
 	pctx, cancel := context.WithTimeout(ctx, gateToolchainDeepProbeTimeout)
@@ -244,7 +254,7 @@ func (c *gateToolchainController) runDeepProbe(ctx context.Context, cause string
 	c.mu.Lock()
 	c.probing = false
 	if ctx.Err() != nil || c.syncing || !c.hasSpec || c.activeSpec != spec ||
-		c.beat.Seq != seq || c.unhealthy || c.beat.State != proto.GateToolchainStateReady {
+		c.activeSeq != activeSeq || c.unhealthy {
 		c.mu.Unlock()
 		return
 	}
@@ -266,9 +276,7 @@ func (c *gateToolchainController) runDeepProbe(ctx context.Context, cause string
 		c.mu.Unlock()
 		return
 	}
-	c.unhealthy, c.hasBeat = true, true
-	c.beat.State, c.beat.Reason = proto.GateToolchainStateFailed, proto.GateToolchainReasonProbeFailed
-	c.beat.Attempts++
+	c.markActiveUnhealthyLocked(proto.GateToolchainReasonProbeFailed)
 	c.mu.Unlock()
 
 	_ = gatetoolchain.InvalidateVerifiedMarker(spec, c.opt.Root)
@@ -309,7 +317,7 @@ func (c *gateToolchainController) OnOffer(ctx context.Context, offer proto.GateT
 			c.mu.Lock()
 			if !c.syncing && !c.unhealthy && c.beat.State == proto.GateToolchainStateReady &&
 				c.activeSpec.Version == offer.Version && c.activeSpec.SHA256 == offer.SHA256 && offer.Seq > c.beat.Seq {
-				c.activeSpec, c.beat.Seq = spec, offer.Seq
+				c.activeSpec, c.activeSeq, c.beat.Seq = spec, offer.Seq, offer.Seq
 				c.mu.Unlock()
 				c.opt.Notify(proto.EdgeSync)
 				return
@@ -354,7 +362,7 @@ func (c *gateToolchainController) runSync(ctx context.Context, offer proto.GateT
 	if err == nil {
 		c.opt.OnHotSwap(spec, spec.EffectivePaths(c.opt.Root))
 		c.mu.Lock()
-		c.syncing, c.hasSpec, c.activeSpec, c.hasBeat, c.unhealthy, c.lastProbe = false, true, spec, true, false, c.opt.Now()
+		c.syncing, c.hasSpec, c.activeSpec, c.activeSeq, c.hasBeat, c.unhealthy, c.lastProbe = false, true, spec, offer.Seq, true, false, c.opt.Now()
 		c.beat = proto.GateToolchainBeat{
 			Version: offer.Version, SHA256: offer.SHA256, State: proto.GateToolchainStateReady,
 			Seq: offer.Seq, ProbeSHA256: st.ProbeSHA256,
@@ -375,7 +383,8 @@ func (c *gateToolchainController) runSync(ctx context.Context, offer proto.GateT
 	c.mu.Lock()
 	curHasSpec, curSpec := c.hasSpec, c.activeSpec
 	c.mu.Unlock()
-	usable := curHasSpec && c.opt.QuickInspect(curSpec, c.opt.Root).Ready
+	rep := c.opt.QuickInspect(curSpec, c.opt.Root)
+	usable := curHasSpec && rep != nil && rep.Ready
 	c.mu.Lock()
 	c.syncing, c.hasBeat, c.unhealthy = false, true, !usable
 	c.beat.State, c.beat.Seq, c.beat.Reason = proto.GateToolchainStateFailed, offer.Seq, reason

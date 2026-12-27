@@ -870,3 +870,171 @@ func TestSwapKeepsBusyDuringAsyncDrainPreservingPrev(t *testing.T) {
 		t.Fatal("pre-swap failure did not release busy for strictly newer seq 8")
 	}
 }
+
+// TestContextCancelDoesNotBlacklistSeq verifies that cancelling the run
+// context during FetchBlob or CheckVersion (e.g. handover, OnExit, or SIGTERM)
+// releases busy without persisting a RolledBack marker or reporting rollback,
+// so a subsequent delivery of the same seq can upgrade normally.
+func TestContextCancelDoesNotBlacklistSeq(t *testing.T) {
+	t.Run("cancel during FetchBlob allows same seq retry", func(t *testing.T) {
+		dir, oldBytes := setupBinDir(t)
+		newBytes := scriptBinary(shaNew)
+		digest := digestOf(t, newBytes)
+		blobPath := filepath.Join(t.TempDir(), "blob")
+		writeFile(t, blobPath, newBytes, 0o600)
+
+		fetchStarted := make(chan struct{})
+		var blockFetch atomic.Bool
+		blockFetch.Store(true)
+		drain := make(chan struct{}, 2)
+
+		m := testManager(dir, shaOld, true, func(c *Config) {
+			c.FetchBlob = func(ctx context.Context, _ string) (string, error) {
+				if blockFetch.CompareAndSwap(true, false) {
+					close(fetchStarted)
+					<-ctx.Done()
+					return "", ctx.Err()
+				}
+				return blobPath, nil
+			}
+			c.Drain = func() { drain <- struct{}{} }
+		})
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		run1Done := make(chan struct{})
+		go func() {
+			defer close(run1Done)
+			m.Run(ctx1)
+		}()
+
+		m.OnOffer(releaseOffer(7, shaNew, digest))
+		select {
+		case <-fetchStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("FetchBlob did not start")
+		}
+		cancel1()
+		select {
+		case <-run1Done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Run did not exit after cancel")
+		}
+
+		if _, err := os.Stat(filepath.Join(dir, TrialFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cancelled fetch must not persist trial/rollback file, stat err=%v", err)
+		}
+		if r := m.Report(); r != nil {
+			t.Fatalf("cancelled fetch must clear upgrading/rollback report, got %+v", r)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dir, BinFile)); string(got) != string(oldBytes) {
+			t.Fatal("binary modified on cancelled fetch")
+		}
+
+		// Re-receiving the exact same seq=7 after cancellation must succeed.
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		go m.Run(ctx2)
+		m.OnOffer(releaseOffer(7, shaNew, digest))
+		select {
+		case <-drain:
+		case <-time.After(3 * time.Second):
+			t.Fatal("same seq 7 offer did not succeed after prior fetch cancellation")
+		}
+		rec, err := ReadRecord(filepath.Join(dir, TrialFile))
+		if err != nil || rec.Seq != 7 || rec.To != shaNew || rec.RolledBack != "" {
+			t.Fatalf("trial record after retry = %+v err=%v", rec, err)
+		}
+	})
+
+	t.Run("cancel during CheckVersion cleans staged file and allows same seq retry", func(t *testing.T) {
+		dir, oldBytes := setupBinDir(t)
+		newBytes := scriptBinary(shaNew)
+		digest := digestOf(t, newBytes)
+		blobPath := filepath.Join(t.TempDir(), "blob")
+		writeFile(t, blobPath, newBytes, 0o600)
+
+		probeStarted := make(chan struct{})
+		var blockProbe atomic.Bool
+		blockProbe.Store(true)
+		drain := make(chan struct{}, 2)
+
+		m := testManager(dir, shaOld, true, func(c *Config) {
+			c.FetchBlob = func(context.Context, string) (string, error) { return blobPath, nil }
+			c.CheckVersion = func(ctx context.Context, _ string) (string, error) {
+				if blockProbe.CompareAndSwap(true, false) {
+					close(probeStarted)
+					<-ctx.Done()
+					return "", ctx.Err()
+				}
+				return "spawn-node 0.1.7 " + shaNew, nil
+			}
+			c.Drain = func() { drain <- struct{}{} }
+		})
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		run1Done := make(chan struct{})
+		go func() {
+			defer close(run1Done)
+			m.Run(ctx1)
+		}()
+
+		m.OnOffer(releaseOffer(7, shaNew, digest))
+		select {
+		case <-probeStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("CheckVersion did not start")
+		}
+		cancel1()
+		select {
+		case <-run1Done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Run did not exit after cancel")
+		}
+
+		if _, err := os.Stat(filepath.Join(dir, TrialFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cancelled version probe must not persist trial/rollback file, stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, NewFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("staged binary must be cleaned up on cancel, stat err=%v", err)
+		}
+		if r := m.Report(); r != nil {
+			t.Fatalf("cancelled version probe must not report rollback/upgrading, got %+v", r)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dir, BinFile)); string(got) != string(oldBytes) {
+			t.Fatal("binary modified on cancelled version probe")
+		}
+
+		// Re-receiving the exact same seq=7 must succeed.
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		go m.Run(ctx2)
+		m.OnOffer(releaseOffer(7, shaNew, digest))
+		select {
+		case <-drain:
+		case <-time.After(3 * time.Second):
+			t.Fatal("same seq 7 offer did not succeed after prior CheckVersion cancellation")
+		}
+	})
+
+	t.Run("CheckVersion timeout with live parent ctx still records verify_failed", func(t *testing.T) {
+		dir, _ := setupBinDir(t)
+		newBytes := scriptBinary(shaNew)
+		digest := digestOf(t, newBytes)
+		blobPath := filepath.Join(t.TempDir(), "blob")
+		writeFile(t, blobPath, newBytes, 0o600)
+
+		m := testManager(dir, shaOld, true, func(c *Config) {
+			c.VersionTimeout = 20 * time.Millisecond
+			c.FetchBlob = func(context.Context, string) (string, error) { return blobPath, nil }
+			c.CheckVersion = func(ctx context.Context, _ string) (string, error) {
+				<-ctx.Done()
+				return "", ctx.Err()
+			}
+		})
+		m.handleOffer(context.Background(), releaseOffer(7, shaNew, digest))
+		rec, err := ReadRecord(filepath.Join(dir, TrialFile))
+		if err != nil || rec.RolledBack != shaNew || rec.Reason != proto.UpgradeReasonVerifyFailed {
+			t.Fatalf("hung staged binary must still record verify_failed, got rec=%+v err=%v", rec, err)
+		}
+	})
+}
