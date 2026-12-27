@@ -588,3 +588,240 @@ func TestGateToolchainHigherSeqSameSpecDriftedRedownloads(t *testing.T) {
 		}
 	})
 }
+
+// TestGateToolchainDeepProbeAndDriftDuringFailedUpgrade verifies that when a
+// newer offer (v2) fails while the previous active version (v1) remains usable
+// (unhealthy=false, beat.State=Failed, beat.Seq=v2.Seq), Tier-2 deep probes
+// (both fault-triggered and periodic) still run on v1 and catch v1 corruption,
+// and Tier-1 drift on v1 drains the node without distorting v2's Failed backoff
+// metadata (Seq, Reason, Attempts) on the control plane.
+func TestGateToolchainDeepProbeAndDriftDuringFailedUpgrade(t *testing.T) {
+	t.Run("fault-triggered deep probe runs on v1 after v2 fails and drains on v1 corruption", func(t *testing.T) {
+		root := t.TempDir()
+		tcDir := filepath.Join(root, "tc")
+		v1Tar, v1SHA := makeGateToolchainTarGz(t, "v1-active")
+		var dlStatus atomic.Int32
+		dlStatus.Store(http.StatusOK)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			code := int(dlStatus.Load())
+			w.WriteHeader(code)
+			if code == http.StatusOK {
+				_, _ = w.Write(v1Tar)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		var probeCalls atomic.Int32
+		var probeFail atomic.Bool
+		var notifyCalls atomic.Int32
+
+		c := newGateToolchainController(gateToolchainCtrlOptions{
+			Root:       root,
+			InstallDir: tcDir,
+			HTTP:       srv.Client(),
+			Probe: func(_ context.Context, _ string) (gatetoolchain.ProbeResult, error) {
+				probeCalls.Add(1)
+				if probeFail.Load() {
+					return gatetoolchain.ProbeResult{}, errors.New("v1 bwrap corrupted")
+				}
+				return gatetoolchain.ProbeResult{ProbeSHA256: tcProbeHex}, nil
+			},
+			Notify:        func(string) { notifyCalls.Add(1) },
+			ProbeInterval: time.Hour,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var runWG sync.WaitGroup
+		runWG.Add(1)
+		go func() {
+			defer runWG.Done()
+			c.Run(ctx)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			runWG.Wait()
+		})
+
+		// 1. Install v1 at seq=1 -> Ready.
+		c.OnOffer(ctx, proto.GateToolchainOffer{Seq: 1, Version: "v1-active", URL: srv.URL + "/v1.tar.gz", SHA256: v1SHA, Size: int64(len(v1Tar))})
+		eventually(t, 5*time.Second, "v1 ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 1
+		})
+		if probeCalls.Load() != 1 {
+			t.Fatalf("expected 1 probe during v1 install, got %d", probeCalls.Load())
+		}
+
+		// 2. Push v2 at seq=2 which fails download -> v1 stays serving (unhealthy=false),
+		// beat carries v2's Failed backoff contract.
+		dlStatus.Store(http.StatusInternalServerError)
+		c.OnOffer(ctx, proto.GateToolchainOffer{Seq: 2, Version: "v2-bad", URL: srv.URL + "/v2.tar.gz", SHA256: tcProbeHex, Size: 1024})
+		eventually(t, 5*time.Second, "v2 sync failed while v1 stays usable", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateFailed && b.Seq == 2 &&
+				b.Reason == proto.GateToolchainReasonDownloadFailed && b.Attempts == 1
+		})
+		if c.CheckFast() {
+			t.Fatal("v1 should remain healthy (CheckFast=false) after v2 download failure")
+		}
+
+		// 3. Fault-triggered Tier-2 deep probe must still execute while beat.State == Failed.
+		c.TriggerDeepProbe("exit_127")
+		eventually(t, 5*time.Second, "passing deep probe ran on v1 during v2 Failed state", func() bool {
+			return probeCalls.Load() >= 2
+		})
+		eventually(t, 2*time.Second, "probing finished", func() bool {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return !c.probing
+		})
+		if b := c.Beat(); b == nil || b.State != proto.GateToolchainStateFailed || b.Seq != 2 ||
+			b.Reason != proto.GateToolchainReasonDownloadFailed || b.Attempts != 1 {
+			t.Fatalf("passing deep probe altered v2 Failed backoff beat: %+v", b)
+		}
+		if c.CheckFast() {
+			t.Fatal("v1 should still be healthy after passing deep probe")
+		}
+
+		// 4. Now v1 actually breaks; TriggerDeepProbe must catch it, drain node,
+		// invalidate v1 marker, and preserve v2's Failed backoff beat.
+		probeFail.Store(true)
+		notifiesBefore := notifyCalls.Load()
+		c.TriggerDeepProbe("host_fault")
+		eventually(t, 5*time.Second, "failing deep probe drains node", func() bool {
+			return probeCalls.Load() >= 3 && c.CheckFast()
+		})
+		if notifyCalls.Load() <= notifiesBefore {
+			t.Fatal("expected Notify(EdgeSync) when deep probe marks active v1 unhealthy")
+		}
+		if _, err := os.Stat(filepath.Join(tcDir, "releases", "v1-active", ".verified-"+v1SHA)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected v1 verified marker invalidated on deep probe failure, err=%v", err)
+		}
+		if b := c.Beat(); b == nil || b.State != proto.GateToolchainStateFailed || b.Seq != 2 ||
+			b.Reason != proto.GateToolchainReasonDownloadFailed || b.Attempts != 1 {
+			t.Fatalf("v1 deep probe failure clobbered v2 Failed backoff beat: %+v", b)
+		}
+	})
+
+	t.Run("periodic deep probe catches v1 corruption during v2 Failed backoff", func(t *testing.T) {
+		root := t.TempDir()
+		tcDir := filepath.Join(root, "tc")
+		v1Tar, v1SHA := makeGateToolchainTarGz(t, "v1-periodic")
+		var dlStatus atomic.Int32
+		dlStatus.Store(http.StatusOK)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			code := int(dlStatus.Load())
+			w.WriteHeader(code)
+			if code == http.StatusOK {
+				_, _ = w.Write(v1Tar)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		var probeFail atomic.Bool
+		c := newGateToolchainController(gateToolchainCtrlOptions{
+			Root:       root,
+			InstallDir: tcDir,
+			HTTP:       srv.Client(),
+			Probe: func(_ context.Context, _ string) (gatetoolchain.ProbeResult, error) {
+				if probeFail.Load() {
+					return gatetoolchain.ProbeResult{}, errors.New("periodic v1 broken")
+				}
+				return gatetoolchain.ProbeResult{ProbeSHA256: tcProbeHex}, nil
+			},
+			ProbeInterval: 30 * time.Millisecond,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var runWG sync.WaitGroup
+		runWG.Add(1)
+		go func() {
+			defer runWG.Done()
+			c.Run(ctx)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			runWG.Wait()
+		})
+
+		c.OnOffer(ctx, proto.GateToolchainOffer{Seq: 1, Version: "v1-periodic", URL: srv.URL + "/v1.tar.gz", SHA256: v1SHA, Size: int64(len(v1Tar))})
+		eventually(t, 5*time.Second, "v1 ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 1
+		})
+
+		dlStatus.Store(http.StatusInternalServerError)
+		c.OnOffer(ctx, proto.GateToolchainOffer{Seq: 2, Version: "v2-bad", URL: srv.URL + "/v2.tar.gz", SHA256: tcProbeHex, Size: 1024})
+		eventually(t, 5*time.Second, "v2 sync failed", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateFailed && b.Seq == 2
+		})
+
+		probeFail.Store(true)
+		eventually(t, 5*time.Second, "periodic deep probe catches v1 corruption", func() bool {
+			return c.CheckFast()
+		})
+		if b := c.Beat(); b == nil || b.State != proto.GateToolchainStateFailed || b.Seq != 2 ||
+			b.Reason != proto.GateToolchainReasonDownloadFailed || b.Attempts != 1 {
+			t.Fatalf("periodic v1 failure clobbered v2 Failed backoff beat: %+v", b)
+		}
+	})
+
+	t.Run("CheckFast drift on v1 during v2 Failed backoff drains without misattributing to v2 seq", func(t *testing.T) {
+		root := t.TempDir()
+		tcDir := filepath.Join(root, "tc")
+		v1Tar, v1SHA := makeGateToolchainTarGz(t, "v1-drift-bg")
+		var dlStatus atomic.Int32
+		dlStatus.Store(http.StatusOK)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			code := int(dlStatus.Load())
+			w.WriteHeader(code)
+			if code == http.StatusOK {
+				_, _ = w.Write(v1Tar)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		c := newGateToolchainController(gateToolchainCtrlOptions{
+			Root:       root,
+			InstallDir: tcDir,
+			HTTP:       srv.Client(),
+			Probe: func(_ context.Context, _ string) (gatetoolchain.ProbeResult, error) {
+				return gatetoolchain.ProbeResult{ProbeSHA256: tcProbeHex}, nil
+			},
+			ProbeInterval: time.Hour,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		c.OnOffer(ctx, proto.GateToolchainOffer{Seq: 1, Version: "v1-drift-bg", URL: srv.URL + "/v1.tar.gz", SHA256: v1SHA, Size: int64(len(v1Tar))})
+		eventually(t, 5*time.Second, "v1 ready", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 1
+		})
+
+		dlStatus.Store(http.StatusInternalServerError)
+		c.OnOffer(ctx, proto.GateToolchainOffer{Seq: 2, Version: "v2-bad", URL: srv.URL + "/v2.tar.gz", SHA256: tcProbeHex, Size: 1024})
+		eventually(t, 5*time.Second, "v2 sync failed", func() bool {
+			b := c.Beat()
+			return b != nil && b.State == proto.GateToolchainStateFailed && b.Seq == 2 && b.Attempts == 1
+		})
+		c.wg.Wait()
+
+		// Corrupt v1 on disk -> CheckFast must drain node without overwriting v2's seq=2 backoff metadata.
+		if err := os.Remove(filepath.Join(tcDir, "releases", "v1-drift-bg", "bin", "jq")); err != nil {
+			t.Fatal(err)
+		}
+		if !c.CheckFast() {
+			t.Fatal("CheckFast must return true when active v1 drifts")
+		}
+		if _, err := os.Stat(filepath.Join(tcDir, "releases", "v1-drift-bg", ".verified-"+v1SHA)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected v1 verified marker invalidated on drift, err=%v", err)
+		}
+		if b := c.Beat(); b == nil || b.State != proto.GateToolchainStateFailed || b.Seq != 2 ||
+			b.Reason != proto.GateToolchainReasonDownloadFailed || b.Attempts != 1 {
+			t.Fatalf("v1 drift misattributed to v2 seq=2 beat: %+v", b)
+		}
+	})
+}

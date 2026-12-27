@@ -185,7 +185,7 @@ func TestEnsureLifecycleAdoptionGCAndCleanup(t *testing.T) {
 	}
 	v2Dir := filepath.Join(dir, "releases", "v2")
 	_ = os.MkdirAll(v2Dir, 0o755)
-	_ = os.WriteFile(filepath.Join(v2Dir, "MANIFEST.json"), []byte(`{"version":"v2"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(v2Dir, "MANIFEST.json"), []byte(`{"version":"v2","sha256":"`+testSHA+`"}`), 0o644)
 	spec2 := Spec{Version: "v2", URL: srv.URL + "/unused", SHA256: testSHA, Dir: dir, Keep: 2}
 	st3, err := Ensure(context.Background(), spec2, opt)
 	if err != nil || !st3.Ready || !st3.Adopted || st3.Downloaded || hits.Load() != 1 || probes.Load() != 2 {
@@ -428,4 +428,168 @@ func TestEnsureVerifiedFastPathChecksSeqAndContentDigest(t *testing.T) {
 	if err != nil || st5.Downloaded || hits.Load() != 3 {
 		t.Fatalf("seq=2 fast-path Ensure: st=%+v err=%v hits=%d", st5, err, hits.Load())
 	}
+}
+
+func TestEnsureAdoptionRequiresMatchingManifestSHA256(t *testing.T) {
+	okProbe := func(_ context.Context, bundleDir string) (ProbeResult, error) {
+		return ProbeResult{ProbeSHA256: "probe-" + filepath.Base(bundleDir)}, nil
+	}
+
+	makeEntries := func(ver, jqBody string) []tarEntry {
+		entries := validBundleEntries(ver)
+		for i := range entries {
+			if entries[i].name == "bin/jq" {
+				entries[i].body = jqBody
+			}
+		}
+		return entries
+	}
+
+	t.Run("same version different content with existing old verified marker redownloads", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "tc")
+		oldTar, oldSHA := makeTarGz(t, makeEntries("v1", "#!/bin/sh\necho old-v1\n"))
+		newTar, newSHA := makeTarGz(t, makeEntries("v1", "#!/bin/sh\necho new-v1\n"))
+		var payload []byte
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_, _ = w.Write(payload)
+		}))
+		defer srv.Close()
+
+		payload = oldTar
+		oldSpec := Spec{Version: "v1", URL: srv.URL + "/v1-old.tar.gz", SHA256: oldSHA, Size: int64(len(oldTar)), Dir: dir}
+		if st, err := Ensure(context.Background(), oldSpec, Options{HTTP: srv.Client(), Probe: okProbe}); err != nil || !st.Downloaded {
+			t.Fatalf("seed old v1: st=%+v err=%v", st, err)
+		}
+
+		payload = newTar
+		newSpec := Spec{Version: "v1", URL: srv.URL + "/v1-new.tar.gz", SHA256: newSHA, Size: int64(len(newTar)), Dir: dir}
+		st, err := Ensure(context.Background(), newSpec, Options{HTTP: srv.Client(), Probe: okProbe})
+		if err != nil || !st.Downloaded || st.Adopted || hits.Load() != 2 {
+			t.Fatalf("same-version new-sha Ensure must redownload, got st=%+v err=%v hits=%d", st, err, hits.Load())
+		}
+		gotJQ, err := os.ReadFile(filepath.Join(dir, "releases", "v1", "bin", "jq"))
+		if err != nil || string(gotJQ) != "#!/bin/sh\necho new-v1\n" {
+			t.Fatalf("bin/jq not updated to new-v1: got=%q err=%v", string(gotJQ), err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "releases", "v1", ".verified-"+newSHA)); err != nil {
+			t.Fatalf("missing new verified marker: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "releases", "v1", ".verified-"+oldSHA)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("old verified marker should be displaced, err=%v", err)
+		}
+	})
+
+	t.Run("unmarked release without sha256 in manifest is not adopted", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "tc")
+		newTar, newSHA := makeTarGz(t, makeEntries("v1", "#!/bin/sh\necho real-v1\n"))
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_, _ = w.Write(newTar)
+		}))
+		defer srv.Close()
+
+		relDir := filepath.Join(dir, "releases", "v1")
+		if err := os.MkdirAll(filepath.Join(relDir, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(relDir, "MANIFEST.json"), []byte(`{"version":"v1"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(relDir, "bin", "jq"), []byte("#!/bin/sh\necho stale\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		spec := Spec{Version: "v1", URL: srv.URL + "/v1.tar.gz", SHA256: newSHA, Size: int64(len(newTar)), Dir: dir}
+		st, err := Ensure(context.Background(), spec, Options{HTTP: srv.Client(), Probe: okProbe})
+		if err != nil || !st.Downloaded || st.Adopted || hits.Load() != 1 {
+			t.Fatalf("manifest without sha256 must not be adopted: st=%+v err=%v hits=%d", st, err, hits.Load())
+		}
+		gotJQ, err := os.ReadFile(filepath.Join(relDir, "bin", "jq"))
+		if err != nil || string(gotJQ) != "#!/bin/sh\necho real-v1\n" {
+			t.Fatalf("stale bin/jq not replaced: got=%q err=%v", string(gotJQ), err)
+		}
+	})
+
+	t.Run("unmarked release with mismatched manifest sha256 is not adopted", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "tc")
+		newTar, newSHA := makeTarGz(t, makeEntries("v1", "#!/bin/sh\necho real-v1\n"))
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_, _ = w.Write(newTar)
+		}))
+		defer srv.Close()
+
+		relDir := filepath.Join(dir, "releases", "v1")
+		if err := os.MkdirAll(filepath.Join(relDir, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(relDir, "MANIFEST.json"), []byte(`{"version":"v1","sha256":"`+testSHA+`"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(relDir, "bin", "jq"), []byte("#!/bin/sh\necho stale\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		spec := Spec{Version: "v1", URL: srv.URL + "/v1.tar.gz", SHA256: newSHA, Size: int64(len(newTar)), Dir: dir}
+		st, err := Ensure(context.Background(), spec, Options{HTTP: srv.Client(), Probe: okProbe})
+		if err != nil || !st.Downloaded || st.Adopted || hits.Load() != 1 {
+			t.Fatalf("manifest with mismatched sha256 must not be adopted: st=%+v err=%v hits=%d", st, err, hits.Load())
+		}
+	})
+
+	t.Run("unmarked release with matching manifest sha256 is adopted", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "tc")
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		relDir := filepath.Join(dir, "releases", "v2")
+		if err := os.MkdirAll(relDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(relDir, "MANIFEST.json"), []byte(`{"version":"v2","sha256":"`+testSHA+`"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		spec := Spec{Version: "v2", URL: srv.URL + "/unused.tar.gz", SHA256: testSHA, Dir: dir}
+		st, err := Ensure(context.Background(), spec, Options{HTTP: srv.Client(), Probe: okProbe})
+		if err != nil || !st.Ready || !st.Adopted || st.Downloaded || hits.Load() != 0 {
+			t.Fatalf("manifest with matching sha256 should be adopted: st=%+v err=%v hits=%d", st, err, hits.Load())
+		}
+	})
+
+	t.Run("conflicting verified marker blocks adoption even when manifest sha256 matches", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "tc")
+		newTar, newSHA := makeTarGz(t, makeEntries("v2", "#!/bin/sh\necho fresh-v2\n"))
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			_, _ = w.Write(newTar)
+		}))
+		defer srv.Close()
+
+		relDir := filepath.Join(dir, "releases", "v2")
+		if err := os.MkdirAll(relDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(relDir, "MANIFEST.json"), []byte(`{"version":"v2","sha256":"`+newSHA+`"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(relDir, ".verified-"+testSHA), []byte(`{"version":"v2","sha256":"`+testSHA+`"}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		spec := Spec{Version: "v2", URL: srv.URL + "/v2.tar.gz", SHA256: newSHA, Size: int64(len(newTar)), Dir: dir}
+		st, err := Ensure(context.Background(), spec, Options{HTTP: srv.Client(), Probe: okProbe})
+		if err != nil || !st.Downloaded || st.Adopted || hits.Load() != 1 {
+			t.Fatalf("conflicting verified marker must block adoption: st=%+v err=%v hits=%d", st, err, hits.Load())
+		}
+	})
 }

@@ -97,11 +97,13 @@ func Ensure(ctx context.Context, spec Spec, opt Options) (Status, error) {
 			return activate(false, false, m.ProbeSHA256)
 		}
 
-		// Adoption path: pre-existing un-marked release with matching
-		// MANIFEST.json passing Probe. Never adopt when a .verified marker
-		// already existed (content drift or seq mismatch must redownload).
+		// Adoption path: pre-existing un-marked release whose MANIFEST.json
+		// explicitly declares both spec.Version and spec.SHA256, passing Probe.
+		// Never adopt when any .verified-* marker already exists in releaseDir
+		// (content drift, seq mismatch, or a prior SHA must redownload).
 		if errors.Is(markerStatErr, os.ErrNotExist) &&
-			manifestMatchesVersion(filepath.Join(releaseDir, "MANIFEST.json"), spec.Version) {
+			!hasAnyVerifiedMarker(releaseDir) &&
+			manifestMatchesSpec(filepath.Join(releaseDir, "MANIFEST.json"), spec.Version, spec.SHA256) {
 			if pr, perr := probeFn(ctx, releaseDir); perr == nil {
 				contentSHA, cerr := bundleContentSHA256(releaseDir)
 				if cerr != nil {
@@ -312,12 +314,30 @@ func writeVerifiedMarker(dest string, spec Spec, seq uint64, contentSHA, probeSH
 	return nil
 }
 
-func manifestMatchesVersion(p, want string) bool {
+func hasAnyVerifiedMarker(releaseDir string) bool {
+	entries, err := os.ReadDir(releaseDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".verified-") {
+			return true
+		}
+	}
+	return false
+}
+
+func manifestMatchesSpec(p, wantVersion, wantSHA256 string) bool {
+	if wantSHA256 == "" {
+		return false
+	}
 	b, err := os.ReadFile(p)
 	var doc struct {
 		Version string `json:"version"`
+		SHA256  string `json:"sha256"`
 	}
-	return err == nil && json.Unmarshal(b, &doc) == nil && doc.Version == want
+	return err == nil && json.Unmarshal(b, &doc) == nil &&
+		doc.Version == wantVersion && doc.SHA256 == wantSHA256
 }
 
 func downloadAndVerify(ctx context.Context, client *http.Client, spec Spec, dstPath string) error {

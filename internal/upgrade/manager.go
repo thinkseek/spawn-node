@@ -384,6 +384,10 @@ func (m *Manager) handleOffer(ctx context.Context, r *proto.Release) {
 		}
 	}()
 	m.logf("following release seq=%d tag=%s sha=%s platform=%s", r.Seq, r.Tag, r.BuildSHA, m.cfg.Platform)
+	if ctx.Err() != nil {
+		m.cancelOffer(r, "start", ctx.Err())
+		return
+	}
 
 	digest, ok := r.Assets[m.cfg.Platform]
 	if !ok {
@@ -397,17 +401,30 @@ func (m *Manager) handleOffer(ctx context.Context, r *proto.Release) {
 	}
 	blobPath, err := m.cfg.FetchBlob(ctx, digest)
 	if err != nil {
+		if ctx.Err() != nil {
+			m.cancelOffer(r, "fetch", ctx.Err())
+			return
+		}
 		m.failOffer(r, proto.UpgradeReasonFetchFailed, fmt.Errorf("fetch %s: %w", digest, err))
 		return
 	}
 	// The Fetcher already verifies the CAS commit; hash the returned file
 	// once more against the offer digest as the explicit pre-swap check.
 	if err := VerifyFileSHA256(blobPath, digest); err != nil {
+		if ctx.Err() != nil {
+			m.cancelOffer(r, "verify", ctx.Err())
+			return
+		}
 		m.failOffer(r, proto.UpgradeReasonVerifyFailed, err)
 		return
 	}
 	staged, err := StageBinary(blobPath, m.cfg.BinDir)
 	if err != nil {
+		if ctx.Err() != nil {
+			_ = os.Remove(m.layout().New())
+			m.cancelOffer(r, "stage", ctx.Err())
+			return
+		}
 		m.failOffer(r, proto.UpgradeReasonFetchFailed, fmt.Errorf("stage binary: %w", err))
 		return
 	}
@@ -418,6 +435,11 @@ func (m *Manager) handleOffer(ctx context.Context, r *proto.Release) {
 	vctx, cancel := context.WithTimeout(ctx, vtimeout)
 	line, verr := m.cfg.CheckVersion(vctx, staged)
 	cancel()
+	if ctx.Err() != nil {
+		_ = os.Remove(staged)
+		m.cancelOffer(r, "version probe", ctx.Err())
+		return
+	}
 	if verr != nil || !versionMatches(line, r.BuildSHA) {
 		_ = os.Remove(staged)
 		m.failOffer(r, proto.UpgradeReasonVerifyFailed,
@@ -441,6 +463,18 @@ func (m *Manager) handleOffer(ctx context.Context, r *proto.Release) {
 	if m.cfg.Drain != nil {
 		m.cfg.Drain()
 	}
+}
+
+// cancelOffer aborts an in-flight offer when the manager's run context is
+// cancelled (e.g. handover, OnExit, or shutdown SIGTERM) without persisting a
+// rolled-back marker or overwriting any existing trial state.
+func (m *Manager) cancelOffer(r *proto.Release, stage string, cause error) {
+	m.logf("release seq=%d cancelled during %s (%v); leaving trial state untouched", r.Seq, stage, cause)
+	m.mu.Lock()
+	if m.report != nil && m.report.Seq == r.Seq && m.report.State == proto.UpgradeStateUpgrading {
+		m.report = nil
+	}
+	m.mu.Unlock()
 }
 
 // failOffer records a failed attempt as a rolled-back marker (persisted so
