@@ -260,7 +260,9 @@ func (u *usageCollector) discoverCandidates(excludes []string) []usageCandidate 
 			}
 		}
 		walkJSONL("codex", filepath.Join(home, ".codex", "sessions"))
+		walkJSONL("codex", filepath.Join(home, ".codex", "archived_sessions"))
 		walkAgyBrains("agy", filepath.Join(home, ".gemini", "antigravity-cli", "brain"))
+		walkAgyBrains("agy", filepath.Join(home, ".gemini", "antigravity", "brain"))
 		agRoot := filepath.Join(home, ".t3", "userdata", "providers", "antigravity")
 		if accts, err := os.ReadDir(agRoot); err == nil {
 			for _, a := range accts {
@@ -275,10 +277,10 @@ func (u *usageCollector) discoverCandidates(excludes []string) []usageCandidate 
 }
 
 func (u *usageCollector) scanPass(ctx context.Context, now time.Time) bool {
-	deadline := now.Add(usagePassMaxTime)
 	budget := int64(usagePassMaxBytes)
 	excludes := u.canonicalExcludes()
 	candidates := u.discoverCandidates(excludes)
+	deadline := u.now().Add(usagePassMaxTime)
 	cutoff := now.Add(-time.Duration(usageKeepWindowMs) * time.Millisecond)
 	changed := false
 	for _, c := range candidates {
@@ -307,10 +309,25 @@ func fileDevIno(fi os.FileInfo) (uint64, uint64) {
 
 func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64) (int64, bool) {
 	dev, ino := fileDevIno(fi)
-	mark := u.state.Files[c.path]
+	mark, exists := u.state.Files[c.path]
+	migrated := false
+	if !exists && dev != 0 && ino != 0 {
+		for oldPath, oldMark := range u.state.Files {
+			if oldPath == c.path || oldMark.Source != c.source || oldMark.Dev != dev || oldMark.Ino != ino {
+				continue
+			}
+			if _, err := os.Lstat(oldPath); errors.Is(err, fs.ErrNotExist) {
+				u.state.Files[c.path] = oldMark
+				delete(u.state.Files, oldPath)
+				mark = oldMark
+				migrated = true
+				break
+			}
+		}
+	}
 	reset := mark.Dev != dev || mark.Ino != ino || fi.Size() < mark.Offset || mark.Source != c.source
 	if !reset && mark.Offset == fi.Size() && mark.ModTime == fi.ModTime().UnixNano() {
-		return 0, false
+		return 0, migrated
 	}
 	if reset {
 		for k, prev := range mark.Contrib {
@@ -332,25 +349,25 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 	}
 	f, err := os.OpenFile(c.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return 0, false
+		return 0, migrated
 	}
 	defer f.Close()
 	if _, err := f.Seek(mark.Offset, io.SeekStart); err != nil {
-		return 0, false
+		return 0, migrated
 	}
 	toRead := min(budget, fi.Size()-mark.Offset)
 	if toRead <= 0 {
-		return 0, false
+		return 0, migrated
 	}
 	buf := make([]byte, toRead)
 	n, rerr := io.ReadFull(f, buf)
 	if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
-		return int64(n), false
+		return int64(n), migrated
 	}
 	chunk := buf[:n]
 	end := bytes.LastIndexByte(chunk, '\n')
 	if end < 0 {
-		return int64(n), false
+		return int64(n), migrated
 	}
 	sc := bufio.NewScanner(bytes.NewReader(chunk[:end+1]))
 	sc.Buffer(make([]byte, 0, 64*1024), agentobs.MaxUsageLineBytes)
