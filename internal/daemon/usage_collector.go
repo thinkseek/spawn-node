@@ -385,11 +385,12 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 				}
 			}
 		case "codex":
-			if nextModel, ul, ok := agentobs.CodexUsageLine([]byte(line), model); ok {
+			nextModel, ul, ok := agentobs.CodexUsageLine([]byte(line), model)
+			if nextModel != "" {
 				model = nextModel
+			}
+			if ok {
 				u.addBucket(&mark, c.source, ul)
-			} else if nextModel != "" {
-				model = nextModel
 			}
 		case "agy":
 			if ul, ok := agentobs.AgyUsageLine([]byte(line)); ok {

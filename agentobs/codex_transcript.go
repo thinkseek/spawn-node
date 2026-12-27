@@ -176,10 +176,10 @@ func (t *CodexTranscriptTailer) Poll(drain bool) ([]UsageLine, bool, error) {
 
 func (t *CodexTranscriptTailer) parseLine(raw []byte) (UsageLine, bool) {
 	nextModel, u, ok := CodexUsageLine(raw, t.model)
+	if nextModel != "" {
+		t.model = nextModel
+	}
 	if !ok {
-		if nextModel != "" {
-			t.model = nextModel
-		}
 		return UsageLine{}, false
 	}
 	if !proto.ValidEventKey(u.Model) {
@@ -193,6 +193,7 @@ func (t *CodexTranscriptTailer) parseLine(raw []byte) (UsageLine, bool) {
 // active turn_context fallback and returns the updated model, usage line (with
 // MessageID left unset for the caller), and whether a usage record was emitted.
 func CodexUsageLine(raw []byte, curModel string) (string, UsageLine, bool) {
+	curModel = strings.TrimSpace(curModel)
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return curModel, UsageLine{}, false
