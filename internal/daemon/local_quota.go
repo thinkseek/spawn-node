@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"os"
@@ -16,9 +18,77 @@ import (
 )
 
 const (
-	localQuotaProbeInterval = 5 * time.Minute
-	localQuotaProbeTimeout  = 8 * time.Second
+	localQuotaProbeInterval  = 5 * time.Minute
+	localQuotaProbeTimeout   = 8 * time.Second
+	localQuotaAccountTimeout = 5 * time.Second
 )
+
+// AgyAccountProbe runs official `HOME=<homeDir> <agyBin> login --status` and
+// returns a zero-secret 16-hex account fingerprint plus pre-masked label.
+// Implementations must never read credential files or log emails/tokens.
+type AgyAccountProbe func(ctx context.Context, agyBin, homeDir string) (fp, label string)
+
+func defaultAgyAccountProbe(ctx context.Context, agyBin, homeDir string) (string, string) {
+	bin := strings.TrimSpace(agyBin)
+	if bin == "" {
+		bin = "agy"
+	}
+	pctx, cancel := context.WithTimeout(ctx, localQuotaAccountTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(pctx, bin, "login", "--status")
+	cmd.Env = []string{
+		"HOME=" + homeDir,
+		"PATH=" + os.Getenv("PATH"),
+	}
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return "", ""
+	}
+	return parseAgyLoginStatusAccount(out)
+}
+
+func parseAgyLoginStatusAccount(raw []byte) (string, string) {
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		idx := strings.Index(strings.ToLower(trimmed), "signed in as ")
+		if idx < 0 {
+			continue
+		}
+		fields := strings.Fields(trimmed[idx+len("signed in as "):])
+		if len(fields) == 0 {
+			continue
+		}
+		tok := strings.TrimRight(fields[0], ".,;:)")
+		at := strings.IndexByte(tok, '@')
+		if at <= 0 || at >= len(tok)-1 {
+			continue
+		}
+		norm := strings.ToLower(strings.TrimSpace(tok))
+		sum := sha256.Sum256([]byte("spawn-acct-fp-v1:agy:" + norm))
+		return hex.EncodeToString(sum[:8]), maskAgyAccountLabel(norm[:at])
+	}
+	return "", ""
+}
+
+func maskAgyAccountLabel(localPart string) string {
+	var b strings.Builder
+	for i := 0; i < len(localPart); i++ {
+		c := localPart[i]
+		alnum := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if alnum || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	clean := b.String()
+	if clean == "" {
+		return ""
+	}
+	cl := strings.ToLower(clean)
+	if strings.HasPrefix(cl, "sk-") || strings.HasPrefix(cl, "ya29") || strings.HasPrefix(cl, "bearer") {
+		return ""
+	}
+	return clean[:min(2, len(clean))] + "***"
+}
 
 // AgyUsageProbe runs official `HOME=<homeDir> <agyBin> usage --json` and
 // returns raw stdout. Implementations must never log or persist credentials.
@@ -40,11 +110,12 @@ func defaultAgyUsageProbe(ctx context.Context, agyBin, homeDir string) ([]byte, 
 }
 
 type localQuotaProber struct {
-	sources  func() (agyBin string, homes map[string]string)
-	probe    AgyUsageProbe
-	interval time.Duration
-	now      func() time.Time
-	onChange func()
+	sources      func() (agyBin string, homes map[string]string)
+	probe        AgyUsageProbe
+	accountProbe AgyAccountProbe
+	interval     time.Duration
+	now          func() time.Time
+	onChange     func()
 
 	mu     sync.RWMutex
 	cached []proto.LocalQuotaBeat
@@ -55,12 +126,17 @@ func newLocalQuotaProber(
 	probe AgyUsageProbe,
 	onChange func(),
 ) *localQuotaProber {
+	var accountProbe AgyAccountProbe
+	if probe != nil {
+		accountProbe = defaultAgyAccountProbe
+	}
 	return &localQuotaProber{
-		sources:  sources,
-		probe:    probe,
-		interval: localQuotaProbeInterval,
-		now:      time.Now,
-		onChange: onChange,
+		sources:      sources,
+		probe:        probe,
+		accountProbe: accountProbe,
+		interval:     localQuotaProbeInterval,
+		now:          time.Now,
+		onChange:     onChange,
 	}
 }
 
@@ -118,7 +194,15 @@ func (p *localQuotaProber) refresh(ctx context.Context) {
 		if err != nil || len(raw) == 0 {
 			continue
 		}
-		for _, item := range parseAgyUsageOutput(raw, profile, nowMs) {
+		items := parseAgyUsageOutput(raw, profile, nowMs)
+		if len(items) > 0 && p.accountProbe != nil {
+			fp, label := p.accountProbe(ctx, agyBin, dir)
+			for i := range items {
+				items[i].AccountFP = fp
+				items[i].AccountLabel = label
+			}
+		}
+		for _, item := range items {
 			if len(next) >= proto.MaxLocalQuotas {
 				break
 			}
