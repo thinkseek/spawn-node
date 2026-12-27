@@ -175,8 +175,28 @@ func (t *CodexTranscriptTailer) Poll(drain bool) ([]UsageLine, bool, error) {
 }
 
 func (t *CodexTranscriptTailer) parseLine(raw []byte) (UsageLine, bool) {
-	if len(raw) == 0 {
+	nextModel, u, ok := CodexUsageLine(raw, t.model)
+	if nextModel != "" {
+		t.model = nextModel
+	}
+	if !ok {
 		return UsageLine{}, false
+	}
+	if !proto.ValidEventKey(u.Model) {
+		u.Model = "codex"
+	}
+	u.MessageID = fmt.Sprintf("codex:%s:%d", t.session, t.lineIdx)
+	return u, true
+}
+
+// CodexUsageLine parses one Codex transcript JSONL line using curModel as the
+// active turn_context fallback and returns the updated model, usage line (with
+// MessageID left unset for the caller), and whether a usage record was emitted.
+func CodexUsageLine(raw []byte, curModel string) (string, UsageLine, bool) {
+	curModel = strings.TrimSpace(curModel)
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return curModel, UsageLine{}, false
 	}
 	var head struct {
 		Type      string          `json:"type"`
@@ -191,7 +211,7 @@ func (t *CodexTranscriptTailer) parseLine(raw []byte) (UsageLine, bool) {
 		} `json:"usage"`
 	}
 	if json.Unmarshal(raw, &head) != nil {
-		return UsageLine{}, false
+		return curModel, UsageLine{}, false
 	}
 	switch head.Type {
 	case "turn_context":
@@ -199,14 +219,19 @@ func (t *CodexTranscriptTailer) parseLine(raw []byte) (UsageLine, bool) {
 			Model string `json:"model"`
 		}
 		if json.Unmarshal(head.Payload, &p) == nil && strings.TrimSpace(p.Model) != "" {
-			t.model = strings.TrimSpace(p.Model)
+			return strings.TrimSpace(p.Model), UsageLine{}, false
 		}
-		return UsageLine{}, false
+		return curModel, UsageLine{}, false
 	case "turn.completed":
 		if head.Usage == nil {
-			return UsageLine{}, false
+			return curModel, UsageLine{}, false
 		}
-		return t.buildUsage(head.Timestamp, head.Model, head.Usage.InputTokens, head.Usage.OutputTokens, head.Usage.CacheWriteTokens, head.Usage.CachedInputTokens)
+		m := strings.TrimSpace(head.Model)
+		if m == "" {
+			m = curModel
+		}
+		ul, ok := buildCodexUsage(head.Timestamp, m, head.Usage.InputTokens, head.Usage.OutputTokens, head.Usage.CacheWriteTokens, head.Usage.CachedInputTokens)
+		return m, ul, ok
 	case "event_msg":
 		var p struct {
 			Type  string `json:"type"`
@@ -221,16 +246,21 @@ func (t *CodexTranscriptTailer) parseLine(raw []byte) (UsageLine, bool) {
 			} `json:"info"`
 		}
 		if json.Unmarshal(head.Payload, &p) != nil || p.Type != "token_count" || p.Info == nil || p.Info.LastTokenUsage == nil {
-			return UsageLine{}, false
+			return curModel, UsageLine{}, false
+		}
+		m := strings.TrimSpace(p.Model)
+		if m == "" {
+			m = curModel
 		}
 		u := p.Info.LastTokenUsage
-		return t.buildUsage(head.Timestamp, p.Model, u.InputTokens, u.OutputTokens, u.CacheWriteTokens, u.CachedInputTokens)
+		ul, ok := buildCodexUsage(head.Timestamp, m, u.InputTokens, u.OutputTokens, u.CacheWriteTokens, u.CachedInputTokens)
+		return m, ul, ok
 	default:
-		return UsageLine{}, false
+		return curModel, UsageLine{}, false
 	}
 }
 
-func (t *CodexTranscriptTailer) buildUsage(ts, explicitModel string, inTok, outTok, cacheWrite, cacheRead uint64) (UsageLine, bool) {
+func buildCodexUsage(ts, model string, inTok, outTok, cacheWrite, cacheRead uint64) (UsageLine, bool) {
 	if inTok+outTok+cacheWrite+cacheRead == 0 {
 		return UsageLine{}, false
 	}
@@ -238,11 +268,7 @@ func (t *CodexTranscriptTailer) buildUsage(ts, explicitModel string, inTok, outT
 	if !ok || atMs <= 0 {
 		return UsageLine{}, false
 	}
-	model := strings.TrimSpace(explicitModel)
 	if model == "" {
-		model = t.model
-	}
-	if model == "" || !proto.ValidEventKey(model) {
 		model = "codex"
 	}
 	if cacheRead > 0 && inTok >= cacheRead {
@@ -250,7 +276,6 @@ func (t *CodexTranscriptTailer) buildUsage(ts, explicitModel string, inTok, outT
 	}
 	return UsageLine{
 		ModelUsage: proto.ModelUsage{
-			MessageID:        fmt.Sprintf("codex:%s:%d", t.session, t.lineIdx),
 			Model:            model,
 			InputTokens:      inTok,
 			OutputTokens:     outTok,

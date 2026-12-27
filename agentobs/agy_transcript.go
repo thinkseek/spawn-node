@@ -463,32 +463,59 @@ func (t *AgyTranscriptTailer) consumeLine(out []AgyEvent, raw []byte, lineOffset
 
 	// Emit model_usage last within a completed PLANNER_RESPONSE step so usage
 	// FlushThrough on exit also covers the step's activity events.
-	if step.Type == "PLANNER_RESPONSE" && status == "DONE" {
-		inTok, outTok := clampUint64(step.InputTokens), clampUint64(step.OutputTokens)
-		cacheRead, cacheWrite := clampUint64(step.CacheReadTokens), clampUint64(step.CacheWriteTokens)
-		if cacheWrite == 0 {
-			cacheWrite = clampUint64(step.CacheCreationTokens)
+	if u, ok := agyStepUsage(step, atMs); ok {
+		if !proto.ValidEventKey(u.Model) {
+			u.Model = "unknown"
 		}
-		if inTok+outTok+cacheRead+cacheWrite > 0 {
-			model := strings.TrimSpace(step.Model)
-			if model == "" || !proto.ValidEventKey(model) {
-				model = "unknown"
-			}
-			u := UsageLine{
-				ModelUsage: proto.ModelUsage{
-					MessageID:        fmt.Sprintf("agy:%s:%d", t.session, step.StepIndex),
-					Model:            model,
-					InputTokens:      inTok,
-					OutputTokens:     outTok,
-					CacheWriteTokens: cacheWrite,
-					CacheReadTokens:  cacheRead,
-				},
-				AtMs: atMs,
-			}
-			out = t.emit(out, step.StepIndex, "model_usage", proto.ModelUsageEventKind, "", atMs, nil, &u)
-		}
+		u.MessageID = fmt.Sprintf("agy:%s:%d", t.session, step.StepIndex)
+		out = t.emit(out, step.StepIndex, "model_usage", proto.ModelUsageEventKind, "", atMs, nil, &u)
 	}
 	return out
+}
+
+// AgyUsageLine parses one completed AGY PLANNER_RESPONSE transcript JSONL line
+// into a UsageLine (with MessageID left unset for the caller).
+func AgyUsageLine(raw []byte) (UsageLine, bool) {
+	if !bytes.Contains(raw, []byte("PLANNER_RESPONSE")) {
+		return UsageLine{}, false
+	}
+	var step agyTranscriptStep
+	if json.Unmarshal(raw, &step) != nil {
+		return UsageLine{}, false
+	}
+	atMs, ok := UTCMs(strings.TrimSpace(step.CreatedAt))
+	if !ok || atMs <= 0 {
+		return UsageLine{}, false
+	}
+	return agyStepUsage(step, atMs)
+}
+
+func agyStepUsage(step agyTranscriptStep, atMs int64) (UsageLine, bool) {
+	if step.Type != "PLANNER_RESPONSE" || !strings.EqualFold(strings.TrimSpace(step.Status), "DONE") {
+		return UsageLine{}, false
+	}
+	inTok, outTok := clampUint64(step.InputTokens), clampUint64(step.OutputTokens)
+	cacheRead, cacheWrite := clampUint64(step.CacheReadTokens), clampUint64(step.CacheWriteTokens)
+	if cacheWrite == 0 {
+		cacheWrite = clampUint64(step.CacheCreationTokens)
+	}
+	if inTok+outTok+cacheRead+cacheWrite == 0 {
+		return UsageLine{}, false
+	}
+	model := strings.TrimSpace(step.Model)
+	if model == "" {
+		model = "unknown"
+	}
+	return UsageLine{
+		ModelUsage: proto.ModelUsage{
+			Model:            model,
+			InputTokens:      inTok,
+			OutputTokens:     outTok,
+			CacheWriteTokens: cacheWrite,
+			CacheReadTokens:  cacheRead,
+		},
+		AtMs: atMs,
+	}, true
 }
 
 func clampUint64(v int64) uint64 {
