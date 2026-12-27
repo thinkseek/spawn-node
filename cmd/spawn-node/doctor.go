@@ -261,16 +261,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 	var agentReadiness *agentReadinessReport
 	var keepReport *keepAgentReport
 	tmpfsIssue := tmpfsBudgetIssue(cfg, stateDir) // with or without --config
-	var baseSpec *spec.Spec
-	if enrolled, rerr := readEnrolledSpec(stateDir); rerr == nil && enrolled != nil {
-		c := cfg
-		if c == nil {
-			c = &daemon.Config{}
-		}
-		if b, berr := daemon.BaseSpec(enrolled, c); berr == nil {
-			baseSpec = b
-		}
-	}
+	baseSpec := loadEffectiveBaseSpec(stateDir, cfg)
 	keepSock, keepRoutes, zeroKeep := daemon.EffectiveKeep(*keepAgentSocketFlag, os.Getenv("SPAWN_KEEP_AGENT_SOCKET"), cfg, baseSpec)
 	if keepSock != "" {
 		keepReport = probeKeepAgent(ctx, keepSock)
@@ -292,6 +283,16 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 					errMsg = "down"
 				}
 				agentReadiness.Issues = append(agentReadiness.Issues, "keep-agent down: "+errMsg)
+				sort.Strings(agentReadiness.Issues)
+				agentReadiness.Ready = false
+			}
+		}
+		if cfg.Guardian != nil {
+			if gerr := agentexec.ValidateGuardianConfigForNode(cfg.Guardian, zeroKeep); gerr != nil {
+				if agentReadiness == nil {
+					agentReadiness = &agentReadinessReport{}
+				}
+				agentReadiness.Issues = append(agentReadiness.Issues, "guardian: "+gerr.Error())
 				sort.Strings(agentReadiness.Issues)
 				agentReadiness.Ready = false
 			}
@@ -378,6 +379,22 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 
 func liveProbeFailed(rep *agentexec.LiveProbeResult) bool {
 	return rep != nil && rep.Status == agentexec.LiveProbeStatusFail
+}
+
+func loadEffectiveBaseSpec(stateDir string, cfg *daemon.Config) *spec.Spec {
+	enrolled, err := readEnrolledSpec(stateDir)
+	if err != nil || enrolled == nil {
+		return nil
+	}
+	c := cfg
+	if c == nil {
+		c = &daemon.Config{}
+	}
+	base, err := daemon.BaseSpec(enrolled, c)
+	if err != nil {
+		return nil
+	}
+	return base
 }
 
 func evaluateGateReadiness(cfgPath string, cfg *daemon.Config, rootDir, stateDir string, stateExists, nsSupported bool, bwrapRes bwrapReport) *gateReadinessReport {

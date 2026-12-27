@@ -96,6 +96,7 @@ func TestDaemonGuardianConfigHeartbeatAndHotReload(t *testing.T) {
 }
 
 func TestEffectiveKeepPrecedenceAndBootValidation(t *testing.T) {
+	t.Setenv("SPAWN_KEEP_AGENT_SOCKET", "")
 	base := &spec.Spec{KeepAgentSocket: "/base.sock", KeepRoutes: map[string]string{"claude": "base-route"}}
 	cfg := &Config{KeepAgentSocket: "/cfg.sock", KeepRoutes: map[string]string{"claude": "cfg-route"}}
 	if s, r, z := EffectiveKeep("/flag.sock", "/env.sock", cfg, base); s != "/flag.sock" || r["claude"] != "cfg-route" || z {
