@@ -109,14 +109,6 @@ type ObserveBackend struct {
 	t3Clients   map[string]*t3WSClient
 }
 
-func NewObserveBackend(herdrSocket string, disableHostScan bool) *ObserveBackend {
-	opts := ObserveOptions{HerdrSocket: herdrSocket, DisableHostScan: disableHostScan}
-	if disableHostScan {
-		opts.DiscoverHerdr = func() []string { return nil }
-	}
-	return NewObserveBackendWithOptions(opts)
-}
-
 func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
 	if opts.DiscoverHerdr == nil {
 		opts.DiscoverHerdr = func() []string {
