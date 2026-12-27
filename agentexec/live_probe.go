@@ -99,7 +99,9 @@ const (
 // traffic, off-loopback blocked, no bodies/values retained.
 type liveCaptureProxy struct {
 	addr     string
+	closeLn  func() error
 	server   *http.Server
+	done     chan struct{}
 	mu       sync.Mutex
 	hosts    map[string]*LiveProbeHost
 	findings []LiveProbeFinding
@@ -111,9 +113,12 @@ func startLiveCaptureProxy() (*liveCaptureProxy, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &liveCaptureProxy{addr: ln.Addr().String(), hosts: map[string]*LiveProbeHost{}, seen: map[string]bool{}}
+	p := &liveCaptureProxy{addr: ln.Addr().String(), closeLn: ln.Close, done: make(chan struct{}), hosts: map[string]*LiveProbeHost{}, seen: map[string]bool{}}
 	p.server = &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(p.handle)}
-	go func() { _ = p.server.Serve(ln) }()
+	go func() {
+		defer close(p.done)
+		_ = p.server.Serve(ln)
+	}()
 	return p, nil
 }
 
@@ -124,6 +129,8 @@ func (p *liveCaptureProxy) close() {
 	defer cancel()
 	_ = p.server.Shutdown(ctx)
 	_ = p.server.Close()
+	_ = p.closeLn()
+	<-p.done
 }
 
 func (p *liveCaptureProxy) handle(w http.ResponseWriter, r *http.Request) {
