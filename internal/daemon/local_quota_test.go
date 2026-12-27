@@ -2,9 +2,14 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 func TestParseAgyUsageOutput(t *testing.T) {
@@ -42,6 +47,7 @@ func TestLocalQuotaProberCachesAndNotifiesOnChange(t *testing.T) {
 		},
 		func() { changes.Add(1) },
 	)
+	p.accountProbe = nil
 	p.now = func() time.Time { return time.UnixMilli(1797868800000) }
 	p.refresh(context.Background())
 	if changes.Load() != 1 {
@@ -55,5 +61,93 @@ func TestLocalQuotaProberCachesAndNotifiesOnChange(t *testing.T) {
 	p.refresh(context.Background())
 	if changes.Load() != 1 {
 		t.Fatalf("changes=%d after identical refresh, want 1", changes.Load())
+	}
+}
+
+func TestParseAgyLoginStatusAccount(t *testing.T) {
+	wantSum := sha256.Sum256([]byte("spawn-acct-fp-v1:agy:q1user@example.com"))
+	wantFP := hex.EncodeToString(wantSum[:8])
+
+	fp, label := parseAgyLoginStatusAccount([]byte("Signed in as Q1User@example.com (Google OAuth).\n"))
+	if fp != wantFP || label != "q1***" {
+		t.Fatalf("got (%q, %q), want (%q, %q)", fp, label, wantFP, "q1***")
+	}
+	if strings.Contains(label, "@") {
+		t.Fatalf("label must not contain @: %q", label)
+	}
+
+	if _, lbl := parseAgyLoginStatusAccount([]byte("Signed in as a@example.com (Google OAuth).\n")); lbl != "a***" {
+		t.Fatalf("single-char local part label=%q, want a***", lbl)
+	}
+
+	for _, raw := range []string{
+		"Signed in as sk-foo@example.com (Google OAuth).\n",
+		"Signed in as ya29abc@example.com (Google OAuth).\n",
+		"Signed in as bearer1@example.com (Google OAuth).\n",
+	} {
+		sfp, slbl := parseAgyLoginStatusAccount([]byte(raw))
+		if len(sfp) != 16 || slbl != "" {
+			t.Fatalf("secret-prefix input %q => (%q, %q), want 16-hex fp and empty label", raw, sfp, slbl)
+		}
+	}
+
+	for _, raw := range []string{"", "Not signed in.", "Signed in as not-an-email (Google OAuth)."} {
+		ufp, ulbl := parseAgyLoginStatusAccount([]byte(raw))
+		if ufp != "" || ulbl != "" {
+			t.Fatalf("unsigned/invalid input %q => (%q, %q), want empty", raw, ufp, ulbl)
+		}
+	}
+}
+
+func TestLocalQuotaProberPropagatesAccountIdentityAndNotifiesChange(t *testing.T) {
+	var changes atomic.Int32
+	var calls atomic.Int32
+	fp := "0123456789abcdef"
+	label := "q1***"
+	sample := []byte(`{"status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t84%\t2026-12-26T23:16:41Z\nClaude and GPT models\tWeekly Limit Remaining\t50%\t2026-12-26T23:16:41Z\n"}`)
+	p := newLocalQuotaProber(
+		func() (string, map[string]string) {
+			return "agy", map[string]string{"agy": "/tmp/agy-home"}
+		},
+		func(ctx context.Context, agyBin, homeDir string) ([]byte, error) {
+			return sample, nil
+		},
+		func() { changes.Add(1) },
+	)
+	p.accountProbe = func(ctx context.Context, agyBin, homeDir string) (string, string) {
+		calls.Add(1)
+		return fp, label
+	}
+	p.now = func() time.Time { return time.UnixMilli(1797868800000) }
+	p.refresh(context.Background())
+	if calls.Load() != 1 {
+		t.Fatalf("accountProbe calls=%d, want 1 per profile", calls.Load())
+	}
+	beat := p.Beat()
+	if len(beat) != 2 {
+		t.Fatalf("got %d beats, want 2", len(beat))
+	}
+	if err := proto.ValidateLocalQuotas(beat); err != nil {
+		t.Fatalf("ValidateLocalQuotas: %v", err)
+	}
+	for _, b := range beat {
+		if b.AccountFP != fp || b.AccountLabel != label {
+			t.Fatalf("unexpected account identity on %s: (%q, %q)", b.Family, b.AccountFP, b.AccountLabel)
+		}
+	}
+	if changes.Load() != 1 {
+		t.Fatalf("changes=%d, want 1", changes.Load())
+	}
+	// Changing account identity must trigger change notification.
+	fp = "fedcba9876543210"
+	p.refresh(context.Background())
+	if changes.Load() != 2 {
+		t.Fatalf("changes=%d after fp change, want 2", changes.Load())
+	}
+	// Changing label alone must also trigger change notification.
+	label = "k2***"
+	p.refresh(context.Background())
+	if changes.Load() != 3 {
+		t.Fatalf("changes=%d after label change, want 3", changes.Load())
 	}
 }
