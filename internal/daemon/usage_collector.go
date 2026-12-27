@@ -385,14 +385,14 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 				}
 			}
 		case "codex":
-			if nextModel, ul, ok := parseCodexUsageLine(line, model); ok {
+			if nextModel, ul, ok := agentobs.CodexUsageLine([]byte(line), model); ok {
 				model = nextModel
 				u.addBucket(&mark, c.source, ul)
 			} else if nextModel != "" {
 				model = nextModel
 			}
 		case "agy":
-			if ul, ok := parseAgyUsageLine(line); ok {
+			if ul, ok := agentobs.AgyUsageLine([]byte(line)); ok {
 				u.addBucket(&mark, c.source, ul)
 			}
 		}
@@ -441,141 +441,6 @@ func (u *usageCollector) addBucket(mark *usageFileMark, source string, ul agento
 		}
 		mark.Contrib[k] = fv
 	}
-}
-
-func parseCodexUsageLine(line, curModel string) (string, agentobs.UsageLine, bool) {
-	var head struct {
-		Type      string          `json:"type"`
-		Timestamp string          `json:"timestamp"`
-		Model     string          `json:"model"`
-		Payload   json.RawMessage `json:"payload"`
-		Usage     *struct {
-			InputTokens       uint64 `json:"input_tokens"`
-			CachedInputTokens uint64 `json:"cached_input_tokens"`
-			CacheWriteTokens  uint64 `json:"cache_write_input_tokens"`
-			OutputTokens      uint64 `json:"output_tokens"`
-		} `json:"usage"`
-	}
-	if json.Unmarshal([]byte(line), &head) != nil {
-		return curModel, agentobs.UsageLine{}, false
-	}
-	switch head.Type {
-	case "turn_context":
-		var p struct {
-			Model string `json:"model"`
-		}
-		if json.Unmarshal(head.Payload, &p) == nil && strings.TrimSpace(p.Model) != "" {
-			return strings.TrimSpace(p.Model), agentobs.UsageLine{}, false
-		}
-		return curModel, agentobs.UsageLine{}, false
-	case "turn.completed":
-		if head.Usage == nil {
-			return curModel, agentobs.UsageLine{}, false
-		}
-		m := strings.TrimSpace(head.Model)
-		if m == "" {
-			m = curModel
-		}
-		ul, ok := buildCodexLine(head.Timestamp, m, head.Usage.InputTokens, head.Usage.OutputTokens, head.Usage.CacheWriteTokens, head.Usage.CachedInputTokens)
-		return m, ul, ok
-	case "event_msg":
-		var p struct {
-			Type  string `json:"type"`
-			Model string `json:"model"`
-			Info  *struct {
-				LastTokenUsage *struct {
-					InputTokens       uint64 `json:"input_tokens"`
-					CachedInputTokens uint64 `json:"cached_input_tokens"`
-					CacheWriteTokens  uint64 `json:"cache_write_input_tokens"`
-					OutputTokens      uint64 `json:"output_tokens"`
-				} `json:"last_token_usage"`
-			} `json:"info"`
-		}
-		if json.Unmarshal(head.Payload, &p) != nil || p.Type != "token_count" || p.Info == nil || p.Info.LastTokenUsage == nil {
-			return curModel, agentobs.UsageLine{}, false
-		}
-		m := strings.TrimSpace(p.Model)
-		if m == "" {
-			m = curModel
-		}
-		u := p.Info.LastTokenUsage
-		ul, ok := buildCodexLine(head.Timestamp, m, u.InputTokens, u.OutputTokens, u.CacheWriteTokens, u.CachedInputTokens)
-		return m, ul, ok
-	default:
-		return curModel, agentobs.UsageLine{}, false
-	}
-}
-
-func buildCodexLine(ts, model string, inTok, outTok, cw, cr uint64) (agentobs.UsageLine, bool) {
-	if inTok+outTok+cw+cr == 0 {
-		return agentobs.UsageLine{}, false
-	}
-	atMs, ok := agentobs.UTCMs(strings.TrimSpace(ts))
-	if !ok || atMs <= 0 {
-		return agentobs.UsageLine{}, false
-	}
-	if model == "" {
-		model = "codex"
-	}
-	if cr > 0 && inTok >= cr {
-		inTok -= cr
-	}
-	return agentobs.UsageLine{
-		ModelUsage: proto.ModelUsage{
-			Model:            model,
-			InputTokens:      inTok,
-			OutputTokens:     outTok,
-			CacheWriteTokens: cw,
-			CacheReadTokens:  cr,
-		},
-		AtMs: atMs,
-	}, true
-}
-
-func parseAgyUsageLine(line string) (agentobs.UsageLine, bool) {
-	if !strings.Contains(line, "PLANNER_RESPONSE") {
-		return agentobs.UsageLine{}, false
-	}
-	var step struct {
-		Type                string `json:"type"`
-		Status              string `json:"status"`
-		Model               string `json:"model"`
-		CreatedAt           string `json:"created_at"`
-		InputTokens         int64  `json:"input_tokens"`
-		OutputTokens        int64  `json:"output_tokens"`
-		CacheReadTokens     int64  `json:"cache_read_tokens"`
-		CacheWriteTokens    int64  `json:"cache_write_tokens"`
-		CacheCreationTokens int64  `json:"cache_creation_tokens"`
-	}
-	if json.Unmarshal([]byte(line), &step) != nil || step.Type != "PLANNER_RESPONSE" || step.Status != "DONE" {
-		return agentobs.UsageLine{}, false
-	}
-	inT, outT := max(step.InputTokens, 0), max(step.OutputTokens, 0)
-	cr, cw := max(step.CacheReadTokens, 0), max(step.CacheWriteTokens, 0)
-	if cw == 0 {
-		cw = max(step.CacheCreationTokens, 0)
-	}
-	if inT+outT+cr+cw == 0 {
-		return agentobs.UsageLine{}, false
-	}
-	atMs, ok := agentobs.UTCMs(strings.TrimSpace(step.CreatedAt))
-	if !ok || atMs <= 0 {
-		return agentobs.UsageLine{}, false
-	}
-	model := strings.TrimSpace(step.Model)
-	if model == "" {
-		model = "unknown"
-	}
-	return agentobs.UsageLine{
-		ModelUsage: proto.ModelUsage{
-			Model:            model,
-			InputTokens:      uint64(inT),
-			OutputTokens:     uint64(outT),
-			CacheWriteTokens: uint64(cw),
-			CacheReadTokens:  uint64(cr),
-		},
-		AtMs: atMs,
-	}, true
 }
 
 func (u *usageCollector) pruneBuckets(nowMs int64) {
