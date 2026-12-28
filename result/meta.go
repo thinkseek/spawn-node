@@ -18,18 +18,14 @@ const MaxVerdict = 64 << 10
 // Wrapper errors (the gate never started, or the node killed it for a
 // reason of its own): a node fault by definition, never a verdict.
 const (
-	WrapFetchFailed           = "fetch_failed"
-	WrapDigestMismatch        = "digest_mismatch"
-	WrapInputsMissing         = "inputs_missing"
-	WrapScenariosMismatch     = "scenarios_mismatch"
-	WrapRequiresNotHeld       = "requires_not_held"
-	WrapFloorOverCap          = "floor_over_cap"
-	WrapMountFailed           = "mount_failed"
-	WrapForbiddenPathReadable = "forbidden_path_readable"
-	WrapCapDropFailed         = "cap_drop_failed"
-	WrapPopulateFailed        = "populate_failed"
-	WrapSandboxFailed         = "sandbox_failed"
-	WrapTmpfsBudgetExceeded   = "tmpfs_budget_exceeded"
+	WrapFetchFailed         = "fetch_failed"
+	WrapDigestMismatch      = "digest_mismatch"
+	WrapInputsMissing       = "inputs_missing"
+	WrapScenariosMismatch   = "scenarios_mismatch"
+	WrapRequiresNotHeld     = "requires_not_held"
+	WrapFloorOverCap        = "floor_over_cap"
+	WrapSandboxFailed       = "sandbox_failed"
+	WrapTmpfsBudgetExceeded = "tmpfs_budget_exceeded"
 	// WrapPaneKilled: an agent pane an external terminal.kill ended
 	// (spawn-hc's "killed" reason) without handing work back. Not a sandbox
 	// fault: the kill stays distinct from one. (Rust
@@ -38,7 +34,6 @@ const (
 	// WrapScratchBudgetExceeded: the watchdog killed an L1 job because its
 	// data mount fell under half its floor (D2); it is requeued elsewhere.
 	WrapScratchBudgetExceeded = "scratch_budget_exceeded"
-	WrapUnsupported           = "unsupported_kind"
 	// WrapAgentDrained marks a JobKind::Agent lease interrupted by cooperative Epoch Drain for handoff.
 	// Experimental Wave 2 (AR-5B) node-side outcome code.
 	WrapAgentDrained = "agent_drained"

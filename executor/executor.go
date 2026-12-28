@@ -95,6 +95,9 @@ type Config struct {
 	// HerdrSocket is spawn-hc's configured socket: its directory (and
 	// every one spawn-hc may listen in) is masked in each gate.
 	HerdrSocket string
+	// KeepAgentSocket is the configured keep-agent socket: its directory
+	// and the host Keep dirs are masked in each gate and prewarm.
+	KeepAgentSocket string
 
 	// The gate's environment (the node sets these itself; a grant may not).
 	Path          string
@@ -675,13 +678,6 @@ type Job struct {
 	tel    result.Telemetry
 }
 
-// Telemetry returns a copy of this job's recorded work-time and CAS/gateway telemetry.
-func (j *Job) Telemetry() result.Telemetry {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.tel
-}
-
 // Pgid is the sandbox's group (0 while fetching).
 func (j *Job) Pgid() int {
 	j.mu.Lock()
@@ -1213,7 +1209,12 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if e.cfg.ExtraMasks != nil {
 		extra = e.cfg.ExtraMasks()
 	}
-	plan.SensitiveMasks = gateSensitiveMasks(e.cfg.Home, os.Environ(), e.cfg.HerdrSocket, extra)
+	timesSrc := e.gateTimesRead()
+	webNM := ""
+	if w != "" {
+		webNM = filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules")
+	}
+	plan.SensitiveMasks = gateSensitiveMasksFor(e.cfg, slotDir, m.Dir, seedSrc, timesSrc, webNM, extra)
 	plan.OptionalMasks = gateOptionalMasks(os.Environ())
 	roots := shieldRoots(e.cfg.Home, os.Environ())
 	// Every other gate's slot is hidden: the slot's parent, the tmpfs slots
@@ -1245,13 +1246,11 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 		plan.Mask = append(plan.Mask, a)
 	}
 	keep := keepFilter(gateGuarded(e.cfg.Home, cargoHome, roots), append(slices.Clone(plan.Mask), plan.SensitiveMasks...))
-	if w != "" {
-		if nm := filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules"); isDir(nm) {
-			if keep(nm) {
-				plan.Binds = append(plan.Binds, sandbox.Bind{Src: nm, Dst: "c/web/node_modules"})
-			} else {
-				e.cfg.Logf("gate %s: web deps %s is masked or guarded: not bound", g.JobID, nm)
-			}
+	if webNM != "" && isDir(webNM) {
+		if keep(webNM) {
+			plan.Binds = append(plan.Binds, sandbox.Bind{Src: webNM, Dst: "c/web/node_modules"})
+		} else {
+			e.cfg.Logf("gate %s: web deps %s is masked or guarded: not bound", g.JobID, webNM)
 		}
 	}
 	if seedSrc != "" {
@@ -1260,7 +1259,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 			envm["SPAWN_GATE_TARGET_SEED"] = seedPath
 		}
 	}
-	if src := e.gateTimesRead(); src != "" {
+	if src := timesSrc; src != "" {
 		// Masked or guarded (a root below the node's home, which it shields):
 		// not bound, the same as a target seed there.
 		if keep(src) {
@@ -1600,10 +1599,13 @@ func gateSensitiveMasks(home string, environ []string, herdrSock string, extra [
 		}
 	}
 	if xdgConfig != "" {
-		cands = append(cands, filepath.Join(xdgConfig, "herdr"), filepath.Join(xdgConfig, "gh"))
+		cands = append(cands, filepath.Join(xdgConfig, "herdr"), filepath.Join(xdgConfig, "gh"), filepath.Join(xdgConfig, "spawn"))
 	}
 	if herdrSock != "" {
 		cands = append(cands, herdrSock) // the socket itself, wherever it is
+	}
+	if k := env["SPAWN_NODE_GATEWAY_KEY_FILE"]; k != "" {
+		cands = append(cands, k)
 	}
 	cands = append(cands, agentexec.HerdrMaskDirs(herdrSock, environ)...)
 	return maskForms(append(cands, extra...))
@@ -1673,12 +1675,9 @@ func gateKeep(plan *sandbox.Plan, home, rustup, cargoHome, pgBin, path, git stri
 	if plan.Clone != nil {
 		cands = append(cands, plan.Clone.Mirror)
 	}
-	for _, m := range plan.Materialize {
-		cands = append(cands, m.CASRoot)
-	}
-	for _, u := range plan.Untar {
-		cands = append(cands, u.Src)
-	}
+	// Materialize.CASRoot and Untar.Src are read by the sandbox helper
+	// before masks are mounted (staged inputs), never by the gate: the
+	// CAS root can be masked whole.
 	for _, b := range plan.Binds {
 		cands = append(cands, b.Src)
 	}

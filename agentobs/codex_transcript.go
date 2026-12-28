@@ -42,7 +42,6 @@ func NewCodexTranscriptTailer(codexHome string, jobStart time.Time, resumeSessio
 }
 
 func (t *CodexTranscriptTailer) SessionID() string { return t.session }
-func (t *CodexTranscriptTailer) Offset() int64     { return t.offset }
 
 func (t *CodexTranscriptTailer) discover() (string, error) {
 	if fi, err := os.Lstat(t.homeDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {

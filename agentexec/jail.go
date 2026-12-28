@@ -264,6 +264,29 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	if err := sandbox.CheckJailMaskAliases(maskPaths, writable); err != nil {
 		return nil, fmt.Errorf("agent jail: %w", err)
 	}
+	// The job's own mirror under a masked repos directory (MaskSet.ReposDir)
+	// is re-bound read-only below, so only this job's mirror is visible.
+	mirrorReal := ""
+	mirrorMasked := false
+	if l.Mirror != "" {
+		mirrorReal = filepath.Clean(l.Mirror)
+		if r, err := filepath.EvalSymlinks(l.Mirror); err == nil {
+			mirrorReal = r
+		}
+		if !underAny(writable, mirrorReal) {
+			exact := false
+			for _, m := range masks {
+				if m.path == mirrorReal {
+					exact = true
+				} else if withinDir(m.path, mirrorReal) {
+					mirrorMasked = true
+				}
+			}
+			if exact {
+				mirrorMasked = false
+			}
+		}
+	}
 	for _, need := range append([]string{l.Self, l.Mirror, l.TargetCache}, l.Visible...) {
 		if need == "" {
 			continue // no mirror in snapshot mode
@@ -271,6 +294,9 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 		real, err := filepath.EvalSymlinks(need)
 		if err != nil {
 			real = need
+		}
+		if need == l.Mirror && mirrorMasked {
+			continue
 		}
 		for _, m := range masks {
 			if withinDir(m.path, real) && !underAny(writable, real) {
@@ -294,6 +320,9 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	}
 	// Read-only binds of the job's own (node-written, never jail-writable).
 	var roBinds []string
+	if mirrorMasked {
+		roBinds = append(roBinds, mirrorReal)
+	}
 	if l.Runtime != "" {
 		if !filepath.IsAbs(l.Runtime) || filepath.Dir(l.Runtime) != l.Dir || !strings.HasPrefix(filepath.Base(l.Runtime), "runtime-") {
 			return nil, errors.New("invalid job runtime directory")
@@ -481,6 +510,7 @@ type MaskSet struct {
 	CAS             string   // <root>/cas
 	Results         string   // the results spool
 	AgentRoot       string   // every agent job directory (this job's is bound back)
+	ReposDir        string   // <root>/repos: other repositories' mirrors (this job's is bound back read-only)
 	EngineHomeRoots []string // the parents of the engine homes (this engine's is bound back)
 	GateJobs        string   // the gate executor's per-job slots (<work_root>/w), never its mirror
 	L1JobDirs       []string // every L1 root's gate and agent job directories (this job's is bound back)
@@ -492,6 +522,7 @@ type MaskSet struct {
 	XDGRuntimeDir   string   // herdr-core and the user's sockets
 	HerdrSocket     string   // the configured spawn-hc socket ("": discovered)
 	KeepAgentSocket string   // the configured keep-agent socket ("": none)
+	GatewayKeyFile  string   // optional explicit SPAWN_NODE_GATEWAY_KEY_FILE path
 	Environ         []string // the daemon's environment (where herdr-core/keep sockets are discovered)
 }
 
@@ -506,14 +537,23 @@ func (s MaskSet) Masks() []string {
 			}
 		}
 	}
-	add(s.StateDir, s.CAS, s.Results, s.AgentRoot, s.GateJobs, s.ConfigFile, s.XDGRuntimeDir)
+	add(s.StateDir, s.CAS, s.Results, s.AgentRoot, s.ReposDir, s.GateJobs, s.ConfigFile, s.XDGRuntimeDir)
 	add(s.EngineHomeRoots...)
 	add(s.L1JobDirs...)
 	add(s.ForbidReadable...)
 	add("/tmp", "/dev/shm")
 	add(HerdrMaskDirs(s.HerdrSocket, s.Environ)...)
 	add(KeepMaskDirs(s.KeepAgentSocket, s.Home, s.Environ)...)
+	out = append(out, SpawnConfigMaskDirs(s.XDGConfigHome, s.Home, s.GatewayKeyFile, s.Environ)...)
 	cfg := s.XDGConfigHome
+	if cfg == "" {
+		for _, kv := range s.Environ {
+			if k, v, ok := strings.Cut(kv, "="); ok && k == "XDG_CONFIG_HOME" {
+				cfg = strings.TrimSpace(v)
+				break
+			}
+		}
+	}
 	if cfg == "" && s.Home != "" {
 		cfg = filepath.Join(s.Home, ".config")
 	}
@@ -575,6 +615,42 @@ func HerdrMaskDirs(sock string, environ []string) []string {
 		}
 		add(filepath.Join(os.TempDir(), "herdr-core"))
 	}
+	return out
+}
+
+// SpawnConfigMaskDirs are the node's config directory (<XDG_CONFIG_HOME>/spawn,
+// default <home>/.config/spawn: node-gateway.pk8, node-edge.env, ...) and any
+// explicit SPAWN_NODE_GATEWAY_KEY_FILE path, which no engine or gate may read.
+func SpawnConfigMaskDirs(xdgConfigHome, home, keyFile string, environ []string) []string {
+	env := map[string]string{}
+	for _, kv := range environ {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	if xdgConfigHome == "" {
+		xdgConfigHome = env["XDG_CONFIG_HOME"]
+	}
+	cfg := strings.TrimSpace(xdgConfigHome)
+	if cfg == "" && home == "" {
+		home = env["HOME"]
+	}
+	if cfg == "" && home != "" {
+		cfg = filepath.Join(home, ".config")
+	}
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) == "/" {
+			return
+		}
+		out = append(out, filepath.Clean(p))
+	}
+	if cfg != "" && filepath.IsAbs(cfg) && filepath.Clean(cfg) != "/" {
+		add(filepath.Join(cfg, "spawn"))
+	}
+	add(keyFile)
+	add(env["SPAWN_NODE_GATEWAY_KEY_FILE"])
 	return out
 }
 

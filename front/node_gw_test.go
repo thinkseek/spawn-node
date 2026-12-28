@@ -723,3 +723,121 @@ func TestNodeGWBeatPowerValidationAndForwarding(t *testing.T) {
 		t.Fatalf("forwarded Beat.power = %+v", gotHB.Power)
 	}
 }
+
+// P2-1: a node revoked after its key is warm in NodeKeyCache is refused
+// with 403 on artifact PUT/GET/manifest after a live core revocation check.
+func TestNodeGWRevokedWarmCacheArtifactsForbidden(t *testing.T) {
+	_, primaryPriv, _ := ed25519.GenerateKey(rand.Reader)
+	primaryPub := primaryPriv.Public().(ed25519.PublicKey)
+	_, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
+	nodePub := nodePriv.Public().(ed25519.PublicKey)
+	nodeID := proto.KeyID(nodePub)
+	bootID := strings.Repeat("0", 15) + "1" + strings.Repeat("c", 16)
+
+	var revoked atomic.Bool
+	sock := shortTempSock(t, "core-noderevoked.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_ = os.Chmod(sock, 0o600)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/node/key", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"node_id":%q,"pubkey_b64":%q,"boot_id":%q,"revoked":%t}`,
+			nodeID, base64.StdEncoding.EncodeToString(nodePub), bootID, revoked.Load())
+	})
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	casDir := t.TempDir()
+	artDir := t.TempDir()
+	nowMs := uint64(1795600000000)
+	gw, err := NewNodeGWHandler(NodeGWConfig{
+		CoreSock:     sock,
+		PrimaryKey:   primaryPriv,
+		CASDir:       casDir,
+		ArtifactsDir: artDir,
+		Clock:        func() time.Time { return time.UnixMilli(int64(nowMs)) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	// Warm the 120s key cache without any IPC lookup.
+	gw.KeyCache().Put(nodeID, nodePub, bootID)
+	if _, ok := gw.KeyCache().Get(nodeID); !ok {
+		t.Fatal("key cache not warm")
+	}
+	revoked.Store(true)
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	payload := []byte("revoked-artifact")
+	sum := sha256.Sum256(payload)
+	hexDigest := hex.EncodeToString(sum[:])
+	target := "/node/v1/artifacts/sha256:" + hexDigest
+	sign := func(method, target, bodySHA string, seq uint64) http.Header {
+		env := proto.Envelope{Method: method, Path: target, NodeID: nodeID, BootID: bootID, Seq: seq, TsMs: nowMs, BodySHA256Hex: bodySHA}
+		sig := ed25519.Sign(nodePriv, env.SigningInput())
+		h := http.Header{}
+		h.Set(proto.HeaderNodeID, nodeID)
+		h.Set(proto.HeaderNodeBoot, bootID)
+		h.Set(proto.HeaderNodeSeq, strconv.FormatUint(seq, 10))
+		h.Set(proto.HeaderNodeTs, strconv.FormatUint(nowMs, 10))
+		h.Set(proto.HeaderNodeSig, proto.B64U(sig))
+		return h
+	}
+	check := func(name string, resp *http.Response, rb []byte, seq uint64) {
+		t.Helper()
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(rb), `"error":"revoked"`) {
+			t.Fatalf("%s = %d %s, want 403 revoked", name, resp.StatusCode, rb)
+		}
+		if _, err := proto.VerifyResponse(primaryPub, proto.Envelope{NodeID: nodeID, BootID: bootID, Seq: seq}, resp.StatusCode, resp.Header, rb); err != nil {
+			t.Fatalf("%s response sig: %v", name, err)
+		}
+	}
+
+	// Artifact PUT on the warm cache hits core and is refused before writing.
+	putReq, _ := http.NewRequest(http.MethodPut, srv.URL+target, bytes.NewReader(payload))
+	putReq.Header = sign(http.MethodPut, target, hexDigest, 1)
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putBody, _ := io.ReadAll(putResp.Body)
+	putResp.Body.Close()
+	check("artifact PUT", putResp, putBody, 1)
+	if _, err := os.Stat(filepath.Join(casDir, "objects", "sha256", hexDigest[:2], hexDigest)); !os.IsNotExist(err) {
+		t.Fatalf("revoked PUT wrote a CAS object: %v", err)
+	}
+
+	getReq, _ := http.NewRequest(http.MethodGet, srv.URL+target, nil)
+	getReq.Header = sign(http.MethodGet, target, proto.EmptySHA256Hex, 2)
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	getBody, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	check("artifact GET", getResp, getBody, 2)
+
+	mReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/node/v1/registry-manifest", nil)
+	mReq.Header = sign(http.MethodGet, "/node/v1/registry-manifest", proto.EmptySHA256Hex, 3)
+	mResp, err := http.DefaultClient.Do(mReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mBody, _ := io.ReadAll(mResp.Body)
+	mResp.Body.Close()
+	check("manifest", mResp, mBody, 3)
+
+	if got := gw.KeyLookupCount(); got < 3 {
+		t.Fatalf("revocation checks hit core %d times, want >=3", got)
+	}
+}

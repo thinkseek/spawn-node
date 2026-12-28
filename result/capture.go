@@ -59,7 +59,7 @@ func NewCapture(dir, name string, lim Limits) (*Capture, error) {
 }
 
 // Write never fails toward the job (a full disk loses output, not the
-// gate); the first error is kept for Err.
+// gate); the first error stops later writes.
 func (c *Capture) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -91,13 +91,6 @@ func (c *Capture) Total() int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.total
-}
-
-// Err is the first write error.
-func (c *Capture) Err() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.err
 }
 
 // Close closes both files.

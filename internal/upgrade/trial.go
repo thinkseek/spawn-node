@@ -75,8 +75,6 @@ type Record struct {
 	Reason     string `json:"reason,omitempty"`
 }
 
-func (r *Record) pending() bool { return r != nil && r.To != "" }
-
 // Layout names the upgrade files in one binary directory.
 type Layout struct{ Dir string }
 

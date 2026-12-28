@@ -13,9 +13,6 @@ import (
 // evaluated by the Cairn-verified kernel shared with `thinkseek/spawn`
 // (`spec/cairn/tier_watermarks.ca`).
 
-// MinMemLow is the least memory floor.
-const MinMemLow uint64 = 4 << 30
-
 func clampInt64(v uint64) int64 {
 	if v > math.MaxInt64 {
 		return math.MaxInt64

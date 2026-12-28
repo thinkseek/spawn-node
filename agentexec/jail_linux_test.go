@@ -682,3 +682,63 @@ func TestRealJailMasksFormerRoots(t *testing.T) {
 		t.Fatalf("made on the former root: %v %v", ents, err)
 	}
 }
+
+// P1-3: a job's own mirror under a masked repos dir stays readable inside
+// the real bwrap jail; other repositories' mirrors stay hidden.
+func TestRealJailReposDirKeepsOwnMirrorHidesOther(t *testing.T) {
+	bwrap := bwrapOrSkip(t)
+	base := os.Getenv("SPAWN_JAIL_TEST_ROOT")
+	if base == "" {
+		base, _ = os.UserHomeDir()
+	}
+	root, err := os.MkdirTemp(base, "spawn-jail-repos-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	mk := func(rel string) string {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	repos := mk("repos")
+	mirror := mk("repos/spawn.git")
+	if err := os.WriteFile(filepath.Join(mirror, "OWN-MARK"), []byte("own-mirror\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := mk("repos/other.git")
+	if err := os.WriteFile(filepath.Join(other, "SECRET"), []byte("LEAK-other-repo"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state := mk("state")
+	empty, emptyDir := filepath.Join(state, "jail-empty"), filepath.Join(state, "jail-empty.d")
+	if err := EnsureEmptyFile(empty); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureEmptyDir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	dir := mk("l1/spawn-node/agent/job-0000000009.1")
+	mk("l1/spawn-node/agent/job-0000000009.1/out")
+	mk("l1/spawn-node/agent/job-0000000009.1/l0")
+	home := mk("homes/claude")
+	j := Jail{Bwrap: bwrap, Empty: empty, EmptyDir: emptyDir, Masks: []string{"/tmp", "/dev/shm", repos}}
+	argv, err := j.mounts(Launch{Ask: tiers.Ask{Tier: tiers.L0, MB: 16}, Dir: dir, Home: home, Self: "/bin/sh",
+		Mirror: mirror, Base: strings.Repeat("a", 40), Env: map[string]string{"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": home}})
+	if err != nil {
+		t.Fatalf("mounts over own mirror refused: %v", err)
+	}
+	script := `cat "` + filepath.Join(mirror, "OWN-MARK") + `" 2>/dev/null || echo OWN-MISSING
+[ -e "` + filepath.Join(other, "SECRET") + `" ] && echo LEAK-other
+echo RAN`
+	argv = append(argv, "--", "/bin/sh", "-c", script)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, argv[0], argv[1:]...).CombinedOutput()
+	s := string(out)
+	if err != nil || !strings.Contains(s, "own-mirror") || !strings.Contains(s, "RAN") || strings.Contains(s, "LEAK") || strings.Contains(s, "OWN-MISSING") {
+		t.Fatalf("repos mask jail wrong (err=%v): %s", err, s)
+	}
+}

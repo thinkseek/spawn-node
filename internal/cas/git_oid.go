@@ -44,12 +44,6 @@ func ParseGitOid(hexStr string) (GitOid, error) {
 // Hex returns the 40-character lowercase hex SHA-1 digest.
 func (o GitOid) Hex() string { return hex.EncodeToString(o[:]) }
 
-// String returns Hex().
-func (o GitOid) String() string { return o.Hex() }
-
-// Bytes returns a copy of the 20 raw SHA-1 bytes.
-func (o GitOid) Bytes() [sha1.Size]byte { return o }
-
 // GitOidCache memoizes tree and blob Git OID projections with strict domain separation.
 type GitOidCache struct {
 	Trees map[Digest]GitOid

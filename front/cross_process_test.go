@@ -125,7 +125,7 @@ func TestCrossProcessRustUDSAndGoEdge(t *testing.T) {
 	}
 
 	// Start Go edge handler backed by core.sock.
-	edge, err := NewEdgeHandler(Config{CoreSock: sockPath})
+	edge, err := NewEdgeHandler(Config{CoreSock: sockPath, AllowInsecureLoopback: true})
 	if err != nil {
 		t.Fatalf("NewEdgeHandler: %v", err)
 	}

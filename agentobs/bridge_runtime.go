@@ -100,8 +100,6 @@ func (b *TerminalBridge) OpenTurnSession(id, launch, driver string, summary prot
 }
 
 // Summary returns the inventory summary the session published.
-func (s *TurnSession) Summary() proto.NodeTerminalSummary { return s.summary }
-
 // appendRing records one redacted, bounded line for direct snapshots. Only
 // durable turn items are retained; streaming deltas and reasoning are not.
 func (s *TurnSession) appendRing(e TurnItemEvent) {

@@ -123,3 +123,43 @@ func TestPrewarmMasksFollowSensitiveSymlink(t *testing.T) {
 		t.Fatalf("prewarmMasks did not mask sensitive symlink target %s: %v", store, masks)
 	}
 }
+
+func TestPrewarmMasksKeepAgentSpawnConfigAndRootSubdirs(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "node-root")
+	for _, d := range []string{"state", "cas", "results", "raw-archive", "target-cache/gate"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".config", "spawn"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keepSock := filepath.Join(home, "keep-custom", "keep-agent.sock")
+	work := filepath.Join(root, "target-cache", "gate", ".prewarm-x")
+	if err := os.MkdirAll(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SPAWN_NODE_GATEWAY_KEY_FILE", filepath.Join(home, "custom.pk8"))
+	e := &Executor{cfg: Config{Root: root, Home: home, StateDir: filepath.Join(root, "state"), KeepAgentSocket: keepSock}}
+	p := &gatePrewarm{e: e}
+	masks := p.prewarmMasks(work, filepath.Join(home, ".rustup"), filepath.Join(home, ".cargo"))
+	for _, want := range []string{
+		filepath.Join(home, ".config", "spawn"),
+		filepath.Join(home, "custom.pk8"),
+		"/run/keep",
+		filepath.Join(home, ".keep"),
+		filepath.Dir(keepSock),
+		filepath.Join(root, "state"),
+		filepath.Join(root, "cas"),
+		filepath.Join(root, "results"),
+		filepath.Join(root, "raw-archive"),
+	} {
+		if !slices.Contains(masks, want) {
+			t.Errorf("prewarmMasks missing %s: %v", want, masks)
+		}
+	}
+	if slices.Contains(masks, work) {
+		t.Errorf("prewarmMasks masks work %s", work)
+	}
+}

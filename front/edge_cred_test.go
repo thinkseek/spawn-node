@@ -216,3 +216,71 @@ func TestEdgeHandlerAndListenAndServeUseLoadCredential(t *testing.T) {
 		t.Fatalf("expected DATABASE_URL refusal, got %v", err)
 	}
 }
+
+// P1-4: loopback is not an authorization bypass: without a serve token
+// /api/overview returns 401 even on 127.0.0.1, and only an explicit
+// AllowInsecureLoopback opt-in permits it.
+func TestEdgeLoopbackRequiresServeToken(t *testing.T) {
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("SPAWN_SERVE_TOKEN", "")
+
+	sock := shortTempSock(t, "core-edge-loopback.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(sock, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, "{\"type\":\"ready\",\"latest_id\":1,\"recorded_at_ms\":1000,\"replayed\":0}\n")
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/api/overview", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	h, err := NewEdgeHandler(Config{CoreSock: sock})
+	if err != nil {
+		t.Fatalf("NewEdgeHandler: %v", err)
+	}
+	defer h.Close()
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/api/overview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(body), "unauthorized") {
+		t.Fatalf("loopback /api/overview without token = %d %s, want 401", resp.StatusCode, body)
+	}
+
+	insecure, err := NewEdgeHandler(Config{CoreSock: sock, AllowInsecureLoopback: true})
+	if err != nil {
+		t.Fatalf("NewEdgeHandler(insecure): %v", err)
+	}
+	defer insecure.Close()
+	isrv := httptest.NewServer(insecure)
+	defer isrv.Close()
+	okResp, err := http.Get(isrv.URL + "/api/overview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(okResp.Body)
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("AllowInsecureLoopback /api/overview = %d, want 200", okResp.StatusCode)
+	}
+}

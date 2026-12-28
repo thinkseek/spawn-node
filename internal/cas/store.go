@@ -21,10 +21,8 @@ const (
 	lockFileName     = ".lock"
 
 	// Canonical CAS namespaces.
-	NSBlob      = "blob"
-	NSTree      = "tree"
-	NSArtifacts = "artifacts"
-	NSBaseCache = "base-cache"
+	NSBlob = "blob"
+	NSTree = "tree"
 )
 
 var markerInitSeq atomic.Uint64

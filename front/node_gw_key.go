@@ -114,13 +114,6 @@ func (c *NodeKeyCache) Evict(nodeID string) {
 	c.mu.Unlock()
 }
 
-// Len returns the number of entries currently in the cache (including unexpired).
-func (c *NodeKeyCache) Len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.entries)
-}
-
 // LoadOrCreatePrimaryKey loads an Ed25519 PKCS#8 private key (v1, v2_ring, or
 // v2_rfc8410) from path, refusing symlinks or loose permissions (`mode & 0o077 != 0`).
 // When path does not exist, a fresh mode-0600 PKCS#8 v1 key is generated and synced.

@@ -179,6 +179,64 @@ func TestNamespaceSandbox(t *testing.T) {
 	}
 }
 
+// The gate runs in its own PID namespace with a fresh procfs: it cannot
+// enumerate, address or signal any host process (spawn-node, keep-agent,
+// herdr, another gate).
+func TestNamespacePIDNamespaceBlocksHostSignals(t *testing.T) {
+	userNamespacesWork(t)
+	hostNS, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostPID := os.Getpid()
+	if hostPID < 100 {
+		hostPID = os.Getppid()
+	}
+	hostPPID := os.Getppid()
+	root := t.TempDir()
+	slot := filepath.Join(root, "w", "gpid")
+	if err := os.MkdirAll(slot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.Join([]string{
+		fmt.Sprintf(`[ "$(readlink /proc/self/ns/pid)" = %q ] && echo LEAK-pidns`, hostNS),
+		fmt.Sprintf(`kill -0 %d 2>/dev/null && echo LEAK-kill-host`, hostPID),
+		fmt.Sprintf(`kill -0 %d 2>/dev/null && echo LEAK-kill-parent`, hostPPID),
+		fmt.Sprintf(`[ -e /proc/%d ] && echo LEAK-proc-host`, hostPID),
+		fmt.Sprintf(`[ $$ = %d ] && echo LEAK-self-pid`, hostPID),
+		`echo "self=$$ ppid=$PPID"`,
+		`printf '{"v":1,"verdict":"accepted"}
+' > o/verdict`,
+		`exit 0`,
+	}, "\n")
+	plan := &Plan{
+		Slot: slot, TmpfsMB: 16, Mkdirs: []string{"o"},
+		Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin"}, Verdict: "o/verdict",
+	}
+	exe, _ := os.Executable()
+	var out, errb bytes.Buffer
+	p, err := Namespace{Exe: exe}.Start(context.Background(), plan, &out, &errb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(30 * time.Second):
+		t.Fatal("helper hung")
+	}
+	o := p.Outcome()
+	if o.WrapperError != "" || o.ExitCode == nil || *o.ExitCode != 0 {
+		t.Fatalf("unexpected outcome: %+v stderr=%s", o, errb.String())
+	}
+	s := out.String()
+	if strings.Contains(s, "LEAK") {
+		t.Fatalf("gate reached the host PID namespace: %q", s)
+	}
+	if !strings.Contains(s, "ppid=1") {
+		t.Fatalf("gate is not a child of the PID 1 helper: %q", s)
+	}
+}
+
 // A mask that cannot hide a path fails the job closed before it starts.
 func TestNamespaceMaskNotADirectory(t *testing.T) {
 	userNamespacesWork(t)
@@ -251,10 +309,14 @@ func TestNamespaceReapsSetsidDescendantOnExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The pid goes out on stdout: "/" (the host's temp dir with it) is
-	// read-only inside the gate.
-	script := `setsid sleep 300 </dev/null >/dev/null 2>&1 &
+	// read-only inside the gate. A unique argv marker lets the host find
+	// the namespaced descendant through host /proc (its namespace pid is
+	// not its host pid).
+	marker := fmt.Sprintf("spawn-ns-reap-%d-%d", os.Getpid(), time.Now().UnixNano())
+	script := `setsid sh -c 'trap "" TERM; while :; do sleep 1; done' "` + marker + `" </dev/null >/dev/null 2>&1 &
 echo "detached $!"
 printf '{"v":1,"verdict":"accepted"}\n' > o/verdict
+sleep 1
 exit 0
 `
 	plan := &Plan{
@@ -271,6 +333,13 @@ exit 0
 	if err != nil {
 		t.Fatal(err)
 	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && len(hostProcPIDsWithArg(marker)) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(hostProcPIDsWithArg(marker)) == 0 {
+		t.Fatalf("setsid descendant with marker %q never started", marker)
+	}
 	select {
 	case <-p.Done():
 	case <-time.After(30 * time.Second):
@@ -280,18 +349,38 @@ exit 0
 	if o.WrapperError != "" || o.ExitCode == nil || *o.ExitCode != 0 {
 		t.Fatalf("unexpected outcome: %+v stderr=%s", o, errb.String())
 	}
-	raw, ok := strings.CutPrefix(strings.TrimSpace(out.String()), "detached ")
-	if !ok {
+	if _, ok := strings.CutPrefix(strings.TrimSpace(out.String()), "detached "); !ok {
 		t.Fatalf("no detached pid on stdout: %q", out.String())
 	}
-	dpid, err := strconv.Atoi(raw)
-	if err != nil || dpid <= 1 {
-		t.Fatalf("invalid detached pid %q: %v", string(raw), err)
+	if pids := hostProcPIDsWithArg(marker); len(pids) != 0 {
+		t.Fatalf("setsid descendant %v survived sandbox helper exit", pids)
 	}
-	if syscall.Kill(dpid, 0) == nil {
-		_ = syscall.Kill(dpid, syscall.SIGKILL)
-		t.Fatalf("setsid descendant %d survived sandbox helper exit", dpid)
+}
+
+// hostProcPIDsWithArg finds host processes whose argv contains arg.
+func hostProcPIDsWithArg(arg string) []int {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
 	}
+	var out []int
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		cmdline, err := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		for _, part := range bytes.Split(cmdline, []byte{0}) {
+			if string(part) == arg {
+				out = append(out, pid)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // Killing the namespace helper can interrupt its normal ReapDescendants
@@ -300,8 +389,9 @@ exit 0
 // adoption: only the helper is killed, so no group signal cleans up for it.
 func TestNamespaceReapsAdoptedChildBeforeDone(t *testing.T) {
 	userNamespacesWork(t)
+	marker := fmt.Sprintf("spawn-ns-adopt-%d-%d", os.Getpid(), time.Now().UnixNano())
 	plan := &Plan{Slot: t.TempDir(), TmpfsMB: 16, Verdict: "v", Env: []string{"PATH=/usr/bin:/bin"},
-		Argv: []string{"sh", "-c", `sleep 30 & printf '%s\n' "$!"; wait`}}
+		Argv: []string{"sh", "-c", `sh -c 'trap "" TERM; while :; do sleep 1; done' "` + marker + `" & printf '%s\n' "$!"; wait`}}
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -320,6 +410,13 @@ func TestNamespaceReapsAdoptedChildBeforeDone(t *testing.T) {
 	if _, err := fmt.Fscanln(r, &child); err != nil || child <= 1 {
 		t.Fatalf("gate did not report a child: pid=%d err=%v", child, err)
 	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && len(hostProcPIDsWithArg(marker)) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(hostProcPIDsWithArg(marker)) == 0 {
+		t.Fatalf("background child with marker %q never started", marker)
+	}
 	if err := syscall.Kill(p.Pid(), syscall.SIGKILL); err != nil {
 		t.Fatal(err)
 	}
@@ -331,8 +428,8 @@ func TestNamespaceReapsAdoptedChildBeforeDone(t *testing.T) {
 	if o := p.Outcome(); o.Signal == nil || *o.Signal != int(syscall.SIGKILL) || o.HasVerdict {
 		t.Fatalf("killed helper outcome: %+v", o)
 	}
-	if err := syscall.Kill(child, 0); err != syscall.ESRCH {
-		t.Fatalf("child %d not reaped at Done: %v", child, err)
+	if pids := hostProcPIDsWithArg(marker); len(pids) != 0 {
+		t.Fatalf("child %d/%v not reaped at Done", child, pids)
 	}
 }
 

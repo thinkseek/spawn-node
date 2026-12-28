@@ -27,8 +27,6 @@ const (
 	SRW1ChunkPlainBytes = 64 * 1024
 	// PubKeyPrefix prefixes base64url-encoded 32-byte X25519 public keys.
 	PubKeyPrefix = "srw1pub_"
-	// SecKeyPrefix prefixes base64url-encoded 32-byte X25519 private keys.
-	SecKeyPrefix = "srw1sec_"
 
 	hkdfInfo = "spawn-raw-session-v1"
 	gcmTag   = 16
