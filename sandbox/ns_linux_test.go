@@ -294,6 +294,48 @@ exit 0
 	}
 }
 
+// Killing the namespace helper can interrupt its normal ReapDescendants
+// path. Process.Done must still wait for the per-job subreaper, not just
+// the group leader. An ordinary bounded background task is enough to check
+// adoption: only the helper is killed, so no group signal cleans up for it.
+func TestNamespaceReapsAdoptedChildBeforeDone(t *testing.T) {
+	userNamespacesWork(t)
+	plan := &Plan{Slot: t.TempDir(), TmpfsMB: 16, Verdict: "v", Env: []string{"PATH=/usr/bin:/bin"},
+		Argv: []string{"sh", "-c", `sleep 30 & printf '%s\n' "$!"; wait`}}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	exe, _ := os.Executable()
+	p, err := Namespace{Exe: exe}.Start(context.Background(), plan, w, os.Stderr)
+	w.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var child int
+	if _, err := fmt.Fscanln(r, &child); err != nil || child <= 1 {
+		t.Fatalf("gate did not report a child: pid=%d err=%v", child, err)
+	}
+	if err := syscall.Kill(p.Pid(), syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("supervisor did not finish reaping")
+	}
+	if o := p.Outcome(); o.Signal == nil || *o.Signal != int(syscall.SIGKILL) || o.HasVerdict {
+		t.Fatalf("killed helper outcome: %+v", o)
+	}
+	if err := syscall.Kill(child, 0); err != syscall.ESRCH {
+		t.Fatalf("child %d not reaped at Done: %v", child, err)
+	}
+}
+
 // rootDeviceWritableDir is a directory on the root device this user may
 // write on the host ("" when there is none).
 func rootDeviceWritableDir() string {
