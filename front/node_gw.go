@@ -150,9 +150,6 @@ func (h *NodeGWHandler) PrimaryPublicKey() ed25519.PublicKey {
 	return append(ed25519.PublicKey(nil), h.primaryPub...)
 }
 
-// PrimaryKeyID returns the 64-hex SHA-256 of the gateway public key.
-func (h *NodeGWHandler) PrimaryKeyID() string { return h.primaryKeyID }
-
 // KeyCache exposes the node key cache (for testing cache misses & eviction).
 func (h *NodeGWHandler) KeyCache() *NodeKeyCache { return h.keys }
 
@@ -191,15 +188,18 @@ var (
 	refBadSignature = &gwRefusal{http.StatusUnauthorized, "bad_signature"}
 	refUnknownNode  = &gwRefusal{http.StatusUnauthorized, "unknown_node"}
 	refRevoked      = &gwRefusal{http.StatusUnauthorized, "revoked"}
-	refClockSkew    = &gwRefusal{http.StatusConflict, "clock_skew"}
-	refReplay       = &gwRefusal{http.StatusConflict, "replay"}
-	refStaleBoot    = &gwRefusal{http.StatusConflict, "stale_boot"}
-	refBeatFirst    = &gwRefusal{http.StatusConflict, "beat_first"}
-	refLeaseFenced  = &gwRefusal{http.StatusConflict, "lease_fenced"}
-	refTooLarge     = &gwRefusal{http.StatusRequestEntityTooLarge, "too_large"}
-	refRateLimited  = &gwRefusal{http.StatusTooManyRequests, "busy"}
-	refUnavailable  = &gwRefusal{http.StatusServiceUnavailable, "busy"}
-	refNotFound     = &gwRefusal{http.StatusNotFound, "not_found"}
+	// refArtifactRevoked refuses a revoked node's artifact PUT/GET/manifest
+	// with 403 after a live core revocation check.
+	refArtifactRevoked = &gwRefusal{http.StatusForbidden, "revoked"}
+	refClockSkew       = &gwRefusal{http.StatusConflict, "clock_skew"}
+	refReplay          = &gwRefusal{http.StatusConflict, "replay"}
+	refStaleBoot       = &gwRefusal{http.StatusConflict, "stale_boot"}
+	refBeatFirst       = &gwRefusal{http.StatusConflict, "beat_first"}
+	refLeaseFenced     = &gwRefusal{http.StatusConflict, "lease_fenced"}
+	refTooLarge        = &gwRefusal{http.StatusRequestEntityTooLarge, "too_large"}
+	refRateLimited     = &gwRefusal{http.StatusTooManyRequests, "busy"}
+	refUnavailable     = &gwRefusal{http.StatusServiceUnavailable, "busy"}
+	refNotFound        = &gwRefusal{http.StatusNotFound, "not_found"}
 )
 
 func (h *NodeGWHandler) writeSignedJSON(w http.ResponseWriter, status int, rid nodeRid, nowMs uint64, body []byte) {
@@ -515,11 +515,23 @@ func verifyRawEnvelope(env proto.Envelope, pub ed25519.PublicKey, sigRaw []byte)
 }
 
 func (h *NodeGWHandler) resolveVerifiedNode(ctx context.Context, env proto.Envelope, sigRaw []byte) (ed25519.PublicKey, string, *gwRefusal) {
-	if cached, ok := h.keys.Get(env.NodeID); ok {
-		if !verifyRawEnvelope(env, cached.Pub, sigRaw) {
-			return nil, "", refBadSignature
+	return h.resolveVerifiedNodeChecked(ctx, env, sigRaw, false)
+}
+
+// resolveVerifiedNodeFresh always consults core /ipc/v1/node/key, ignoring a
+// warm NodeKeyCache, and refuses a revoked node with 403 (artifact routes).
+func (h *NodeGWHandler) resolveVerifiedNodeFresh(ctx context.Context, env proto.Envelope, sigRaw []byte) (ed25519.PublicKey, string, *gwRefusal) {
+	return h.resolveVerifiedNodeChecked(ctx, env, sigRaw, true)
+}
+
+func (h *NodeGWHandler) resolveVerifiedNodeChecked(ctx context.Context, env proto.Envelope, sigRaw []byte, fresh bool) (ed25519.PublicKey, string, *gwRefusal) {
+	if !fresh {
+		if cached, ok := h.keys.Get(env.NodeID); ok {
+			if !verifyRawEnvelope(env, cached.Pub, sigRaw) {
+				return nil, "", refBadSignature
+			}
+			return cached.Pub, cached.BootID, nil
 		}
-		return cached.Pub, cached.BootID, nil
 	}
 
 	h.ipcKeyLookups.Add(1)
@@ -558,6 +570,9 @@ func (h *NodeGWHandler) resolveVerifiedNode(ctx context.Context, env proto.Envel
 	}
 	if ans.Revoked {
 		h.keys.Evict(env.NodeID)
+		if fresh {
+			return nil, "", refArtifactRevoked
+		}
 		return nil, "", refRevoked
 	}
 	boot := ""
@@ -1218,7 +1233,7 @@ func (h *NodeGWHandler) handleResult(w http.ResponseWriter, r *http.Request, env
 
 func (h *NodeGWHandler) handleArtifactGet(w http.ResponseWriter, r *http.Request, env proto.Envelope, sigRaw []byte, hexStr string, nowMs uint64, rid nodeRid) *gwRefusal {
 	env.BodySHA256Hex = proto.EmptySHA256Hex
-	_, boot, ref := h.resolveVerifiedNode(r.Context(), env, sigRaw)
+	_, boot, ref := h.resolveVerifiedNodeFresh(r.Context(), env, sigRaw)
 	if ref != nil {
 		return ref
 	}
@@ -1235,7 +1250,7 @@ func (h *NodeGWHandler) handleArtifactGet(w http.ResponseWriter, r *http.Request
 func (h *NodeGWHandler) handleArtifactPut(w http.ResponseWriter, r *http.Request, env proto.Envelope, sigRaw []byte, cl uint64, hexStr string, nowMs uint64, rid nodeRid) *gwRefusal {
 	// For binary artifact uploads, the request signature binds the target content SHA-256 hex.
 	env.BodySHA256Hex = hexStr
-	_, _, ref := h.resolveVerifiedNode(r.Context(), env, sigRaw)
+	_, _, ref := h.resolveVerifiedNodeFresh(r.Context(), env, sigRaw)
 	if ref != nil {
 		return ref
 	}
@@ -1300,7 +1315,7 @@ func (h *NodeGWHandler) handleArtifactPut(w http.ResponseWriter, r *http.Request
 
 func (h *NodeGWHandler) handleManifest(w http.ResponseWriter, r *http.Request, env proto.Envelope, sigRaw []byte, nowMs uint64, rid nodeRid) *gwRefusal {
 	env.BodySHA256Hex = proto.EmptySHA256Hex
-	_, boot, ref := h.resolveVerifiedNode(r.Context(), env, sigRaw)
+	_, boot, ref := h.resolveVerifiedNodeFresh(r.Context(), env, sigRaw)
 	if ref != nil {
 		return ref
 	}

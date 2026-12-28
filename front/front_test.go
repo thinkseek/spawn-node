@@ -545,7 +545,7 @@ func TestEdgeHTTPIntegrationWithMockUDSCore(t *testing.T) {
 	go func() { _ = coreSrv.Serve(ln) }()
 	defer coreSrv.Close()
 
-	edge, err := NewEdgeHandler(Config{CoreSock: sock, CacheTTL: 5 * time.Second})
+	edge, err := NewEdgeHandler(Config{CoreSock: sock, CacheTTL: 5 * time.Second, AllowInsecureLoopback: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1086,7 +1086,7 @@ func TestCacheMaxBytesDeterministicEvictionAndOversizedSkip(t *testing.T) {
 	go func() { _ = us.Serve(ln) }()
 	defer us.Close()
 
-	edge, err := NewEdgeHandler(Config{CoreSock: sock, CacheMaxBytes: 512})
+	edge, err := NewEdgeHandler(Config{CoreSock: sock, CacheMaxBytes: 512, AllowInsecureLoopback: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1271,9 +1271,10 @@ func TestListenAndServeBindRetryTakeover(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- ListenAndServe(ctx, Config{
-			CoreSock:         sock,
-			ListenAddr:       addr,
-			BindRetryTimeout: 2 * time.Second,
+			CoreSock:              sock,
+			ListenAddr:            addr,
+			AllowInsecureLoopback: true,
+			BindRetryTimeout:      2 * time.Second,
 		})
 	}()
 
@@ -1309,9 +1310,10 @@ func TestListenAndServeBindRetryTakeover(t *testing.T) {
 	}
 	defer heldLn.Close()
 	timeoutErr := ListenAndServe(context.Background(), Config{
-		CoreSock:         sock,
-		ListenAddr:       heldLn.Addr().String(),
-		BindRetryTimeout: 120 * time.Millisecond,
+		CoreSock:              sock,
+		ListenAddr:            heldLn.Addr().String(),
+		AllowInsecureLoopback: true,
+		BindRetryTimeout:      120 * time.Millisecond,
 	})
 	if !errors.Is(timeoutErr, syscall.EADDRINUSE) {
 		t.Fatalf("expected EADDRINUSE after retry timeout, got %v", timeoutErr)
@@ -1622,7 +1624,7 @@ func TestEdgeWriteMethodForwarding405AllowParity(t *testing.T) {
 	go func() { _ = coreSrv.Serve(ln) }()
 	defer coreSrv.Close()
 
-	edge, err := NewEdgeHandler(Config{CoreSock: sock})
+	edge, err := NewEdgeHandler(Config{CoreSock: sock, AllowInsecureLoopback: true})
 	if err != nil {
 		t.Fatal(err)
 	}

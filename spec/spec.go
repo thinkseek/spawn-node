@@ -39,17 +39,6 @@ func (o Ordered[T]) Get(k string) (T, bool) {
 	return zero, false
 }
 
-// Set replaces the value of k, or appends it.
-func (o *Ordered[T]) Set(k string, v T) {
-	for i := range *o {
-		if (*o)[i].K == k {
-			(*o)[i].V = v
-			return
-		}
-	}
-	*o = append(*o, KV[T]{k, v})
-}
-
 // MarshalJSON writes the keys in order.
 func (o Ordered[T]) MarshalJSON() ([]byte, error) {
 	var b bytes.Buffer

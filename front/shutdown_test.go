@@ -140,9 +140,10 @@ func TestEdgeGracefulShutdownDrainsSlowRequestAndClosesSSE(t *testing.T) {
 	serveErrCh := make(chan error, 1)
 	go func() {
 		serveErrCh <- ListenAndServe(ctx, Config{
-			CoreSock:        coreSock,
-			ListenAddr:      addr,
-			ShutdownTimeout: 3 * time.Second,
+			CoreSock:              coreSock,
+			ListenAddr:            addr,
+			AllowInsecureLoopback: true,
+			ShutdownTimeout:       3 * time.Second,
 		})
 	}()
 	waitTCPListening(t, addr, serveErrCh)

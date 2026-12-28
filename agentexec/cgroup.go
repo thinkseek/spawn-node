@@ -25,17 +25,6 @@ const (
 	PlacementShared
 )
 
-func (p Placement) String() string {
-	switch p {
-	case PlacementSeparate:
-		return "separate"
-	case PlacementShared:
-		return "shared"
-	default:
-		return "unknown"
-	}
-}
-
 // CgroupReport is one herdr-core placement check.
 type CgroupReport struct {
 	Placement Placement

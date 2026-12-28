@@ -10,16 +10,12 @@ import (
 const (
 	// RawSessionSegmentsPath is the signed v1 endpoint for source-encrypted raw session segments.
 	RawSessionSegmentsPath = "/node/v1/raw-sessions/segments"
-	// FeatureRawArchive is the Ack.Features capability key for raw session archival.
-	FeatureRawArchive = "raw-archive"
 	// MaxRawSessionMetaBytes bounds the metadata JSON line (16 KiB).
 	MaxRawSessionMetaBytes = 16 * 1024
 	// MaxRawSessionCiphertextBytes bounds one SRW1 ciphertext segment (16 MiB).
 	MaxRawSessionCiphertextBytes = 16 * 1024 * 1024
 	// SRW1HeaderLen is the fixed byte length of an SRW1 container header.
 	SRW1HeaderLen = 52
-	// SRW1PubKeyPrefix prefixes encoded X25519 archive public keys.
-	SRW1PubKeyPrefix = "srw1pub_"
 )
 
 // RawSessionSegmentMeta is the signed single-line JSON metadata preceding "\n" and SRW1 ciphertext.

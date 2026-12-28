@@ -168,21 +168,47 @@ func TestJailArgv(t *testing.T) {
 	if err := os.Remove(filepath.Join(emptyDir, "leak")); err != nil {
 		t.Fatal(err)
 	}
-	// A mask over the mirror or the wrapper's binary is refused.
-	j.Masks = append(j.Masks, filepath.Join(root, "repos"))
-	if _, err := j.Argv(l); err == nil {
-		t.Fatal("a mask hiding the mirror was accepted")
+	// A mask over the mirror's parent directory (the node's repos dir) is
+	// allowed: the job's own mirror is bound back read-only below it, and
+	// every sibling stays hidden.
+	j.Masks = append(slices.Clone(j.Masks), filepath.Join(root, "repos"))
+	argv, err = j.Argv(l)
+	if err != nil {
+		t.Fatalf("own mirror under masked repos refused: %v", err)
+	}
+	s = strings.Join(argv, " ")
+	for _, want := range []string{"--tmpfs " + filepath.Join(root, "repos"), "--remount-ro " + filepath.Join(root, "repos"),
+		"--dir " + mirror, "--ro-bind " + mirror + " " + mirror} {
+		if !strings.Contains(s, want) {
+			t.Errorf("masked repos argv missing %q in %s", want, s)
+		}
+	}
+	if strings.Index(s, "--ro-bind "+mirror+" "+mirror) < strings.Index(s, "--remount-ro "+filepath.Join(root, "repos")) {
+		t.Error("the own mirror is bound before its repos mask shell is read-only")
+	}
+	// A mask over the mirror itself or the wrapper's binary is refused.
+	for _, m := range []string{mirror, self} {
+		j.Masks = append(slices.Clone(j.Masks), m)
+		if _, err := j.Argv(l); err == nil {
+			t.Fatalf("a mask hiding %s was accepted", m)
+		}
 	}
 }
 
 func TestMaskSet(t *testing.T) {
 	m := MaskSet{StateDir: "/d/state", CAS: "/d/cas", Results: "/d/results", AgentRoot: "/data01/spawn-node/agent",
+		ReposDir:        "/data01/spawn-node/repos",
 		EngineHomeRoots: []string{"/data01/engine-homes"}, GateJobs: "/data01/work/w", ConfigFile: "/etc/spawn-node/config.json",
 		L1JobDirs:      []string{"/data02/spawn-node/gate", "/data02/spawn-node/agent"},
-		ForbidReadable: []string{"/data00/spawn-postgres"}, Home: "/home/tiger", XDGRuntimeDir: "/run/user/1000"}.Masks()
-	for _, want := range []string{"/d/state", "/d/cas", "/d/results", "/data01/spawn-node/agent", "/data01/engine-homes", "/data01/work/w",
+		ForbidReadable: []string{"/data00/spawn-postgres"}, Home: "/home/tiger", XDGRuntimeDir: "/run/user/1000",
+		GatewayKeyFile: "/secrets/custom/node-gateway.pk8",
+		Environ:        []string{"SPAWN_NODE_GATEWAY_KEY_FILE=/secrets/env/node-gateway.pk8"},
+	}.Masks()
+	for _, want := range []string{"/d/state", "/d/cas", "/d/results", "/data01/spawn-node/agent", "/data01/spawn-node/repos",
+		"/data01/engine-homes", "/data01/work/w",
 		"/data02/spawn-node/gate", "/data02/spawn-node/agent",
 		"/etc/spawn-node/config.json", "/data00/spawn-postgres", "/tmp", "/dev/shm", "/run/user/1000", "/home/tiger/.config/herdr",
+		"/home/tiger/.config/spawn", "/secrets/custom/node-gateway.pk8", "/secrets/env/node-gateway.pk8",
 		"/home/tiger/.ssh", "/home/tiger/.gnupg", "/home/tiger/.netrc", "/home/tiger/.git-credentials", "/home/tiger/.config/gh",
 		"/home/tiger/.aws", "/home/tiger/.docker", "/home/tiger/.kube", "/home/tiger/.claude", "/home/tiger/.claude.json"} {
 		if !slices.Contains(m, want) {
@@ -192,6 +218,37 @@ func TestMaskSet(t *testing.T) {
 	if slices.Contains(m, "/home/tiger") || slices.Contains(m, "/") {
 		t.Errorf("mask set hides a whole home or /: %v", m)
 	}
+	// XDG_CONFIG_HOME differs from ~/.config: both spawn dirs are masked.
+	xdg := MaskSet{Home: "/home/tiger", XDGConfigHome: "/xdg"}.Masks()
+	for _, want := range []string{"/home/tiger/.config/spawn", "/xdg/spawn"} {
+		if n := countString(xdg, want); n != 1 {
+			t.Errorf("XDG_CONFIG_HOME spawn mask %q count=%d, want 1: %v", want, n, xdg)
+		}
+	}
+	// t.Setenv fallback: both ~/.config/spawn and custom XDG_CONFIG_HOME/spawn.
+	home := t.TempDir()
+	customXdg := filepath.Join(t.TempDir(), "other-xdg")
+	t.Setenv("XDG_CONFIG_HOME", customXdg)
+	envMasks := MaskSet{Home: home}.Masks()
+	for _, want := range []string{filepath.Join(home, ".config", "spawn"), filepath.Join(customXdg, "spawn")} {
+		if n := countString(envMasks, want); n != 1 {
+			t.Errorf("custom XDG spawn mask %q count=%d, want 1: %v", want, n, envMasks)
+		}
+	}
+	same := MaskSet{Home: home, XDGConfigHome: filepath.Join(home, ".config")}.Masks()
+	if n := countString(same, filepath.Join(home, ".config", "spawn")); n != 1 {
+		t.Errorf("duplicate home spawn mask count=%d: %v", n, same)
+	}
+}
+
+func countString(xs []string, want string) int {
+	n := 0
+	for _, x := range xs {
+		if x == want {
+			n++
+		}
+	}
+	return n
 }
 
 // Review round 25 (P1-3): a jail mask not reachable (EACCES on the way:

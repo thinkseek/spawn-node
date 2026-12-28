@@ -448,12 +448,6 @@ func (l *Loop) NewRequest(method, target string, body []byte) (*proto.SignedRequ
 	return proto.NewSignedRequest(l.cfg.Key, method, target, l.nodeID, l.cfg.BootID, l.nextSeq(), l.tsMs(), body)
 }
 
-// NowMs is the node's clock plus its learned offset, in Unix ms.
-func (l *Loop) NowMs() uint64 { return l.tsMs() }
-
-// Primary is the pinned primary key.
-func (l *Loop) Primary() ed25519.PublicKey { return l.cfg.Primary }
-
 // Feature reports the version the gateway's last signed answer advertised
 // for capability key (0: absent or the gateway advertises no capability).
 func (l *Loop) Feature(key string) int64 {

@@ -49,12 +49,17 @@ type Config struct {
 	WebDir                      string
 	ServeToken                  string
 	RequireServeTokenCredential bool
-	CacheTTL                    time.Duration
-	CacheMaxBytes               int64
-	MaxRingBytes                int64
-	BindRetryTimeout            time.Duration
-	ShutdownTimeout             time.Duration
-	SkipStartPing               bool
+	// AllowInsecureLoopback permits unauthenticated /api/* access when no
+	// serve token is configured (tests and explicit loopback development
+	// only; never use for an exposed listener). Default false: every /api/*
+	// request requires a non-empty bearer token on every listen address.
+	AllowInsecureLoopback bool
+	CacheTTL              time.Duration
+	CacheMaxBytes         int64
+	MaxRingBytes          int64
+	BindRetryTimeout      time.Duration
+	ShutdownTimeout       time.Duration
+	SkipStartPing         bool
 }
 
 type edgeCredentialError struct {
@@ -198,16 +203,17 @@ func IsLoopbackListenAddr(addr string) bool {
 // EdgeHandler serves browser/PWA `/api/*` and `/api/stream` traffic by validating
 // L4 caches and forwarding over UDS (`core.sock`) to Rust `spawn serve --ipc`.
 type EdgeHandler struct {
-	sockPath   string
-	transport  *http.Transport
-	cache      *Cache
-	stream     *StreamHub
-	proxy      *httputil.ReverseProxy
-	webDir     string
-	serveToken string
-	seq        atomic.Uint64
-	cancel     context.CancelFunc
-	streamDone chan struct{}
+	sockPath              string
+	transport             *http.Transport
+	cache                 *Cache
+	stream                *StreamHub
+	proxy                 *httputil.ReverseProxy
+	webDir                string
+	serveToken            string
+	allowInsecureLoopback bool
+	seq                   atomic.Uint64
+	cancel                context.CancelFunc
+	streamDone            chan struct{}
 }
 
 // NewEdgeHandler validates the zero-DB boundary and UDS socket, starts the
@@ -251,15 +257,16 @@ func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	streamDone := make(chan struct{})
 	h := &EdgeHandler{
-		sockPath:   cfg.CoreSock,
-		transport:  transport,
-		cache:      cache,
-		stream:     stream,
-		proxy:      proxy,
-		webDir:     cfg.WebDir,
-		serveToken: serveToken,
-		cancel:     cancel,
-		streamDone: streamDone,
+		sockPath:              cfg.CoreSock,
+		transport:             transport,
+		cache:                 cache,
+		stream:                stream,
+		proxy:                 proxy,
+		webDir:                cfg.WebDir,
+		serveToken:            serveToken,
+		allowInsecureLoopback: cfg.AllowInsecureLoopback,
+		cancel:                cancel,
+		streamDone:            streamDone,
 	}
 	go func() {
 		defer close(streamDone)
@@ -345,7 +352,12 @@ func (h *EdgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *EdgeHandler) authorizeAPIRequest(w http.ResponseWriter, r *http.Request) bool {
 	if h.serveToken == "" {
-		return true
+		if h.allowInsecureLoopback {
+			return true
+		}
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized", "unauthorized: bearer token required")
+		return false
 	}
 	if tok, ok := bearerToken(r.Header.Get("Authorization")); ok {
 		if subtle.ConstantTimeCompare([]byte(tok), []byte(h.serveToken)) == 1 {

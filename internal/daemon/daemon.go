@@ -492,7 +492,7 @@ func Run(ctx context.Context, o Options) error {
 		scratch = c.L1Roots[0]
 	}
 	baseMasks := agentexec.MaskSet{
-		StateDir: st.Dir, CAS: store.Root, Results: n.results, AgentRoot: agentWorkRoot,
+		StateDir: st.Dir, CAS: store.Root, Results: n.results, AgentRoot: agentWorkRoot, ReposDir: filepath.Join(o.Root, "repos"),
 		GateJobs: filepath.Join(workRoot, "w"), ConfigFile: o.ConfigPath, ForbidReadable: c.ForbidReadablePaths,
 		Home: home, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
 		HerdrSocket: c.HerdrSocket, KeepAgentSocket: keepSocket, Environ: os.Environ(),
@@ -695,7 +695,8 @@ func Run(ctx context.Context, o Options) error {
 		Root: o.Root, WorkRoot: workRoot, AgentWorkRoot: agentWorkRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
 		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, EnsureL1JobDirs: n.ensureConfiguredJobDirs, Watchdog: n.Watchdog, Git: gitBin,
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen, HerdrSocket: c.HerdrSocket,
-		Path: gatePath, Home: home, RustupHome: rustupHome, GatePGBin: gatePGBin,
+		KeepAgentSocket: keepSocket,
+		Path:            gatePath, Home: home, RustupHome: rustupHome, GatePGBin: gatePGBin,
 		GateCapMB: c.GateCapMB, TmpfsBudgetMB: base.TmpfsBudgetMB, MinFreeGB: c.MinFreeGB,
 		GateTargetCache:        gateTargetCache,
 		GateTimesDir:           gateTimesDir,

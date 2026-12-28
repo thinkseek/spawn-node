@@ -372,11 +372,6 @@ func (s *Syncer) inUseWithStaging(kind string, inUse map[string]bool) map[string
 	return out
 }
 
-// GC keeps the current and previous R and W, and those in use.
-func (s *Syncer) GC(inUse InUse) []string {
-	return s.GCWithKeep(inUse, 2)
-}
-
 // GCWithKeep retains the newest keep versions (plus those in use) in
 // cargo-homes and web-deps, and prunes stale toolchains stamp directories
 // when keep <= 0.

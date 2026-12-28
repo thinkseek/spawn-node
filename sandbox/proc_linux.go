@@ -51,7 +51,7 @@ func readProcEntry(pid int) (procEntry, bool) {
 }
 
 func scanDescendants(rootPID int) []procEntry {
-	if rootPID <= 1 {
+	if rootPID < 1 {
 		return nil
 	}
 	ents, err := os.ReadDir("/proc")
@@ -64,7 +64,7 @@ func scanDescendants(rootPID int) []procEntry {
 			continue
 		}
 		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid <= 1 || pid == rootPID {
+		if err != nil || pid < 1 || pid == rootPID || (pid == 1 && rootPID != 1) {
 			continue
 		}
 		pe, ok := readProcEntry(pid)
@@ -87,16 +87,6 @@ func scanDescendants(rootPID int) []procEntry {
 			out = append(out, child)
 			queue = append(queue, child.pid)
 		}
-	}
-	return out
-}
-
-// DescendantPIDs returns all strict descendant PIDs of rootPID from /proc.
-func DescendantPIDs(rootPID int) []int {
-	descs := scanDescendants(rootPID)
-	out := make([]int, len(descs))
-	for i, d := range descs {
-		out[i] = d.pid
 	}
 	return out
 }

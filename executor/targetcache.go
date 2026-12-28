@@ -254,7 +254,8 @@ func (p *gatePrewarm) prewarmMasks(work, rustup, cargoHome string) []string {
 	env := os.Environ()
 	sensitive := append([]string{cfg.StateDir, cfg.AgentWorkRoot}, cfg.ForbidReadable...)
 	sensitive = append(sensitive, gateSensitiveMasks(cfg.Home, env, cfg.HerdrSocket, extra)...)
-	sensitive = append(sensitive, agentexec.KeepMaskDirs(os.Getenv("SPAWN_KEEP_AGENT_SOCKET"), cfg.Home, env)...)
+	sensitive = append(sensitive, nodeRootMaskPaths(cfg.Root)...)
+	sensitive = append(sensitive, agentexec.KeepMaskDirs(cfg.KeepAgentSocket, cfg.Home, env)...)
 	optional := gateOptionalMasks(env)
 	protects := maskForms([]string{work, rustup, cargoHome})
 	seen := map[string]bool{}

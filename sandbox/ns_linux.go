@@ -175,7 +175,7 @@ func runSupervisor() int {
 		Path: helperExecutable, Args: []string{"spawn-node", helperSubcommand},
 		Env: helperEnv(), ExtraFiles: []*os.File{plan, status}, Stdout: os.Stdout, Stderr: os.Stderr,
 		SysProcAttr: &syscall.SysProcAttr{
-			Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWIPC,
+			Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWIPC | syscall.CLONE_NEWPID,
 			UidMappings:                []syscall.SysProcIDMap{{ContainerID: uid, HostID: uid, Size: 1}},
 			GidMappings:                []syscall.SysProcIDMap{{ContainerID: gid, HostID: gid, Size: 1}},
 			GidMappingsEnableSetgroups: false, AmbientCaps: []uintptr{capSysAdmin, capSetpcap},
@@ -280,9 +280,15 @@ func RunInit() int {
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 
-	// 1. Private mounts: nothing below propagates to the host.
+	// 1. Private mounts: nothing below propagates to the host. The helper
+	// is PID 1 of its own PID namespace (CLONE_NEWPID in the supervisor):
+	// mount a fresh procfs so it and the gate see only that namespace's
+	// processes and can signal nothing of the host.
 	if err := syscall.Mount("none", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return fail(ErrMount, "make / private: %v", err)
+	}
+	if err := syscall.Mount("proc", "/proc", "proc", syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, ""); err != nil {
+		return fail(ErrMount, "mount proc: %v", err)
 	}
 	// 1b. The slot as it resolves (every mount below is made there; the
 	// gate keeps its spelling), and /dev/shm as it resolves.
@@ -318,6 +324,11 @@ func RunInit() int {
 		return fail(code, "%v", err)
 	}
 	defer pre.close() // on any way out; each set is closed once bound, below
+	staged, err := openStagedInputs(&plan)
+	if err != nil {
+		return fail(ErrPopulate, "%v", err)
+	}
+	defer staged.release()
 	for _, d := range shields {
 		if err := mountShield(d, pre.set.within(d), pre.held); err != nil {
 			return fail(ErrMount, "shield %s: %v", d, err)
@@ -355,6 +366,17 @@ func RunInit() int {
 	} else if err := syscall.Mount(plan.Slot, plan.Slot, "", syscall.MS_BIND, ""); err != nil {
 		return fail(ErrMount, "bind %s onto itself: %v", plan.Slot, err)
 	}
+	// 2b. Populate the slot from the inputs held before the shields: the
+	// helper reads them here, so masks below can hide the CAS and tarball
+	// sources from the gate itself.
+	popPlan, err := staged.prepare(&plan)
+	if err != nil {
+		return fail(ErrPopulate, "%v", err)
+	}
+	if err := populate(context.Background(), popPlan); err != nil {
+		return fail(ErrPopulate, "%v", err)
+	}
+	staged.release()
 	// 3. ro000 masks, deepest first (a mask below another is mounted
 	// before that one's mode-000 tmpfs hides it), each at its directory as
 	// resolved before the shields (one a shield hid, or a mask above
@@ -390,13 +412,9 @@ func RunInit() int {
 	if err := assertShm(shm, shmSet); err != nil {
 		return fail(ErrForbidden, "/dev/shm: %v", err)
 	}
-	// 4. Children get no capability; populate; bind node_modules.
+	// 4. Children get no capability; bind node_modules.
 	if err := allThreads(syscall.SYS_PRCTL, prCapAmbient, prCapAmbientClear, 0); err != nil {
 		return fail(ErrCapDrop, "clear ambient: %v", err)
-	}
-	ctx := context.Background()
-	if err := populate(ctx, &plan); err != nil {
-		return fail(ErrPopulate, "%v", err)
 	}
 	for i, b := range plan.Binds {
 		if err := bindIntoSlot(plan.Slot, b.Dst, pre.binds[i]); err != nil {
