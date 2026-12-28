@@ -352,6 +352,66 @@ func TestSessionTailerFindResumesAcrossPolls(t *testing.T) {
 	}
 }
 
+// Review round 14 (P2-5): fallback discovery reads every batch of a
+// scratch tmp directory, not only the first findBatch entries.
+func TestSessionTailerFallbackReadsPastFirstBatch(t *testing.T) {
+	base := t.TempDir()
+	missingPrimary := filepath.Join(base, "home", ".claude")
+	tmpDir := filepath.Join(base, "scratch", "tmp")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3*findBatch+7; i++ {
+		if err := os.Mkdir(filepath.Join(tmpDir, "d"+strconv.Itoa(i)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := ".claude-seed-cfg-target"
+	projDir := filepath.Join(tmpDir, name, "projects", "-ws")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sess := "sess-fallback-batch"
+	line := `{"type":"assistant","timestamp":"2026-12-20T04:00:00Z","message":{"id":"msg_fb","model":"m","usage":{"input_tokens":10,"output_tokens":2}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(projDir, sess+".jsonl"), []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	placed := false
+	for attempt := 0; attempt < 64; attempt++ {
+		f, err := os.Open(tmpDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ents, _ := f.ReadDir(findBatch)
+		f.Close()
+		inFirst := false
+		for _, e := range ents {
+			if e.Name() == name {
+				inFirst = true
+				break
+			}
+		}
+		if !inFirst {
+			placed = true
+			break
+		}
+		next := ".claude-seed-cfg-target-" + strconv.Itoa(attempt)
+		if err := os.Rename(filepath.Join(tmpDir, name), filepath.Join(tmpDir, next)); err != nil {
+			t.Fatal(err)
+		}
+		name = next
+	}
+	if !placed {
+		t.Fatal("setup: could not place seed dir beyond the first batch")
+	}
+	tailer := NewSessionTailer(missingPrimary, sess, func(u UsageLine) string { return u.MessageID })
+	tailer.SetFallbackDirs(filepath.Join(base, "home", ".claude-cfg"), tmpDir)
+	got, complete, err := tailer.Poll(true)
+	if err != nil || !complete || len(got) != 1 || got[0].MessageID != "msg_fb" {
+		t.Fatalf("fallback past first batch: got=%+v complete=%v err=%v", got, complete, err)
+	}
+}
+
 // pauseAfterLooks makes polls look at n entries (one deadline check before
 // the batch read, one per entry) and then stop, as if out of time.
 func pauseAfterLooks(t *testing.T, n int) {

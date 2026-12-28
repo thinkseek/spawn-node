@@ -1009,6 +1009,7 @@ func Run(ctx context.Context, o Options) error {
 			},
 			logf,
 		)
+		n.usageCollector.primary = primary
 	}
 	snapMaterializer, checkpointPusher := newHotReloadAdapters(o, n, primary, logf)
 	// A node with no spawn-hc configured that never recorded a launch

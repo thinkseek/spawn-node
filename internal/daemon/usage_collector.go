@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -70,6 +73,7 @@ type usageCollector struct {
 	statePath    string
 	gateway      *transport.Gateway
 	signer       agentobs.Signer
+	primary      ed25519.PublicKey
 	cellID       func() string
 	scanHomes    func() []string
 	excludeRoots func() []string
@@ -310,7 +314,7 @@ func fileDevIno(fi os.FileInfo) (uint64, uint64) {
 func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64) (int64, bool) {
 	dev, ino := fileDevIno(fi)
 	mark, exists := u.state.Files[c.path]
-	migrated := false
+	changed := false
 	if !exists && dev != 0 && ino != 0 {
 		for oldPath, oldMark := range u.state.Files {
 			if oldPath == c.path || oldMark.Source != c.source || oldMark.Dev != dev || oldMark.Ino != ino {
@@ -320,14 +324,14 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 				u.state.Files[c.path] = oldMark
 				delete(u.state.Files, oldPath)
 				mark = oldMark
-				migrated = true
+				changed = true
 				break
 			}
 		}
 	}
 	reset := mark.Dev != dev || mark.Ino != ino || fi.Size() < mark.Offset || mark.Source != c.source
 	if !reset && mark.Offset == fi.Size() && mark.ModTime == fi.ModTime().UnixNano() {
-		return 0, migrated
+		return 0, changed
 	}
 	if reset {
 		for k, prev := range mark.Contrib {
@@ -344,30 +348,34 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 			}
 		}
 		mark = usageFileMark{Dev: dev, Ino: ino, Source: c.source, Contrib: map[string]usageBucketVal{}}
+		// Commit the reset before any early return so a later scan never
+		// subtracts this file's old contribution a second time.
+		u.state.Files[c.path] = mark
+		changed = true
 	} else if mark.Contrib == nil {
 		mark.Contrib = map[string]usageBucketVal{}
 	}
 	f, err := os.OpenFile(c.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return 0, migrated
+		return 0, changed
 	}
 	defer f.Close()
 	if _, err := f.Seek(mark.Offset, io.SeekStart); err != nil {
-		return 0, migrated
+		return 0, changed
 	}
 	toRead := min(budget, fi.Size()-mark.Offset)
 	if toRead <= 0 {
-		return 0, migrated
+		return 0, changed
 	}
 	buf := make([]byte, toRead)
 	n, rerr := io.ReadFull(f, buf)
 	if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
-		return int64(n), migrated
+		return int64(n), changed
 	}
 	chunk := buf[:n]
 	end := bytes.LastIndexByte(chunk, '\n')
 	if end < 0 {
-		return int64(n), migrated
+		return int64(n), changed
 	}
 	sc := bufio.NewScanner(bytes.NewReader(chunk[:end+1]))
 	sc.Buffer(make([]byte, 0, 64*1024), agentobs.MaxUsageLineBytes)
@@ -410,33 +418,61 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 	return int64(end) + 1, true
 }
 
+func satInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
+func addSatInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func validUsageModel(m string) bool {
+	if m == "" || len(m) > 160 {
+		return false
+	}
+	for _, r := range m {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func (u *usageCollector) addBucket(mark *usageFileMark, source string, ul agentobs.UsageLine) {
 	if ul.AtMs <= 0 {
 		return
 	}
 	model := strings.TrimSpace(ul.Model)
-	if model == "" || len(model) > 160 {
+	if !validUsageModel(model) {
 		model = "unknown"
 	}
+	inTok, outTok := satInt64(ul.InputTokens), satInt64(ul.OutputTokens)
+	cacheWrite, cacheRead := satInt64(ul.CacheWriteTokens), satInt64(ul.CacheReadTokens)
 	bucketMs := ul.AtMs - (ul.AtMs % proto.HourMs)
 	k := bucketMapKey(source, model, bucketMs)
 	v := u.state.Buckets[k]
-	v.Messages++
-	v.InputTokens += int64(ul.InputTokens)
-	v.OutputTokens += int64(ul.OutputTokens)
-	v.CacheWriteTokens += int64(ul.CacheWriteTokens)
-	v.CacheReadTokens += int64(ul.CacheReadTokens)
+	v.Messages = addSatInt64(v.Messages, 1)
+	v.InputTokens = addSatInt64(v.InputTokens, inTok)
+	v.OutputTokens = addSatInt64(v.OutputTokens, outTok)
+	v.CacheWriteTokens = addSatInt64(v.CacheWriteTokens, cacheWrite)
+	v.CacheReadTokens = addSatInt64(v.CacheReadTokens, cacheRead)
 	if ul.AtMs > v.ObservedAtMs {
 		v.ObservedAtMs = ul.AtMs
 	}
 	u.state.Buckets[k] = v
 	if mark != nil {
 		fv := mark.Contrib[k]
-		fv.Messages++
-		fv.InputTokens += int64(ul.InputTokens)
-		fv.OutputTokens += int64(ul.OutputTokens)
-		fv.CacheWriteTokens += int64(ul.CacheWriteTokens)
-		fv.CacheReadTokens += int64(ul.CacheReadTokens)
+		fv.Messages = addSatInt64(fv.Messages, 1)
+		fv.InputTokens = addSatInt64(fv.InputTokens, inTok)
+		fv.OutputTokens = addSatInt64(fv.OutputTokens, outTok)
+		fv.CacheWriteTokens = addSatInt64(fv.CacheWriteTokens, cacheWrite)
+		fv.CacheReadTokens = addSatInt64(fv.CacheReadTokens, cacheRead)
 		if ul.AtMs > fv.ObservedAtMs {
 			fv.ObservedAtMs = ul.AtMs
 		}
@@ -471,7 +507,11 @@ func (u *usageCollector) upload(ctx context.Context, nowMs int64) error {
 		if len(batch) == 0 {
 			return nil
 		}
-		body, err := json.Marshal(proto.NodeUsagePush{V: 1, CellID: cell, Buckets: batch})
+		push := proto.NodeUsagePush{V: 1, CellID: cell, Buckets: append([]proto.NodeUsageBucket(nil), batch...)}
+		if err := push.Validate(); err != nil {
+			return fmt.Errorf("usage collector: invalid push: %w", err)
+		}
+		body, err := json.Marshal(push)
 		batch = batch[:0]
 		if err != nil {
 			return err
@@ -484,9 +524,21 @@ func (u *usageCollector) upload(ctx context.Context, nowMs int64) error {
 		if err != nil {
 			return err
 		}
+		if resp.Truncated {
+			return errors.New("usage collector: response truncated; believed nothing")
+		}
 		if resp.Status == http.StatusNotFound {
 			u.backoffTill = time.UnixMilli(nowMs).Add(usageBackoffOn404)
 			return nil
+		}
+		if len(u.primary) != ed25519.PublicKeySize {
+			return errors.New("usage collector: primary public key missing; believed nothing")
+		}
+		if _, err := proto.VerifyResponse(u.primary, req.Envelope, resp.Status, resp.Header, resp.Body); err != nil {
+			return fmt.Errorf("usage collector: status %d: %w; believed nothing", resp.Status, err)
+		}
+		if resp.Status != http.StatusOK {
+			return fmt.Errorf("usage collector: upload status %d", resp.Status)
 		}
 		return nil
 	}

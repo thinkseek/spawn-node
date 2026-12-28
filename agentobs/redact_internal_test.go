@@ -1,11 +1,25 @@
 package agentobs
 
 import (
+	"encoding/json"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestScrubAnyPropagatesSensitiveKeyThroughNestedMaps(t *testing.T) {
+	raw := json.RawMessage(`{"password":{"value":"hunter2","extra":["s3cr3t"]},"nested":{"api_key":"tok123","value":"ok"}}`)
+	got := string(redactMetadataJSON(raw))
+	for _, leak := range []string{"hunter2", "s3cr3t", "tok123"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("secret %q leaked through nested map: %s", leak, got)
+		}
+	}
+	if !strings.Contains(got, "ok") {
+		t.Fatalf("non-secret value was redacted: %s", got)
+	}
+}
 
 // A log without a key shape comes back as the same string, with no builder
 // copy and no allocation (parity with spawn-core's Cow::Borrowed fast path).

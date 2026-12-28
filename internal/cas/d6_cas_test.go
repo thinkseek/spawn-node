@@ -750,6 +750,82 @@ func TestStreamBlobRejectsSymlinkObjectAndChunkIndex(t *testing.T) {
 	}
 }
 
+func TestCASReadAndMismatchRemovalRefuseIntermediateSymlinks(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cas")
+	store, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("real-payload")
+	d := SHA256Of(data)
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outside, d.Hex())
+	if err := os.WriteFile(outsideFile, []byte("outside-wrong-content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "objects", "sha256"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	shard := filepath.Join(root, "objects", "sha256", d.Shard())
+	if err := os.Symlink(outside, shard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.OpenObject(d); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("OpenObject through shard symlink = %v, want ErrNotPlain", err)
+	}
+	if _, err := store.Read(d); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("Read through shard symlink = %v, want ErrNotPlain", err)
+	}
+	if _, err := store.StreamBlob(d, io.Discard); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("StreamBlob through shard symlink = %v, want ErrNotPlain", err)
+	}
+	if _, err := os.Stat(outsideFile); err != nil {
+		t.Fatalf("hash mismatch unlinked file outside CAS root: %v", err)
+	}
+
+	dIdx := SHA256Of([]byte("idx-only-payload"))
+	idxOutside := filepath.Join(t.TempDir(), "idx-outside")
+	if err := os.MkdirAll(idxOutside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(idxOutside, dIdx.Hex()), []byte("bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "chunk-index", "sha256"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(idxOutside, filepath.Join(root, "chunk-index", "sha256", dIdx.Shard())); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadChunkIndex(dIdx); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("ReadChunkIndex through shard symlink = %v, want ErrNotPlain", err)
+	}
+	if _, err := store.StreamBlob(dIdx, io.Discard); !errors.Is(err, ErrNotPlain) {
+		t.Fatalf("StreamBlob chunk-index through shard symlink = %v, want ErrNotPlain", err)
+	}
+	if _, err := os.Stat(filepath.Join(idxOutside, dIdx.Hex())); err != nil {
+		t.Fatalf("chunk-index symlink target touched: %v", err)
+	}
+
+	// A corrupt plain object inside the CAS is still removed on mismatch.
+	dBad := SHA256Of([]byte("good-content"))
+	if _, err := store.objectShardDir(dBad); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.ObjectPath(dBad), []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Read(dBad); !errors.Is(err, ErrMismatch) {
+		t.Fatalf("Read corrupt object = %v, want ErrMismatch", err)
+	}
+	if _, err := os.Lstat(store.ObjectPath(dBad)); !os.IsNotExist(err) {
+		t.Fatalf("corrupt object not removed: %v", err)
+	}
+}
+
 func TestPutAndPutBytesRejectNonPlainTarget(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "cas"))
 	if err != nil {
