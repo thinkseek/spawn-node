@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -52,10 +53,10 @@ var (
 	}
 )
 
+var quotaAPIErrorContextRE = regexp.MustCompile(`\b(?:api error|request rejected|http 429|status 429|429 too many|quota_exhausted|rate_limit)\b|\(429\)`)
+
 func hasAPIErrorContext(lo string) bool {
-	return hasAnySubstr(lo, []string{
-		"api error", "request rejected", "http 429", "status 429", "(429)", "429 too many", "quota_exhausted", "rate_limit",
-	})
+	return quotaAPIErrorContextRE.MatchString(lo)
 }
 
 func hasQuotaAPIError(lo string) bool {

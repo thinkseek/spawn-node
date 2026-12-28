@@ -424,6 +424,7 @@ func TestDeriveStatusDetectsAPIError502And503(t *testing.T) {
 	for _, prose := range []string{
 		"We documented the upstream account quota usage limit in the runbook.",
 		"Issue #1429 documents the upstream account quota usage limit.",
+		"Issue #1429 Too many retries when displaying the quota usage limit",
 	} {
 		_, stProse, actProse := deriveTerminalStatusAndActivity(statusInput{
 			Alive: true, PID: 107, KnownAgent: "claude",
