@@ -32,19 +32,63 @@ const (
 var streamHealthyOpenThreshold = 5 * time.Second
 
 type upstreamMsg struct {
-	Type         string          `json:"type"`
-	ID           uint64          `json:"id,omitempty"`
-	AgentID      string          `json:"agent_id,omitempty"`
-	SessionID    string          `json:"session_id,omitempty"`
-	ExecutionID  *string         `json:"execution_id,omitempty"`
-	Source       string          `json:"source,omitempty"`
-	EventName    string          `json:"event_name,omitempty"`
-	Detail       json.RawMessage `json:"detail,omitempty"`
-	RecordedAtMs int64           `json:"recorded_at_ms,omitempty"`
-	LatestID     uint64          `json:"latest_id,omitempty"`
-	Replayed     int             `json:"replayed,omitempty"`
-	Reason       string          `json:"reason,omitempty"`
-	AfterID      *uint64         `json:"after_id,omitempty"`
+	Type            string          `json:"type"`
+	ID              uint64          `json:"id,omitempty"`
+	AgentID         string          `json:"agent_id,omitempty"`
+	SessionID       string          `json:"session_id,omitempty"`
+	ExecutionID     *string         `json:"execution_id,omitempty"`
+	Source          string          `json:"source,omitempty"`
+	EventName       string          `json:"event_name,omitempty"`
+	Detail          json.RawMessage `json:"detail,omitempty"`
+	RecordedAtMs    int64           `json:"recorded_at_ms,omitempty"`
+	LatestID        uint64          `json:"latest_id,omitempty"`
+	Replayed        int             `json:"replayed,omitempty"`
+	Reason          string          `json:"reason,omitempty"`
+	AfterID         *uint64         `json:"after_id,omitempty"`
+	hasLatestID     bool
+	hasRecordedAtMs bool
+}
+
+func (m *upstreamMsg) UnmarshalJSON(data []byte) error {
+	type rawUpstreamMsg struct {
+		Type         string          `json:"type"`
+		ID           uint64          `json:"id,omitempty"`
+		AgentID      string          `json:"agent_id,omitempty"`
+		SessionID    string          `json:"session_id,omitempty"`
+		ExecutionID  *string         `json:"execution_id,omitempty"`
+		Source       string          `json:"source,omitempty"`
+		EventName    string          `json:"event_name,omitempty"`
+		Detail       json.RawMessage `json:"detail,omitempty"`
+		RecordedAtMs *int64          `json:"recorded_at_ms,omitempty"`
+		LatestID     *uint64         `json:"latest_id,omitempty"`
+		Replayed     int             `json:"replayed,omitempty"`
+		Reason       string          `json:"reason,omitempty"`
+		AfterID      *uint64         `json:"after_id,omitempty"`
+	}
+	var r rawUpstreamMsg
+	if err := json.Unmarshal(data, &r); err != nil {
+		return err
+	}
+	m.Type = r.Type
+	m.ID = r.ID
+	m.AgentID = r.AgentID
+	m.SessionID = r.SessionID
+	m.ExecutionID = r.ExecutionID
+	m.Source = r.Source
+	m.EventName = r.EventName
+	m.Detail = r.Detail
+	m.Replayed = r.Replayed
+	m.Reason = r.Reason
+	m.AfterID = r.AfterID
+	if r.LatestID != nil {
+		m.LatestID = *r.LatestID
+		m.hasLatestID = true
+	}
+	if r.RecordedAtMs != nil {
+		m.RecordedAtMs = *r.RecordedAtMs
+		m.hasRecordedAtMs = true
+	}
+	return nil
 }
 
 // RingEvent stores one upstream event rendered for SSE fan-out.
@@ -58,6 +102,7 @@ type RingEvent struct {
 type sseSubscriber struct {
 	ch     chan []byte
 	closed bool
+	minID  uint64
 }
 
 // StreamHub fans out upstream `GET /ipc/v1/events` NDJSON events over an
@@ -78,8 +123,9 @@ type StreamHub struct {
 	totalEvents   uint64
 	readySeen     bool
 	readyNotify   chan struct{}
-	latestID      uint64
-	latestTsMs    int64
+	latestID      uint64 // downstream high-water mark (includes announced ready latest_id)
+	cursorID      uint64 // upstream consumed reconnect cursor
+	cursorTsMs    int64
 	lastRecorded  int64
 	subscribers   map[*sseSubscriber]struct{}
 	closed        bool
@@ -156,8 +202,8 @@ func (h *StreamHub) Run(ctx context.Context) {
 		}
 		reqURL := "http://spawn-core/ipc/v1/events?tail=500"
 		h.mu.Lock()
-		if startedOnce && h.latestID > 0 {
-			reqURL = fmt.Sprintf("http://spawn-core/ipc/v1/events?after=%d&after_ts=%d", h.latestID, h.latestTsMs)
+		if startedOnce && h.cursorID > 0 {
+			reqURL = fmt.Sprintf("http://spawn-core/ipc/v1/events?after=%d&after_ts=%d", h.cursorID, h.cursorTsMs)
 		}
 		h.mu.Unlock()
 
@@ -253,18 +299,22 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 		h.mu.Lock()
 		wasReady := h.readySeen
 		h.readySeen = true
-		if !wasReady {
-			if msg.Replayed == 0 {
-				h.ringBaseID = msg.LatestID
-			} else if msg.Replayed >= 500 {
-				h.tailTruncated = true
-			}
-		}
+		// Advance downstream high-water mark so valid subscribers at latest_id
+		// are accepted during startup replay, while keeping cursorID/cursorTsMs
+		// anchored to consumed events so reconnects never skip unconsumed replay.
 		if msg.LatestID > h.latestID {
 			h.latestID = msg.LatestID
 		}
-		if msg.RecordedAtMs > h.latestTsMs {
-			h.latestTsMs = msg.RecordedAtMs
+		if h.cursorID == 0 {
+			if msg.Replayed == 0 {
+				h.ringBaseID = msg.LatestID
+				h.cursorID = msg.LatestID
+				if msg.RecordedAtMs > h.cursorTsMs {
+					h.cursorTsMs = msg.RecordedAtMs
+				}
+			} else if msg.Replayed >= 500 {
+				h.tailTruncated = true
+			}
 		}
 		h.mu.Unlock()
 		if !wasReady {
@@ -272,14 +322,8 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 		}
 
 	case "hb":
-		h.mu.Lock()
-		if msg.LatestID > h.latestID {
-			h.latestID = msg.LatestID
-		}
-		if msg.RecordedAtMs > h.latestTsMs {
-			h.latestTsMs = msg.RecordedAtMs
-		}
-		h.mu.Unlock()
+		// Keepalive only: never advance the reconnect cursor past events that
+		// have actually been consumed (event, resync, or empty-replay ready).
 
 	case "event":
 		if h.cache != nil {
@@ -307,16 +351,19 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 			}
 			h.lastRingID = 0
 			h.tailTruncated = false
+			h.latestID = msg.ID
+			h.lastRecorded = msg.RecordedAtMs
 		} else if h.ringCount > 0 && msg.ID <= h.lastRingID {
 			h.mu.Unlock()
 			return
 		}
 		h.pushRingLocked(ev)
 		h.lastRingID = msg.ID
+		h.cursorID = msg.ID
+		h.cursorTsMs = msg.RecordedAtMs
 		if msg.ID > h.latestID {
 			h.latestID = msg.ID
 		}
-		h.latestTsMs = msg.RecordedAtMs
 		if msg.RecordedAtMs > h.lastRecorded {
 			h.lastRecorded = msg.RecordedAtMs
 		}
@@ -325,6 +372,7 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 				continue
 			}
 			if resyncBytes != nil {
+				sub.minID = 0
 				if !trySendNonBlocking(sub, resyncBytes) {
 					sub.closed = true
 					close(sub.ch)
@@ -332,13 +380,17 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 					dropped = append(dropped, sub)
 					continue
 				}
+			} else if sub.minID > 0 && msg.ID <= sub.minID {
+				continue
 			}
 			if !trySendNonBlocking(sub, wire) {
 				sub.closed = true
 				close(sub.ch)
 				delete(h.subscribers, sub)
 				dropped = append(dropped, sub)
+				continue
 			}
+			sub.minID = msg.ID
 		}
 		h.mu.Unlock()
 		_ = dropped
@@ -351,7 +403,10 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 		if msg.AfterID != nil {
 			afterID = int64(*msg.AfterID)
 		}
-		latest := int64(msg.LatestID)
+		latest := int64(-1)
+		if msg.hasLatestID || msg.LatestID > 0 {
+			latest = int64(msg.LatestID)
+		}
 		reason := msg.Reason
 		if reason == "" {
 			reason = "stream_reset"
@@ -360,20 +415,32 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 
 		h.mu.Lock()
 		h.clearRingLocked()
-		h.ringBaseID = msg.LatestID
-		h.lastRingID = msg.LatestID
 		h.tailTruncated = false
-		if msg.LatestID > 0 {
+		if msg.hasLatestID || msg.LatestID > 0 {
+			h.ringBaseID = msg.LatestID
+			h.lastRingID = msg.LatestID
 			h.latestID = msg.LatestID
+			h.cursorID = msg.LatestID
+		} else {
+			h.ringBaseID = 0
+			h.lastRingID = 0
 		}
-		if msg.RecordedAtMs > 0 {
-			h.latestTsMs = msg.RecordedAtMs
+		if msg.hasRecordedAtMs || msg.RecordedAtMs > 0 {
+			h.cursorTsMs = msg.RecordedAtMs
 			h.lastRecorded = msg.RecordedAtMs
+		} else if msg.hasLatestID && msg.LatestID == 0 {
+			h.cursorTsMs = 0
+			h.lastRecorded = 0
+		}
+		var resetMinID uint64
+		if msg.hasLatestID || msg.LatestID > 0 {
+			resetMinID = msg.LatestID
 		}
 		for sub := range h.subscribers {
 			if sub.closed {
 				continue
 			}
+			sub.minID = resetMinID
 			if !trySendNonBlocking(sub, wire) {
 				sub.closed = true
 				close(sub.ch)
@@ -584,7 +651,7 @@ func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent,
 	if h.closed {
 		return nil, "", 0, nil
 	}
-	sub := &sseSubscriber{ch: make(chan []byte, ClientBufferSize)}
+	sub := &sseSubscriber{ch: make(chan []byte, ClientBufferSize), minID: h.latestID}
 	h.subscribers[sub] = struct{}{}
 
 	if !hasCursor {
@@ -604,6 +671,7 @@ func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent,
 		if c < h.ringBaseID || (h.tailTruncated && c < h.latestID) {
 			return nil, "behind", h.latestID, sub
 		}
+		sub.minID = c
 		return nil, "", h.latestID, sub
 	}
 
@@ -619,11 +687,13 @@ func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent,
 		return nil, "behind", h.latestID, sub
 	}
 
+	sub.minID = c
 	var out []RingEvent
 	for i := 0; i < h.ringCount; i++ {
 		ev := h.ring[(h.ringStart+i)%len(h.ring)]
 		if ev.ID > c {
 			out = append(out, ev)
+			sub.minID = ev.ID
 		}
 	}
 	return out, "", h.latestID, sub

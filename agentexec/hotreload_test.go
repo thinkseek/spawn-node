@@ -2,17 +2,22 @@ package agentexec_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/internal/hostdisk"
 	"github.com/thinkseek/spawn-node/internal/hotreload"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/tiers"
+	"github.com/thinkseek/spawn-node/watchdog"
 )
 
 // writeHandoverManifest writes a C2 manifest with one live-style session.
@@ -221,5 +226,330 @@ func TestPrepareHandoverWriteFailureDoesNotSetHandingOver(t *testing.T) {
 	}
 	if st := exec.HotReloadState(); st != nil {
 		t.Fatalf("failed handover left state: %+v", st)
+	}
+}
+
+type failingListHerdr struct {
+	*detachedHerdr
+	err error
+}
+
+func (f *failingListHerdr) ListTerminalLabels(context.Context) ([]agentexec.LabeledTerminal, error) {
+	return nil, f.err
+}
+
+type watchCall struct {
+	id     string
+	charge int64
+}
+
+type recordingWatchdog struct {
+	mu        sync.Mutex
+	watched   []watchCall
+	unwatched []string
+}
+
+func (w *recordingWatchdog) Watch(id string, chargeBytes int64, _ func(reason string)) {
+	w.mu.Lock()
+	w.watched = append(w.watched, watchCall{id: id, charge: chargeBytes})
+	w.mu.Unlock()
+}
+
+func (w *recordingWatchdog) Unwatch(id string) {
+	w.mu.Lock()
+	w.unwatched = append(w.unwatched, id)
+	w.mu.Unlock()
+}
+
+func TestAdoptFailsClosedWhenListTerminalLabelsFails(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := writeHandoverManifest(t, dir, adoptSession())
+	api := &failingListHerdr{
+		detachedHerdr: newDetachedHerdr(false, nil),
+		err:           errors.New("spawn-hc temporarily unavailable"),
+	}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.HandoverPath = manifestPath })
+
+	rep, err := exec.Adopt(context.Background(), map[proto.JobEpoch]bool{{JobID: "agent-adopt01", LeaseEpoch: 3}: true})
+	if err == nil || !strings.Contains(err.Error(), "list spawn-hc panes") {
+		t.Fatalf("Adopt = (%+v, %v), want list spawn-hc panes error", rep, err)
+	}
+	if _, statErr := os.Stat(manifestPath); statErr != nil {
+		t.Fatalf("handover manifest must be retained on list error: %v", statErr)
+	}
+	if st := exec.HotReloadState(); st != nil {
+		t.Fatalf("HotReloadState = %+v, want nil", st)
+	}
+}
+
+func TestAdoptFailsClosedOnHeldLeaseWithoutManifestWhenListingFails(t *testing.T) {
+	missingManifest := filepath.Join(t.TempDir(), "absent-handover.json")
+	api := &failingListHerdr{
+		detachedHerdr: newDetachedHerdr(false, nil),
+		err:           errors.New("spawn-hc temporarily unavailable"),
+	}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.HandoverPath = missingManifest })
+
+	rep, err := exec.Adopt(context.Background(), map[proto.JobEpoch]bool{{JobID: "agent-held01", LeaseEpoch: 1}: true})
+	if err == nil || !strings.Contains(err.Error(), "list spawn-hc panes") {
+		t.Fatalf("Adopt = (%+v, %v), want list spawn-hc panes error", rep, err)
+	}
+}
+
+func TestAdoptRecreatesMissingResultDirAndWritesResult(t *testing.T) {
+	dir := t.TempDir()
+	resultDir := filepath.Join(dir, "results", "agent-adopt01.3")
+	// Simulate leases.Open having removed ResultDir before Adopt runs.
+	if _, err := os.Stat(resultDir); !os.IsNotExist(err) {
+		t.Fatalf("precondition failed: resultDir should not exist: %v", err)
+	}
+	s := adoptSession()
+	s.ResultDir = resultDir
+	s.Engine = "claude"
+	s.GrantInputs = `{"engine":"claude","prompt_mode":"oneshot"}`
+	manifestPath := writeHandoverManifest(t, dir, s)
+
+	zero := 0
+	api := newDetachedHerdr(false, map[string]map[string]string{
+		"a-adopt": launchLabels("agent-adopt01", "3", "nonce-adopt"),
+	})
+	api.scriptedHerdrAPI.getFn = func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+		if api.ended[addr] {
+			return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Exit: &zero}, nil
+		}
+		return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 5555}, nil
+	}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.HandoverPath = manifestPath })
+
+	je := proto.JobEpoch{JobID: "agent-adopt01", LeaseEpoch: 3}
+	if _, err := exec.Adopt(context.Background(), map[proto.JobEpoch]bool{je: true}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(resultDir)
+	if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("recreated resultDir stat = (%v, %v), want dir 0700", fi, err)
+	}
+	job := exec.AdoptedJob(je)
+	if job == nil {
+		t.Fatal("expected adopted live job")
+	}
+	api.endPane("a-adopt")
+	waitDone(t, job, 5*time.Second, "adopted job did not finish")
+
+	metaBytes, err := os.ReadFile(filepath.Join(resultDir, "meta.json"))
+	if err != nil {
+		t.Fatalf("expected meta.json in recreated resultDir: %v", err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		t.Fatalf("invalid meta.json %q: %v", metaBytes, err)
+	}
+	if _, err := os.Stat(filepath.Join(resultDir, "log")); err != nil {
+		t.Fatalf("expected log in recreated resultDir: %v", err)
+	}
+}
+
+func TestPrepareHandoverWriteErrorDoesNotMarkHandingOver(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badPath := filepath.Join(blocker, hotreload.ManifestFile)
+	exec := newSettleExec(t, nil, func(c *agentexec.Config) { c.HandoverPath = badPath })
+
+	if m, err := exec.PrepareHandover(hotreload.ReasonSIGUSR2, "node-x", "boot-x"); err == nil {
+		t.Fatalf("expected write error, got manifest %+v", m)
+	}
+	if st := exec.HotReloadState(); st != nil {
+		t.Fatalf("failed PrepareHandover must not flip state to handing_over: %+v", st)
+	}
+
+	// Repair the parent path and verify retry succeeds with Seq == 1.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m, err := exec.PrepareHandover(hotreload.ReasonSIGUSR2, "node-x", "boot-x")
+	if err != nil {
+		t.Fatalf("retry PrepareHandover failed: %v", err)
+	}
+	if m.Seq != 1 {
+		t.Fatalf("retry seq = %d, want 1", m.Seq)
+	}
+	st := exec.HotReloadState()
+	if st == nil || st.Phase != proto.HotReloadPhaseHandingOver || st.HandoverSeq != 1 {
+		t.Fatalf("state after retry = %+v", st)
+	}
+}
+
+func TestAdoptRestoresTierReservationAndWatchdog(t *testing.T) {
+	statfs := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
+	}
+	for _, tc := range []struct {
+		name       string
+		tier       string
+		mb         int64
+		wantCharge int64
+	}{
+		{name: "l0", tier: "l0", mb: 256, wantCharge: 256 << 20},
+		{name: "l1", tier: "l1", mb: 512, wantCharge: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			l1Root := t.TempDir()
+			jobDir := filepath.Join(l1Root, "spawn-node", "agent", "agent-adopt01.3")
+			if err := os.MkdirAll(jobDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			s := adoptSession()
+			s.JobDir = jobDir
+			s.Tier = tc.tier
+			s.ScratchMB = tc.mb
+			s.ScratchRoot = l1Root
+			s.ResultDir = filepath.Join(dir, "results", "agent-adopt01.3")
+			manifestPath := writeHandoverManifest(t, dir, s)
+
+			tr := tiers.New(tiers.Config{
+				L0: watchdog.NewBudget(256), NoRAMBound: true, L1CapMB: 512,
+				L1Roots: []string{l1Root}, Statfs: statfs, FloorL1: func() uint64 { return 0 },
+			})
+			wd := &recordingWatchdog{}
+			zero := 0
+			api := newDetachedHerdr(false, map[string]map[string]string{
+				"a-adopt": launchLabels("agent-adopt01", "3", "nonce-adopt"),
+			})
+			api.scriptedHerdrAPI.getFn = func(_ int, addr string) (agentobs.HerdrTerminalInfo, error) {
+				api.mu.Lock()
+				defer api.mu.Unlock()
+				if api.ended[addr] {
+					return agentobs.HerdrTerminalInfo{Address: addr, State: "finished", Exit: &zero}, nil
+				}
+				return agentobs.HerdrTerminalInfo{Address: addr, Alive: true, PID: 5555}, nil
+			}
+			exec := newSettleExec(t, api, func(c *agentexec.Config) {
+				c.HandoverPath = manifestPath
+				c.Tiers = tr
+				c.Watchdog = wd
+			})
+
+			je := proto.JobEpoch{JobID: "agent-adopt01", LeaseEpoch: 3}
+			if _, err := exec.Adopt(context.Background(), map[proto.JobEpoch]bool{je: true}); err != nil {
+				t.Fatal(err)
+			}
+			l0, l1 := tr.Free()
+			if tc.tier == "l0" {
+				if l0.Free != 0 {
+					t.Fatalf("L0 free = %d, want 0 while adopted job holds 256 MiB", l0.Free)
+				}
+				if _, err := tr.Reserve("other.1", tiers.Ask{Tier: tiers.L0, MB: 1}); err == nil {
+					t.Fatal("Reserve double-booked L0 budget held by adopted job")
+				}
+			} else {
+				if l1.Free != 0 {
+					t.Fatalf("L1 free = %d, want 0 while adopted job holds 512 MiB", l1.Free)
+				}
+				if _, err := tr.Reserve("other.1", tiers.Ask{Tier: tiers.L1, MB: 1}); err == nil {
+					t.Fatal("Reserve double-booked L1 budget held by adopted job")
+				}
+			}
+			wd.mu.Lock()
+			if len(wd.watched) != 1 || wd.watched[0].id != "agent-adopt01.3" || wd.watched[0].charge != tc.wantCharge {
+				wd.mu.Unlock()
+				t.Fatalf("watchdog Watch calls = %+v, want [{agent-adopt01.3 %d}]", wd.watched, tc.wantCharge)
+			}
+			wd.mu.Unlock()
+
+			// Round-trip PrepareHandover preserves ScratchRoot.
+			m, err := exec.PrepareHandover(hotreload.ReasonSIGUSR2, "node-x", "boot-x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(m.Sessions) != 1 || m.Sessions[0].ScratchRoot != l1Root {
+				t.Fatalf("handover ScratchRoot = %+v, want %q", m.Sessions, l1Root)
+			}
+
+			// Settling the adopted pane releases Tiers and unwatches.
+			job := exec.AdoptedJob(je)
+			api.endPane("a-adopt")
+			waitDone(t, job, 5*time.Second, "adopted job did not settle")
+
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				wd.mu.Lock()
+				n := len(wd.unwatched)
+				wd.mu.Unlock()
+				l0, l1 = tr.Free()
+				if n == 1 && ((tc.tier == "l0" && l0.Free == 256) || (tc.tier == "l1" && l1.Free == 512)) {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			wd.mu.Lock()
+			unw := append([]string(nil), wd.unwatched...)
+			wd.mu.Unlock()
+			t.Fatalf("after settle: L0=%+v L1=%+v unwatched=%v", l0, l1, unw)
+		})
+	}
+}
+
+func TestAdoptRestoresTierHoldsInStartOrder(t *testing.T) {
+	dir := t.TempDir()
+	l1Root := t.TempDir()
+	older := hotreload.Session{
+		JobID: "agent-z-older", LeaseEpoch: 1, Launch: "n-old",
+		HerdrAddr: "a-old", CgroupScope: hotreload.ScopeHC,
+		NativeSessionID: "sess-old", CursorTerminal: "a-old",
+		JobDir: filepath.Join(l1Root, "spawn-node", "agent", "agent-z-older.1"),
+		Tier:   "l0", ScratchMB: 128, ScratchRoot: l1Root, StartedAtMs: 1000,
+	}
+	newer := hotreload.Session{
+		JobID: "agent-a-newer", LeaseEpoch: 2, Launch: "n-new",
+		HerdrAddr: "a-new", CgroupScope: hotreload.ScopeHC,
+		NativeSessionID: "sess-new", CursorTerminal: "a-new",
+		JobDir: filepath.Join(l1Root, "spawn-node", "agent", "agent-a-newer.2"),
+		Tier:   "l0", ScratchMB: 128, ScratchRoot: l1Root, StartedAtMs: 2000,
+	}
+	manifestPath := filepath.Join(dir, hotreload.ManifestFile)
+	if err := hotreload.WriteManifest(manifestPath, &hotreload.Manifest{
+		Version: hotreload.ManifestVersion, Seq: 1, CreatedAtMs: 1795600000000,
+		NodeID: "node-x", BootID: "boot-x", Reason: hotreload.ReasonSIGUSR2,
+		Sessions: []hotreload.Session{newer, older},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	statfs := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
+	}
+	tr := tiers.New(tiers.Config{
+		L0: watchdog.NewBudget(512), NoRAMBound: true, L1CapMB: 512,
+		L1Roots: []string{l1Root}, Statfs: statfs, FloorL1: func() uint64 { return 0 },
+	})
+	api := newDetachedHerdr(false, map[string]map[string]string{
+		"a-old": launchLabels("agent-z-older", "1", "n-old"),
+		"a-new": launchLabels("agent-a-newer", "2", "n-new"),
+	})
+	exec := newSettleExec(t, api, func(c *agentexec.Config) {
+		c.Capacities = map[string]int64{"agent_claude": 2}
+		c.HandoverPath = manifestPath
+		c.Tiers = tr
+	})
+	held := map[proto.JobEpoch]bool{older.Key(): true, newer.Key(): true}
+	if _, err := exec.Adopt(context.Background(), held); err != nil {
+		t.Fatal(err)
+	}
+	byAge := tr.ByAge(tiers.L0)
+	if len(byAge) != 2 || byAge[0] != "agent-a-newer.2" || byAge[1] != "agent-z-older.1" {
+		t.Fatalf("L0 ByAge = %v, want [agent-a-newer.2 agent-z-older.1]", byAge)
+	}
+	newest, ok := tr.Newest(tiers.L0)
+	if !ok || newest != "agent-a-newer.2" {
+		t.Fatalf("L0 Newest = (%q, %v), want agent-a-newer.2", newest, ok)
 	}
 }
