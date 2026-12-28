@@ -414,7 +414,7 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
 	}
-	if hb.Guardian != nil && len(hb.Guardian.ScreenPreview) > 0 {
+	if hb.Guardian != nil && hb.Guardian.ScreenPreview != nil {
 		trimmed := *hb.Guardian
 		trimmed.ScreenPreview = nil
 		hb.Guardian = &trimmed

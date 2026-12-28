@@ -47,7 +47,8 @@ func TestGuardianCandidatesTrimmedBeforeDisksAndQuotas(t *testing.T) {
 	}
 	h := newHarness(t, opts{script: `sleep 300`, cfg: func(c *Config) {
 		c.GuardianReport = func() *proto.GuardianBeat {
-			return &proto.GuardianBeat{Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident, Engine: "claude", Model: "model-a", PoolSize: 8, HealthyCandidates: 8, Candidates: cands, ScreenPreview: []string{"line 1", "line 2"}}
+			lines := []string{"line 1", "line 2"}
+			return &proto.GuardianBeat{Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident, Engine: "claude", Model: "model-a", PoolSize: 8, HealthyCandidates: 8, Candidates: cands, ScreenPreview: &lines}
 		}
 		c.LocalQuotasReport = func() []proto.LocalQuotaBeat {
 			return []proto.LocalQuotaBeat{{Engine: "agy", Profile: "default", Family: "gemini", RemainingPct: &p, ProbedAtMs: 1795600000000}}
@@ -64,7 +65,7 @@ func TestGuardianCandidatesTrimmedBeforeDisksAndQuotas(t *testing.T) {
 		t.Fatalf("BuildBeat=(fits=%v err=%v len=%d)", fits, err, len(raw))
 	}
 	got, err := proto.ParseHeartbeat(raw)
-	if err != nil || got.Guardian == nil || len(got.Guardian.ScreenPreview) != 0 || len(got.Guardian.Candidates) != 0 || got.Guardian.PoolSize != 8 || len(got.LocalQuotas) != 1 {
+	if err != nil || got.Guardian == nil || got.Guardian.ScreenPreview != nil || len(got.Guardian.Candidates) != 0 || got.Guardian.PoolSize != 8 || len(got.LocalQuotas) != 1 {
 		t.Fatalf("trim order failed: err=%v g=%+v quotas=%+v", err, got.Guardian, got.LocalQuotas)
 	}
 }
@@ -77,7 +78,7 @@ func TestGuardianScreenPreviewTrimmedBeforeCandidates(t *testing.T) {
 	cands := []string{"claude/model-a", "agy/model-b"}
 	h := newHarness(t, opts{script: `sleep 300`, cfg: func(c *Config) {
 		c.GuardianReport = func() *proto.GuardianBeat {
-			return &proto.GuardianBeat{Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident, Engine: "claude", Model: "model-a", PoolSize: 2, HealthyCandidates: 2, Candidates: cands, ScreenPreview: preview}
+			return &proto.GuardianBeat{Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident, Engine: "claude", Model: "model-a", PoolSize: 2, HealthyCandidates: 2, Candidates: cands, ScreenPreview: &preview}
 		}
 	}})
 	defer h.mgr.StopAll()
@@ -96,7 +97,7 @@ func TestGuardianScreenPreviewTrimmedBeforeCandidates(t *testing.T) {
 		if err != nil || got.Guardian == nil {
 			t.Fatalf("n=%d: ParseHeartbeat err=%v g=%+v", n, err, got.Guardian)
 		}
-		if len(got.Guardian.ScreenPreview) == 0 && len(got.Guardian.Candidates) == len(cands) {
+		if got.Guardian.ScreenPreview == nil && len(got.Guardian.Candidates) == len(cands) {
 			crossed = true
 			break
 		}

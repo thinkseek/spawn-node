@@ -182,7 +182,16 @@ func (m *GuardianManager) Beat() *proto.GuardianBeat {
 		cp.PID = &p
 	}
 	cp.Candidates = slices.Clone(cp.Candidates)
-	cp.ScreenPreview = slices.Clone(cp.ScreenPreview)
+	cp.ScreenPreview = cloneScreenPreview(cp.ScreenPreview)
+	return &cp
+}
+
+func cloneScreenPreview(p *[]string) *[]string {
+	if p == nil {
+		return nil
+	}
+	cp := make([]string, len(*p))
+	copy(cp, *p)
 	return &cp
 }
 
@@ -223,16 +232,16 @@ func (m *GuardianManager) poolStatsLocked(snap GuardianPoolSnapshot, quotas []pr
 	return poolSize, healthy, preview
 }
 
-func (m *GuardianManager) buildBeatLocked(cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, state, addr, agentID, sessionID, eng, model, reason, errMsg, act string, preview []string, fb bool, pid *uint32, now time.Time) proto.GuardianBeat {
+func (m *GuardianManager) buildBeatLocked(cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, state, addr, agentID, sessionID, eng, model, reason, errMsg, act string, preview *[]string, fb bool, pid *uint32, now time.Time) proto.GuardianBeat {
 	ps, hc, prev := m.poolStatsLocked(snap, quotas, now)
 	m.beat = &proto.GuardianBeat{
 		Enabled: cfg.Enabled, State: state, Mode: guardianModeOf(cfg), AgentID: agentID, SessionID: sessionID, TerminalLocal: addr,
 		Engine: eng, Model: model, PrimaryEngine: cfg.Engine, PrimaryModel: cfg.Model, Fallback: fb, FallbackReason: reason,
-		Switches: m.switches, PoolSize: ps, HealthyCandidates: hc, Candidates: prev, PID: pid, Restarts: m.restarts, LastError: errMsg, Activity: act, ScreenPreview: slices.Clone(preview), UpdatedAtMs: now.UnixMilli(),
+		Switches: m.switches, PoolSize: ps, HealthyCandidates: hc, Candidates: prev, PID: pid, Restarts: m.restarts, LastError: errMsg, Activity: act, ScreenPreview: cloneScreenPreview(preview), UpdatedAtMs: now.UnixMilli(),
 	}
 	res := *m.beat
 	res.Candidates = slices.Clone(res.Candidates)
-	res.ScreenPreview = slices.Clone(res.ScreenPreview)
+	res.ScreenPreview = cloneScreenPreview(res.ScreenPreview)
 	return res
 }
 
@@ -515,10 +524,10 @@ func (m *GuardianManager) findLiveGuardianPane(ctx context.Context, client Herdr
 }
 
 func (m *GuardianManager) assessOrFailoverPane(ctx context.Context, client HerdrAPI, cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, engines map[string]string, addr string, labels map[string]string, info agentobs.HerdrTerminalInfo) proto.GuardianBeat {
-	screen := ""
+	screen, screenOK := "", false
 	readCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	if raw, err := client.ReadTerminal(readCtx, addr, 0); err == nil { // lines=0 avoids alt-screen scroll lock
-		screen = raw
+		screen, screenOK = raw, true
 	}
 	cancel()
 	m.mu.Lock()
@@ -541,7 +550,14 @@ func (m *GuardianManager) assessOrFailoverPane(ctx context.Context, client Herdr
 		act = *actPtr
 	}
 	now := m.opts.Now()
-	preview := proto.SanitizeScreenPreview(agentobs.RedactString(stripANSI(screen)))
+	var preview *[]string
+	if screenOK {
+		lines := proto.SanitizeScreenPreview(agentobs.RedactString(stripANSI(screen)))
+		if lines == nil {
+			lines = []string{}
+		}
+		preview = &lines
+	}
 	quotaEx, quotaUntil := quotaExhaustedForCandidate(activeCand, quotas, now)
 	apiFault := st == "blocked" && strings.HasPrefix(act, "API 故障")
 	if !apiFault && !quotaEx {
@@ -752,7 +768,7 @@ func truncateGuardianErr(s string) string {
 	return agentobs.TruncateUTF8(agentobs.RedactString(s), proto.MaxGuardianErrorLen-16)
 }
 
-func (m *GuardianManager) commitBeatFull(cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, state, addr string, labels map[string]string, info agentobs.HerdrTerminalInfo, derivedAct string, preview []string, fallbackReason string, cause error, spawned bool) proto.GuardianBeat {
+func (m *GuardianManager) commitBeatFull(cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, state, addr string, labels map[string]string, info agentobs.HerdrTerminalInfo, derivedAct string, preview *[]string, fallbackReason string, cause error, spawned bool) proto.GuardianBeat {
 	var pidPtr *uint32
 	act, errMsg := "", ""
 	if info.Alive && info.PID > 0 {

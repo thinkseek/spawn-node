@@ -421,12 +421,14 @@ func ValidateGuardian(g *GuardianBeat) error {
 		return errors.New("guardian.activity invalid or too long")
 	case strings.ContainsRune(g.LastError, 0) || len(g.LastError) > MaxGuardianErrorLen:
 		return errors.New("guardian.last_error invalid or too long")
-	case len(g.ScreenPreview) > MaxScreenPreviewLines:
-		return fmt.Errorf("guardian.screen_preview has %d lines, max %d", len(g.ScreenPreview), MaxScreenPreviewLines)
+	case g.ScreenPreview != nil && len(*g.ScreenPreview) > MaxScreenPreviewLines:
+		return fmt.Errorf("guardian.screen_preview has %d lines, max %d", len(*g.ScreenPreview), MaxScreenPreviewLines)
 	}
-	for i, line := range g.ScreenPreview {
-		if strings.ContainsRune(line, 0) || utf8.RuneCountInString(line) > MaxScreenPreviewLineChars {
-			return fmt.Errorf("guardian.screen_preview[%d] invalid", i)
+	if g.ScreenPreview != nil {
+		for i, line := range *g.ScreenPreview {
+			if strings.ContainsRune(line, 0) || utf8.RuneCountInString(line) > MaxScreenPreviewLineChars {
+				return fmt.Errorf("guardian.screen_preview[%d] invalid", i)
+			}
 		}
 	}
 	for i, c := range g.Candidates {

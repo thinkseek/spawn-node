@@ -421,16 +421,20 @@ func TestDeriveStatusDetectsAPIError502And503(t *testing.T) {
 	if stCodexBare != "blocked" || actCodexBare == nil || !strings.Contains(*actCodexBare, "CLI 更新提示") {
 		t.Fatalf("codex bare footer = (%q, %v), want blocked CLI update", stCodexBare, actCodexBare)
 	}
-	// Normal discussion mentioning quota limits must NOT trigger API fault or failover.
-	_, stProse, actProse := deriveTerminalStatusAndActivity(statusInput{
-		Alive: true, PID: 107, KnownAgent: "claude",
-		ScreenText: "We documented the upstream account quota usage limit in the runbook.",
-	})
-	if stProse != "idle" || (actProse != nil && strings.Contains(*actProse, "API 故障")) {
-		t.Fatalf("quota prose = (%q, %v), want idle", stProse, actProse)
-	}
-	if r, _, _ := classifyGuardianAPIFault("We documented the upstream account quota usage limit in the runbook.", "", time.Now); r == proto.GuardianFallbackReasonQuotaExhausted {
-		t.Fatalf("quota prose falsely classified as %q", r)
+	for _, prose := range []string{
+		"We documented the upstream account quota usage limit in the runbook.",
+		"Issue #1429 documents the upstream account quota usage limit.",
+	} {
+		_, stProse, actProse := deriveTerminalStatusAndActivity(statusInput{
+			Alive: true, PID: 107, KnownAgent: "claude",
+			ScreenText: prose,
+		})
+		if stProse != "idle" || (actProse != nil && strings.Contains(*actProse, "API 故障")) {
+			t.Fatalf("quota prose %q = (%q, %v), want idle", prose, stProse, actProse)
+		}
+		if r, _, _ := classifyGuardianAPIFault(prose, "", time.Now); r == proto.GuardianFallbackReasonQuotaExhausted {
+			t.Fatalf("quota prose %q falsely classified as %q", prose, r)
+		}
 	}
 }
 
