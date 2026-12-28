@@ -405,14 +405,22 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
 	}
-	// Over budget: trim progress detail first, then display-only guardian
-	// candidate names (before evicting disk/quota telemetry), then disks and
-	// quotas, and finally guardian text diagnostics.
+	// Over budget: trim progress detail first, then guardian screen preview
+	// and display-only candidate names (before evicting disk/quota telemetry),
+	// then disks and quotas, and finally guardian text diagnostics.
 	for i := range hb.Leases {
 		hb.Leases[i].Phase, hb.Leases[i].ElapsedS = "", nil
 	}
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
+	}
+	if hb.Guardian != nil && hb.Guardian.ScreenPreview != nil {
+		trimmed := *hb.Guardian
+		trimmed.ScreenPreview = nil
+		hb.Guardian = &trimmed
+		if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
+			return body, err == nil, err
+		}
 	}
 	if hb.Guardian != nil && len(hb.Guardian.Candidates) > 0 {
 		trimmed := *hb.Guardian

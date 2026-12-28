@@ -182,6 +182,16 @@ func (m *GuardianManager) Beat() *proto.GuardianBeat {
 		cp.PID = &p
 	}
 	cp.Candidates = slices.Clone(cp.Candidates)
+	cp.ScreenPreview = cloneScreenPreview(cp.ScreenPreview)
+	return &cp
+}
+
+func cloneScreenPreview(p *[]string) *[]string {
+	if p == nil {
+		return nil
+	}
+	cp := make([]string, len(*p))
+	copy(cp, *p)
 	return &cp
 }
 
@@ -222,15 +232,16 @@ func (m *GuardianManager) poolStatsLocked(snap GuardianPoolSnapshot, quotas []pr
 	return poolSize, healthy, preview
 }
 
-func (m *GuardianManager) buildBeatLocked(cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, state, addr, agentID, sessionID, eng, model, reason, errMsg, act string, fb bool, pid *uint32, now time.Time) proto.GuardianBeat {
+func (m *GuardianManager) buildBeatLocked(cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, state, addr, agentID, sessionID, eng, model, reason, errMsg, act string, preview *[]string, fb bool, pid *uint32, now time.Time) proto.GuardianBeat {
 	ps, hc, prev := m.poolStatsLocked(snap, quotas, now)
 	m.beat = &proto.GuardianBeat{
 		Enabled: cfg.Enabled, State: state, Mode: guardianModeOf(cfg), AgentID: agentID, SessionID: sessionID, TerminalLocal: addr,
 		Engine: eng, Model: model, PrimaryEngine: cfg.Engine, PrimaryModel: cfg.Model, Fallback: fb, FallbackReason: reason,
-		Switches: m.switches, PoolSize: ps, HealthyCandidates: hc, Candidates: prev, PID: pid, Restarts: m.restarts, LastError: errMsg, Activity: act, UpdatedAtMs: now.UnixMilli(),
+		Switches: m.switches, PoolSize: ps, HealthyCandidates: hc, Candidates: prev, PID: pid, Restarts: m.restarts, LastError: errMsg, Activity: act, ScreenPreview: cloneScreenPreview(preview), UpdatedAtMs: now.UnixMilli(),
 	}
 	res := *m.beat
 	res.Candidates = slices.Clone(res.Candidates)
+	res.ScreenPreview = cloneScreenPreview(res.ScreenPreview)
 	return res
 }
 
@@ -263,7 +274,7 @@ func (m *GuardianManager) applyConfigLocked(cfg *GuardianConfig) {
 			initState = proto.GuardianStateStandby
 		}
 	}
-	m.buildBeatLocked(c, snap, quotas, initState, "", aID, sID, c.Engine, c.Model, "", "", "", false, nil, now)
+	m.buildBeatLocked(c, snap, quotas, initState, "", aID, sID, c.Engine, c.Model, "", "", "", nil, false, nil, now)
 }
 
 func (m *GuardianManager) Run(ctx context.Context) {
@@ -382,7 +393,7 @@ func (m *GuardianManager) reconcile(ctx context.Context, force bool) (proto.Guar
 	}
 	snap, quotas := ResolveGuardianCandidates(cfg, engines, models, homes, m.opts.GatePath, m.opts.ZeroKeep), m.quotasNow()
 	degrade := func(err error, reason string) (proto.GuardianBeat, error) {
-		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, "", nil, agentobs.HerdrTerminalInfo{}, "", reason, err, false), err
+		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, "", nil, agentobs.HerdrTerminalInfo{}, "", nil, reason, err, false), err
 	}
 	client := m.opts.Herdr
 	if client == nil {
@@ -513,10 +524,10 @@ func (m *GuardianManager) findLiveGuardianPane(ctx context.Context, client Herdr
 }
 
 func (m *GuardianManager) assessOrFailoverPane(ctx context.Context, client HerdrAPI, cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, engines map[string]string, addr string, labels map[string]string, info agentobs.HerdrTerminalInfo) proto.GuardianBeat {
-	screen := ""
+	screen, screenOK := "", false
 	readCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	if raw, err := client.ReadTerminal(readCtx, addr, 0); err == nil { // lines=0 avoids alt-screen scroll lock
-		screen = raw
+		screen, screenOK = raw, true
 	}
 	cancel()
 	m.mu.Lock()
@@ -539,13 +550,21 @@ func (m *GuardianManager) assessOrFailoverPane(ctx context.Context, client Herdr
 		act = *actPtr
 	}
 	now := m.opts.Now()
+	var preview *[]string
+	if screenOK {
+		lines := proto.SanitizeScreenPreview(agentobs.RedactString(stripANSI(screen)))
+		if lines == nil {
+			lines = []string{}
+		}
+		preview = &lines
+	}
 	quotaEx, quotaUntil := quotaExhaustedForCandidate(activeCand, quotas, now)
 	apiFault := st == "blocked" && strings.HasPrefix(act, "API 故障")
 	if !apiFault && !quotaEx {
 		m.mu.Lock()
 		delete(m.cooldowns, activeKey)
 		m.mu.Unlock()
-		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateLive, addr, labels, info, act, "", nil, false)
+		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateLive, addr, labels, info, act, preview, "", nil, false)
 	}
 	reason, retryAfter, retryTrusted, faultDesc := proto.GuardianFallbackReasonQuotaExhausted, quotaUntil.Sub(now), quotaUntil.After(now), "local quota exhausted"
 	if apiFault {
@@ -557,7 +576,7 @@ func (m *GuardianManager) assessOrFailoverPane(ctx context.Context, client Herdr
 	nexts := m.selectCandidatesLocked(snap, activeKey, false, quotas, now)
 	m.mu.Unlock()
 	if len(nexts) == 0 {
-		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, addr, labels, info, act, reason, errors.New(faultDesc), false)
+		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, addr, labels, info, act, preview, reason, errors.New(faultDesc), false)
 	}
 	prevLabel, nextCand := activeCand.label(), nexts[0]
 	handoffPath, herr := writeGuardianHandoff(workdir, m.opts.NodeName, prevLabel, nextCand.label(), reason, faultDesc, act, screen, rawTail, now)
@@ -566,7 +585,7 @@ func (m *GuardianManager) assessOrFailoverPane(ctx context.Context, client Herdr
 		handoffPath = ""
 	}
 	if err := m.stopPaneAndConfirm(ctx, client, addr); err != nil {
-		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, addr, labels, info, act, reason, err, false)
+		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, addr, labels, info, act, preview, reason, err, false)
 	}
 	m.mu.Lock()
 	m.terminalLocal, m.hadLive = "", true
@@ -601,7 +620,7 @@ func (m *GuardianManager) stopPaneAndConfirm(ctx context.Context, client HerdrAP
 
 func (m *GuardianManager) launchFromPool(ctx context.Context, client HerdrAPI, cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, engines map[string]string, force bool, switchReason, prevLabel, handoffPath, preferKey string, isSwitch bool) (proto.GuardianBeat, error) {
 	if err := ValidateGuardianConfigForNode(cfg, m.opts.ZeroKeep); err != nil {
-		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, "", nil, agentobs.HerdrTerminalInfo{}, "", proto.GuardianFallbackReasonLaunchFailed, err, false), err
+		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, "", nil, agentobs.HerdrTerminalInfo{}, "", nil, proto.GuardianFallbackReasonLaunchFailed, err, false), err
 	}
 	now := m.opts.Now()
 	m.mu.Lock()
@@ -629,12 +648,12 @@ func (m *GuardianManager) launchFromPool(ctx context.Context, client HerdrAPI, c
 			m.nextRetry = earliest
 		}
 		m.mu.Unlock()
-		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, "", nil, agentobs.HerdrTerminalInfo{}, "", fallbackReason, err, false), err
+		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, "", nil, agentobs.HerdrTerminalInfo{}, "", nil, fallbackReason, err, false), err
 	}
 	node, workdir := m.opts.NodeName, cmp.Or(cfg.Workdir, filepath.Join(m.opts.Root, "guardian"))
 	charterPath, err := ensureGuardianCharter(workdir, cfg.CharterFile, node)
 	if err != nil {
-		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, "", nil, agentobs.HerdrTerminalInfo{}, "", proto.GuardianFallbackReasonLaunchFailed, err, false), err
+		return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, "", nil, agentobs.HerdrTerminalInfo{}, "", nil, proto.GuardianFallbackReasonLaunchFailed, err, false), err
 	}
 	agentID, sessionID, maxTries := "agent_guardian_"+node, "session_guardian_"+node, len(cands)
 	if force && maxTries > guardianMaxEnsureTries {
@@ -648,7 +667,7 @@ func (m *GuardianManager) launchFromPool(ctx context.Context, client HerdrAPI, c
 		if fallback {
 			reason = cmp.Or(switchReason, lastReason)
 		}
-		argv, env, berr := buildGuardianLaunch(cfg, cand, engines, m.opts.GatePath, m.opts.ZeroKeep, node, charterPath, handoffPath, agentID, sessionID)
+		argv, env, berr := buildGuardianLaunch(cfg, cand, engines, m.opts.GatePath, m.opts.ZeroKeep, node, charterPath, handoffPath, agentID, sessionID, m.opts.Logf)
 		if berr != nil {
 			lastErr, lastReason = berr, proto.GuardianFallbackReasonLaunchFailed
 			m.mu.Lock()
@@ -692,7 +711,7 @@ func (m *GuardianManager) launchFromPool(ctx context.Context, client HerdrAPI, c
 		m.activeFallback, m.activeReason, m.activeLaunchedAt, m.fastRecheck, m.wakeActive = fallback, reason, m.opts.Now(), true, true
 		delete(m.cooldowns, cand.key())
 		m.mu.Unlock()
-		res := m.commitBeatFull(cfg, snap, quotas, state, addr, labels, info, "", reason, nil, true)
+		res := m.commitBeatFull(cfg, snap, quotas, state, addr, labels, info, "", nil, reason, nil, true)
 		m.opts.Logf("guardian: launched %s on %s (engine=%s model=%s fallback=%v state=%s restarts=%d switches=%d)", addr, node, cand.engine, cand.model, fallback, state, res.Restarts, res.Switches)
 		if handoffPath != "" {
 			m.scheduleHandoffPrompt(client, addr, gen, charterPath, handoffPath)
@@ -702,7 +721,7 @@ func (m *GuardianManager) launchFromPool(ctx context.Context, client HerdrAPI, c
 	if lastErr == nil {
 		lastErr = cmp.Or(ctx.Err(), errors.New("failed to launch any guardian candidate"))
 	}
-	return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, "", nil, agentobs.HerdrTerminalInfo{}, "", lastReason, lastErr, false), lastErr
+	return m.commitBeatFull(cfg, snap, quotas, proto.GuardianStateDegraded, "", nil, agentobs.HerdrTerminalInfo{}, "", nil, lastReason, lastErr, false), lastErr
 }
 
 func (m *GuardianManager) scheduleHandoffPrompt(client HerdrAPI, addr string, gen uint64, charterPath, handoffPath string) {
@@ -737,7 +756,7 @@ func (m *GuardianManager) commitStandbyBeat(cfg *GuardianConfig, snap GuardianPo
 	if m.beat != nil {
 		prevState, aID, sID = m.beat.State, cmp.Or(m.beat.AgentID, aID), cmp.Or(m.beat.SessionID, sID)
 	}
-	res := m.buildBeatLocked(cfg, snap, quotas, proto.GuardianStateStandby, "", aID, sID, cfg.Engine, cfg.Model, "", "", "待命", false, nil, now)
+	res := m.buildBeatLocked(cfg, snap, quotas, proto.GuardianStateStandby, "", aID, sID, cfg.Engine, cfg.Model, "", "", "待命", nil, false, nil, now)
 	m.mu.Unlock()
 	if prevState != proto.GuardianStateStandby && m.opts.OnChange != nil {
 		m.opts.OnChange()
@@ -749,7 +768,7 @@ func truncateGuardianErr(s string) string {
 	return agentobs.TruncateUTF8(agentobs.RedactString(s), proto.MaxGuardianErrorLen-16)
 }
 
-func (m *GuardianManager) commitBeatFull(cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, state, addr string, labels map[string]string, info agentobs.HerdrTerminalInfo, derivedAct, fallbackReason string, cause error, spawned bool) proto.GuardianBeat {
+func (m *GuardianManager) commitBeatFull(cfg *GuardianConfig, snap GuardianPoolSnapshot, quotas []proto.LocalQuotaBeat, state, addr string, labels map[string]string, info agentobs.HerdrTerminalInfo, derivedAct string, preview *[]string, fallbackReason string, cause error, spawned bool) proto.GuardianBeat {
 	var pidPtr *uint32
 	act, errMsg := "", ""
 	if info.Alive && info.PID > 0 {
@@ -801,7 +820,7 @@ func (m *GuardianManager) commitBeatFull(cfg *GuardianConfig, snap GuardianPoolS
 	} else if !fb && state != proto.GuardianStateDegraded {
 		reason = ""
 	}
-	res := m.buildBeatLocked(cfg, snap, quotas, state, addr, aID, sID, curEng, curModel, reason, errMsg, act, fb, pidPtr, now)
+	res := m.buildBeatLocked(cfg, snap, quotas, state, addr, aID, sID, curEng, curModel, reason, errMsg, act, preview, fb, pidPtr, now)
 	m.mu.Unlock()
 	if state == proto.GuardianStateDegraded && (prevState != state || prevErr != errMsg) {
 		m.opts.Logf("guardian: degraded (%s) retry=%s", errMsg, delay.Round(time.Millisecond))

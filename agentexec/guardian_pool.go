@@ -2,6 +2,7 @@ package agentexec
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -10,8 +11,10 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -27,6 +30,7 @@ var (
 	guardianKeepEnvVars        = map[string]bool{"SPAWN_KEEP_AGENT_SOCKET": true, "KEEP_AGENT_SOCKET": true}
 	guardianVendorPrefixes     = []string{"passthrough/", "ark/", "opensource/", "deepseek/", "google/", "anthropic/", "openai/", "volc-"}
 	defaultGuardianEngineOrder = []string{"claude", "agy", "codex"}
+	claudeOnboardingMu         sync.Mutex
 )
 
 type GuardianCandidate struct {
@@ -331,7 +335,7 @@ func replaceOrInjectModelArg(base []string, model string) []string {
 	return out
 }
 
-func buildGuardianLaunch(cfg *GuardianConfig, cand resolvedGuardianCandidate, agentEngines map[string]string, gatePath string, zeroKeep bool, node, charterPath, handoffPath, agentID, sessionID string) ([]string, map[string]string, error) {
+func buildGuardianLaunch(cfg *GuardianConfig, cand resolvedGuardianCandidate, agentEngines map[string]string, gatePath string, zeroKeep bool, node, charterPath, handoffPath, agentID, sessionID string, logf func(string, ...any)) ([]string, map[string]string, error) {
 	wp, bin, err := WorkerPath(gatePath), "", error(nil)
 	if cand.command != "" {
 		bin, err = ResolveEngine(cmp.Or(cand.engine, "guardian"), cand.command, wp)
@@ -361,6 +365,9 @@ func buildGuardianLaunch(cfg *GuardianConfig, cand resolvedGuardianCandidate, ag
 			args = append(args, "--dangerously-skip-permissions")
 		}
 	}
+	if codexEngine(cand.engine) && !slices.ContainsFunc(args, func(a string) bool { return strings.Contains(a, "check_for_update_on_startup") }) {
+		args = append([]string{"-c", "check_for_update_on_startup=false"}, args...)
+	}
 	env, stripEnv := map[string]string{}, cand.autoPooled || zeroKeep
 	if !cand.autoPooled {
 		maps.Copy(env, cand.env)
@@ -385,6 +392,11 @@ func buildGuardianLaunch(cfg *GuardianConfig, cand resolvedGuardianCandidate, ag
 		}
 	}
 	applyClaudeEnvDefaults(env, cand.engine, bin)
+	if cfgDir := cmp.Or(env["CLAUDE_CONFIG_DIR"], env["HOME"]); claudeEngine(cand.engine) && cfgDir != "" {
+		if err := ensureClaudeGuardianOnboarding(cfgDir); err != nil && logf != nil {
+			logf("guardian: claude onboarding update failed: %s", agentobs.RedactString(err.Error()))
+		}
+	}
 	env["SPAWN_NODE_NAME"], env["SPAWN_GUARDIAN_CHARTER"], env["SPAWN_AGENT_ID"], env["SPAWN_SESSION_ID"] = node, charterPath, agentID, sessionID
 	if cand.model != "" {
 		env["SPAWN_GUARDIAN_MODEL"] = cand.model
@@ -406,6 +418,74 @@ func buildGuardianLaunch(cfg *GuardianConfig, cand resolvedGuardianCandidate, ag
 		argv = append(append(prefix, "--"), argv...)
 	}
 	return argv, env, nil
+}
+
+// ensureClaudeGuardianOnboarding marks Claude onboarding/theme complete in
+// <dir>/.claude.json (atomic write preserving existing keys, raw JSON number
+// precision, and file mode; mutex-guarded against concurrent launches).
+func ensureClaudeGuardianOnboarding(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	claudeOnboardingMu.Lock()
+	defer claudeOnboardingMu.Unlock()
+	target := filepath.Join(dir, ".claude.json")
+	data := map[string]json.RawMessage{}
+	mode := os.FileMode(0o600)
+	if st, err := os.Stat(target); err == nil {
+		mode = st.Mode().Perm()
+		raw, rerr := os.ReadFile(target)
+		if rerr != nil {
+			return fmt.Errorf("read %s: %w", target, rerr)
+		}
+		if err := json.Unmarshal(raw, &data); err != nil || data == nil {
+			return fmt.Errorf("parse %s: %w", target, cmp.Or(err, errors.New("not a JSON object")))
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat %s: %w", target, err)
+	}
+	changed := false
+	var done bool
+	if raw, ok := data["hasCompletedOnboarding"]; !ok || json.Unmarshal(raw, &done) != nil || !done {
+		data["hasCompletedOnboarding"] = json.RawMessage("true")
+		changed = true
+	}
+	var theme string
+	if raw, ok := data["theme"]; !ok || json.Unmarshal(raw, &theme) != nil || strings.TrimSpace(theme) == "" {
+		data["theme"] = json.RawMessage(`"dark"`)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	encoded, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal %s: %w", target, err)
+	}
+	encoded = append(encoded, '\n')
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	f, err := os.CreateTemp(dir, ".claude.json.*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp in %s: %w", dir, err)
+	}
+	tmp := f.Name()
+	if err := os.Chmod(tmp, mode); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("chmod %s: %w", tmp, err)
+	}
+	_, werr := f.Write(encoded)
+	if err := cmp.Or(werr, f.Close()); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("rename %s -> %s: %w", tmp, target, err)
+	}
+	return nil
 }
 
 // quotaExhaustedForCandidate checks exact (engine, profile, family) windows;

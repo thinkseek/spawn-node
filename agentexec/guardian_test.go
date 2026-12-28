@@ -380,6 +380,137 @@ func TestDeriveStatusDetectsAPIError502And503(t *testing.T) {
 	if stIdle != "idle" {
 		t.Fatalf("healthy prompt = %q, want idle", stIdle)
 	}
+
+	// Request rejected (429) + upstream account quota usage limit.
+	_, st429, act429 := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 103, KnownAgent: "claude",
+		ScreenText: ":: API Error: Request rejected (429) · upstream account quota usage limit",
+	})
+	if st429 != "blocked" || act429 == nil || !strings.Contains(*act429, "配额") {
+		t.Fatalf("429 quota = (%q, %v), want blocked quota", st429, act429)
+	}
+	reasonQ, _, _ := classifyGuardianAPIFault(":: API Error: Request rejected (429) · upstream account quota usage limit", "", time.Now)
+	if reasonQ != proto.GuardianFallbackReasonQuotaExhausted {
+		t.Fatalf("quota reason = %q, want quota_exhausted", reasonQ)
+	}
+	reasonR, _, _ := classifyGuardianAPIFault("Request rejected (429) slow down", "", time.Now)
+	if reasonR != proto.GuardianFallbackReasonRateLimited {
+		t.Fatalf("rate reason = %q, want rate_limited", reasonR)
+	}
+
+	// Codex update modal and Claude onboarding theme picker.
+	_, stCodex, actCodex := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 104, KnownAgent: "codex",
+		ScreenText: "Update available · 0.177.3 -> 0.180.0\nenter continue · esc skip",
+	})
+	if stCodex != "blocked" || actCodex == nil || !strings.Contains(*actCodex, "CLI 更新提示") {
+		t.Fatalf("codex modal = (%q, %v), want blocked CLI update", stCodex, actCodex)
+	}
+	_, stClaude, actClaude := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 105, KnownAgent: "claude",
+		ScreenText: "Choose the text style\nSyntax theme: Monokai Extended (ctrl+t to disable)",
+	})
+	if stClaude != "blocked" || actClaude == nil || !strings.Contains(*actClaude, "首次引导") {
+		t.Fatalf("claude modal = (%q, %v), want blocked onboarding", stClaude, actClaude)
+	}
+	// Bare footer matches even if "Update available" scrolled off the short tail.
+	_, stCodexBare, actCodexBare := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 106, KnownAgent: "codex",
+		ScreenText: "enter continue · esc skip",
+	})
+	if stCodexBare != "blocked" || actCodexBare == nil || !strings.Contains(*actCodexBare, "CLI 更新提示") {
+		t.Fatalf("codex bare footer = (%q, %v), want blocked CLI update", stCodexBare, actCodexBare)
+	}
+	for _, prose := range []string{
+		"We documented the upstream account quota usage limit in the runbook.",
+		"Issue #1429 documents the upstream account quota usage limit.",
+		"Issue #1429 Too many retries when displaying the quota usage limit",
+	} {
+		_, stProse, actProse := deriveTerminalStatusAndActivity(statusInput{
+			Alive: true, PID: 107, KnownAgent: "claude",
+			ScreenText: prose,
+		})
+		if stProse != "idle" || (actProse != nil && strings.Contains(*actProse, "API 故障")) {
+			t.Fatalf("quota prose %q = (%q, %v), want idle", prose, stProse, actProse)
+		}
+		if r, _, _ := classifyGuardianAPIFault(prose, "", time.Now); r == proto.GuardianFallbackReasonQuotaExhausted {
+			t.Fatalf("quota prose %q falsely classified as %q", prose, r)
+		}
+	}
+}
+
+func TestGuardianLaunchInjectsCodexNoUpdateAndClaudeOnboarding(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "codex")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argv, _, err := buildGuardianLaunch(
+		&GuardianConfig{Enabled: true, Engine: "codex", Command: bin},
+		resolvedGuardianCandidate{engine: "codex", model: "gpt-6.3-astra", command: bin},
+		nil, "", false, "mac24", "/c", "", "a", "s", nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(argv, " ")
+	if !strings.Contains(joined, "-c check_for_update_on_startup=false") {
+		t.Fatalf("codex argv missing update suppression: %s", joined)
+	}
+
+	cpath := filepath.Join(home, ".claude.json")
+	if err := os.WriteFile(cpath, []byte(`{"existing":"keep","bigId":9007199254740993123,"hasCompletedOnboarding":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureClaudeGuardianOnboarding(home); err != nil {
+		t.Fatalf("ensureClaudeGuardianOnboarding: %v", err)
+	}
+	raw, err := os.ReadFile(cpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"existing": "keep"`) || !strings.Contains(string(raw), `"bigId": 9007199254740993123`) || !strings.Contains(string(raw), `"theme": "dark"`) || !strings.Contains(string(raw), `"hasCompletedOnboarding": true`) {
+		t.Fatalf("unexpected .claude.json: %s", raw)
+	}
+
+	// Effective config dir wins over cand.home: CLAUDE_CONFIG_DIR gets written; default primary does not write cand.home.
+	claudeBin := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(claudeBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	primaryHome, cfgHome := t.TempDir(), t.TempDir()
+	if _, _, err := buildGuardianLaunch(
+		&GuardianConfig{Enabled: true, Engine: "claude", Command: claudeBin},
+		resolvedGuardianCandidate{primary: true, engine: "claude", command: claudeBin, home: primaryHome},
+		nil, "", false, "n252", "/c", "", "a", "s", nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(primaryHome, ".claude.json")); !os.IsNotExist(err) {
+		t.Fatalf("default primary launch should not write cand.home/.claude.json (err=%v)", err)
+	}
+	if _, _, err := buildGuardianLaunch(
+		&GuardianConfig{Enabled: true, Engine: "claude", Command: claudeBin},
+		resolvedGuardianCandidate{primary: true, engine: "claude", command: claudeBin, home: primaryHome, env: map[string]string{"CLAUDE_CONFIG_DIR": cfgHome}},
+		nil, "", false, "n252", "/c", "", "a", "s", nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cfgHome, ".claude.json")); err != nil {
+		t.Fatalf("effective CLAUDE_CONFIG_DIR/.claude.json missing: %v", err)
+	}
+	// Invalid JSON must return error and not overwrite file.
+	badDir := t.TempDir()
+	badPath := filepath.Join(badDir, ".claude.json")
+	if err := os.WriteFile(badPath, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureClaudeGuardianOnboarding(badDir); err == nil {
+		t.Fatalf("expected error on invalid .claude.json")
+	}
+	if got, _ := os.ReadFile(badPath); string(got) != "{bad" {
+		t.Fatalf("invalid .claude.json was overwritten: %q", got)
+	}
 }
 
 func TestGuardianDegradesOnAPIBlockedAndRecoversWithoutRespawn(t *testing.T) {
