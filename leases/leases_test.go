@@ -115,6 +115,26 @@ func TestSelfFenceDeadline(t *testing.T) {
 	}
 }
 
+func TestRenewShortensSelfFenceDeadline(t *testing.T) {
+	dir := t.TempDir()
+	m, err := leases.Open(dir, filepath.Join(dir, "results"), leases.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	sent := time.Now()
+	je := proto.JobEpoch{JobID: "gate-ttlshrink", LeaseEpoch: 1}
+	if err := m.Add(grant(je.JobID, je.LeaseEpoch), proto.SignedGrant{}, "b", nil, sent, 90*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	renewed := sent.Add(time.Second)
+	m.Renew(je, renewed, 15*time.Second)
+	running, _ := m.Snapshot()
+	if len(running) != 1 || !running[0].Deadline.Equal(renewed.Add(10*time.Second)) {
+		t.Fatalf("after 90s -> 15s renewal: %+v, want fence 10s after renewing beat", running)
+	}
+}
+
 // NB4: a self-fence SIGKILLs a group that ignores SIGTERM within
 // EffectiveSelfFenceGrace of the deadline, inside EffectiveSelfFenceMargin, even
 // when the configured grace (the 10 s default) would reach the primary's expiry.

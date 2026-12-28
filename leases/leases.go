@@ -469,9 +469,8 @@ func (m *Manager) Renew(je proto.JobEpoch, beatSent time.Time, ttl time.Duration
 	defer m.mu.Unlock()
 	if l, ok := m.leases[key{je.JobID, je.LeaseEpoch}]; ok && l.State == Running && !l.killing {
 		l.ttl = ttl
-		if d := beatSent.Add(ttl - EffectiveSelfFenceMargin(ttl)); d.After(l.deadline) {
-			l.deadline = d
-		}
+		// The latest renewal replaces the prior TTL, even when it expires sooner.
+		l.deadline = beatSent.Add(ttl - EffectiveSelfFenceMargin(ttl))
 		m.poke()
 	}
 }

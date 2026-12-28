@@ -57,8 +57,7 @@ func (Namespace) Isolated() bool { return true }
 // Supported reports whether this build has the namespace launcher.
 func Supported() bool { return true }
 
-// Start re-executes the daemon as `sandbox-init` in a new user and mount
-// namespace and hands it the plan.
+// Start launches a supervised sandbox-init and hands it the plan.
 func (n Namespace) Start(ctx context.Context, plan *Plan, stdout, stderr io.Writer) (*Process, error) {
 	if err := plan.Validate(); err != nil {
 		return nil, err
@@ -84,38 +83,16 @@ func (n Namespace) Start(ctx context.Context, plan *Plan, stdout, stderr io.Writ
 	if exe == "" {
 		exe = helperExecutable
 	}
-	uid, gid := os.Getuid(), os.Getgid()
-	cmd := &exec.Cmd{
-		Path:       exe,
-		Args:       []string{"spawn-node", helperSubcommand},
-		Env:        helperEnv(),
-		Stdout:     stdout,
-		Stderr:     stderr,
-		ExtraFiles: []*os.File{planR, statusW}, // fd 3, fd 4
-		WaitDelay:  waitDelay,
-		SysProcAttr: &syscall.SysProcAttr{
-			// A new IPC namespace: the gate (its ephemeral PG16's System V
-			// and POSIX shared memory) never meets the host's.
-			Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWIPC,
-			UidMappings:                []syscall.SysProcIDMap{{ContainerID: uid, HostID: uid, Size: 1}},
-			GidMappings:                []syscall.SysProcIDMap{{ContainerID: gid, HostID: gid, Size: 1}},
-			GidMappingsEnableSetgroups: false, // writes "deny" to /proc/<pid>/setgroups
-			AmbientCaps:                []uintptr{capSysAdmin, capSetpcap},
-			Setpgid:                    true,
-			Pdeathsig:                  syscall.SIGKILL,
-		},
-	}
-	if err := cmd.Start(); err != nil {
-		planR.Close()
-		planW.Close()
-		statusR.Close()
-		statusW.Close()
-		return nil, fmt.Errorf("sandbox: start helper: %w", err)
-	}
+	cmd, pid, err := startSupervisor(exe, planR, statusW, stdout, stderr)
 	planR.Close()
 	statusW.Close()
+	if err != nil {
+		planW.Close()
+		statusR.Close()
+		return nil, fmt.Errorf("sandbox: start helper: %w", err)
+	}
 	p := newProcess()
-	p.setPid(cmd.Process.Pid)
+	p.setPid(pid)
 	go func() {
 		planW.Write(planJSON)
 		planW.Close()
@@ -130,7 +107,11 @@ func (n Namespace) Start(ctx context.Context, plan *Plan, stdout, stderr io.Writ
 		werr := cmd.Wait()
 		st := <-statusCh
 		o, ok := parseStatus(st)
-		if sig, killed := signalOf(cmd.ProcessState); killed {
+		sig, killed := signalOf(cmd.ProcessState)
+		if code := cmd.ProcessState.ExitCode(); code > 128 {
+			sig, killed = code-128, true // supervisor relays the helper's wait status
+		}
+		if killed {
 			// The helper itself died (the group was killed): its last
 			// status line says whether the gate had started.
 			o.Signal, o.ExitCode = &sig, nil
@@ -141,6 +122,113 @@ func (n Namespace) Start(ctx context.Context, plan *Plan, stdout, stderr io.Writ
 		p.finish(o)
 	}()
 	return p, nil
+}
+
+// Keep a per-job subreaper outside the group the lease manager signals. The
+// PID returned to callers must still be the namespace helper's: it names
+// both the process group to kill and the mount namespace the watchdog reads.
+const supervisorEnv = "SPAWN_NODE_SANDBOX_SUPERVISOR"
+
+func startSupervisor(exe string, plan, status *os.File, stdout, stderr io.Writer) (*exec.Cmd, int, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer r.Close()
+	cmd := &exec.Cmd{
+		Path: exe, Args: []string{"spawn-node", helperSubcommand},
+		Env: append(helperEnv(), supervisorEnv+"=1"), ExtraFiles: []*os.File{plan, status, w},
+		Stdout: stdout, Stderr: stderr, WaitDelay: waitDelay,
+		SysProcAttr: &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM},
+	}
+	err = cmd.Start()
+	w.Close()
+	if err != nil {
+		return nil, 0, err
+	}
+	msg, err := io.ReadAll(io.LimitReader(r, 4096))
+	if pid, parseErr := strconv.Atoi(string(msg)); err == nil && parseErr == nil && pid > 1 {
+		return cmd, pid, nil
+	}
+	// On an incomplete handshake the helper could still be waiting for its
+	// plan. Ask the supervisor to clean it up before waiting for the error.
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	werr := cmd.Wait()
+	return nil, 0, fmt.Errorf("supervisor startup: %q (read: %v, wait: %v)", msg, err, werr)
+}
+
+// runSupervisor is single-job: no other job's children can be adopted or
+// waited for here. It never receives the job group's TERM/KILL. A TERM from
+// the daemon's death, however, must also tear the job down.
+func runSupervisor() int {
+	ready := os.NewFile(5, "helper-pid")
+	plan, status := os.NewFile(planFD, "plan"), os.NewFile(statusFD, "status")
+	syscall.CloseOnExec(5)
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	if err := enableChildSubreaper(); err != nil {
+		fmt.Fprint(ready, err)
+		return 1
+	}
+	uid, gid := os.Getuid(), os.Getgid()
+	cmd := &exec.Cmd{
+		Path: helperExecutable, Args: []string{"spawn-node", helperSubcommand},
+		Env: helperEnv(), ExtraFiles: []*os.File{plan, status}, Stdout: os.Stdout, Stderr: os.Stderr,
+		SysProcAttr: &syscall.SysProcAttr{
+			Cloneflags:                 syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWIPC,
+			UidMappings:                []syscall.SysProcIDMap{{ContainerID: uid, HostID: uid, Size: 1}},
+			GidMappings:                []syscall.SysProcIDMap{{ContainerID: gid, HostID: gid, Size: 1}},
+			GidMappingsEnableSetgroups: false, AmbientCaps: []uintptr{capSysAdmin, capSetpcap},
+			Setpgid: true, Pdeathsig: syscall.SIGKILL,
+		},
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprint(ready, err)
+		return 1
+	}
+	plan.Close()
+	status.Close()
+	if _, err := fmt.Fprint(ready, cmd.Process.Pid); err != nil {
+		_ = cmd.Process.Kill()
+	}
+	ready.Close()
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-term:
+			_ = cmd.Process.Kill()
+		case <-done:
+		}
+	}()
+	_ = cmd.Wait()
+	close(done)
+	reapAdoptedChildren()
+	if sig, killed := signalOf(cmd.ProcessState); killed {
+		return 128 + sig
+	}
+	return cmd.ProcessState.ExitCode()
+}
+
+// Once the helper is reaped, kill only our own direct children. Each killed
+// generation reparents the next to us. ECHILD, not a /proc snapshot or a
+// grace timer, is the completion barrier before the slot can be refunded.
+func reapAdoptedChildren() {
+	for {
+		pid, err := syscall.Wait4(-1, nil, syscall.WNOHANG|syscall.WALL, nil)
+		if err == syscall.ECHILD {
+			return
+		}
+		if pid > 0 || err == syscall.EINTR {
+			continue
+		}
+		self := os.Getpid()
+		for _, child := range scanDescendants(self) {
+			if child.ppid == self {
+				_ = syscall.Kill(child.pid, syscall.SIGKILL)
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func helperEnv() []string {
@@ -157,6 +245,9 @@ func helperEnv() []string {
 // It returns the helper's exit status.
 func RunInit() int {
 	runtime.LockOSThread()
+	if os.Getenv(supervisorEnv) == "1" {
+		return runSupervisor()
+	}
 	// Nothing the gate starts may inherit the plan or the status pipe.
 	syscall.CloseOnExec(planFD)
 	syscall.CloseOnExec(statusFD)
