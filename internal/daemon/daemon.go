@@ -372,7 +372,7 @@ func Run(ctx context.Context, o Options) error {
 		for _, r := range roots {
 			node = append(node, filepath.Join(r, "spawn-node"))
 		}
-		creds := agentexec.MaskSet{Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR")}.Masks()
+		creds := agentexec.MaskSet{NodeRoot: o.Root, Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"), GatewayKeyFile: strings.TrimSpace(os.Getenv("SPAWN_NODE_GATEWAY_KEY_FILE"))}.Masks()
 		return engineHomeConflict(c.AgentEngineHomes, node, c.ForbidReadablePaths, creds)
 	}
 	if c.AutoDiscoverLocalProfiles {
@@ -492,10 +492,11 @@ func Run(ctx context.Context, o Options) error {
 		scratch = c.L1Roots[0]
 	}
 	baseMasks := agentexec.MaskSet{
-		StateDir: st.Dir, CAS: store.Root, D6CAS: filepath.Join(o.Root, "d6-cas"), Results: n.results, AgentRoot: agentWorkRoot, ReposDir: filepath.Join(o.Root, "repos"),
+		NodeRoot: o.Root, StateDir: st.Dir, CAS: store.Root, D6CAS: filepath.Join(o.Root, "d6-cas"), Results: n.results, AgentRoot: agentWorkRoot, ReposDir: filepath.Join(o.Root, "repos"),
 		GateJobs: filepath.Join(workRoot, "w"), ConfigFile: o.ConfigPath, ForbidReadable: c.ForbidReadablePaths,
 		Home: home, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
-		HerdrSocket: c.HerdrSocket, KeepAgentSocket: keepSocket, Environ: os.Environ(),
+		GatewayKeyFile: strings.TrimSpace(os.Getenv("SPAWN_NODE_GATEWAY_KEY_FILE")),
+		HerdrSocket:    c.HerdrSocket, KeepAgentSocket: keepSocket, Environ: os.Environ(),
 	}
 	n.noteEngineHomes(c.AgentEngineHomes, canon)
 	n.activeHomes = engineHomeForms(canon)

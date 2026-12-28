@@ -379,3 +379,93 @@ func TestJailFormerRoots(t *testing.T) {
 		}
 	}
 }
+
+// Audit 51: the agent jail masks the remaining host credentials and node
+// private state: ~/.spawn-node/agy-homes and <root>/agy-homes, <root>/guardian,
+// cargo credential files (also under a custom CARGO_HOME), the runtime
+// dir's spawn/credentials, the spawn-rsi data stores (also under a custom
+// XDG_DATA_HOME), and the configured gateway key file, without over-masking
+// toolchains or any whole home/state directory.
+func TestMaskSetHostCredentialAndNodeStateMasks(t *testing.T) {
+	const home, root = "/home/u", "/data/spawn-node"
+	uid := strconv.Itoa(os.Getuid())
+	env := []string{
+		"HOME=" + home,
+		"CARGO_HOME=/opt/cargo-custom",
+		"XDG_RUNTIME_DIR=/run/custom-rt",
+		"XDG_DATA_HOME=/srv/xdg-data",
+	}
+	m := MaskSet{NodeRoot: root, StateDir: root + "/state", Home: home,
+		GatewayKeyFile: "/secrets/gw.pk8", Environ: env}.Masks()
+	want := []string{
+		filepath.Join(home, ".spawn-node", "agy-homes"),
+		filepath.Join(root, "agy-homes"),
+		filepath.Join(root, "guardian"),
+		filepath.Join(home, ".cargo", "credentials"),
+		filepath.Join(home, ".cargo", "credentials.toml"),
+		"/opt/cargo-custom/credentials",
+		"/opt/cargo-custom/credentials.toml",
+		"/run/user/" + uid + "/spawn",
+		"/run/user/" + uid + "/credentials",
+		"/run/custom-rt/spawn",
+		"/run/custom-rt/credentials",
+		filepath.Join(home, ".local", "share", "spawn-rsi", "cas"),
+		filepath.Join(home, ".local", "share", "spawn-rsi", "node-artifacts"),
+		filepath.Join(home, ".local", "share", "spawn-rsi", "node-results"),
+		"/srv/xdg-data/spawn-rsi/cas",
+		"/srv/xdg-data/spawn-rsi/node-artifacts",
+		"/srv/xdg-data/spawn-rsi/node-results",
+		"/secrets/gw.pk8",
+	}
+	for _, w := range want {
+		if n := countString(m, w); n != 1 {
+			t.Errorf("Masks lacks %s once (count=%d): %v", w, n, m)
+		}
+	}
+	for _, keep := range []string{
+		home, root,
+		filepath.Join(home, ".cargo"),
+		filepath.Join(home, ".cargo", "bin"),
+		filepath.Join(home, ".cargo", "registry"),
+		filepath.Join(home, ".cargo", "git"),
+		filepath.Join(home, ".cargo", "config.toml"),
+		"/opt/cargo-custom",
+		"/opt/cargo-custom/bin",
+		filepath.Join(home, ".spawn-node"),
+		filepath.Join(home, ".local", "share"),
+		filepath.Join(home, ".local", "share", "spawn-rsi"),
+	} {
+		if slices.Contains(m, keep) {
+			t.Errorf("Masks hides %s too broadly: %v", keep, m)
+		}
+	}
+	// CARGO_HOME=~/.cargo, XDG_RUNTIME_DIR=/run/user/<uid>,
+	// XDG_DATA_HOME=~/.local/share and the default node root add no duplicates.
+	defRoot := filepath.Join(home, ".spawn-node")
+	dup := MaskSet{NodeRoot: defRoot, Home: home, Environ: []string{
+		"HOME=" + home,
+		"CARGO_HOME=" + filepath.Join(home, ".cargo"),
+		"XDG_RUNTIME_DIR=/run/user/" + uid,
+		"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
+	}}.Masks()
+	for _, w := range []string{
+		filepath.Join(home, ".spawn-node", "agy-homes"),
+		filepath.Join(defRoot, "guardian"),
+		filepath.Join(home, ".cargo", "credentials"),
+		filepath.Join(home, ".cargo", "credentials.toml"),
+		"/run/user/" + uid + "/spawn",
+		"/run/user/" + uid + "/credentials",
+		filepath.Join(home, ".local", "share", "spawn-rsi", "cas"),
+	} {
+		if n := countString(dup, w); n != 1 {
+			t.Errorf("dedup %s count=%d, want 1: %v", w, n, dup)
+		}
+	}
+	// The node root is inferred from the MaskSet paths when NodeRoot is empty.
+	inf := MaskSet{StateDir: "/node/state", Home: "/h"}.Masks()
+	for _, w := range []string{"/node/guardian", "/node/agy-homes"} {
+		if !slices.Contains(inf, w) {
+			t.Errorf("inferred root lacks %s: %v", w, inf)
+		}
+	}
+}

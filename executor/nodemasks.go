@@ -15,6 +15,7 @@ import (
 // target-cache around a bound target seed by expandRootMasks.
 var nodeRootMaskSubdirs = []string{
 	"state", "cas", "d6-cas", "results", "raw-archive", "agent-work", "target-cache", "controllers", "repos",
+	"guardian", "agy-homes",
 }
 
 func nodeRootMaskPaths(root string) []string {

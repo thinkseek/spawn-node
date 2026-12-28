@@ -200,3 +200,49 @@ func countString(xs []string, want string) int {
 	}
 	return n
 }
+
+// Audit 51: nodeRootMaskSubdirs (gate + prewarm SSOT) and
+// gateSensitiveMasksFor cover <root>/guardian and <root>/agy-homes (and
+// d6-cas) for a custom root and for the default ~/.spawn-node root, which
+// is still masked by its sensitive subdirectories rather than whole.
+func TestGateMasksNodeRootGuardianAndAgyHomes(t *testing.T) {
+	for _, sub := range []string{"guardian", "d6-cas", "agy-homes"} {
+		if !slices.Contains(nodeRootMaskSubdirs, sub) {
+			t.Errorf("nodeRootMaskSubdirs lacks %s: %v", sub, nodeRootMaskSubdirs)
+		}
+	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"guardian", "d6-cas", "agy-homes"} {
+		if err := os.MkdirAll(filepath.Join(root, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	masks := gateSensitiveMasksFor(Config{Home: home, Root: root}, "", "", "", "", "", nil)
+	for _, sub := range []string{"guardian", "d6-cas", "agy-homes"} {
+		if want := filepath.Join(root, sub); !slices.Contains(masks, want) {
+			t.Errorf("gateSensitiveMasksFor lacks %s: %v", want, masks)
+		}
+	}
+	defHome := filepath.Join(home, ".spawn-node")
+	for _, sub := range []string{"guardian", "d6-cas", "agy-homes"} {
+		if err := os.MkdirAll(filepath.Join(defHome, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dm := gateSensitiveMasksFor(Config{Home: home, Root: defHome}, "", "", "", "", "", nil)
+	if slices.Contains(dm, defHome) {
+		t.Errorf("default ~/.spawn-node masked whole: %v", dm)
+	}
+	for _, sub := range []string{"guardian", "d6-cas", "agy-homes"} {
+		if want := filepath.Join(defHome, sub); !slices.Contains(dm, want) {
+			t.Errorf("default-root gate masks lack %s: %v", want, dm)
+		}
+	}
+}
