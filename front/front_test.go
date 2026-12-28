@@ -413,6 +413,26 @@ func TestStreamHubDownstreamReadyCursorAndExplicitZeroResync(t *testing.T) {
 		t.Fatalf("expected latest_event_id:100 in ready frame, got: %s", got)
 	}
 
+	// Pending replay events <= subscriber's after cursor (99, 100) must be filtered out;
+	// only event 101 should reach the ?after=100 subscriber.
+	hub.IngestMessage(upstreamMsg{Type: "event", ID: 99, EventName: "e", RecordedAtMs: 990})
+	hub.IngestMessage(upstreamMsg{Type: "event", ID: 100, EventName: "e", RecordedAtMs: 1000})
+	hub.IngestMessage(upstreamMsg{Type: "event", ID: 101, EventName: "e", RecordedAtMs: 1010})
+	var nextFrame strings.Builder
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextFrame.WriteString(line)
+		if strings.HasPrefix(line, "data: ") {
+			break
+		}
+	}
+	if strings.Contains(nextFrame.String(), "id: 99\n") || strings.Contains(nextFrame.String(), "id: 100\n") || !strings.Contains(nextFrame.String(), "id: 101\n") {
+		t.Fatalf("expected only event 101 for ?after=100 subscriber, got: %s", nextFrame.String())
+	}
+
 	// 2. Explicit JSON resync to latest_id=0 resets cursor so next reconnect uses tail=500.
 	var mu sync.Mutex
 	var queries []string

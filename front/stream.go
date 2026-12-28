@@ -102,6 +102,7 @@ type RingEvent struct {
 type sseSubscriber struct {
 	ch     chan []byte
 	closed bool
+	minID  uint64
 }
 
 // StreamHub fans out upstream `GET /ipc/v1/events` NDJSON events over an
@@ -371,6 +372,7 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 				continue
 			}
 			if resyncBytes != nil {
+				sub.minID = 0
 				if !trySendNonBlocking(sub, resyncBytes) {
 					sub.closed = true
 					close(sub.ch)
@@ -378,13 +380,17 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 					dropped = append(dropped, sub)
 					continue
 				}
+			} else if sub.minID > 0 && msg.ID <= sub.minID {
+				continue
 			}
 			if !trySendNonBlocking(sub, wire) {
 				sub.closed = true
 				close(sub.ch)
 				delete(h.subscribers, sub)
 				dropped = append(dropped, sub)
+				continue
 			}
+			sub.minID = msg.ID
 		}
 		h.mu.Unlock()
 		_ = dropped
@@ -426,10 +432,15 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 			h.cursorTsMs = 0
 			h.lastRecorded = 0
 		}
+		var resetMinID uint64
+		if msg.hasLatestID || msg.LatestID > 0 {
+			resetMinID = msg.LatestID
+		}
 		for sub := range h.subscribers {
 			if sub.closed {
 				continue
 			}
+			sub.minID = resetMinID
 			if !trySendNonBlocking(sub, wire) {
 				sub.closed = true
 				close(sub.ch)
@@ -640,7 +651,7 @@ func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent,
 	if h.closed {
 		return nil, "", 0, nil
 	}
-	sub := &sseSubscriber{ch: make(chan []byte, ClientBufferSize)}
+	sub := &sseSubscriber{ch: make(chan []byte, ClientBufferSize), minID: h.latestID}
 	h.subscribers[sub] = struct{}{}
 
 	if !hasCursor {
@@ -660,6 +671,7 @@ func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent,
 		if c < h.ringBaseID || (h.tailTruncated && c < h.latestID) {
 			return nil, "behind", h.latestID, sub
 		}
+		sub.minID = c
 		return nil, "", h.latestID, sub
 	}
 
@@ -675,11 +687,13 @@ func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent,
 		return nil, "behind", h.latestID, sub
 	}
 
+	sub.minID = c
 	var out []RingEvent
 	for i := 0; i < h.ringCount; i++ {
 		ev := h.ring[(h.ringStart+i)%len(h.ring)]
 		if ev.ID > c {
 			out = append(out, ev)
+			sub.minID = ev.ID
 		}
 	}
 	return out, "", h.latestID, sub
