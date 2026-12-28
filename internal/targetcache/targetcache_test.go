@@ -393,3 +393,30 @@ func TestPreservesMtimeAndPermissions(t *testing.T) {
 	modeIs(t, filepath.Join(EntryDir(cache, key), "debug/deps/libserde-"+tpHash+".rlib"), 0o444)
 	modeIs(t, filepath.Join(EntryDir(cache, key), "debug/deps/serde-"+tpHash+".d"), 0o444)
 }
+
+// CommitStaged validates the key and the stage path before it schedules
+// any removal: an invalid key or a stage reached through a symlink must
+// never delete a directory outside the cache.
+func TestCommitStagedRejectsInvalidKeyAndSymlinkStage(t *testing.T) {
+	root := t.TempDir()
+	victim := filepath.Join(root, "victim")
+	keep := filepath.Join(victim, "keep", "secret")
+	fatal(t, os.MkdirAll(filepath.Dir(keep), 0o700))
+	fatal(t, os.WriteFile(keep, []byte("keep"), 0o600))
+	cache := filepath.Join(root, "cache")
+	fatal(t, os.MkdirAll(cache, 0o755))
+	if ok, err := CommitStaged(cache, "../evil", victim); ok || err == nil {
+		t.Fatalf("invalid key: ok=%v err=%v", ok, err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("invalid key removed the victim: %v", err)
+	}
+	link := filepath.Join(root, "link")
+	fatal(t, os.Symlink(victim, link))
+	if ok, err := CommitStaged(cache, "0123456789abcdef0123456789abcdef", filepath.Join(link, "keep")); ok || err == nil {
+		t.Fatalf("symlinked stage path: ok=%v err=%v", ok, err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("symlinked stage path removed the victim: %v", err)
+	}
+}
