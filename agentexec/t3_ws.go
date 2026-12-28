@@ -656,10 +656,14 @@ func applyT3ThreadPatch(cur *t3ThreadEntry, patch map[string]json.RawMessage, lo
 			}
 		}
 	}
-	if raw, ok := patch["blockedOnThreadWait"]; ok && !jsonRawIsNull(raw) {
-		var v bool
-		if json.Unmarshal(raw, &v) == nil {
-			cur.BlockedOnThreadWait = v
+	if raw, ok := patch["blockedOnThreadWait"]; ok {
+		if jsonRawIsNull(raw) {
+			cur.BlockedOnThreadWait = false
+		} else {
+			var v bool
+			if json.Unmarshal(raw, &v) == nil {
+				cur.BlockedOnThreadWait = v
+			}
 		}
 	}
 	if raw, ok := patch["latestVisibleMessage"]; ok {

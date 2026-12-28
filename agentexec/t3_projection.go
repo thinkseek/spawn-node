@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -265,6 +266,59 @@ func t3RunLess(a, b string, runOrder map[string]int) (less, decided bool) {
 		return na < nb, true
 	}
 	return false, false
+}
+
+func t3NotificationMatchesSyntheticID(id string, syntheticMsgIDs map[string]bool) bool {
+	if id == "" {
+		return false
+	}
+	if syntheticMsgIDs[id] {
+		return true
+	}
+	rem, ok := strings.CutPrefix(id, "turn-item:message:")
+	if !ok {
+		return false
+	}
+	if syntheticMsgIDs[rem] {
+		return true
+	}
+	if dec, err := url.PathUnescape(rem); err == nil && syntheticMsgIDs[dec] {
+		return true
+	}
+	return false
+}
+
+func extractBalancedDelegatedTitle(line string) string {
+	idx := strings.Index(strings.ToLower(line), "delegated-task:")
+	if idx < 0 {
+		return ""
+	}
+	s := line[idx:]
+	endTok := strings.IndexAny(s, " \t")
+	if endTok < 0 {
+		return ""
+	}
+	rest := strings.TrimLeft(s[endTok:], " \t")
+	if !strings.HasPrefix(rest, "(") {
+		return ""
+	}
+	depth := 0
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return strings.TrimSpace(rest[1:i])
+			}
+		}
+	}
+	trimmed := rest[1:]
+	if cut := strings.Index(trimmed, " in child thread"); cut >= 0 {
+		trimmed = trimmed[:cut]
+	}
+	return strings.TrimSpace(trimmed)
 }
 
 func classifySyntheticT3Message(m *t3ThreadMessage) bool {
@@ -545,6 +599,12 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			if msgs[i].Title == "" {
 				for _, ln := range strings.Split(strings.TrimSpace(msgs[i].Text), "\n") {
 					if t := strings.TrimSpace(ln); t != "" {
+						if msgs[i].Kind == "delegated_completion" || strings.Contains(strings.ToLower(t), "delegated-task:") {
+							if title := extractBalancedDelegatedTitle(t); title != "" {
+								msgs[i].Title = t3Scrub(title, 200)
+								break
+							}
+						}
 						msgs[i].Title = t3Scrub(t, 140)
 						break
 					}
@@ -789,7 +849,7 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			case "system_notice":
 				wi.Detail = t3ScrubMarkdown(ti.Message, 2048)
 			case "notification":
-				if ti.ID != "" && syntheticMsgIDs[ti.ID] {
+				if t3NotificationMatchesSyntheticID(ti.ID, syntheticMsgIDs) {
 					continue
 				}
 				if wi.Title == "" {

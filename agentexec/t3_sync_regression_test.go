@@ -127,12 +127,25 @@ func TestT3ShellEventDoesNotClobberActiveRunOnSubItemCompletion(t *testing.T) {
 		"patch": map[string]any{
 			"runningSubagentCount": 0,
 			"activityRunStatus":    nil,
+			"blockedOnThreadWait":  true,
 		},
 	})
 	c.applyShellChunks([]json.RawMessage{clearRaw}, func() {})
 	th, _ = c.cachedThread("th-1")
-	if th.Status != "idle" {
-		t.Fatalf("clearing subagents should transition to idle, got %+v", th)
+	if th.Status != "running" || !th.BlockedOnThreadWait {
+		t.Fatalf("blockedOnThreadWait=true should keep status=running, got %+v", th)
+	}
+	unblockRaw, _ := json.Marshal(map[string]any{
+		"kind":     "thread.patched",
+		"threadId": "th-1",
+		"patch": map[string]any{
+			"blockedOnThreadWait": nil,
+		},
+	})
+	c.applyShellChunks([]json.RawMessage{unblockRaw}, func() {})
+	th, _ = c.cachedThread("th-1")
+	if th.BlockedOnThreadWait || th.Status != "idle" {
+		t.Fatalf("clearing blockedOnThreadWait with null should reset to false/idle, got %+v", th)
 	}
 
 	time.Sleep(350 * time.Millisecond)
@@ -163,11 +176,15 @@ func TestT3ProjectionChronologicalOrderAndSyntheticClassification(t *testing.T) 
 			map[string]any{"id": "a3", "role": "assistant", "runId": "run:thread:th-order:ordinal:3", "text": "Reply 3 interim", "createdAt": "2026-12-28T06:59:25Z"},
 			map[string]any{"id": "u1", "role": "user", "runId": "run:thread:th-order:ordinal:1", "text": "User prompt 1", "createdAt": "2026-12-28T06:53:12Z", "createdBy": "user"},
 			map[string]any{"id": "n2", "role": "user", "runId": "run:thread:th-order:ordinal:2", "text": "Background task completed.", "createdAt": "2026-12-28T06:57:53Z", "createdBy": "agent", "notification": map[string]any{"kind": "task"}},
+			map[string]any{"id": "message:pr-watch:060abf2f-5644-4803-a112-d586e54a537b", "role": "user", "runId": "run:thread:th-order:ordinal:2", "text": "PR watch event", "createdAt": "2026-12-28T06:57:54Z", "createdBy": "agent", "notification": map[string]any{"kind": "pr"}},
+			map[string]any{"id": "message:thread:mcp%3Alaunch%3Aabc:ordinal:9:f1d7", "role": "user", "runId": "run:thread:th-order:ordinal:3", "text": "Delegated task node:delegated-task:command%3Amcp%3A182e%3Adelegate-task%3Averify (Tier A Vote (Seed Dev) for PR #1828 (#1644 nested checkout)) in child thread thread:x [completed]:\nOK", "createdAt": "2026-12-28T06:59:02Z", "createdBy": "agent", "delegatedCompletion": map[string]any{"taskId": "t0"}},
 			map[string]any{"id": "d3", "role": "user", "runId": "run:thread:th-order:ordinal:3", "text": "Delegated task output dump", "createdAt": "2026-12-28T06:59:03Z", "createdBy": "agent", "delegatedCompletion": map[string]any{"taskId": "t1"}},
 			map[string]any{"id": "s3", "role": "user", "runId": "run:thread:th-order:ordinal:3", "text": "Run periodic patrol", "createdAt": "2026-12-28T06:59:04Z", "createdBy": "agent", "scheduledTaskId": "sched-1"},
 		},
 		"turnItems": []any{
 			map[string]any{"id": "n2", "runId": "run:thread:th-order:ordinal:2", "type": "notification", "status": "completed", "summary": "Background activity updated", "startedAt": "2026-12-28T06:57:53Z"},
+			map[string]any{"id": "turn-item:message:message%3Apr-watch%3A060abf2f-5644-4803-a112-d586e54a537b", "runId": "run:thread:th-order:ordinal:2", "type": "notification", "status": "completed", "summary": "PR watch notice", "startedAt": "2026-12-28T06:57:54Z"},
+			map[string]any{"id": "turn-item:message:message%3Athread%3Amcp%253Alaunch%253Aabc%3Aordinal%3A9%3Af1d7", "runId": "run:thread:th-order:ordinal:3", "type": "notification", "status": "completed", "summary": "Delegated notice", "startedAt": "2026-12-28T06:59:02Z"},
 			map[string]any{"id": "w2", "runId": "run:thread:th-order:ordinal:3", "type": "command_execution", "status": "running", "title": "Running e2e", "startedAt": "2026-12-28T06:59:55Z"},
 			map[string]any{"id": "w1", "runId": "run:thread:th-order:ordinal:3", "type": "dynamic_tool", "status": "completed", "title": "Read file", "startedAt": "2026-12-28T06:59:07Z"},
 		},
@@ -194,7 +211,7 @@ func TestT3ProjectionChronologicalOrderAndSyntheticClassification(t *testing.T) 
 	if err != nil {
 		t.Fatalf("GetThreadProjection err = %v", err)
 	}
-	wantIDs := []string{"u1", "a1", "n2", "a2", "d3", "s3", "a3"}
+	wantIDs := []string{"u1", "a1", "n2", "message:pr-watch:060abf2f-5644-4803-a112-d586e54a537b", "a2", "message:thread:mcp%3Alaunch%3Aabc:ordinal:9:f1d7", "d3", "s3", "a3"}
 	if len(resp.Messages) != len(wantIDs) {
 		t.Fatalf("messages len=%d (%+v), want %d", len(resp.Messages), resp.Messages, len(wantIDs))
 	}
@@ -209,13 +226,17 @@ func TestT3ProjectionChronologicalOrderAndSyntheticClassification(t *testing.T) 
 	if resp.Messages[2].Role != "system" || resp.Messages[2].Kind != "notification" || resp.Messages[2].Title != "Background activity updated" {
 		t.Fatalf("n2 misclassified: %+v", resp.Messages[2])
 	}
-	if resp.Messages[4].Role != "system" || resp.Messages[4].Kind != "delegated_completion" {
-		t.Fatalf("d3 misclassified: %+v", resp.Messages[4])
+	wantNestedTitle := "Tier A Vote (Seed Dev) for PR #1828 (#1644 nested checkout)"
+	if resp.Messages[5].Role != "system" || resp.Messages[5].Kind != "delegated_completion" || resp.Messages[5].Title != wantNestedTitle {
+		t.Fatalf("nested delegated title mismatch: got %+v, want %q", resp.Messages[5], wantNestedTitle)
 	}
-	if resp.Messages[5].Role != "system" || resp.Messages[5].Kind != "scheduled" {
-		t.Fatalf("s3 misclassified: %+v", resp.Messages[5])
+	if resp.Messages[6].Role != "system" || resp.Messages[6].Kind != "delegated_completion" {
+		t.Fatalf("d3 misclassified: %+v", resp.Messages[6])
 	}
-	// Duplicate notification turnItem n2 must be omitted; remaining workItems sorted chronologically.
+	if resp.Messages[7].Role != "system" || resp.Messages[7].Kind != "scheduled" {
+		t.Fatalf("s3 misclassified: %+v", resp.Messages[7])
+	}
+	// Duplicate notification turnItems (exact, percent-encoded, double-encoded) must be omitted.
 	if len(resp.WorkItems) != 2 || resp.WorkItems[0].ID != "w1" || resp.WorkItems[1].ID != "w2" {
 		t.Fatalf("workItems want [w1 w2], got %+v", resp.WorkItems)
 	}
