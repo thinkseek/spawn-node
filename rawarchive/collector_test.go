@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -216,5 +217,97 @@ func TestCollectorIncrementalAppendTruncationAndUploadRoundTrip(t *testing.T) {
 	p2, err := Open(sk, received[2].ct)
 	if err != nil || !bytes.Equal(p2, rewritten) || received[2].meta.Generation != 1 || received[2].meta.ByteOffset != 0 {
 		t.Fatalf("seg2 mismatch: err=%v gen=%d off=%d plain=%q", err, received[2].meta.Generation, received[2].meta.ByteOffset, p2)
+	}
+}
+
+// TestCollectorDetectsInPlaceGrowthOfSmallFile verifies HeadLen is persisted
+// alongside HeadSHA256 so rewriting a fully synced <4096-byte file in place
+// with a longer body bumps the generation and re-archives from offset 0
+// instead of appending only the new tail.
+func TestCollectorDetectsInPlaceGrowthOfSmallFile(t *testing.T) {
+	sk, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "sessions")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(srcDir, "small.jsonl")
+	first := []byte("{\"role\":\"user\",\"content\":\"small original\"}\n")
+	if err := os.WriteFile(path, first, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewArchiver(UploaderOptions{
+		StateDir: filepath.Join(root, "state"),
+		CellID:   "c0",
+		Config: &Config{
+			PublicKey:  sk.PublicKey().Encode(),
+			ExtraRoots: []ExtraRoot{{Path: srcDir, SourceKind: "t3_code", Engine: "claude"}},
+		},
+		SkipDefaultRoots: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if n := a.ScanOnce(ctx); n != 1 {
+		t.Fatalf("initial scan enqueued %d, want 1", n)
+	}
+	a.cursorMu.Lock()
+	var cur fileCursor
+	for _, c := range a.cursors {
+		cur = c
+	}
+	a.cursorMu.Unlock()
+	if cur.HeadLen != len(first) {
+		t.Fatalf("cursor HeadLen = %d, want %d", cur.HeadLen, len(first))
+	}
+
+	// Rewrite the same inode larger in place; prefix changes although size
+	// grew beyond the previously synced offset.
+	second := []byte("{\"role\":\"assistant\",\"content\":\"rewritten larger body with a different prefix than before\"}\n")
+	if err := os.WriteFile(path, second, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if n := a.ScanOnce(ctx); n != 1 {
+		t.Fatalf("rewrite scan enqueued %d, want 1", n)
+	}
+	ents, err := os.ReadDir(a.spoolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, e := range ents {
+		if !strings.HasSuffix(e.Name(), ".meta.json") {
+			continue
+		}
+		rawMeta, err := os.ReadFile(filepath.Join(a.spoolDir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var meta proto.RawSessionSegmentMeta
+		if err := json.Unmarshal(bytes.TrimSpace(rawMeta), &meta); err != nil {
+			t.Fatal(err)
+		}
+		if meta.Generation != 1 {
+			continue
+		}
+		found = true
+		if meta.ByteOffset != 0 || meta.PlainBytes != uint64(len(second)) {
+			t.Fatalf("gen1 meta offset=%d bytes=%d, want 0/%d", meta.ByteOffset, meta.PlainBytes, len(second))
+		}
+		ct, err := os.ReadFile(filepath.Join(a.spoolDir, strings.TrimSuffix(e.Name(), ".meta.json")+".srw1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain, err := Open(sk, ct)
+		if err != nil || !bytes.Equal(plain, second) {
+			t.Fatalf("gen1 plaintext mismatch: err=%v plain=%q", err, plain)
+		}
+	}
+	if !found {
+		t.Fatal("no generation 1 segment enqueued after in-place small-file growth")
 	}
 }

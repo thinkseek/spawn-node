@@ -127,7 +127,7 @@ func TestPrewarmMasksFollowSensitiveSymlink(t *testing.T) {
 func TestPrewarmMasksKeepAgentSpawnConfigAndRootSubdirs(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, "node-root")
-	for _, d := range []string{"state", "cas", "results", "raw-archive", "target-cache/gate"} {
+	for _, d := range []string{"state", "cas", "d6-cas", "results", "raw-archive", "target-cache/gate"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -152,6 +152,7 @@ func TestPrewarmMasksKeepAgentSpawnConfigAndRootSubdirs(t *testing.T) {
 		filepath.Dir(keepSock),
 		filepath.Join(root, "state"),
 		filepath.Join(root, "cas"),
+		filepath.Join(root, "d6-cas"),
 		filepath.Join(root, "results"),
 		filepath.Join(root, "raw-archive"),
 	} {

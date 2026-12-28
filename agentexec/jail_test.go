@@ -196,7 +196,7 @@ func TestJailArgv(t *testing.T) {
 }
 
 func TestMaskSet(t *testing.T) {
-	m := MaskSet{StateDir: "/d/state", CAS: "/d/cas", Results: "/d/results", AgentRoot: "/data01/spawn-node/agent",
+	m := MaskSet{StateDir: "/d/state", CAS: "/d/cas", D6CAS: "/d/d6-cas", Results: "/d/results", AgentRoot: "/data01/spawn-node/agent",
 		ReposDir:        "/data01/spawn-node/repos",
 		EngineHomeRoots: []string{"/data01/engine-homes"}, GateJobs: "/data01/work/w", ConfigFile: "/etc/spawn-node/config.json",
 		L1JobDirs:      []string{"/data02/spawn-node/gate", "/data02/spawn-node/agent"},
@@ -204,7 +204,7 @@ func TestMaskSet(t *testing.T) {
 		GatewayKeyFile: "/secrets/custom/node-gateway.pk8",
 		Environ:        []string{"SPAWN_NODE_GATEWAY_KEY_FILE=/secrets/env/node-gateway.pk8"},
 	}.Masks()
-	for _, want := range []string{"/d/state", "/d/cas", "/d/results", "/data01/spawn-node/agent", "/data01/spawn-node/repos",
+	for _, want := range []string{"/d/state", "/d/cas", "/d/d6-cas", "/d/results", "/data01/spawn-node/agent", "/data01/spawn-node/repos",
 		"/data01/engine-homes", "/data01/work/w",
 		"/data02/spawn-node/gate", "/data02/spawn-node/agent",
 		"/etc/spawn-node/config.json", "/data00/spawn-postgres", "/tmp", "/dev/shm", "/run/user/1000", "/home/tiger/.config/herdr",

@@ -58,24 +58,14 @@ const runUsage = `
 // runHook lets tests adjust the daemon's options.
 var runHook func(*daemon.Options)
 
+// runUpgradeConfigHook lets tests redirect auto-upgrade bookkeeping to a
+// temporary binary directory instead of the test binary's directory.
+var runUpgradeConfigHook func(*upgrade.Config)
+
 // runSignalSource lets tests inject SIGUSR1/SIGTERM deterministically.
 var runSignalSource = defaultRunSignalSource
 
 func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
-	// Auto-upgrade trial bookkeeping runs before flag parsing (spawn-node#26
-	// §4): increment the trial start counter and perform the 4th-start
-	// crash_loop rollback before any other code of this invocation. With no
-	// trial file this is a cheap no-op and leaves the daemon untouched.
-	upgLog := log.New(stderr, "spawn-node: ", log.LstdFlags|log.Lmsgprefix)
-	upg := upgrade.New(upgrade.Config{
-		CurrentSHA: buildinfo.SHA(),
-		Enabled:    upgrade.AutoEnabled(os.Getenv, os.Getenv("INVOCATION_ID")),
-		Logf:       upgLog.Printf,
-	})
-	if code := upg.Bootstrap(); code != 0 {
-		return code
-	}
-
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {} // -h/--help prints runUsage below; a bad flag says why
@@ -138,11 +128,34 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	}
 	st, err := identity.Open(filepath.Join(dir, "state"))
 	if err != nil {
+		if errors.Is(err, identity.ErrLocked) {
+			logger.Print(err)
+			return exitIdentityLocked
+		}
 		return fail(err)
 	}
 	defer st.Close()
 	if !st.HasPrimary() || !st.HasKey() {
 		return fail(errors.New("not enrolled: run spawn-node enroll first"))
+	}
+
+	// Auto-upgrade trial bookkeeping runs only for a real daemon start:
+	// flags and configuration parsed and the identity lock held, so
+	// --help, invalid flags, or a duplicate daemon never burn MaxStarts
+	// and trigger a false crash_loop rollback (spawn-node#26 §4). With no
+	// trial file this is a cheap no-op and leaves the daemon untouched.
+	upgLog := log.New(stderr, "spawn-node: ", log.LstdFlags|log.Lmsgprefix)
+	upgCfg := upgrade.Config{
+		CurrentSHA: buildinfo.SHA(),
+		Enabled:    upgrade.AutoEnabled(os.Getenv, os.Getenv("INVOCATION_ID")),
+		Logf:       upgLog.Printf,
+	}
+	if runUpgradeConfigHook != nil {
+		runUpgradeConfigHook(&upgCfg)
+	}
+	upg := upgrade.New(upgCfg)
+	if code := upg.Bootstrap(); code != 0 {
+		return code
 	}
 
 	drainCh := make(chan struct{})

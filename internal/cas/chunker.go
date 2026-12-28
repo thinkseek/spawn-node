@@ -231,7 +231,7 @@ func (s *Store) PutBlob(namespace string, r io.Reader) (StoredBlob, error) {
 	var total uint64
 	var chunks []ChunkRef
 
-	for valid > 0 {
+	for valid > 0 || !eof {
 		if !eof && valid < ChunkMax {
 			m, rerr := io.ReadFull(r, buf[valid:ChunkMax])
 			valid += m
@@ -242,6 +242,9 @@ func (s *Store) PutBlob(namespace string, r io.Reader) (StoredBlob, error) {
 			default:
 				return StoredBlob{}, rerr
 			}
+		}
+		if valid == 0 {
+			break // eof with nothing left: never emit an empty chunk
 		}
 		lookahead := valid
 		if lookahead > ChunkMax {

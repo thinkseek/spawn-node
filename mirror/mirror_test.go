@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -101,6 +103,91 @@ func TestWarmBasesAtMostFour(t *testing.T) {
 	os.WriteFile(filepath.Join(m.Dir, "spawn-warm-bases"), []byte(strings.Repeat(r.Base+"\n", 6)+strings.Repeat("1", 40)+"\n"), 0o600)
 	if wb := m.WarmBases(ctx); len(wb) != 4 {
 		t.Fatalf("cap: %v", wb)
+	}
+}
+
+// TestMarkWarmConcurrentNoLeakedRefs drives concurrent MarkWarm calls with
+// distinct commits behind a start barrier and verifies the warm file and
+// refs/spawn/warm/* refs stay in lockstep with at most MaxWarm entries.
+func TestMarkWarmConcurrentNoLeakedRefs(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	env := append(os.Environ(),
+		"GIT_AUTHOR_NAME=spawn", "GIT_AUTHOR_EMAIL=spawn@localhost", "GIT_AUTHOR_DATE=1795600000 +0000",
+		"GIT_COMMITTER_NAME=spawn", "GIT_COMMITTER_EMAIL=spawn@localhost", "GIT_COMMITTER_DATE=1795600000 +0000",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "HOME="+repoDir)
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit(repoDir, "init", "-q", "-b", "main")
+	runGit(repoDir, "config", "commit.gpgsign", "false")
+	const commitCount = 6
+	var commits []string
+	for i := 0; i < commitCount; i++ {
+		if err := os.WriteFile(filepath.Join(repoDir, "README"), []byte(fmt.Sprintf("rev %d\n", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(repoDir, "add", "README")
+		runGit(repoDir, "commit", "-q", "-m", fmt.Sprintf("commit %d", i))
+		commits = append(commits, runGit(repoDir, "rev-parse", "HEAD"))
+	}
+	bundle := filepath.Join(t.TempDir(), "all.bundle")
+	runGit(repoDir, "bundle", "create", bundle, "HEAD")
+	m, err := mirror.Open(ctx, filepath.Join(t.TempDir(), "repos"), "spawn", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Unbundle(ctx, bundle); err != nil {
+		t.Fatal(err)
+	}
+	warmRefs := func() []string {
+		t.Helper()
+		out := runGit("", "--git-dir="+m.Dir, "for-each-ref", "--format=%(refname)", "refs/spawn/warm/")
+		var refs []string
+		for _, line := range strings.Fields(out) {
+			refs = append(refs, strings.TrimPrefix(line, "refs/spawn/warm/"))
+		}
+		sort.Strings(refs)
+		return refs
+	}
+	for round := 0; round < 4; round++ {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, commitCount)
+		for _, c := range commits {
+			c := c
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if _, err := m.MarkWarm(ctx, c); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d MarkWarm: %v", round, err)
+		}
+		wb := m.WarmBases(ctx)
+		if len(wb) == 0 || len(wb) > mirror.MaxWarm {
+			t.Fatalf("round %d WarmBases = %v", round, wb)
+		}
+		sort.Strings(wb)
+		refs := warmRefs()
+		if strings.Join(wb, ",") != strings.Join(refs, ",") {
+			t.Fatalf("round %d warm list %v != warm refs %v", round, wb, refs)
+		}
 	}
 }
 

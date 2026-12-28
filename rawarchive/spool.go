@@ -33,6 +33,9 @@ const (
 	DefaultMaxSegmentsPerScan = 16
 	// DefaultUploadTimeout bounds one segment upload stall.
 	DefaultUploadTimeout = 60 * time.Second
+	// spoolOrphanGrace is how old an unmatched .srw1 or interrupted .tmp.*
+	// file must be before the spool reaper removes it.
+	spoolOrphanGrace = time.Hour
 )
 
 // Signer makes envelope-signed requests using the node's monotonic boot seq.
@@ -379,11 +382,15 @@ func (a *Archiver) Run(ctx context.Context) {
 // DrainSpoolOnce uploads queued encrypted segments in FIFO order until empty,
 // ctx cancels, or a transient failure requires backoff.
 func (a *Archiver) DrainSpoolOnce(ctx context.Context) int {
-	if a == nil || a.opts.Gateway == nil || a.opts.Signer == nil || len(a.opts.Primary) == 0 {
+	if a == nil {
 		return 0
 	}
 	entries, err := os.ReadDir(a.spoolDir)
 	if err != nil {
+		return 0
+	}
+	a.reapSpool(time.Now(), entries)
+	if a.opts.Gateway == nil || a.opts.Signer == nil || len(a.opts.Primary) == 0 {
 		return 0
 	}
 	var ids []string
@@ -402,8 +409,11 @@ func (a *Archiver) DrainSpoolOnce(ctx context.Context) int {
 		ctPath := filepath.Join(a.spoolDir, id+".srw1")
 		ok, stop := a.uploadSpoolItem(ctx, metaPath, ctPath)
 		if ok {
-			_ = os.Remove(metaPath)
+			// Remove ciphertext before metadata: a crash between the two
+			// leaves metadata that the next drain can clean up, never an
+			// orphaned ciphertext file.
 			_ = os.Remove(ctPath)
+			_ = os.Remove(metaPath)
 			uploaded++
 		}
 		if stop {
@@ -413,12 +423,58 @@ func (a *Archiver) DrainSpoolOnce(ctx context.Context) int {
 	return uploaded
 }
 
+// reapSpool removes stale interrupted temp files and orphan .srw1 files
+// (no matching .meta.json) older than spoolOrphanGrace.
+func (a *Archiver) reapSpool(now time.Time, entries []os.DirEntry) {
+	names := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		names[e.Name()] = true
+	}
+	for _, e := range entries {
+		name := e.Name()
+		p := filepath.Join(a.spoolDir, name)
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.Mode().IsRegular() || now.Sub(fi.ModTime()) < spoolOrphanGrace {
+			continue
+		}
+		if strings.Contains(name, ".tmp.") {
+			_ = os.Remove(p)
+			continue
+		}
+		if id, ok := strings.CutSuffix(name, ".srw1"); ok && !names[id+".meta.json"] {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+func validateSpoolMeta(raw []byte) error {
+	if len(raw) == 0 || len(raw) > proto.MaxRawSessionMetaBytes {
+		return fmt.Errorf("metadata length %d out of range", len(raw))
+	}
+	var m proto.RawSessionSegmentMeta
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return err
+	}
+	if _, err := proto.MarshalRawSessionSegmentMeta(m); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (a *Archiver) uploadSpoolItem(ctx context.Context, metaPath, ctPath string) (remove bool, stop bool) {
 	meta, err := os.ReadFile(metaPath)
 	if err != nil {
-		return os.IsNotExist(err), false
+		if os.IsNotExist(err) {
+			return true, false
+		}
+		a.logf("rawarchive: unreadable spool metadata %s: %v; dropping", filepath.Base(metaPath), err)
+		return true, false
 	}
 	meta = bytes.TrimSpace(meta)
+	if err := validateSpoolMeta(meta); err != nil {
+		a.logf("rawarchive: corrupt spool metadata %s: %v; dropping", filepath.Base(metaPath), err)
+		return true, false
+	}
 	f, err := os.Open(ctPath)
 	if err != nil {
 		if os.IsNotExist(err) {

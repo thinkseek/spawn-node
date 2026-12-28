@@ -28,7 +28,7 @@ func TestGatePlanDefaultRootMasksSpawnConfigKeepAndNodeRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range []string{
-		"state", "cas", "results", "raw-archive", "agent-work", "target-cache", "controllers", "repos/other.git",
+		"state", "cas", "d6-cas", "results", "raw-archive", "agent-work", "target-cache", "controllers", "repos/other.git",
 		".config/spawn",
 	} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
@@ -37,6 +37,7 @@ func TestGatePlanDefaultRootMasksSpawnConfigKeepAndNodeRoot(t *testing.T) {
 	}
 	writeFile(t, filepath.Join(root, "state", "node.key"), "CANARY-state")
 	writeFile(t, filepath.Join(root, "cas", "secret"), "CANARY-cas")
+	writeFile(t, filepath.Join(root, "d6-cas", "snapshot"), "CANARY-d6-cas")
 	writeFile(t, filepath.Join(root, "results", "r"), "CANARY-results")
 	writeFile(t, filepath.Join(root, "raw-archive", "a"), "CANARY-raw")
 	writeFile(t, filepath.Join(root, "controllers", "c"), "CANARY-ctl")
@@ -79,6 +80,7 @@ func TestGatePlanDefaultRootMasksSpawnConfigKeepAndNodeRoot(t *testing.T) {
 		keyFile,
 		filepath.Join(root, "state"),
 		filepath.Join(root, "cas"),
+		filepath.Join(root, "d6-cas"),
 		filepath.Join(root, "results"),
 		filepath.Join(root, "raw-archive"),
 		filepath.Join(root, "agent-work"),
@@ -125,7 +127,7 @@ func TestGatePlanRootOutsideHomeMasksNodeRootSubdirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cas.RemoveTree(root) })
-	for _, d := range []string{"state", "cas", "results", "raw-archive", "agent-work", "target-cache", "controllers", "repos/other.git"} {
+	for _, d := range []string{"state", "cas", "d6-cas", "results", "raw-archive", "agent-work", "target-cache", "controllers", "repos/other.git"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -150,7 +152,7 @@ func TestGatePlanRootOutsideHomeMasksNodeRootSubdirs(t *testing.T) {
 		t.Fatal("no plan launched")
 	}
 	for _, want := range []string{
-		filepath.Join(root, "state"), filepath.Join(root, "cas"), filepath.Join(root, "results"),
+		filepath.Join(root, "state"), filepath.Join(root, "cas"), filepath.Join(root, "d6-cas"), filepath.Join(root, "results"),
 		filepath.Join(root, "raw-archive"), filepath.Join(root, "agent-work"), filepath.Join(root, "target-cache"),
 		filepath.Join(root, "controllers"), filepath.Join(root, "repos", "other.git"),
 	} {

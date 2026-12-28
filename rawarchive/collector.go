@@ -28,6 +28,7 @@ type fileCursor struct {
 	Generation   uint64 `json:"generation"`
 	SyncedOffset int64  `json:"synced_offset"`
 	HeadSHA256   string `json:"head_sha256"`
+	HeadLen      int    `json:"head_len"`
 	LastSize     int64  `json:"last_size"`
 	LastMtimeNs  int64  `json:"last_mtime_ns"`
 }
@@ -334,10 +335,28 @@ func (a *Archiver) syncFile(rh *os.Root, root scanRoot, fullPath, relSlash strin
 
 	gen := cur.Generation
 	offset := cur.SyncedOffset
+	headChanged := false
+	if had && cur.HeadSHA256 != "" {
+		if cur.HeadLen > 0 {
+			// Compare only the previously hashed prefix so an in-place
+			// rewrite that grows a small file past headPrefixLen still
+			// detects the changed prefix.
+			if size < int64(cur.HeadLen) {
+				headChanged = true
+			} else if cur.HeadLen <= len(headBuf) {
+				prefixSum := sha256.Sum256(headBuf[:cur.HeadLen])
+				headChanged = hex.EncodeToString(prefixSum[:]) != cur.HeadSHA256
+			}
+		} else if (cur.SyncedOffset >= headPrefixLen && cur.HeadSHA256 != headHex) ||
+			(cur.SyncedOffset < headPrefixLen && size == cur.SyncedOffset && cur.HeadSHA256 != headHex) {
+			// Legacy cursor persisted before head_len existed.
+			headChanged = true
+		}
+	}
 	if !had {
 		gen = 0
 		offset = 0
-	} else if cur.Dev != dev || cur.Ino != ino || size < cur.SyncedOffset || (cur.HeadSHA256 != "" && cur.SyncedOffset >= headPrefixLen && cur.HeadSHA256 != headHex) || (cur.SyncedOffset < headPrefixLen && cur.HeadSHA256 != "" && size == cur.SyncedOffset && cur.HeadSHA256 != headHex) {
+	} else if cur.Dev != dev || cur.Ino != ino || size < cur.SyncedOffset || headChanged {
 		// Truncated, rewritten, or rotated inode: bump generation and archive from 0 so old bytes are preserved.
 		gen = cur.Generation + 1
 		offset = 0
@@ -416,6 +435,7 @@ func (a *Archiver) syncFile(rh *os.Root, root scanRoot, fullPath, relSlash strin
 		Generation:   gen,
 		SyncedOffset: offset,
 		HeadSHA256:   headHex,
+		HeadLen:      int(headLen),
 		LastSize:     size,
 		LastMtimeNs:  mtimeNs,
 	}

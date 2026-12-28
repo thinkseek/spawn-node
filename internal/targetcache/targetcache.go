@@ -766,12 +766,10 @@ func seedTree(srcDir, dstDir, kind string, sameDev bool, tasks *[]copyTask, stat
 				stats.Cloned++
 				return nil
 			}
-			if kind == "r" {
-				if err := os.Link(p, out); err == nil {
-					stats.Hardlinked++
-					return nil
-				}
-			}
+			// Never hard-link a cached inode into the workspace: an agent
+			// able to chmod a seeded file could then mutate the shared cache
+			// in place. Fall through to a private copy preserving the frozen
+			// mode.
 		}
 		*tasks = append(*tasks, copyTask{p, out, mode})
 		return nil
