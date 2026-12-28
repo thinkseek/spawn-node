@@ -209,8 +209,15 @@ type keepRunState struct {
 }
 
 func (e *Executor) acquireKeepForJob(g *proto.Grant, in proto.AgentGrantInputs, route, jobDir string) (*keepRunState, string, error) {
+	return e.acquireKeepForJobCtx(e.ctx, g, in, route, jobDir)
+}
+
+func (e *Executor) acquireKeepForJobCtx(parent context.Context, g *proto.Grant, in proto.AgentGrantInputs, route, jobDir string) (*keepRunState, string, error) {
 	ttl := cmp.Or(e.cfg.KeepLeaseTTL, DefaultKeepLeaseTTL)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if parent == nil {
+		parent = context.TODO()
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	var nativeSess string
 	if in.NativeResume != nil {
@@ -471,7 +478,7 @@ func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration)
 		return false
 	}
 	st.keepRetried = true
-	next, home, err := j.e.acquireKeepForJob(j.g, j.in, route, st.dir)
+	next, home, err := j.e.acquireKeepForJobCtx(j.ctx, j.g, j.in, route, st.dir)
 	same := err == nil && (next.lease.EntryID == "" || next.lease.EntryID == prev)
 	if same {
 		releaseKeepLease(next.client, next.lease.LeaseID, j.logf) // the same entry again: no other is left

@@ -266,9 +266,9 @@ func resolveEngineHome(homes map[string]string, pins map[string]HomePin, engine,
 	return picked, strings.TrimSpace(homes[picked]), pins[picked]
 }
 
-// startRuntime2 admits a runtime-2 grant: the engine home, the jail when
+// startRuntime2Ctx admits a runtime-2 grant: the engine home, the jail when
 // unattended, the tier, the slots; the job directory is made now.
-func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resultDir string) (*Job, error) {
+func (e *Executor) startRuntime2Ctx(ctx context.Context, g *proto.Grant, in proto.AgentGrantInputs, resultDir string) (*Job, error) {
 	e.mu.Lock()
 	homeKey, home, pin := resolveEngineHome(e.homes, e.pins, in.Engine, in.ExecutionProfile)
 	jail := e.jail // one generation
@@ -386,7 +386,7 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 		}
 	}
 	if keepRoute != "" {
-		kState, kHome, err := e.acquireKeepForJob(g, in, keepRoute, st.dir)
+		kState, kHome, err := e.acquireKeepForJobCtx(ctx, g, in, keepRoute, st.dir)
 		switch {
 		case err == nil:
 			st.keep = kState
@@ -408,17 +408,12 @@ func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resu
 	}
 	// Crash-safe resume / cross-host failover (spawn-node#32): a grant
 	// naming snapshot_digest restores the checkpoint workspace via cassync
-	// before the engine (and its wrap) starts. The snapshot is staged under
-	// the job directory as `snapshot/`; the recovery/wrap path consumes it
-	// as the workspace source alongside the mirror checkout.
-	if in.SnapshotDigest != "" && st.quotaS == "" {
-		snapDir := filepath.Join(st.dir, "snapshot")
-		if err := e.MaterializeSnapshot(context.Background(), g, in, snapDir); err != nil {
-			undo()
-			_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
-			return nil, refuse("materialize snapshot %s: %v", in.SnapshotDigest, err)
-		}
-		st.snapshotDir = snapDir
+	// before the engine starts. Materialization runs inside the job
+	// goroutine (prepareSnapshot) so a slow snapshot never blocks Start.
+	if in.SnapshotDigest != "" && st.quotaS == "" && e.cfg.SnapshotMaterializer == nil {
+		undo()
+		_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
+		return nil, refuse("snapshot_digest requires the cassync snapshot materializer")
 	}
 	if st.quotaS == "" {
 		switch {

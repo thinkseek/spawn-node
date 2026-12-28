@@ -199,6 +199,11 @@ type bridgeStreamEntry struct {
 	interactive bool
 }
 
+type pendingAttach struct {
+	cancel   context.CancelFunc
+	canceled bool
+}
+
 type bridgeSession struct {
 	ctx       context.Context
 	calls     sync.Map // (session, call) -> chan mcpResponse
@@ -206,6 +211,8 @@ type bridgeSession struct {
 	ws        *wsConn
 	streamMu  sync.Mutex
 	streams   map[string]*bridgeStreamEntry
+	pending   map[string]*pendingAttach
+	closed    bool
 	invMu     sync.Mutex
 	invSeq    uint64
 	lastTerms []byte
@@ -215,19 +222,32 @@ type bridgeSession struct {
 func (s *bridgeSession) closeAllStreams() {
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
 	for id, e := range s.streams {
 		e.st.Close()
 		delete(s.streams, id)
+	}
+	for _, pa := range s.pending {
+		pa.canceled = true
+		pa.cancel()
 	}
 }
 
 func (s *bridgeSession) removeStream(id string) {
 	s.streamMu.Lock()
-	e, ok := s.streams[id]
-	if ok {
-		delete(s.streams, id)
+	pa := s.pending[id]
+	if pa != nil {
+		pa.canceled = true
 	}
+	e, ok := s.streams[id]
+	delete(s.streams, id)
 	s.streamMu.Unlock()
+	if pa != nil {
+		pa.cancel()
+	}
 	if ok {
 		e.st.Close()
 	}
@@ -427,14 +447,39 @@ func (s *bridgeSession) handleAttachOpen(ctx context.Context, f proto.BridgeFram
 		return
 	}
 	interactive := proto.IsInteractiveAttachMode(mode)
+	sid := f.StreamID
+	actx, acancel := context.WithCancel(ctx)
+	pa := &pendingAttach{cancel: acancel}
 	s.streamMu.Lock()
-	tooMany := len(s.streams) >= maxBridgeStreams
-	s.streamMu.Unlock()
-	if tooMany {
-		s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: f.StreamID, Error: &proto.BridgeRpcError{Status: 429, Kind: "too_many_streams", Message: "node stream limit reached"}})
+	switch {
+	case s.closed:
+		s.streamMu.Unlock()
+		acancel()
+		return
+	case s.streams[sid] != nil || s.pending[sid] != nil:
+		s.streamMu.Unlock()
+		acancel()
+		s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: sid, Error: &proto.BridgeRpcError{Status: 409, Kind: "conflict", Message: "duplicate stream_id"}})
+		return
+	case len(s.streams)+len(s.pending) >= maxBridgeStreams:
+		s.streamMu.Unlock()
+		acancel()
+		s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: sid, Error: &proto.BridgeRpcError{Status: 429, Kind: "too_many_streams", Message: "node stream limit reached"}})
 		return
 	}
-	sid := f.StreamID
+	if s.pending == nil {
+		s.pending = map[string]*pendingAttach{}
+	}
+	s.pending[sid] = pa
+	s.streamMu.Unlock()
+	defer func() {
+		s.streamMu.Lock()
+		if s.pending[sid] == pa {
+			delete(s.pending, sid)
+		}
+		s.streamMu.Unlock()
+		acancel()
+	}()
 	emit := func(wt byte, payload []byte) bool {
 		if wt == proto.WireData && len(payload) > maxBinaryChunkBytes {
 			for len(payload) > 0 {
@@ -454,12 +499,22 @@ func (s *bridgeSession) handleAttachOpen(ctx context.Context, f proto.BridgeFram
 		}
 		return ok
 	}
-	st, rn, rpcErr := s.b.cfg.Backend.Attach(ctx, f.Local, f.Scope, interactive, *f.Cols, *f.Rows, emit)
+	st, rn, rpcErr := s.b.cfg.Backend.Attach(actx, f.Local, f.Scope, interactive, *f.Cols, *f.Rows, emit)
 	if rpcErr != nil {
-		s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: sid, Error: rpcErr})
+		s.streamMu.Lock()
+		closed := s.closed || pa.canceled
+		s.streamMu.Unlock()
+		if !closed {
+			s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: sid, Error: rpcErr})
+		}
 		return
 	}
 	s.streamMu.Lock()
+	if s.closed || pa.canceled {
+		s.streamMu.Unlock()
+		st.Close()
+		return
+	}
 	if _, dup := s.streams[sid]; dup {
 		s.streamMu.Unlock()
 		st.Close()

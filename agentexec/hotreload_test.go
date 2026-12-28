@@ -211,3 +211,15 @@ func TestMaterializeSnapshotSeam(t *testing.T) {
 		t.Fatal("expected materializer error to propagate")
 	}
 }
+
+func TestPrepareHandoverWriteFailureDoesNotSetHandingOver(t *testing.T) {
+	exec := newSettleExec(t, nil, func(c *agentexec.Config) {
+		c.HandoverPath = filepath.Join(t.TempDir(), "missing-dir", hotreload.ManifestFile)
+	})
+	if _, err := exec.PrepareHandover(hotreload.ReasonSIGUSR2, "node-x", "boot-x"); err == nil {
+		t.Fatal("PrepareHandover succeeded with unwritable path")
+	}
+	if st := exec.HotReloadState(); st != nil {
+		t.Fatalf("failed handover left state: %+v", st)
+	}
+}

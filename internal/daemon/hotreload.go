@@ -152,7 +152,8 @@ func (n *Node) handoverLoop(ctx context.Context, handover <-chan struct{}, onHan
 				continue
 			}
 			if _, err := n.AgentExecutor.PrepareHandover(hotreload.ReasonSIGUSR2, n.nodeID, n.bootID); err != nil {
-				n.logf("hot-reload: prepare handover: %v", err)
+				n.logf("hot-reload: prepare handover: %v; staying alive", err)
+				continue
 			}
 			if onHandover != nil {
 				onHandover()

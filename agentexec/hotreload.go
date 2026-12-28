@@ -56,7 +56,6 @@ func (e *Executor) PrepareHandover(reason, nodeID, bootID string) (*hotreload.Ma
 	e.adoptMu.Lock()
 	e.handoverSeq++
 	seq := e.handoverSeq
-	e.handingOver = true
 	e.adoptMu.Unlock()
 
 	now := e.cfg.Now().UnixMilli()
@@ -79,9 +78,15 @@ func (e *Executor) PrepareHandover(reason, nodeID, bootID string) (*hotreload.Ma
 
 	if e.cfg.HandoverPath != "" {
 		if err := hotreload.WriteManifest(e.cfg.HandoverPath, m); err != nil {
+			e.adoptMu.Lock()
+			e.handingOver = false
+			e.adoptMu.Unlock()
 			return m, fmt.Errorf("write handover manifest: %w", err)
 		}
 	}
+	e.adoptMu.Lock()
+	e.handingOver = true
+	e.adoptMu.Unlock()
 	e.cfg.Logf("hot-reload: handover seq=%d reason=%s persisted %d detached session(s)",
 		seq, reason, len(m.Sessions))
 	return m, nil
@@ -95,6 +100,10 @@ func (j *Job) handoverSession(e *Executor) hotreload.Session {
 	j.mu.Lock()
 	native := j.nativeSessID
 	digest := j.lastSnapshotDigest
+	snapDir := ""
+	if j.r2 != nil {
+		snapDir = j.r2.snapshotDir
+	}
 	j.mu.Unlock()
 	if native == "" && j.r2 != nil {
 		native = j.r2.session
@@ -128,7 +137,7 @@ func (j *Job) handoverSession(e *Executor) hotreload.Session {
 			s.ConfigDir = st.tailDir
 		}
 		s.AgyHome = st.agyHome
-		s.SnapshotDir = st.snapshotDir
+		s.SnapshotDir = snapDir
 		s.Tier = st.ask.Tier.String()
 		s.ScratchMB = st.ask.MB
 	}

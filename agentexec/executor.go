@@ -2,8 +2,6 @@ package agentexec
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -212,6 +210,8 @@ type Config struct {
 type Executor struct {
 	cfg    Config
 	native *nativeStore
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	mu         sync.Mutex
 	capacities map[string]int64
@@ -309,8 +309,11 @@ func New(cfg Config) (*Executor, error) {
 	if cfg.KeepAgentSocket != "" {
 		keepClient = NewKeepClient(cfg.KeepAgentSocket)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	e := &Executor{
 		cfg:        cfg,
+		ctx:        ctx,
+		cancel:     cancel,
 		native:     newNativeStore(cfg.NativeSessionDir, cfg.Now),
 		capacities: caps,
 		used:       map[string]int64{},
@@ -449,114 +452,6 @@ func (e *Executor) release(charges map[string]int64) {
 			delete(e.used, k)
 		}
 	}
-}
-
-// Start validates an agent grant, confines its workdir, reserves its pool slot, and starts supervision.
-func (e *Executor) Start(g *proto.Grant, resultDir string) (leases.Job, error) {
-	if g == nil || g.Kind != proto.JobKindAgent {
-		return nil, fmt.Errorf("%w: unsupported kind %q", heartbeat.ErrRefused, g.Kind)
-	}
-	in, err := proto.ParseAgentGrantInputs(g.Inputs)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
-	}
-	if err := proto.CheckGrantEnvForKind(proto.JobKindAgent, g.Env); err != nil {
-		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
-	}
-	// An unattended (oneshot) grant runs only in a workspace, jailed:
-	// never in runtime 1, whatever the jail's state (a failed rebuild
-	// leaves none). A snapshot_digest grant restores its workspace via
-	// cassync and is runtime 2 even without a git workspace spec.
-	if in.StructuredDriver && in.Workspace == nil && in.SnapshotDigest == "" {
-		return nil, refuse("structured agents require a workspace or snapshot")
-	}
-	if in.PromptMode == "oneshot" &&
-		((in.Workspace == nil && in.SnapshotDigest == "") || e.Jail() == nil) {
-		return nil, refuse("%s: an unattended (oneshot) grant needs a workspace/snapshot and the agent jail", proto.UnreadyExecutorMissing)
-	}
-	if in.Workspace != nil || in.SnapshotDigest != "" {
-		j, err := e.startRuntime2(g, in, resultDir)
-		if err != nil {
-			return nil, err
-		}
-		if !in.StructuredDriver {
-			// Human-interactive runtime-2 jobs keep the herdr PTY path.
-			// Structured jobs are supervised over direct pipes with no
-			// spawn-hc dependency (j.client stays nil).
-			client, sock, err := e.herdrEndpoint()
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
-			}
-			j.client = client
-			j.r2.herdrSock = sock
-		}
-		go j.run()
-		return j, nil
-	}
-	if e.Jail() != nil {
-		// Runtime 1 runs the engine in place, unjailed: never on a node
-		// that jails its engines.
-		return nil, fmt.Errorf("%w: a jailed node runs agent grants with a workspace only", heartbeat.ErrRefused)
-	}
-	workDir, err := e.resolveWorkDir(g, in)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
-	}
-	client, err := e.herdrClient()
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
-	}
-	charges, bin, err := e.reserve(g.Cost, in.Engine)
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(resultDir, 0o700); err != nil {
-		e.release(charges)
-		return nil, err
-	}
-	j := e.newJob(g, in, resultDir, workDir, charges, bin)
-	j.client = client
-	go j.run()
-	return j, nil
-}
-
-func (e *Executor) newJob(g *proto.Grant, in proto.AgentGrantInputs, resultDir, workDir string, charges map[string]int64, bin string) *Job {
-	localTerm := in.Terminal
-	if localTerm == "" {
-		localTerm = LocalTerminalName(g.JobID)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	var lost0 uint64
-	if e.cfg.Pusher != nil {
-		lost0 = e.cfg.Pusher.UsageLost(localTerm)
-	}
-	var nonce [16]byte
-	_, _ = rand.Read(nonce[:]) // crypto/rand never fails (Go 1.24+)
-	j := &Job{
-		launch:     hex.EncodeToString(nonce[:]),
-		usageLost0: lost0,
-		e:          e,
-		g:          g,
-		in:         in,
-		dir:        resultDir,
-		workDir:    workDir,
-		localTerm:  localTerm,
-		charges:    charges,
-		engineBin:  bin,
-		ctx:        ctx,
-		cancel:     cancel,
-		drainCh:    make(chan struct{}),
-		done:       make(chan struct{}),
-		started:    e.cfg.Now(),
-		wrap:       newWrapUpGate(),
-		code:       -1,
-		phase:      proto.PhaseFetching,
-		logBuf:     boundedTailBuffer{max: e.cfg.MaxLogBytes},
-	}
-	e.mu.Lock()
-	e.live[proto.JobEpoch{JobID: g.JobID, LeaseEpoch: g.LeaseEpoch}] = j
-	e.mu.Unlock()
-	return j
 }
 
 // Job is one active supervised `JobKind::Agent` lease implementing leases.Job,
@@ -960,6 +855,11 @@ func (j *Job) run() {
 		}
 	}()
 	j.startKeepRenew()
+	if err := j.prepareSnapshot(); err != nil {
+		j.appendLog("snapshot: " + err.Error())
+		j.finishResult(nil, result.WrapInputsMissing, nil)
+		return
+	}
 
 	tmpDir := filepath.Join(j.workDir, ".tmp")
 	if j.r2 == nil {
@@ -2368,5 +2268,10 @@ func (e *Executor) Faults() []string {
 // Close stops waiting for agents' exits: a job still settling withholds
 // its charges (shutdown never waits on an unkillable agent).
 func (e *Executor) Close() {
-	e.once.Do(func() { close(e.stop) })
+	e.once.Do(func() {
+		if e.cancel != nil {
+			e.cancel()
+		}
+		close(e.stop)
+	})
 }

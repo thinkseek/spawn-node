@@ -89,9 +89,9 @@ func cmdToolchain(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 			st.Version, st.Dir, st.Downloaded, st.Adopted, st.ProbeSHA256)
 		return exitOK
 	}
-	insp := gatetoolchain.QuickInspect(spec, dir)
+	insp := gatetoolchain.QuickInspectActive(spec, dir)
 	rep := toolchainDoctorReport{
-		Version: spec.Version, Dir: insp.Dir, ActiveDir: insp.ActiveDir, Verified: insp.Verified, Inspect: insp,
+		Version: insp.Version, Dir: insp.Dir, ActiveDir: insp.ActiveDir, Verified: insp.Verified, Inspect: insp,
 	}
 	for _, iss := range insp.Issues {
 		if !strings.Contains(iss, "missing verified marker") {

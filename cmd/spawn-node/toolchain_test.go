@@ -127,3 +127,32 @@ func TestDoctorIncludesGateToolchainReport(t *testing.T) {
 		t.Fatalf("expected missing verified marker issue, got %v", rep.GateReadiness.Issues)
 	}
 }
+
+func TestCmdToolchainDoctorUsesActivePushedRelease(t *testing.T) {
+	root := t.TempDir()
+	tcDir := filepath.Join(root, "tc")
+	const pushedSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	writeTestBundle(t, tcDir, "v1-seed", cliTestSHA, true)
+	_ = os.Remove(filepath.Join(tcDir, "current"))
+	writeTestBundle(t, tcDir, "v2-pushed", pushedSHA, true)
+	cfgPath := filepath.Join(root, "config.json")
+	_ = os.WriteFile(cfgPath, []byte(`{"gate_toolchain":{"version":"v1-seed","url":"https://example.test/v1.tar.gz","sha256":"`+cliTestSHA+`","dir":"`+tcDir+`"}}`), 0o600)
+	origProbe := probeGateToolchain
+	t.Cleanup(func() { probeGateToolchain = origProbe })
+	var probed string
+	probeGateToolchain = func(_ context.Context, dir string) (gatetoolchain.ProbeResult, error) {
+		probed = dir
+		return gatetoolchain.ProbeResult{ProbeSHA256: "cafebabe"}, nil
+	}
+	var out, errBuf bytes.Buffer
+	if rc := run([]string{"toolchain", "doctor", "--config", cfgPath, "--root", root, "--json"}, nil, &out, &errBuf); rc != exitOK {
+		t.Fatalf("doctor rc=%d out=%s err=%s", rc, out.String(), errBuf.String())
+	}
+	var doc toolchainDoctorReport
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil || !doc.Ready || !doc.Verified || doc.Version != "v2-pushed" || len(doc.Issues) != 0 {
+		t.Fatalf("doctor report = %s err=%v", out.String(), err)
+	}
+	if probed != filepath.Join(tcDir, "current") {
+		t.Fatalf("probed dir = %q", probed)
+	}
+}

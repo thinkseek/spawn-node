@@ -89,6 +89,10 @@ type Options struct {
 	Logf            func(format string, a ...any)
 	ForceRedownload bool   // skip verified marker and manifest adoption (used on drift/probe repair)
 	Seq             uint64 // optional control-plane offer seq bound to the .verified fast path
+	// IsBusy reports whether gate jobs may be executing from the active
+	// release right now. While true, Ensure never replaces the active release
+	// directory or garbage-collects releases.
+	IsBusy func() bool
 }
 
 type Status struct {

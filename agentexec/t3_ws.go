@@ -29,12 +29,15 @@ import (
 )
 
 const (
-	t3WSProtocolVersion  = "2"
-	t3WSMaxFrameBytes    = 32 << 20 // 32 MiB bounded shell snapshot cap
-	t3WSConnectTimeout   = 5 * time.Second
-	t3WSRPCTimeout       = 10 * time.Second
-	t3WSReconnectBackoff = 2 * time.Second
+	t3WSProtocolVersion   = "2"
+	t3WSMaxFrameBytes     = 32 << 20 // 32 MiB bounded shell snapshot cap
+	t3WSConnectTimeout    = 5 * time.Second
+	t3WSRPCTimeout        = 10 * time.Second
+	t3WSCloseWriteTimeout = 100 * time.Millisecond
+	t3WSReconnectBackoff  = 2 * time.Second
 )
+
+var t3WSWriteTimeout = 10 * time.Second
 
 type t3ServerRuntime struct {
 	Version       int    `json:"version"`
@@ -85,10 +88,12 @@ func t3WSAddrForRuntime(rt t3ServerRuntime) (string, error) {
 }
 
 type t3WSConn struct {
-	conn    net.Conn
-	br      *bufio.Reader
-	writeMu sync.Mutex
-	closed  bool
+	conn         net.Conn
+	br           *bufio.Reader
+	writeMu      sync.Mutex
+	closed       bool
+	gen          uint64
+	writeTimeout time.Duration
 }
 
 func dialT3WS(ctx context.Context, hostPort, bearerToken string) (*t3WSConn, error) {
@@ -128,14 +133,19 @@ func dialT3WS(ctx context.Context, hostPort, bearerToken string) (*t3WSConn, err
 }
 
 func (c *t3WSConn) Close() {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.closed {
+	if c.writeMu.TryLock() {
+		if !c.closed {
+			c.closed = true
+			_ = c.writeFrameDeadlineLocked(0x8, []byte{0x03, 0xe8}, time.Now().Add(t3WSCloseWriteTimeout))
+		}
+		c.writeMu.Unlock()
+		_ = c.conn.Close()
 		return
 	}
-	c.closed = true
-	_ = c.writeFrameLocked(0x8, []byte{0x03, 0xe8})
 	_ = c.conn.Close()
+	c.writeMu.Lock()
+	c.closed = true
+	c.writeMu.Unlock()
 }
 
 func (c *t3WSConn) WriteText(payload []byte) error {
@@ -157,6 +167,17 @@ func (c *t3WSConn) WritePong(payload []byte) error {
 }
 
 func (c *t3WSConn) writeFrameLocked(op byte, payload []byte) error {
+	timeout := c.writeTimeout
+	if timeout <= 0 {
+		timeout = t3WSWriteTimeout
+	}
+	return c.writeFrameDeadlineLocked(op, payload, time.Now().Add(timeout))
+}
+
+func (c *t3WSConn) writeFrameDeadlineLocked(op byte, payload []byte, deadline time.Time) error {
+	if err := c.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
 	var hdr [14]byte
 	hdr[0] = 0x80 | (op & 0x0f)
 	idx := 2
@@ -292,10 +313,19 @@ type t3WSClient struct {
 	threads     map[string]t3ThreadEntry
 	activeRuns  map[string]string
 	lastAttempt time.Time
+	gen         uint64
+	dialing     bool
+	dialDone    chan struct{}
+	dialT3      func(context.Context, string, string) (*t3WSConn, error)
 
 	pendingMu sync.Mutex
-	pending   map[string]chan t3RPCFrame
+	pending   map[string]t3PendingRPC
 	reqSeq    atomic.Uint64
+}
+
+type t3PendingRPC struct {
+	ch  chan t3RPCFrame
+	gen uint64
 }
 
 func newT3WSClient(b *ObserveBackend, home, bin string) *t3WSClient {
@@ -305,7 +335,7 @@ func newT3WSClient(b *ObserveBackend, home, bin string) *t3WSClient {
 		bin:        bin,
 		threads:    map[string]t3ThreadEntry{},
 		activeRuns: map[string]string{},
-		pending:    map[string]chan t3RPCFrame{},
+		pending:    map[string]t3PendingRPC{},
 	}
 }
 
@@ -331,6 +361,31 @@ func (c *t3WSClient) issueToken(ctx context.Context) (string, error) {
 	return tok, nil
 }
 
+func (c *t3WSClient) dialConn(ctx context.Context, hostPort, tok string) (*t3WSConn, string, error) {
+	if tok == "" {
+		fresh, err := c.issueToken(ctx)
+		if err != nil {
+			return nil, "", err
+		}
+		tok = fresh
+	}
+	dial := c.dialT3
+	if dial == nil {
+		dial = dialT3WS
+	}
+	conn, err := dial(ctx, hostPort, tok)
+	if err != nil {
+		if freshTok, tokErr := c.issueToken(ctx); tokErr == nil && freshTok != tok {
+			tok = freshTok
+			conn, err = dial(ctx, hostPort, tok)
+		}
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	return conn, tok, nil
+}
+
 func (c *t3WSClient) ensureConnected(ctx context.Context) (*t3WSConn, chan struct{}, error) {
 	rt, ok := readT3ServerRuntime(c.home)
 	if !ok {
@@ -340,74 +395,97 @@ func (c *t3WSClient) ensureConnected(ctx context.Context) (*t3WSConn, chan struc
 	if err != nil {
 		return nil, nil, err
 	}
-
-	c.mu.Lock()
-	if c.conn != nil && c.hostPort == hostPort {
-		conn, ready := c.conn, c.shellReady
-		c.mu.Unlock()
-		return conn, ready, nil
-	}
-	if !c.lastAttempt.IsZero() && time.Since(c.lastAttempt) < t3WSReconnectBackoff {
-		c.mu.Unlock()
-		return nil, nil, errors.New("t3 ws reconnect backoff")
-	}
-	c.lastAttempt = time.Now()
-	oldConn := c.conn
-	c.conn = nil
-	tok := c.token
-	c.mu.Unlock()
-	if oldConn != nil {
-		oldConn.Close()
-	}
-
-	if tok == "" {
-		tok, err = c.issueToken(ctx)
-		if err != nil {
+	for {
+		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-	}
-	conn, err := dialT3WS(ctx, hostPort, tok)
-	if err != nil {
-		// Token may have been revoked or rotated; re-issue once.
-		if freshTok, tokErr := c.issueToken(ctx); tokErr == nil && freshTok != tok {
-			tok = freshTok
-			conn, err = dialT3WS(ctx, hostPort, tok)
+		c.mu.Lock()
+		if c.dialing {
+			done := c.dialDone
+			c.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
 		}
+		if c.conn != nil && c.hostPort == hostPort {
+			conn, ready := c.conn, c.shellReady
+			c.mu.Unlock()
+			return conn, ready, nil
+		}
+		if !c.lastAttempt.IsZero() && time.Since(c.lastAttempt) < t3WSReconnectBackoff {
+			c.mu.Unlock()
+			return nil, nil, errors.New("t3 ws reconnect backoff")
+		}
+		c.lastAttempt = time.Now()
+		oldConn := c.conn
+		c.conn = nil
+		tok := c.token
+		c.dialing = true
+		done := make(chan struct{})
+		c.dialDone = done
+		c.mu.Unlock()
+		if oldConn != nil {
+			oldConn.Close()
+		}
+
+		conn, tok, err := c.dialConn(ctx, hostPort, tok)
 		if err != nil {
 			c.mu.Lock()
+			c.dialing = false
 			c.token = ""
+			if c.dialDone == done {
+				c.dialDone = nil
+			}
+			close(done)
 			c.mu.Unlock()
 			return nil, nil, err
 		}
+		ready := make(chan struct{})
+		shellID := strconv.FormatUint(c.reqSeq.Add(1), 10)
+		c.mu.Lock()
+		gen := c.gen + 1
+		c.gen = gen
+		conn.gen = gen
+		c.conn = conn
+		c.hostPort = hostPort
+		c.token = tok
+		c.shellReqID = shellID
+		c.shellReady = ready
+		c.mu.Unlock()
+
+		go c.readLoop(conn, shellID, ready, gen)
+
+		subReq, _ := json.Marshal(map[string]any{
+			"_tag":    "Request",
+			"id":      shellID,
+			"tag":     "orchestration.subscribeShell",
+			"payload": map[string]any{"omitOlderSettled": true, "omitIdleSubagents": true},
+			"headers": []any{},
+		})
+		werr := conn.WriteText(subReq)
+		if werr != nil {
+			conn.Close()
+		}
+		c.mu.Lock()
+		c.dialing = false
+		if c.dialDone == done {
+			c.dialDone = nil
+		}
+		if werr != nil && c.conn == conn {
+			c.conn = nil
+		}
+		close(done)
+		c.mu.Unlock()
+		if werr != nil {
+			return nil, nil, werr
+		}
+		return conn, ready, nil
 	}
-
-	ready := make(chan struct{})
-	shellID := strconv.FormatUint(c.reqSeq.Add(1), 10)
-	c.mu.Lock()
-	c.conn = conn
-	c.hostPort = hostPort
-	c.token = tok
-	c.shellReqID = shellID
-	c.shellReady = ready
-	c.mu.Unlock()
-
-	go c.readLoop(conn, shellID, ready)
-
-	subReq, _ := json.Marshal(map[string]any{
-		"_tag":    "Request",
-		"id":      shellID,
-		"tag":     "orchestration.subscribeShell",
-		"payload": map[string]any{"omitOlderSettled": true, "omitIdleSubagents": true},
-		"headers": []any{},
-	})
-	if err := conn.WriteText(subReq); err != nil {
-		conn.Close()
-		return nil, nil, err
-	}
-	return conn, ready, nil
 }
-
-func (c *t3WSClient) readLoop(conn *t3WSConn, shellID string, ready chan struct{}) {
+func (c *t3WSClient) readLoop(conn *t3WSConn, shellID string, ready chan struct{}, gen uint64) {
 	var readyOnce sync.Once
 	markReady := func() { readyOnce.Do(func() { close(ready) }) }
 	defer func() {
@@ -418,7 +496,7 @@ func (c *t3WSClient) readLoop(conn *t3WSConn, shellID string, ready chan struct{
 			c.conn = nil
 		}
 		c.mu.Unlock()
-		c.failPending()
+		c.failPendingForGen(gen)
 	}()
 	for {
 		op, payload, err := conn.ReadMessage()
@@ -458,25 +536,28 @@ func (c *t3WSClient) readLoop(conn *t3WSConn, shellID string, ready chan struct{
 			}
 			if f.Tag == "Exit" && reqID != "" {
 				c.pendingMu.Lock()
-				ch, ok := c.pending[reqID]
-				if ok {
+				p, ok := c.pending[reqID]
+				if ok && p.gen == gen {
 					delete(c.pending, reqID)
-				}
-				c.pendingMu.Unlock()
-				if ok {
-					ch <- f
+					c.pendingMu.Unlock()
+					p.ch <- f
+				} else {
+					c.pendingMu.Unlock()
 				}
 			}
 		}
 	}
 }
 
-func (c *t3WSClient) failPending() {
+func (c *t3WSClient) failPendingForGen(gen uint64) {
 	c.pendingMu.Lock()
 	defer c.pendingMu.Unlock()
-	for id, ch := range c.pending {
-		close(ch)
+	for id, p := range c.pending {
+		if p.gen != gen {
+			continue
+		}
 		delete(c.pending, id)
+		close(p.ch)
 	}
 }
 
@@ -819,9 +900,9 @@ func (c *t3WSClient) call(ctx context.Context, tag string, payload any) (json.Ra
 		return nil, err
 	}
 	reqID := strconv.FormatUint(c.reqSeq.Add(1), 10)
-	ch := make(chan t3RPCFrame, 1)
+	p := t3PendingRPC{ch: make(chan t3RPCFrame, 1), gen: conn.gen}
 	c.pendingMu.Lock()
-	c.pending[reqID] = ch
+	c.pending[reqID] = p
 	c.pendingMu.Unlock()
 	defer func() {
 		c.pendingMu.Lock()
@@ -841,14 +922,21 @@ func (c *t3WSClient) call(ctx context.Context, tag string, payload any) (json.Ra
 	}
 	if err := conn.WriteText(raw); err != nil {
 		conn.Close()
+		c.failPendingForGen(conn.gen)
 		return nil, err
+	}
+	c.mu.Lock()
+	alive := c.conn == conn
+	c.mu.Unlock()
+	if !alive {
+		c.failPendingForGen(conn.gen)
 	}
 	callCtx, cancel := context.WithTimeout(ctx, t3WSRPCTimeout)
 	defer cancel()
 	select {
 	case <-callCtx.Done():
 		return nil, callCtx.Err()
-	case frame, ok := <-ch:
+	case frame, ok := <-p.ch:
 		if !ok {
 			return nil, errors.New("t3 ws connection closed")
 		}
