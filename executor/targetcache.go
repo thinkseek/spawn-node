@@ -257,7 +257,17 @@ func (p *gatePrewarm) prewarmMasks(work, rustup, cargoHome string) []string {
 	sensitive = append(sensitive, nodeRootMaskPaths(cfg.Root)...)
 	sensitive = append(sensitive, agentexec.KeepMaskDirs(cfg.KeepAgentSocket, cfg.Home, env)...)
 	optional := gateOptionalMasks(env)
-	protects := maskForms([]string{work, rustup, cargoHome})
+	// Protect only the cargoHome subpaths the prewarm bwrap actually needs
+	// (PATH's bin, the registry/git caches and config.toml), never
+	// cargoHome whole: otherwise ~/.cargo/credentials* masks are dropped
+	// when cargoHome is $HOME/.cargo.
+	protectCands := []string{work, rustup}
+	for _, sub := range []string{"bin", "registry", "git", "config.toml"} {
+		if cargoHome != "" {
+			protectCands = append(protectCands, filepath.Join(cargoHome, sub))
+		}
+	}
+	protects := maskForms(protectCands)
 	seen := map[string]bool{}
 	var out []string
 	add := func(m string) {

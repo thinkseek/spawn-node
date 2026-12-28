@@ -22,7 +22,6 @@ type stagedInputs struct {
 
 type stagedInput struct {
 	target string
-	dst    string
 	held   heldTarget
 }
 
@@ -103,7 +102,6 @@ func (s *stagedInputs) prepare(plan *Plan) (*Plan, error) {
 			return nil, err
 		}
 		s.bound = append(s.bound, dst)
-		s.items[i].dst = dst
 		lookup[s.items[i].target] = dst
 	}
 	cp := *plan
