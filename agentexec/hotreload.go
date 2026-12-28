@@ -1,6 +1,7 @@
 package agentexec
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -266,6 +268,17 @@ func (e *Executor) Adopt(ctx context.Context, held map[proto.JobEpoch]bool) (*ho
 	all := make([]hotreload.AdoptedSession, 0, rep.AdoptedCount())
 	all = append(all, rep.Adopted...)
 	all = append(all, rep.Discovered...)
+	// Attach in original start order so Tiers.ForceHold assigns ascending seq
+	// values and the watchdog still cancels the newest job under pressure.
+	slices.SortFunc(all, func(x, y hotreload.AdoptedSession) int {
+		if c := cmp.Compare(x.StartedAtMs, y.StartedAtMs); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(x.JobID, y.JobID); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.LeaseEpoch, y.LeaseEpoch)
+	})
 	var attachErrs []error
 	for _, a := range all {
 		if err := e.attachAdoptedJob(client, a); err != nil {

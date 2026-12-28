@@ -483,3 +483,59 @@ func TestAdoptRestoresTierReservationAndWatchdog(t *testing.T) {
 		})
 	}
 }
+
+func TestAdoptRestoresTierHoldsInStartOrder(t *testing.T) {
+	dir := t.TempDir()
+	l1Root := t.TempDir()
+	older := hotreload.Session{
+		JobID: "agent-z-older", LeaseEpoch: 1, Launch: "n-old",
+		HerdrAddr: "a-old", CgroupScope: hotreload.ScopeHC,
+		NativeSessionID: "sess-old", CursorTerminal: "a-old",
+		JobDir: filepath.Join(l1Root, "spawn-node", "agent", "agent-z-older.1"),
+		Tier:   "l0", ScratchMB: 128, ScratchRoot: l1Root, StartedAtMs: 1000,
+	}
+	newer := hotreload.Session{
+		JobID: "agent-a-newer", LeaseEpoch: 2, Launch: "n-new",
+		HerdrAddr: "a-new", CgroupScope: hotreload.ScopeHC,
+		NativeSessionID: "sess-new", CursorTerminal: "a-new",
+		JobDir: filepath.Join(l1Root, "spawn-node", "agent", "agent-a-newer.2"),
+		Tier:   "l0", ScratchMB: 128, ScratchRoot: l1Root, StartedAtMs: 2000,
+	}
+	manifestPath := filepath.Join(dir, hotreload.ManifestFile)
+	if err := hotreload.WriteManifest(manifestPath, &hotreload.Manifest{
+		Version: hotreload.ManifestVersion, Seq: 1, CreatedAtMs: 1795600000000,
+		NodeID: "node-x", BootID: "boot-x", Reason: hotreload.ReasonSIGUSR2,
+		Sessions: []hotreload.Session{newer, older},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	statfs := func(string) (hostdisk.Usage, error) {
+		return hostdisk.Usage{TotalBytes: 1 << 40, FreeBytes: 1 << 39, AvailBytes: 1 << 39}, nil
+	}
+	tr := tiers.New(tiers.Config{
+		L0: watchdog.NewBudget(512), NoRAMBound: true, L1CapMB: 512,
+		L1Roots: []string{l1Root}, Statfs: statfs, FloorL1: func() uint64 { return 0 },
+	})
+	api := newDetachedHerdr(false, map[string]map[string]string{
+		"a-old": launchLabels("agent-z-older", "1", "n-old"),
+		"a-new": launchLabels("agent-a-newer", "2", "n-new"),
+	})
+	exec := newSettleExec(t, api, func(c *agentexec.Config) {
+		c.Capacities = map[string]int64{"agent_claude": 2}
+		c.HandoverPath = manifestPath
+		c.Tiers = tr
+	})
+	held := map[proto.JobEpoch]bool{older.Key(): true, newer.Key(): true}
+	if _, err := exec.Adopt(context.Background(), held); err != nil {
+		t.Fatal(err)
+	}
+	byAge := tr.ByAge(tiers.L0)
+	if len(byAge) != 2 || byAge[0] != "agent-a-newer.2" || byAge[1] != "agent-z-older.1" {
+		t.Fatalf("L0 ByAge = %v, want [agent-a-newer.2 agent-z-older.1]", byAge)
+	}
+	newest, ok := tr.Newest(tiers.L0)
+	if !ok || newest != "agent-a-newer.2" {
+		t.Fatalf("L0 Newest = (%q, %v), want agent-a-newer.2", newest, ok)
+	}
+}
