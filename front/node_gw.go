@@ -71,7 +71,6 @@ type NodeGWHandler struct {
 	inFlight      *ResultInFlight
 	seq           atomic.Uint64
 	ipcKeyLookups atomic.Uint64
-	ipcCalls      atomic.Uint64
 }
 
 // NewNodeGWHandler validates zero-DB env, core.sock, primary PKCS#8 key, and builds NodeGWHandler.
@@ -159,9 +158,6 @@ func (h *NodeGWHandler) KeyCache() *NodeKeyCache { return h.keys }
 
 // KeyLookupCount reports how many times `/ipc/v1/node/key` was queried.
 func (h *NodeGWHandler) KeyLookupCount() uint64 { return h.ipcKeyLookups.Load() }
-
-// IPCCallCount reports total `/ipc/v1/node/*` calls made.
-func (h *NodeGWHandler) IPCCallCount() uint64 { return h.ipcCalls.Load() }
 
 type nodeRid struct {
 	NodeID string
@@ -1323,7 +1319,6 @@ func (h *NodeGWHandler) handleManifest(w http.ResponseWriter, r *http.Request, e
 }
 
 func (h *NodeGWHandler) callCoreIPC(ctx context.Context, path string, payload []byte) (int, []byte, error) {
-	h.ipcCalls.Add(1)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://spawn-core"+path, bytes.NewReader(payload))
 	if err != nil {
 		return 0, nil, err

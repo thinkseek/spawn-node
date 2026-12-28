@@ -163,16 +163,6 @@ func (j *Job) handoverSession(e *Executor) hotreload.Session {
 	return s
 }
 
-// AdoptDetached is the compatibility wrapper for Executor.Adopt (issue #32
-// names the method Executor.Adopt). It reads the handover manifest, plans
-// the adoption against live labelled panes and the held leases, and for
-// every adopted session starts a genuine supervised Job that re-attaches
-// agentobs tailing from the persisted CursorOffset and feeds live usage
-// events into the Pusher.
-func (e *Executor) AdoptDetached(ctx context.Context, held map[proto.JobEpoch]bool) (*hotreload.Report, error) {
-	return e.Adopt(ctx, held)
-}
-
 // Adopt is the PR-C2 entry point required by spawn-node#32: at startup it
 // reads the handover manifest, lists spawn-hc's live labelled panes and the
 // persisted observation cursors, plans the adoption against the leases the

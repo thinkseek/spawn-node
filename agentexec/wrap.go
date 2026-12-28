@@ -556,33 +556,9 @@ func pinLast(p string) (*os.File, error) {
 	return openDirAt(d, filepath.Base(p))
 }
 
-// writeReport is writeReportFromDir on the workspace ws (pinLast).
-func writeReport(ws, dst string) error {
-	f, err := pinLast(ws)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return writeReportFromDir(f, dst)
-}
-
-// writeReportFromDir copies at most MaxAgentReport bytes of
-// .spawn/report.md below the workspace ws (a held directory) to dst, cut
-// back to a whole UTF-8 sequence, invalid bytes and NUL bytes dropped
-// (the ledger's jsonb refuses \u0000). .spawn and report.md are opened
-// relative to ws (openat), never following a symlink at either step,
-// never blocking on a FIFO, the file checked on its descriptor. No
-// report, a symlinked .spawn or report.md, or anything not a regular file
-// is an empty report.
-func writeReportFromDir(ws *os.File, dst string) error {
-	b, err := readReport(ws)
-	if err != nil {
-		return err
-	}
-	return saveReport(b, dst)
-}
-
-// saveReport writes the report b to dst (see writeReportFromDir).
+// saveReport writes the report b to dst, cut back to a whole UTF-8
+// sequence, invalid bytes and NUL bytes dropped (the ledger's jsonb
+// refuses \u0000).
 func saveReport(b []byte, dst string) error {
 	for i := 0; i < utf8.UTFMax-1 && len(b) > 0 && !utf8.Valid(b); i++ {
 		b = b[:len(b)-1] // a sequence the cut split
@@ -592,8 +568,12 @@ func saveReport(b []byte, dst string) error {
 	return os.WriteFile(dst, b, 0o600)
 }
 
-// readReport is the report's first MaxAgentReport bytes (nil when there
-// is none to read: see writeReportFromDir).
+// readReport reads at most MaxAgentReport bytes of .spawn/report.md
+// below the workspace ws (a held directory): .spawn and report.md are
+// opened relative to ws (openat), never following a symlink at either
+// step, never blocking on a FIFO, the file checked on its descriptor. No
+// report, a symlinked .spawn or report.md, or anything not a regular file
+// is an empty report (nil).
 func readReport(ws *os.File) ([]byte, error) {
 	spawn, err := openDirAt(ws, ".spawn")
 	if err != nil {

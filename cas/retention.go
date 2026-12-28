@@ -106,11 +106,6 @@ func PushVersion(dir, v string) error {
 	return os.Rename(f.Name(), filepath.Join(dir, VersionsFile))
 }
 
-// GCVersions calls GCVersionsKeep with room for the current and previous versions.
-func GCVersions(dir string, inUse map[string]bool, now time.Time) []string {
-	return GCVersionsKeep(dir, inUse, now, 2)
-}
-
 // GCVersionsKeep keeps the newest keep versions listed in .versions (none
 // when keep <= 0) plus any version in inUse, removing other version
 // directories and abandoned ".staging-*" directories at least an hour old.

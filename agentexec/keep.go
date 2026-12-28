@@ -362,16 +362,10 @@ const (
 	keepQuotaOutcomeDefault = 3600
 )
 
-// keepRetryWindow is the wait text names ("Resets in 1h2m3s", a retry-after,
-// else the earliest "cooling until" ahead of nowf), clamped to [60, 86400]s; def if none.
-func keepRetryWindow(text string, nowf func() time.Time, def int64) int64 {
-	n, _ := keepRetryWindowTrusted(text, nowf, def)
-	return n
-}
-
-// keepRetryWindowTrusted is keepRetryWindow naming whether the wait came
-// from an explicit source (a reset time, a Retry-After or Keep's own
-// cooling-until) rather than def. Only a trusted wait is a recovery time an
+// keepRetryWindowTrusted is the wait text names ("Resets in 1h2m3s", a retry-after,
+// else the earliest "cooling until" ahead of nowf), clamped to [60, 86400]s; def if none,
+// naming whether the wait came from an explicit source (a reset time, a Retry-After or
+// Keep's own cooling-until) rather than def. Only a trusted wait is a recovery time an
 // event may report.
 func keepRetryWindowTrusted(text string, nowf func() time.Time, def int64) (int64, bool) {
 	now := time.Now()

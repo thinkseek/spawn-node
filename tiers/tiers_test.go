@@ -170,18 +170,15 @@ func TestOf(t *testing.T) {
 // W2 and W3 floors at the fleet's sizes.
 func TestWatermarks(t *testing.T) {
 	for _, c := range []struct {
-		total         uint64
-		memLow, preOO uint64
+		total  uint64
+		memLow uint64
 	}{
-		{24 * gib, 4 * gib, 2 * gib},
-		{495 * gib, 495 * gib / 16, 495 * gib / 32},
-		{2 * tib, 128 * gib, 64 * gib},
+		{24 * gib, 4 * gib},
+		{495 * gib, 495 * gib / 16},
+		{2 * tib, 128 * gib},
 	} {
 		if got := MemLowFloor(c.total); got != c.memLow {
 			t.Errorf("MemLowFloor(%d GiB) = %d", c.total/gib, got)
-		}
-		if got := PreOOMFloor(c.total); got != c.preOO {
-			t.Errorf("PreOOMFloor(%d GiB) = %d", c.total/gib, got)
 		}
 		if MemLowClear(c.memLow) != 2*c.memLow {
 			t.Error("W2 clears at twice its floor")

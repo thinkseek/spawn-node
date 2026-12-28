@@ -189,16 +189,6 @@ func (m *Mirror) WarmBases(ctx context.Context) []string {
 	return out
 }
 
-// IsWarm reports whether base is in warm_bases.
-func (m *Mirror) IsWarm(ctx context.Context, base string) bool {
-	for _, c := range m.WarmBases(ctx) {
-		if c == base {
-			return true
-		}
-	}
-	return false
-}
-
 // MarkWarm puts base first in warm_bases (keeping it with a ref) and
 // drops the oldest beyond four. It returns the bases dropped.
 func (m *Mirror) MarkWarm(ctx context.Context, base string) ([]string, error) {

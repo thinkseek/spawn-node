@@ -314,13 +314,6 @@ func New(cfg Config) (*Loop, error) {
 	}, nil
 }
 
-// SetPools updates the capacity pools advertised in beats and checked by fits.
-func (l *Loop) SetPools(pools proto.Pools) {
-	l.mu.Lock()
-	l.pools = append(proto.Pools(nil), pools...)
-	l.mu.Unlock()
-}
-
 // Between runs f between two cycles: never while a spec post, beat, its
 // answer or the grants it carried are in flight, so everything f changes
 // (spec, pools, grant policy) is seen whole by the next cycle and not at

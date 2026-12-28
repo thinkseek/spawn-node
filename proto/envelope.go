@@ -25,20 +25,18 @@ const (
 
 // Request headers (section 2.2) and response headers (section 2.3).
 const (
-	HeaderNodeID      = "Spawn-Node-Id"
-	HeaderNodeBoot    = "Spawn-Node-Boot"
-	HeaderNodeSeq     = "Spawn-Node-Seq"
-	HeaderNodeTs      = "Spawn-Node-Ts"
-	HeaderNodeSig     = "Spawn-Node-Sig"
-	HeaderPrimaryKey  = "Spawn-Primary-Key"
-	HeaderPrimarySig  = "Spawn-Primary-Sig"
-	EmptySHA256Hex    = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-	maxSafeInteger    = uint64(1) << 53 // every seq, ts and JSON integer is below this
-	sigB64Len         = 86              // 64 bytes, unpadded base64url
-	pubB64Len         = 43              // 32 bytes, unpadded base64url
-	hex64Len          = 64
-	bootIDLen         = 32
-	bootCounterHexLen = 16
+	HeaderNodeID     = "Spawn-Node-Id"
+	HeaderNodeBoot   = "Spawn-Node-Boot"
+	HeaderNodeSeq    = "Spawn-Node-Seq"
+	HeaderNodeTs     = "Spawn-Node-Ts"
+	HeaderNodeSig    = "Spawn-Node-Sig"
+	HeaderPrimaryKey = "Spawn-Primary-Key"
+	HeaderPrimarySig = "Spawn-Primary-Sig"
+	EmptySHA256Hex   = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	maxSafeInteger   = uint64(1) << 53 // every seq, ts and JSON integer is below this
+	sigB64Len        = 86              // 64 bytes, unpadded base64url
+	hex64Len         = 64
+	bootIDLen        = 32
 )
 
 // Envelope is the eight signed fields of a request, in signing order.

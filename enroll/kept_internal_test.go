@@ -3,6 +3,7 @@ package enroll
 import (
 	"crypto/ed25519"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -39,7 +40,7 @@ func TestKeptIfStaged(t *testing.T) {
 		strings.Contains(got.Error(), "abandon") {
 		t.Fatalf("staged, unverifiable: %q, want the node_id and a warning against removing it", got)
 	}
-	if err := st.DiscardReplacement(); err != nil {
+	if err := os.RemoveAll(filepath.Join(st.Dir, identity.ReplaceDir)); err != nil {
 		t.Fatal(err)
 	}
 	if got := keptIfStaged(st, priv, pinned, cause); got != cause {

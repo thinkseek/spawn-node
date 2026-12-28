@@ -13,6 +13,21 @@ import (
 	"time"
 )
 
+// copyReport reads ws's .spawn/report.md through the pinned-directory
+// helpers and writes it to dst (the production report path).
+func copyReport(ws, dst string) error {
+	f, err := pinLast(ws)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, err := readReport(f)
+	if err != nil {
+		return err
+	}
+	return saveReport(b, dst)
+}
+
 // wrapMirror is a bare mirror with one commit, and that commit.
 func wrapMirror(t *testing.T) (mirror, base string) {
 	t.Helper()
@@ -76,7 +91,7 @@ func TestWriteReportRefusesSymlinkedSpawnDir(t *testing.T) {
 	read := func(ws string) string {
 		t.Helper()
 		dst := filepath.Join(root, "report-out")
-		if err := writeReport(ws, dst); err != nil {
+		if err := copyReport(ws, dst); err != nil {
 			t.Fatal(err)
 		}
 		b, _ := os.ReadFile(dst)
@@ -131,7 +146,7 @@ func TestReportAndOutFIFONeverBlock(t *testing.T) {
 	}
 	dst := filepath.Join(root, "report")
 	done := make(chan error, 1)
-	go func() { done <- writeReport(ws, dst) }()
+	go func() { done <- copyReport(ws, dst) }()
 	select {
 	case err := <-done:
 		if b, _ := os.ReadFile(dst); err != nil || len(b) != 0 {

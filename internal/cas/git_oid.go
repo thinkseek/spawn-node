@@ -41,9 +41,6 @@ func ParseGitOid(hexStr string) (GitOid, error) {
 	return out, nil
 }
 
-// FromRawGitOid constructs a GitOid from 20 raw SHA-1 bytes.
-func FromRawGitOid(raw [sha1.Size]byte) GitOid { return GitOid(raw) }
-
 // Hex returns the 40-character lowercase hex SHA-1 digest.
 func (o GitOid) Hex() string { return hex.EncodeToString(o[:]) }
 

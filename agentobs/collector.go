@@ -2,7 +2,6 @@ package agentobs
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,12 +20,6 @@ type HerdrTerminalInfo struct {
 	Reason  string // why it finished (spawn-hc "reason": "holder_lost", ...), "" when absent
 	PID     int
 	Title   string
-}
-
-// HerdrReader queries live terminal state and text snapshots from `spawn-hc`.
-type HerdrReader interface {
-	GetTerminal(ctx context.Context, address string) (HerdrTerminalInfo, error)
-	ReadTerminal(ctx context.Context, address string, tailLines int) (string, error)
 }
 
 // ObservationInput describes a locally fused agent event before redaction.

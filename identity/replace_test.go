@@ -129,7 +129,7 @@ func TestOpenRollsForwardAPartlyAppliedReplacement(t *testing.T) {
 
 // A crash before the marker (staged, or primary.pub written into the
 // staging) leaves the live identity byte for byte: Open does not roll an
-// uncommitted staging forward, and it can be discarded.
+// uncommitted staging forward, and the staging is kept.
 func TestUncommittedReplacementLeavesIdentity(t *testing.T) {
 	s, old := liveIdentity(t)
 	r, primary := stageNew(t, s)
@@ -153,22 +153,10 @@ func TestUncommittedReplacementLeavesIdentity(t *testing.T) {
 	if err != nil || got == nil || !got.Key.Equal(r.Key) || got.BootID != r.BootID || got.NextSeq != 1 || !bytes.Equal(got.Spec, r.Spec) {
 		t.Fatalf("staging not kept: %+v %v", got, err)
 	}
-	if err := s2.DiscardReplacement(); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := s2.LoadReplacement(); got != nil || err != nil {
-		t.Fatalf("after discard: %+v %v", got, err)
-	}
-	now = readLive(t, dir)
-	for _, f := range replacedFiles {
-		if !bytes.Equal(now[f], old[f]) {
-			t.Fatalf("%s changed by a discard", f)
-		}
-	}
 }
 
-// A committed replacement is never discarded or re-staged over: it can
-// only roll forward.
+// A committed replacement is never re-staged over: it can only roll
+// forward.
 func TestCommittedReplacementOnlyRollsForward(t *testing.T) {
 	s, _ := liveIdentity(t)
 	r, primary := stageNew(t, s)
@@ -178,9 +166,6 @@ func TestCommittedReplacementOnlyRollsForward(t *testing.T) {
 		t.Fatal("commit did not fail")
 	}
 	renameHook = nil
-	if err := s.DiscardReplacement(); err == nil {
-		t.Fatal("a committed replacement was discarded")
-	}
 	if err := s.StageReplacement(r); err == nil {
 		t.Fatal("a committed replacement was staged over")
 	}
@@ -323,7 +308,7 @@ func sameDir(t *testing.T, dir string, want map[string][]byte) {
 // state/replace-pending as a symlink to a private directory holding a
 // whole (here committed) staging is refused by every operation, and
 // neither the target nor the live identity is touched: Open fails
-// closed, StageReplacement, LoadReplacement and DiscardReplacement refuse.
+// closed, StageReplacement and LoadReplacement refuse.
 func TestSymlinkedStagingRefused(t *testing.T) {
 	for _, committed := range []bool{false, true} {
 		other, _ := liveIdentity(t)
@@ -348,9 +333,6 @@ func TestSymlinkedStagingRefused(t *testing.T) {
 		}
 		if got, err := s.LoadReplacement(); err == nil || got != nil {
 			t.Fatalf("committed=%v: loaded through a symlink", committed)
-		}
-		if err := s.DiscardReplacement(); err == nil {
-			t.Fatalf("committed=%v: discarded through a symlink", committed)
 		}
 		dir := s.Dir
 		s.Close()
@@ -483,9 +465,9 @@ func TestReplacementNextSeqBounded(t *testing.T) {
 	}
 }
 
-// A symlinked file inside an uncommitted staging fails Open closed and is
-// not removed by DiscardReplacement; its target is never touched.
-func TestUncommittedStagingWithSymlinkRefused(t *testing.T) {
+// A symlinked file inside an uncommitted staging fails Open closed; its
+// target is never touched.
+func TestUncommittedStagingWithSymlinkOpenRefused(t *testing.T) {
 	s, old := liveIdentity(t)
 	stageNew(t, s)
 	target := filepath.Join(t.TempDir(), "elsewhere")
@@ -498,9 +480,6 @@ func TestUncommittedStagingWithSymlinkRefused(t *testing.T) {
 	}
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
-	}
-	if err := s.DiscardReplacement(); err == nil {
-		t.Fatal("discarded a staging holding a symlink")
 	}
 	dir := s.Dir
 	s.Close()
@@ -623,26 +602,6 @@ func TestStageKeyWriteFailure(t *testing.T) {
 	}
 	if k, err := loadKeyFile(s.replacePath(KeyFile)); err != nil || !k.Equal(old.Key) || !s.HasStagedKey() {
 		t.Fatalf("the earlier staged key is gone (%v)", err)
-	}
-}
-
-// DiscardReplacement failing at its last sync has removed the staging:
-// HasStagedKey says so.
-func TestDiscardSyncFailureAfterRemoval(t *testing.T) {
-	s, _ := liveIdentity(t)
-	stageNew(t, s)
-	syncDirHook = func(dir string) error {
-		if dir == s.Dir {
-			return errors.New("simulated sync failure")
-		}
-		return nil
-	}
-	t.Cleanup(func() { syncDirHook = nil })
-	if err := s.DiscardReplacement(); err == nil {
-		t.Fatal("no error from a failed sync")
-	}
-	if s.HasStagedKey() {
-		t.Fatal("staged key reported after its removal")
 	}
 }
 

@@ -420,11 +420,6 @@ func (s *Store) PutTree(t *Tree) (Digest, error) {
 	return s.PutBytes(NSTree, raw)
 }
 
-// PutEmptyTree stores the canonical empty tree node under NSTree.
-func (s *Store) PutEmptyTree() (Digest, error) {
-	return s.PutTree(&Tree{})
-}
-
 // ReadTree reads, verifies, and decodes the canonical tree at digest d.
 func (s *Store) ReadTree(d Digest) (*Tree, error) {
 	raw, err := s.Read(d)

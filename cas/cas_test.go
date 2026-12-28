@@ -259,7 +259,7 @@ func TestGCVersionsKeepsCurrentAndPrevious(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	removed := cas.GCVersions(dir, map[string]bool{"r1": true}, time.Now())
+	removed := cas.GCVersionsKeep(dir, map[string]bool{"r1": true}, time.Now(), 2)
 	if strings.Join(removed, ",") != "r2" {
 		t.Fatalf("removed %v", removed)
 	}

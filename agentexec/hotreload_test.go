@@ -38,10 +38,10 @@ func adoptSession() hotreload.Session {
 	}
 }
 
-// TestAdoptDetachedReconnectsManifestSession proves Executor.Adopt reconnects
+// TestAdoptReconnectsManifestSession proves Executor.Adopt reconnects
 // a held, live labelled spawn-hc session with its cursor, reports Adopted,
 // consumes the manifest and never kills the pane.
-func TestAdoptDetachedReconnectsManifestSession(t *testing.T) {
+func TestAdoptReconnectsManifestSession(t *testing.T) {
 	dir := t.TempDir()
 	s := adoptSession()
 	manifestPath := writeHandoverManifest(t, dir, s)
@@ -65,7 +65,7 @@ func TestAdoptDetachedReconnectsManifestSession(t *testing.T) {
 	held := map[proto.JobEpoch]bool{{JobID: "agent-adopt01", LeaseEpoch: 3}: true}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	rep, err := exec.AdoptDetached(ctx, held)
+	rep, err := exec.Adopt(ctx, held)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,9 +96,9 @@ func TestAdoptDetachedReconnectsManifestSession(t *testing.T) {
 	}
 }
 
-// TestAdoptDetachedDiscoversUnmanifestedPane covers a crash before the
+// TestAdoptDiscoversUnmanifestedPane covers a crash before the
 // manifest write: a live labelled pane for a held lease is still adopted.
-func TestAdoptDetachedDiscoversUnmanifestedPane(t *testing.T) {
+func TestAdoptDiscoversUnmanifestedPane(t *testing.T) {
 	dir := t.TempDir()
 	manifestPath := filepath.Join(dir, hotreload.ManifestFile) // absent
 	api := newDetachedHerdr(false, map[string]map[string]string{
@@ -106,7 +106,7 @@ func TestAdoptDetachedDiscoversUnmanifestedPane(t *testing.T) {
 	})
 	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.HandoverPath = manifestPath })
 	held := map[proto.JobEpoch]bool{{JobID: "agent-disc001", LeaseEpoch: 9}: true}
-	rep, err := exec.AdoptDetached(context.Background(), held)
+	rep, err := exec.Adopt(context.Background(), held)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestPrepareHandoverPersistsAdoptedAndReportsHandingOver(t *testing.T) {
 	})
 	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.HandoverPath = manifestPath })
 	held := map[proto.JobEpoch]bool{s.Key(): true}
-	if _, err := exec.AdoptDetached(context.Background(), held); err != nil {
+	if _, err := exec.Adopt(context.Background(), held); err != nil {
 		t.Fatal(err)
 	}
 	if st := exec.HotReloadState(); st == nil || st.Phase != proto.HotReloadPhaseAdopted {

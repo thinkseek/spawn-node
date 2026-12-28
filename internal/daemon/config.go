@@ -389,18 +389,6 @@ func (c *Config) EffectiveGateCapMB(tmpfsBudgetMB int64) int64 {
 	return executor.AutoGateCapMB(tmpfsBudgetMB)
 }
 
-// CheckGateFloor reports a min_free_gb (the gate's default free-space
-// floor) over gate_cap_mb, both with their defaults: every grant without
-// its own floor would fail. A reload refuses such a pair before anything
-// is applied; boot leaves it to doctor and the per-grant check.
-func (c *Config) CheckGateFloor() error {
-	var budget int64
-	if c.TmpfsBudgetMB != nil {
-		budget = *c.TmpfsBudgetMB
-	}
-	return c.CheckGateFloorFor(budget)
-}
-
 // CheckGateFloorFor checks min_free_gb against EffectiveGateCapMB(tmpfsBudgetMB).
 func (c *Config) CheckGateFloorFor(tmpfsBudgetMB int64) error {
 	capMB := c.EffectiveGateCapMB(tmpfsBudgetMB)
@@ -550,22 +538,6 @@ func EffectiveKeep(flagSock, envSock string, cfg *Config, base *spec.Spec) (sock
 		routes = base.KeepRoutes
 	}
 	return sock, routes, sock == "" && len(routes) == 0
-}
-
-// ValidateKeep checks keep_agent_socket and keep_routes together (after any
-// CLI flag or SPAWN_KEEP_AGENT_SOCKET env override has been applied).
-func (c *Config) ValidateKeep() error {
-	if c == nil {
-		return nil
-	}
-	if err := spec.ValidateKeepConfig(c.KeepAgentSocket, c.KeepRoutes); err != nil {
-		key := "keep_routes"
-		if strings.HasPrefix(err.Error(), "keep_agent_socket") {
-			key = "keep_agent_socket"
-		}
-		return invalidField(key, "%s", err.Error())
-	}
-	return nil
 }
 
 // CheckTmpfsBudget bounds a tmpfs_budget_mb (from the file or the enrolled

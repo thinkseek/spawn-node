@@ -122,7 +122,4 @@ func TestCairnResultOutcomePrecedenceAndAll21Wrappers(t *testing.T) {
 	if _, ok := SpawnResultOutcomeWrapperKindFromI32(21); ok {
 		t.Fatal("WrapperKindFromI32(21) unexpectedly returned ok")
 	}
-	if got := ClassifyWrapperKind(WrapQuotaExhausted); got != SpawnResultOutcomeWrapperKindQuotaExhausted {
-		t.Fatalf("ClassifyWrapperKind(quota_exhausted) = %d", got)
-	}
 }

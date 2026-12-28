@@ -119,7 +119,7 @@ func TestKeepExhaustedErrAndCoolingWindow(t *testing.T) {
 	}
 	now := func() time.Time { return time.Date(2026, 12, 12, 17, 0, 0, 0, time.UTC) }
 	text := "a: cooling until 2026-12-12T16:00:00Z; b: cooling until 2026-12-12T17:18:48Z; c: cooling until 2026-12-12T17:02:30.2Z"
-	if got := keepRetryWindow(text, now, keepQuotaRetryDefault); got != 151 {
+	if got, _ := keepRetryWindowTrusted(text, now, keepQuotaRetryDefault); got != 151 {
 		t.Errorf("cooling wait = %d, want 151 (the earliest ahead, rounded up)", got)
 	}
 }

@@ -200,14 +200,6 @@ func BootID(counter uint64, random [8]byte) string {
 	return fmt.Sprintf("%016x%s", counter, hex.EncodeToString(random[:]))
 }
 
-// BootCounter is the counter part of a boot_id.
-func BootCounter(bootID string) (uint64, error) {
-	if !proto.IsLowerHex(bootID, 32) {
-		return 0, errors.New("boot_id: want 32 lowercase hex")
-	}
-	return strconv.ParseUint(bootID[:16], 16, 64)
-}
-
 // HasPrimary reports whether a primary key has been pinned.
 func (s *State) HasPrimary() bool {
 	_, err := os.Stat(s.path(PrimaryPubFile))

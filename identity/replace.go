@@ -30,8 +30,8 @@ import (
 //     after the marker, the renames not done yet are done before anything
 //     reads the identity, so it is never a mix of old and new files.
 //
-// Before the marker the live identity is untouched; DiscardReplacement
-// drops the staging.
+// Before the marker the live identity is untouched; a later
+// StageReplacement replaces the staging.
 const (
 	ReplaceDir        = "replace-pending"
 	ReplaceRecordFile = "replace.json"
@@ -352,33 +352,6 @@ func (s *State) StageReplacement(r *Replacement) error {
 	}
 	rec, _ := json.Marshal(replaceRecord{V: 1, BootID: r.BootID, NextSeq: r.NextSeq, PinPrefix: r.PinPrefix, TokenHash: r.TokenHash})
 	if err := stageWrite(ReplaceRecordFile, func() error { return WriteFileDurable(s.replacePath(ReplaceRecordFile), rec, 0o600) }); err != nil {
-		return err
-	}
-	return syncDir(s.Dir)
-}
-
-// DiscardReplacement removes an uncommitted staging (nothing if none):
-// its entries are checked first (openStaging), then each regular file and
-// the directory are removed; nothing is ever followed through a symlink.
-func (s *State) DiscardReplacement() error {
-	exists, err := s.openStaging()
-	if err != nil || !exists {
-		return err
-	}
-	dir := filepath.Join(s.Dir, ReplaceDir)
-	own, temps, err := stagingEntries(dir)
-	if err != nil {
-		return err
-	}
-	if slices.Contains(own, CommittedFile) {
-		return errors.New("replacement: committed; it rolls forward, it is not discarded")
-	}
-	for _, n := range append(own, temps...) {
-		if err := os.Remove(filepath.Join(dir, n)); err != nil {
-			return err
-		}
-	}
-	if err := os.Remove(dir); err != nil {
 		return err
 	}
 	return syncDir(s.Dir)

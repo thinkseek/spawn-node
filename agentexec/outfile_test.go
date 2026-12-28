@@ -345,7 +345,7 @@ func TestReportNULDroppedNotFatal(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(ws, ".spawn"), 0o700)
 	_ = os.WriteFile(filepath.Join(ws, ".spawn", "report.md"), []byte("did\x00 it\x00\n"), 0o600)
 	dst := filepath.Join(root, "report")
-	if err := writeReport(ws, dst); err != nil {
+	if err := copyReport(ws, dst); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(dst); string(got) != "did it\n" {

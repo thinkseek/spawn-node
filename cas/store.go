@@ -439,14 +439,6 @@ func (s *Store) verifyTmpPath(tmpPath string) error {
 	return verifyNoSymlinkUnderRoot(s.Root, absTmp)
 }
 
-// Commit verifies the file at tmpPath against want and moves it into
-// objects/ (mode 0444, rename, no fsync), recording a use in ns. A file that
-// does not hash to want is removed and a *MismatchError returned.
-func (s *Store) Commit(ns, tmpPath string, want Digest) (string, error) {
-	res, err := s.CommitWithStats(ns, tmpPath, want)
-	return res.Path, err
-}
-
 // CommitWithStats verifies tmpPath against want with O_NOFOLLOW, deduplicates
 // if already stored validly on disk, and records access in ns.
 func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, error) {

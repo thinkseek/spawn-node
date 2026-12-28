@@ -211,9 +211,3 @@ func BuildSHASame(reported, target string) bool {
 		strings.HasPrefix(target, reported) ||
 		strings.HasPrefix(reported, target)
 }
-
-// NormalizeTag returns the tag's version body: one optional leading 'v' is
-// removed (so "v0.1.7" and "0.1.7" both become "0.1.7").
-func NormalizeTag(tag string) string {
-	return strings.TrimPrefix(tag, "v")
-}

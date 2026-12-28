@@ -135,11 +135,11 @@ func TestStoreONoFollowPreventsPathEscapeAndFIFOHang(t *testing.T) {
 		if err := os.WriteFile(outsideFile, []byte("escape"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Commit(cas.NSArtifacts, outsideFile, d); !errors.Is(err, cas.ErrPathEscape) {
+		if _, err := s.CommitWithStats(cas.NSArtifacts, outsideFile, d); !errors.Is(err, cas.ErrPathEscape) {
 			t.Fatalf("Commit outside tmp = %v, want ErrPathEscape", err)
 		}
 		relEscape := filepath.Join(s.Root, "tmp", "..", "outside.part")
-		if _, err := s.Commit(cas.NSArtifacts, relEscape, d); !errors.Is(err, cas.ErrPathEscape) {
+		if _, err := s.CommitWithStats(cas.NSArtifacts, relEscape, d); !errors.Is(err, cas.ErrPathEscape) {
 			t.Fatalf("Commit relative traversal = %v, want ErrPathEscape", err)
 		}
 
@@ -148,7 +148,7 @@ func TestStoreONoFollowPreventsPathEscapeAndFIFOHang(t *testing.T) {
 		if err := os.Symlink(outsideFile, symTmp); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.Commit(cas.NSArtifacts, symTmp, d); !errors.Is(err, cas.ErrNotPlain) {
+		if _, err := s.CommitWithStats(cas.NSArtifacts, symTmp, d); !errors.Is(err, cas.ErrNotPlain) {
 			t.Fatalf("Commit symlinked tmp file = %v, want ErrNotPlain", err)
 		}
 
@@ -258,7 +258,7 @@ func TestStoreONoFollowPreventsPathEscapeAndFIFOHang(t *testing.T) {
 				}
 				done := make(chan error, 1)
 				go func() {
-					_, cerr := s.Commit(cas.NSArtifacts, tf.Name(), d)
+					_, cerr := s.CommitWithStats(cas.NSArtifacts, tf.Name(), d)
 					done <- cerr
 				}()
 				select {

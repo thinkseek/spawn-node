@@ -23,7 +23,6 @@ import (
 const (
 	DefaultRootFloor uint64 = 4 << 30  // "/": room for mktemp, TMPDIR, git and the logs
 	DefaultWorkFloor uint64 = 16 << 30 // node data: a fetch, a mirror update, an agent's checkout
-	MinMemFloor             = tiers.MinMemLow
 )
 
 // DefaultMemFloor is the memory floor when none is configured: W2 of the
@@ -311,19 +310,13 @@ func (m *Monitor) Preview(f Floors, workDirs, missing []string) []proto.UnreadyR
 	return out
 }
 
-// Relieved reports whether every resource p names is back at its pressure
-// level, measured now without touching the verdicts: the GC's cue to stop.
-// A resource that cannot be read is not relieved.
-func (m *Monitor) Relieved(p Pressure) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.relieved(m.cfg.Floors, m.cfg.WorkDirs, p)
-}
-
-// RelievedAt is Relieved against the floors f (0: the defaults) and the
-// node data in workDirs rather than those in force: a GC pass measures
+// RelievedAt reports whether every resource p names is back at its
+// pressure level, measured now without touching the verdicts: the GC's
+// cue to stop. It measures against the floors f (0: the defaults) and the
+// node data in workDirs rather than those in force, so a GC pass measures
 // against the policy it started with, whatever a config reload swaps in
 // meanwhile (new floors, or an agent work volume joining the node data).
+// A resource that cannot be read is not relieved.
 func (m *Monitor) RelievedAt(f Floors, workDirs []string, p Pressure) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()

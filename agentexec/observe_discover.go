@@ -1444,11 +1444,6 @@ func defaultListHostProcesses(ctx context.Context) []HostProcess {
 	return procs
 }
 
-// A headless transport needs a bound turn before it can appear in inventory.
-func isActionableHostProcess(p HostProcess) bool {
-	return !isInfrastructure(p) && !isHeadlessAgent(p)
-}
-
 func isInfrastructure(p HostProcess) bool {
 	if isDefunctProc(p) {
 		return true
