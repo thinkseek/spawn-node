@@ -528,6 +528,10 @@ func (h *EdgeHandler) serveAPIWrite(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadGateway, "upstream_unavailable", err.Error())
 		return
 	}
+	if len(respBody) > MaxIPCBodyBytes {
+		writeJSONError(w, http.StatusBadGateway, "upstream_unavailable", fmt.Sprintf("upstream response exceeded %d bytes", MaxIPCBodyBytes))
+		return
+	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 && !isJSONProbe(body) {
 		h.cache.Invalidate()
 	}

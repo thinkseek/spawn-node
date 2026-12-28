@@ -85,6 +85,15 @@ func NewNodeLimiter(now func() time.Time) *NodeLimiter {
 // Allow checks and consumes one token from both source and node_id buckets.
 // If the source bucket is empty, the node_id bucket is untouched.
 func (l *NodeLimiter) Allow(class limitClass, source netip.Addr, nodeID string) bool {
+	return l.AllowPeer(class, source, source, nodeID)
+}
+
+// AllowPeer checks and consumes one token from the source bucket, always also
+// consumes the actual TCP peer bucket when it differs from source (a loopback
+// proxy's X-Forwarded-For source cannot bypass per-source limits), and finally
+// the node_id bucket. If any source/peer bucket is empty, later buckets are
+// untouched.
+func (l *NodeLimiter) AllowPeer(class limitClass, source, peer netip.Addr, nodeID string) bool {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -93,6 +102,11 @@ func (l *NodeLimiter) Allow(class limitClass, source netip.Addr, nodeID string) 
 			if refillBucket(k.class, b, now) >= k.class.perWindow() {
 				delete(l.buckets, k)
 			}
+		}
+	}
+	if peer.IsValid() && peer != source {
+		if !l.takeLocked(bucketKey{class: class, isNode: false, subject: peer.String()}, now) {
+			return false
 		}
 	}
 	if !l.takeLocked(bucketKey{class: class, isNode: false, subject: source.String()}, now) {

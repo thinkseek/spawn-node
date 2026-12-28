@@ -20,6 +20,14 @@ EnvironmentFile=-%h/.config/spawn/node-edge.env
 ExecStart=%h/.local/share/spawn-rsi/bin/spawn-node front --serve edge --require-serve-token-credential --core-sock %t/spawn/core.sock --listen ${SPAWN_SERVE_ADDRESS} --web ${SPAWN_WEB_DIR} --bind-retry-timeout 5s
 Restart=always
 RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=default.target

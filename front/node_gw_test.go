@@ -1045,6 +1045,147 @@ func TestNodeGWArtifactPutBootMismatchReturnsBeatFirst(t *testing.T) {
 	}
 }
 
+// Audit 62 P2-2: a core key response with empty boot_id must fail closed on
+// artifact/manifest routes and never erase a cached non-empty boot_id.
+func TestNodeGWArtifactRoutesFailClosedOnEmptyCoreBootID(t *testing.T) {
+	primaryPriv, nodePriv, nodePub := generateGatewayKeys(t)
+	primaryPub := primaryPriv.Public().(ed25519.PublicKey)
+	nodeID := proto.KeyID(nodePub)
+	reqBootID := strings.Repeat("a", 32)
+
+	var casCalls atomic.Uint64
+	sock := shortTempSock(t, "core-gwemptyboot.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_ = os.Chmod(sock, 0o600)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/node/key", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"node_id":%q,"pubkey_b64":%q,"boot_id":"","revoked":false}`,
+			nodeID, base64.StdEncoding.EncodeToString(nodePub))
+	})
+	mux.HandleFunc("/ipc/v1/node/cas", func(w http.ResponseWriter, r *http.Request) {
+		casCalls.Add(1)
+		_, _ = io.WriteString(w, `{"status":"ok","size_bytes":11}`)
+	})
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	casDir := t.TempDir()
+	nowMs := uint64(1795600000000)
+	gw, err := NewNodeGWHandler(NodeGWConfig{
+		CoreSock:     sock,
+		PrimaryKey:   primaryPriv,
+		CASDir:       casDir,
+		ArtifactsDir: t.TempDir(),
+		Clock:        func() time.Time { return time.UnixMilli(int64(nowMs)) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	sendSigned := func(method, target string, seq uint64, body []byte, bodySHA string) (*http.Response, []byte) {
+		t.Helper()
+		env := proto.Envelope{
+			Method: method, Path: target, NodeID: nodeID, BootID: reqBootID,
+			Seq: seq, TsMs: nowMs, BodySHA256Hex: bodySHA,
+		}
+		sig := ed25519.Sign(nodePriv, env.SigningInput())
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, srv.URL+target, rdr)
+		req.Header.Set(proto.HeaderNodeID, nodeID)
+		req.Header.Set(proto.HeaderNodeBoot, reqBootID)
+		req.Header.Set(proto.HeaderNodeSeq, strconv.FormatUint(seq, 10))
+		req.Header.Set(proto.HeaderNodeTs, strconv.FormatUint(nowMs, 10))
+		req.Header.Set(proto.HeaderNodeSig, proto.B64U(sig))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusConflict || !strings.Contains(string(rb), `"error":"beat_first"`) {
+			t.Fatalf("%s %s = %d %s, want 409 beat_first", method, target, resp.StatusCode, rb)
+		}
+		if _, err := proto.VerifyResponse(primaryPub, env, resp.StatusCode, resp.Header, rb); err != nil {
+			t.Fatalf("%s %s beat_first response sig: %v", method, target, err)
+		}
+		return resp, rb
+	}
+
+	payload := []byte("empty-boot-artifact")
+	sum := sha256.Sum256(payload)
+	hexDigest := hex.EncodeToString(sum[:])
+	sendSigned(http.MethodGet, "/node/v1/registry-manifest", 1, nil, proto.EmptySHA256Hex)
+	sendSigned(http.MethodGet, "/node/v1/artifacts/sha256:"+hexDigest, 2, nil, proto.EmptySHA256Hex)
+	sendSigned(http.MethodPut, "/node/v1/artifacts/sha256:"+hexDigest, 3, payload, hexDigest)
+	if casCalls.Load() != 0 {
+		t.Fatalf("empty boot_id pinned CAS %d times, want 0", casCalls.Load())
+	}
+	if _, err := os.Stat(filepath.Join(casDir, "objects", "sha256", hexDigest[:2], hexDigest)); !os.IsNotExist(err) {
+		t.Fatalf("empty boot_id PUT wrote a CAS object: %v", err)
+	}
+
+	// Cache Put with an empty boot_id must preserve a known non-empty boot_id.
+	knownBoot := strings.Repeat("b", 32)
+	gw.KeyCache().Put(nodeID, nodePub, knownBoot)
+	gw.KeyCache().Put(nodeID, nodePub, "")
+	got, ok := gw.KeyCache().Get(nodeID)
+	if !ok || got.BootID != knownBoot {
+		t.Fatalf("cache after empty-boot Put = %+v ok=%v, want BootID %s", got, ok, knownBoot)
+	}
+}
+
+// Audit 62 P2-4: a loopback peer cannot bypass per-source rate limits by
+// rotating X-Forwarded-For; the actual TCP peer bucket is always consumed.
+func TestSourceAddressesPeerLimitBlocksXFFSpoofing(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	lim := NewNodeLimiter(func() time.Time { return now })
+	for i := 0; i < APIPerWindow; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+		req.RemoteAddr = "127.0.0.1:5000"
+		spoof := fmt.Sprintf("203.0.113.%d", i+1)
+		req.Header.Set("X-Forwarded-For", spoof)
+		peer, source := sourceAddresses(req)
+		if !peer.IsLoopback() || source.String() != spoof {
+			t.Fatalf("sourceAddresses = peer %s source %s, want loopback/%s", peer, source, spoof)
+		}
+		nodeID := fmt.Sprintf("%064x", i+1)
+		if !lim.AllowPeer(limitClassAPI, source, peer, nodeID) {
+			t.Fatalf("request %d with fresh spoofed source unexpectedly limited", i)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+	req.RemoteAddr = "127.0.0.1:5000"
+	req.Header.Set("X-Forwarded-For", "198.51.100.99")
+	peer, source := sourceAddresses(req)
+	if lim.AllowPeer(limitClassAPI, source, peer, fmt.Sprintf("%064x", 9999)) {
+		t.Fatal("loopback request with fresh spoofed X-Forwarded-For bypassed peer rate limit")
+	}
+
+	// Non-loopback peers ignore X-Forwarded-For entirely.
+	req2 := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+	req2.RemoteAddr = "192.0.2.10:4444"
+	req2.Header.Set("X-Forwarded-For", "203.0.113.200")
+	peer2, source2 := sourceAddresses(req2)
+	if source2 != peer2 || source2.String() != "192.0.2.10" {
+		t.Fatalf("non-loopback sourceAddresses = peer %s source %s, want 192.0.2.10 both", peer2, source2)
+	}
+}
+
 func generateGatewayKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PrivateKey, ed25519.PublicKey) {
 	t.Helper()
 	_, primaryPriv, err := ed25519.GenerateKey(rand.Reader)
