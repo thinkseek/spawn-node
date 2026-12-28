@@ -164,3 +164,81 @@ func TestPrewarmMasksKeepAgentSpawnConfigAndRootSubdirs(t *testing.T) {
 		t.Errorf("prewarmMasks masks work %s", work)
 	}
 }
+
+// Audit 51 P1-1: when cargoHome is $HOME/.cargo, prewarm must still mask
+// credentials.toml/credentials; only the subpaths bwrap actually needs
+// (bin, registry, git, config.toml) are protected.
+func TestPrewarmMasksCargoCredentialsWhenCargoHomeIsHomeCargo(t *testing.T) {
+	home := t.TempDir()
+	cargo := filepath.Join(home, ".cargo")
+	work := filepath.Join(home, ".spawn-node", "target-cache", "gate", ".prewarm-x")
+	for _, d := range []string{
+		filepath.Join(cargo, "bin"),
+		filepath.Join(cargo, "registry"),
+		filepath.Join(cargo, "git"),
+		filepath.Join(work, "home"),
+		filepath.Join(work, "tmp"),
+		filepath.Join(work, "empty.d"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canary := filepath.Join(cargo, "credentials.toml")
+	plain := filepath.Join(cargo, "credentials")
+	config := filepath.Join(cargo, "config.toml")
+	for path, body := range map[string]string{
+		canary: "token = \"canary\"\n",
+		plain:  "canary\n",
+		config: "[net]\noffline = true\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty := filepath.Join(work, "empty")
+	if err := os.WriteFile(empty, nil, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	rustup := filepath.Join(home, ".rustup")
+	e := &Executor{cfg: Config{Home: home}}
+	p := &gatePrewarm{e: e}
+	masks := p.prewarmMasks(work, rustup, cargo)
+	for _, want := range []string{canary, plain} {
+		if !slices.Contains(masks, want) {
+			t.Errorf("prewarmMasks missing cargo credential mask %s: %v", want, masks)
+		}
+	}
+	for _, keep := range []string{
+		filepath.Join(cargo, "registry"),
+		filepath.Join(cargo, "git"),
+		filepath.Join(cargo, "bin"),
+		config,
+	} {
+		if slices.Contains(masks, keep) {
+			t.Errorf("prewarmMasks masks needed cargo path %s: %v", keep, masks)
+		}
+	}
+	if slices.Contains(masks, cargo) {
+		t.Errorf("prewarmMasks masks cargoHome whole: %v", masks)
+	}
+	argv, err := p.prewarmArgv("bwrap", work, empty, filepath.Join(work, "empty.d"), "/usr/bin", rustup, cargo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCanary, foundRegistry := false, false
+	for i := 0; i+2 < len(argv); i++ {
+		if argv[i] == "--ro-bind" && argv[i+1] == empty && argv[i+2] == canary {
+			foundCanary = true
+		}
+		if argv[i] == "--ro-bind" && argv[i+1] == filepath.Join(cargo, "registry") && argv[i+2] == "/tmp/cargo-home/registry" {
+			foundRegistry = true
+		}
+	}
+	if !foundCanary {
+		t.Errorf("prewarmArgv lacks credential mask for %s: %v", canary, argv)
+	}
+	if !foundRegistry {
+		t.Errorf("prewarmArgv lacks registry bind: %v", argv)
+	}
+}

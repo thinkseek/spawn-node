@@ -525,11 +525,13 @@ func (h *NodeGWHandler) resolveVerifiedNodeFresh(ctx context.Context, env proto.
 }
 
 func (h *NodeGWHandler) resolveVerifiedNodeChecked(ctx context.Context, env proto.Envelope, sigRaw []byte, fresh bool) (ed25519.PublicKey, string, *gwRefusal) {
-	if !fresh {
-		if cached, ok := h.keys.Get(env.NodeID); ok {
-			if !verifyRawEnvelope(env, cached.Pub, sigRaw) {
-				return nil, "", refBadSignature
-			}
+	if cached, ok := h.keys.Get(env.NodeID); ok {
+		// Verify locally before any fresh core lookup so unauthenticated
+		// bad-signature requests cannot amplify IPC traffic.
+		if !verifyRawEnvelope(env, cached.Pub, sigRaw) {
+			return nil, "", refBadSignature
+		}
+		if !fresh {
 			return cached.Pub, cached.BootID, nil
 		}
 	}
@@ -1250,9 +1252,12 @@ func (h *NodeGWHandler) handleArtifactGet(w http.ResponseWriter, r *http.Request
 func (h *NodeGWHandler) handleArtifactPut(w http.ResponseWriter, r *http.Request, env proto.Envelope, sigRaw []byte, cl uint64, hexStr string, nowMs uint64, rid nodeRid) *gwRefusal {
 	// For binary artifact uploads, the request signature binds the target content SHA-256 hex.
 	env.BodySHA256Hex = hexStr
-	_, _, ref := h.resolveVerifiedNodeFresh(r.Context(), env, sigRaw)
+	_, boot, ref := h.resolveVerifiedNodeFresh(r.Context(), env, sigRaw)
 	if ref != nil {
 		return ref
+	}
+	if boot != "" && boot != env.BootID {
+		return refBeatFirst
 	}
 
 	written, err := WriteCASObject(h.casDir, hexStr, cl, h.maxUpload, r.Body)

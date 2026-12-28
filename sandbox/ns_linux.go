@@ -354,6 +354,13 @@ func RunInit() int {
 	if pre.optionalIDs, err = optionalMaskIDs(optional, need); err != nil {
 		return fail(ErrMount, "%v", err)
 	}
+	// 1e. Clear the ambient capability set before populate spawns any
+	// subprocess (git init/fetch): children never inherit CAP_SYS_ADMIN or
+	// CAP_SETPCAP, while this helper keeps its effective/permitted caps for
+	// the mounts and masks below.
+	if err := allThreads(syscall.SYS_PRCTL, prCapAmbient, prCapAmbientClear, 0); err != nil {
+		return fail(ErrCapDrop, "clear ambient: %v", err)
+	}
 	// 2. The sized tmpfs on the slot (L0); a slot of tmpfs_mb 0 is the
 	// job's own directory on an L1 data mount, bound onto itself: a mount
 	// of its own, which stays writable when the data mount is made
@@ -412,10 +419,8 @@ func RunInit() int {
 	if err := assertShm(shm, shmSet); err != nil {
 		return fail(ErrForbidden, "/dev/shm: %v", err)
 	}
-	// 4. Children get no capability; bind node_modules.
-	if err := allThreads(syscall.SYS_PRCTL, prCapAmbient, prCapAmbientClear, 0); err != nil {
-		return fail(ErrCapDrop, "clear ambient: %v", err)
-	}
+	// 4. Children get no capability (ambient was cleared in 1e); bind
+	// node_modules.
 	for i, b := range plan.Binds {
 		if err := bindIntoSlot(plan.Slot, b.Dst, pre.binds[i]); err != nil {
 			return fail(ErrMount, "bind %s: %v", b.Dst, err)

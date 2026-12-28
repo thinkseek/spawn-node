@@ -841,3 +841,219 @@ func TestNodeGWRevokedWarmCacheArtifactsForbidden(t *testing.T) {
 		t.Fatalf("revocation checks hit core %d times, want >=3", got)
 	}
 }
+
+// Audit 51 P2-2: a warm-cached node's bad-signature requests are rejected
+// locally with zero core /ipc/v1/node/key lookups, while a valid signature
+// still performs the fresh revocation lookup.
+func TestNodeGWWarmCacheBadSignatureSkipsCoreKeyLookup(t *testing.T) {
+	primaryPriv, nodePriv, nodePub := generateGatewayKeys(t)
+	primaryPub := primaryPriv.Public().(ed25519.PublicKey)
+	nodeID := proto.KeyID(nodePub)
+	bootID := strings.Repeat("d", 32)
+
+	var keyCalls atomic.Uint64
+	sock := shortTempSock(t, "core-gwsig.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_ = os.Chmod(sock, 0o600)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/node/key", func(w http.ResponseWriter, r *http.Request) {
+		keyCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"node_id":%q,"pubkey_b64":%q,"boot_id":%q,"revoked":false}`,
+			nodeID, base64.StdEncoding.EncodeToString(nodePub), bootID)
+	})
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	nowMs := uint64(1795600000000)
+	gw, err := NewNodeGWHandler(NodeGWConfig{
+		CoreSock:     sock,
+		PrimaryKey:   primaryPriv,
+		CASDir:       t.TempDir(),
+		ArtifactsDir: t.TempDir(),
+		Clock:        func() time.Time { return time.UnixMilli(int64(nowMs)) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	gw.KeyCache().Put(nodeID, nodePub, bootID)
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	payload := []byte("artifact")
+	sum := sha256.Sum256(payload)
+	hexDigest := hex.EncodeToString(sum[:])
+	artifactTarget := "/node/v1/artifacts/sha256:" + hexDigest
+	send := func(method, target, bodySHA string, seq uint64, body []byte, tamper bool) (*http.Response, []byte, proto.Envelope) {
+		env := proto.Envelope{
+			Method: method, Path: target, NodeID: nodeID, BootID: bootID, Seq: seq, TsMs: nowMs,
+			BodySHA256Hex: bodySHA,
+		}
+		sig := ed25519.Sign(nodePriv, env.SigningInput())
+		if tamper {
+			sig[0] ^= 0x01
+		}
+		req, _ := http.NewRequest(method, srv.URL+target, bytes.NewReader(body))
+		req.Header.Set(proto.HeaderNodeID, nodeID)
+		req.Header.Set(proto.HeaderNodeBoot, bootID)
+		req.Header.Set(proto.HeaderNodeSeq, strconv.FormatUint(seq, 10))
+		req.Header.Set(proto.HeaderNodeTs, strconv.FormatUint(nowMs, 10))
+		req.Header.Set(proto.HeaderNodeSig, proto.B64U(sig))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rb, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, rb, env
+	}
+
+	bad := []struct {
+		method, target, bodySHA string
+		body                    []byte
+	}{
+		{http.MethodGet, artifactTarget, proto.EmptySHA256Hex, nil},
+		{http.MethodPut, artifactTarget, hexDigest, payload},
+		{http.MethodGet, "/node/v1/registry-manifest", proto.EmptySHA256Hex, nil},
+	}
+	for i, tc := range bad {
+		resp, rb, env := send(tc.method, tc.target, tc.bodySHA, uint64(i+1), tc.body, true)
+		if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(rb), `"error":"bad_signature"`) {
+			t.Fatalf("%s %s = %d %s, want 401 bad_signature", tc.method, tc.target, resp.StatusCode, rb)
+		}
+		if _, err := proto.VerifyResponse(primaryPub, env, resp.StatusCode, resp.Header, rb); err != nil {
+			t.Fatalf("%s response sig: %v", tc.method, err)
+		}
+	}
+	if got := gw.KeyLookupCount(); got != 0 {
+		t.Fatalf("warm-cache bad signatures queried core key %d times, want 0", got)
+	}
+	if got := keyCalls.Load(); got != 0 {
+		t.Fatalf("core key endpoint hit %d times by bad signatures, want 0", got)
+	}
+
+	// A valid signature still performs the fresh core lookup (404 from the
+	// missing manifest after verification).
+	resp, rb, env := send(http.MethodGet, "/node/v1/registry-manifest", proto.EmptySHA256Hex, 4, nil, false)
+	if resp.StatusCode != http.StatusNotFound || !strings.Contains(string(rb), `"error":"not_found"`) {
+		t.Fatalf("valid warm-cache manifest = %d %s, want 404 not_found", resp.StatusCode, rb)
+	}
+	if _, err := proto.VerifyResponse(primaryPub, env, resp.StatusCode, resp.Header, rb); err != nil {
+		t.Fatalf("valid response sig: %v", err)
+	}
+	if got := gw.KeyLookupCount(); got != 1 || keyCalls.Load() != 1 {
+		t.Fatalf("valid request lookups=%d core=%d, want 1/1", got, keyCalls.Load())
+	}
+}
+
+// Audit 51 P2-3: handleArtifactPut enforces the boot beat_first check
+// before writing any CAS object or pinning it.
+func TestNodeGWArtifactPutBootMismatchReturnsBeatFirst(t *testing.T) {
+	primaryPriv, nodePriv, nodePub := generateGatewayKeys(t)
+	primaryPub := primaryPriv.Public().(ed25519.PublicKey)
+	nodeID := proto.KeyID(nodePub)
+	keyBootID := strings.Repeat("b", 32)
+	reqBootID := strings.Repeat("a", 32)
+
+	var keyCalls, casCalls atomic.Uint64
+	sock := shortTempSock(t, "core-gwputboot.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_ = os.Chmod(sock, 0o600)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ipc/v1/hello", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"proto":"spawn-ipc-v1"}`)
+	})
+	mux.HandleFunc("/ipc/v1/node/key", func(w http.ResponseWriter, r *http.Request) {
+		keyCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"node_id":%q,"pubkey_b64":%q,"boot_id":%q,"revoked":false}`,
+			nodeID, base64.StdEncoding.EncodeToString(nodePub), keyBootID)
+	})
+	mux.HandleFunc("/ipc/v1/node/cas", func(w http.ResponseWriter, r *http.Request) {
+		casCalls.Add(1)
+		_, _ = io.WriteString(w, `{"status":"ok","size_bytes":11}`)
+	})
+	coreSrv := &http.Server{Handler: mux}
+	go func() { _ = coreSrv.Serve(ln) }()
+	defer coreSrv.Close()
+
+	casDir := t.TempDir()
+	nowMs := uint64(1795600000000)
+	gw, err := NewNodeGWHandler(NodeGWConfig{
+		CoreSock:     sock,
+		PrimaryKey:   primaryPriv,
+		CASDir:       casDir,
+		ArtifactsDir: t.TempDir(),
+		Clock:        func() time.Time { return time.UnixMilli(int64(nowMs)) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gw.Close()
+	gw.KeyCache().Put(nodeID, nodePub, keyBootID)
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	payload := []byte("boot-mismatch")
+	sum := sha256.Sum256(payload)
+	hexDigest := hex.EncodeToString(sum[:])
+	target := "/node/v1/artifacts/sha256:" + hexDigest
+	env := proto.Envelope{
+		Method: http.MethodPut, Path: target, NodeID: nodeID, BootID: reqBootID, Seq: 1, TsMs: nowMs,
+		BodySHA256Hex: hexDigest,
+	}
+	sig := ed25519.Sign(nodePriv, env.SigningInput())
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+target, bytes.NewReader(payload))
+	req.Header.Set(proto.HeaderNodeID, nodeID)
+	req.Header.Set(proto.HeaderNodeBoot, reqBootID)
+	req.Header.Set(proto.HeaderNodeSeq, "1")
+	req.Header.Set(proto.HeaderNodeTs, strconv.FormatUint(nowMs, 10))
+	req.Header.Set(proto.HeaderNodeSig, proto.B64U(sig))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(string(rb), `"error":"beat_first"`) {
+		t.Fatalf("boot-mismatch PUT = %d %s, want 409 beat_first", resp.StatusCode, rb)
+	}
+	if _, err := proto.VerifyResponse(primaryPub, env, resp.StatusCode, resp.Header, rb); err != nil {
+		t.Fatalf("beat_first response sig: %v", err)
+	}
+	if keyCalls.Load() != 1 {
+		t.Fatalf("fresh key lookup count = %d, want 1", keyCalls.Load())
+	}
+	if casCalls.Load() != 0 {
+		t.Fatalf("boot-mismatch PUT pinned CAS %d times, want 0", casCalls.Load())
+	}
+	if _, err := os.Stat(filepath.Join(casDir, "objects", "sha256", hexDigest[:2], hexDigest)); !os.IsNotExist(err) {
+		t.Fatalf("boot-mismatch PUT wrote a CAS object: %v", err)
+	}
+}
+
+func generateGatewayKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PrivateKey, ed25519.PublicKey) {
+	t.Helper()
+	_, primaryPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, nodePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return primaryPriv, nodePriv, nodePriv.Public().(ed25519.PublicKey)
+}
