@@ -506,6 +506,7 @@ func underAny(roots []string, p string) bool {
 // MaskSet names what the jail hides (§4.1). Every path is a candidate:
 // Argv skips what does not exist.
 type MaskSet struct {
+	NodeRoot        string   // the node's state root (<root>); inferred when empty
 	StateDir        string   // node.key
 	CAS             string   // <root>/cas
 	D6CAS           string   // <root>/d6-cas: plaintext snapshot/checkpoint CAS
@@ -528,13 +529,25 @@ type MaskSet struct {
 }
 
 // Masks lists s's paths, plus /tmp, /dev/shm, $XDG_CONFIG_HOME/herdr and
-// the node user's credentials and own engine logins.
+// the node user's credentials, own engine logins and private state
+// (~/.cargo credentials, the runtime dir's spawn/credentials, the
+// gateway front's spawn-rsi stores, <root>/guardian and agy-homes).
 func (s MaskSet) Masks() []string {
+	spawnEnv := s.Environ
+	if spawnEnv == nil {
+		spawnEnv = os.Environ()
+	}
+	env := envMapOf(spawnEnv)
 	var out []string
+	seen := map[string]bool{}
 	add := func(ps ...string) {
 		for _, p := range ps {
 			if p != "" && filepath.IsAbs(p) {
-				out = append(out, filepath.Clean(p))
+				p = filepath.Clean(p)
+				if !seen[p] {
+					seen[p] = true
+					out = append(out, p)
+				}
 			}
 		}
 	}
@@ -545,27 +558,26 @@ func (s MaskSet) Masks() []string {
 	add("/tmp", "/dev/shm")
 	add(HerdrMaskDirs(s.HerdrSocket, s.Environ)...)
 	add(KeepMaskDirs(s.KeepAgentSocket, s.Home, s.Environ)...)
-	spawnEnv := s.Environ
-	if spawnEnv == nil {
-		spawnEnv = os.Environ()
-	}
-	out = append(out, SpawnConfigMaskDirs(s.XDGConfigHome, s.Home, s.GatewayKeyFile, spawnEnv)...)
+	add(SpawnConfigMaskDirs(s.XDGConfigHome, s.Home, s.GatewayKeyFile, spawnEnv)...)
 	cfg := s.XDGConfigHome
 	if cfg == "" {
-		for _, kv := range s.Environ {
-			if k, v, ok := strings.Cut(kv, "="); ok && k == "XDG_CONFIG_HOME" {
-				cfg = strings.TrimSpace(v)
-				break
-			}
-		}
+		cfg = env["XDG_CONFIG_HOME"]
 	}
-	if cfg == "" && s.Home != "" {
-		cfg = filepath.Join(s.Home, ".config")
+	home := s.Home
+	if home == "" {
+		home = env["HOME"]
+	}
+	if cfg == "" && home != "" {
+		cfg = filepath.Join(home, ".config")
 	}
 	if cfg != "" {
 		add(filepath.Join(cfg, "herdr"))
 	}
-	if h := s.Home; h != "" && filepath.Clean(h) != "/" {
+	validDir := func(p string) bool {
+		return p != "" && filepath.IsAbs(p) && filepath.Clean(p) != "/"
+	}
+	if validDir(home) {
+		h := filepath.Clean(home)
 		for _, rel := range []string{
 			".ssh", ".gnupg", ".netrc", ".git-credentials", ".pgpass",
 			".config/gh", ".aws", ".docker", ".kube",
@@ -573,11 +585,86 @@ func (s MaskSet) Masks() []string {
 			// separate directory, never these).
 			".claude", ".claude.json", ".codex", ".gemini", ".config/anthropic",
 			".config/antigravity", ".hermes", ".t3",
+			".spawn-node/agy-homes",
 		} {
 			add(filepath.Join(h, rel))
 		}
 	}
+	root := s.nodeRoot()
+	if root == "" && validDir(home) {
+		root = filepath.Join(filepath.Clean(home), ".spawn-node")
+	}
+	if root != "" {
+		add(filepath.Join(root, "guardian"), filepath.Join(root, "agy-homes"))
+	}
+	// Cargo credentials: only the credential files, so bin/registry/git
+	// and config.toml stay readable in ~/.cargo or a custom CARGO_HOME.
+	var cargoDirs []string
+	if validDir(home) {
+		cargoDirs = append(cargoDirs, filepath.Join(filepath.Clean(home), ".cargo"))
+	}
+	if ch := env["CARGO_HOME"]; validDir(ch) {
+		cargoDirs = append(cargoDirs, filepath.Clean(ch))
+	}
+	for _, cargo := range cargoDirs {
+		add(filepath.Join(cargo, "credentials"), filepath.Join(cargo, "credentials.toml"))
+	}
+	// The runtime directory's node sockets and credential files.
+	runUser := filepath.Join("/run/user", strconv.Itoa(os.Getuid()))
+	add(filepath.Join(runUser, "spawn"), filepath.Join(runUser, "credentials"))
+	xdgRuntime := s.XDGRuntimeDir
+	if xdgRuntime == "" {
+		xdgRuntime = env["XDG_RUNTIME_DIR"]
+	}
+	if validDir(xdgRuntime) {
+		xdgRuntime = filepath.Clean(xdgRuntime)
+		add(filepath.Join(xdgRuntime, "spawn"), filepath.Join(xdgRuntime, "credentials"))
+	}
+	// The gateway front's CAS, artifact and result stores.
+	var dataDirs []string
+	if validDir(home) {
+		dataDirs = append(dataDirs, filepath.Join(filepath.Clean(home), ".local", "share"))
+	}
+	if d := env["XDG_DATA_HOME"]; validDir(d) {
+		dataDirs = append(dataDirs, filepath.Clean(d))
+	}
+	for _, d := range dataDirs {
+		base := filepath.Join(d, "spawn-rsi")
+		add(filepath.Join(base, "cas"), filepath.Join(base, "node-artifacts"), filepath.Join(base, "node-results"))
+	}
 	return out
+}
+
+// nodeRoot is the node's state root: NodeRoot, else the parent of the
+// first MaskSet path that is <root>/<known node root subdirectory>.
+func (s MaskSet) nodeRoot() string {
+	if r := strings.TrimSpace(s.NodeRoot); r != "" && filepath.IsAbs(r) && filepath.Clean(r) != "/" {
+		return filepath.Clean(r)
+	}
+	for _, p := range []string{s.D6CAS, s.ReposDir, s.CAS, s.StateDir, s.Results} {
+		p = filepath.Clean(strings.TrimSpace(p))
+		if !filepath.IsAbs(p) || p == "/" {
+			continue
+		}
+		switch filepath.Base(p) {
+		case "d6-cas", "repos", "cas", "state", "results":
+			if d := filepath.Dir(p); d != "/" && d != "." {
+				return d
+			}
+		}
+	}
+	return ""
+}
+
+// envMapOf parses KEY=VALUE entries into a map (values trimmed).
+func envMapOf(environ []string) map[string]string {
+	env := make(map[string]string, len(environ))
+	for _, kv := range environ {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = strings.TrimSpace(v)
+		}
+	}
+	return env
 }
 
 // HerdrMaskDirs are the directories a spawn-hc (herdr-core) socket may sit
