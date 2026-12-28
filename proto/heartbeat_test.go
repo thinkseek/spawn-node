@@ -131,6 +131,15 @@ func TestGuardianBeatFailoverWireValidation(t *testing.T) {
 	if got, err := proto.ParseHeartbeat(raw); err != nil || !reflect.DeepEqual(got.Guardian, hb.Guardian) {
 		t.Fatalf("round-trip err=%v got=%+v want=%+v", err, got.Guardian, hb.Guardian)
 	}
+	hb.Guardian.ScreenPreview = []string{strings.Repeat("a", proto.MaxScreenPreviewLineChars)}
+	raw96, err := hb.Marshal()
+	if err != nil {
+		t.Fatalf("96-rune screen_preview marshal: %v", err)
+	}
+	if _, err := proto.ParseHeartbeat(raw96); err != nil {
+		t.Fatalf("96-rune screen_preview should pass: %v", err)
+	}
+	hb.Guardian.ScreenPreview = []string{"❯ ready"}
 	for name, mut := range map[string]func(*proto.GuardianBeat){
 		"bad_mode":          func(g *proto.GuardianBeat) { g.Mode = "always" },
 		"bad_reason":        func(g *proto.GuardianBeat) { g.FallbackReason = "timeout" },

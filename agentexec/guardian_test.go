@@ -421,6 +421,17 @@ func TestDeriveStatusDetectsAPIError502And503(t *testing.T) {
 	if stCodexBare != "blocked" || actCodexBare == nil || !strings.Contains(*actCodexBare, "CLI 更新提示") {
 		t.Fatalf("codex bare footer = (%q, %v), want blocked CLI update", stCodexBare, actCodexBare)
 	}
+	// Normal discussion mentioning quota limits must NOT trigger API fault or failover.
+	_, stProse, actProse := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 107, KnownAgent: "claude",
+		ScreenText: "We documented the upstream account quota usage limit in the runbook.",
+	})
+	if stProse != "idle" || (actProse != nil && strings.Contains(*actProse, "API 故障")) {
+		t.Fatalf("quota prose = (%q, %v), want idle", stProse, actProse)
+	}
+	if r, _, _ := classifyGuardianAPIFault("We documented the upstream account quota usage limit in the runbook.", "", time.Now); r == proto.GuardianFallbackReasonQuotaExhausted {
+		t.Fatalf("quota prose falsely classified as %q", r)
+	}
 }
 
 func TestGuardianLaunchInjectsCodexNoUpdateAndClaudeOnboarding(t *testing.T) {
@@ -432,7 +443,7 @@ func TestGuardianLaunchInjectsCodexNoUpdateAndClaudeOnboarding(t *testing.T) {
 	argv, _, err := buildGuardianLaunch(
 		&GuardianConfig{Enabled: true, Engine: "codex", Command: bin},
 		resolvedGuardianCandidate{engine: "codex", model: "gpt-6.3-astra", command: bin},
-		nil, "", false, "mac24", "/c", "", "a", "s",
+		nil, "", false, "mac24", "/c", "", "a", "s", nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -443,16 +454,57 @@ func TestGuardianLaunchInjectsCodexNoUpdateAndClaudeOnboarding(t *testing.T) {
 	}
 
 	cpath := filepath.Join(home, ".claude.json")
-	if err := os.WriteFile(cpath, []byte(`{"existing":"keep","hasCompletedOnboarding":true}`), 0o600); err != nil {
+	if err := os.WriteFile(cpath, []byte(`{"existing":"keep","bigId":9007199254740993123,"hasCompletedOnboarding":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ensureClaudeGuardianOnboarding(home)
+	if err := ensureClaudeGuardianOnboarding(home); err != nil {
+		t.Fatalf("ensureClaudeGuardianOnboarding: %v", err)
+	}
 	raw, err := os.ReadFile(cpath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), `"existing": "keep"`) || !strings.Contains(string(raw), `"theme": "dark"`) || !strings.Contains(string(raw), `"hasCompletedOnboarding": true`) {
+	if !strings.Contains(string(raw), `"existing": "keep"`) || !strings.Contains(string(raw), `"bigId": 9007199254740993123`) || !strings.Contains(string(raw), `"theme": "dark"`) || !strings.Contains(string(raw), `"hasCompletedOnboarding": true`) {
 		t.Fatalf("unexpected .claude.json: %s", raw)
+	}
+
+	// Effective config dir wins over cand.home: CLAUDE_CONFIG_DIR gets written; default primary does not write cand.home.
+	claudeBin := filepath.Join(t.TempDir(), "claude")
+	if err := os.WriteFile(claudeBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	primaryHome, cfgHome := t.TempDir(), t.TempDir()
+	if _, _, err := buildGuardianLaunch(
+		&GuardianConfig{Enabled: true, Engine: "claude", Command: claudeBin},
+		resolvedGuardianCandidate{primary: true, engine: "claude", command: claudeBin, home: primaryHome},
+		nil, "", false, "n252", "/c", "", "a", "s", nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(primaryHome, ".claude.json")); !os.IsNotExist(err) {
+		t.Fatalf("default primary launch should not write cand.home/.claude.json (err=%v)", err)
+	}
+	if _, _, err := buildGuardianLaunch(
+		&GuardianConfig{Enabled: true, Engine: "claude", Command: claudeBin},
+		resolvedGuardianCandidate{primary: true, engine: "claude", command: claudeBin, home: primaryHome, env: map[string]string{"CLAUDE_CONFIG_DIR": cfgHome}},
+		nil, "", false, "n252", "/c", "", "a", "s", nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cfgHome, ".claude.json")); err != nil {
+		t.Fatalf("effective CLAUDE_CONFIG_DIR/.claude.json missing: %v", err)
+	}
+	// Invalid JSON must return error and not overwrite file.
+	badDir := t.TempDir()
+	badPath := filepath.Join(badDir, ".claude.json")
+	if err := os.WriteFile(badPath, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureClaudeGuardianOnboarding(badDir); err == nil {
+		t.Fatalf("expected error on invalid .claude.json")
+	}
+	if got, _ := os.ReadFile(badPath); string(got) != "{bad" {
+		t.Fatalf("invalid .claude.json was overwritten: %q", got)
 	}
 }
 

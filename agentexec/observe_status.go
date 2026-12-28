@@ -27,8 +27,6 @@ var (
 	apiErrorCues  = [][2]string{
 		{"no eligible upstream account", "API 故障 (无可用账号/503)"},
 		{"\"no_account\"", "API 故障 (无可用账号/503)"},
-		{"upstream account quota", "API 故障 (配额耗尽)"},
-		{"quota usage limit", "API 故障 (配额耗尽)"},
 		{"request rejected (429)", "API 故障 (429 限流)"},
 		{"api error: 429", "API 故障 (429 限流)"},
 		{"rate_limit_error", "API 故障 (429 限流)"},
@@ -54,8 +52,17 @@ var (
 	}
 )
 
+func hasAPIErrorContext(lo string) bool {
+	return hasAnySubstr(lo, []string{
+		"api error", "request rejected", "429", "error:", "error (", "status 429", "quota_exhausted", "rate_limit",
+	})
+}
+
 func apiErrorActivity(text string) string {
 	lo := strings.ToLower(text)
+	if hasAPIErrorContext(lo) && (strings.Contains(lo, "upstream account quota") || strings.Contains(lo, "quota usage limit")) {
+		return "API 故障 (配额耗尽)"
+	}
 	for _, cue := range apiErrorCues {
 		if strings.Contains(lo, cue[0]) {
 			return cue[1]
@@ -97,7 +104,8 @@ func classifyGuardianAPIFault(rawScreen, rawTail string, now func() time.Time) (
 	}
 	lo := strings.ToLower(combined)
 	switch {
-	case hasAnySubstr(lo, []string{"insufficient balance", "api error: 402", "quota_exhausted", "quota reached", "insufficient_quota", "upstream account quota", "quota usage limit"}):
+	case hasAnySubstr(lo, []string{"insufficient balance", "api error: 402", "quota_exhausted", "quota reached", "insufficient_quota"}) ||
+		(hasAPIErrorContext(lo) && hasAnySubstr(lo, []string{"upstream account quota", "quota usage limit"})):
 		n, trusted := keepRetryWindowTrusted(combined, now, 0)
 		return proto.GuardianFallbackReasonQuotaExhausted, time.Duration(n) * time.Second, trusted
 	case hasAnySubstr(lo, []string{"rate_limit", "rate limit exceeded", "too many requests", "resource_exhausted", "api error: 429", "request rejected (429)"}):

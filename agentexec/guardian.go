@@ -651,7 +651,7 @@ func (m *GuardianManager) launchFromPool(ctx context.Context, client HerdrAPI, c
 		if fallback {
 			reason = cmp.Or(switchReason, lastReason)
 		}
-		argv, env, berr := buildGuardianLaunch(cfg, cand, engines, m.opts.GatePath, m.opts.ZeroKeep, node, charterPath, handoffPath, agentID, sessionID)
+		argv, env, berr := buildGuardianLaunch(cfg, cand, engines, m.opts.GatePath, m.opts.ZeroKeep, node, charterPath, handoffPath, agentID, sessionID, m.opts.Logf)
 		if berr != nil {
 			lastErr, lastReason = berr, proto.GuardianFallbackReasonLaunchFailed
 			m.mu.Lock()
