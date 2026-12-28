@@ -544,7 +544,11 @@ func (s MaskSet) Masks() []string {
 	add("/tmp", "/dev/shm")
 	add(HerdrMaskDirs(s.HerdrSocket, s.Environ)...)
 	add(KeepMaskDirs(s.KeepAgentSocket, s.Home, s.Environ)...)
-	out = append(out, SpawnConfigMaskDirs(s.XDGConfigHome, s.Home, s.GatewayKeyFile, s.Environ)...)
+	spawnEnv := s.Environ
+	if spawnEnv == nil {
+		spawnEnv = os.Environ()
+	}
+	out = append(out, SpawnConfigMaskDirs(s.XDGConfigHome, s.Home, s.GatewayKeyFile, spawnEnv)...)
 	cfg := s.XDGConfigHome
 	if cfg == "" {
 		for _, kv := range s.Environ {
@@ -618,9 +622,10 @@ func HerdrMaskDirs(sock string, environ []string) []string {
 	return out
 }
 
-// SpawnConfigMaskDirs are the node's config directory (<XDG_CONFIG_HOME>/spawn,
-// default <home>/.config/spawn: node-gateway.pk8, node-edge.env, ...) and any
-// explicit SPAWN_NODE_GATEWAY_KEY_FILE path, which no engine or gate may read.
+// SpawnConfigMaskDirs are the node's config directories (<home>/.config/spawn
+// AND <XDG_CONFIG_HOME>/spawn when XDG_CONFIG_HOME is set elsewhere:
+// node-gateway.pk8, node-edge.env, ...) and any explicit
+// SPAWN_NODE_GATEWAY_KEY_FILE path, which no engine or gate may read.
 func SpawnConfigMaskDirs(xdgConfigHome, home, keyFile string, environ []string) []string {
 	env := map[string]string{}
 	for _, kv := range environ {
@@ -632,19 +637,24 @@ func SpawnConfigMaskDirs(xdgConfigHome, home, keyFile string, environ []string) 
 		xdgConfigHome = env["XDG_CONFIG_HOME"]
 	}
 	cfg := strings.TrimSpace(xdgConfigHome)
-	if cfg == "" && home == "" {
+	if home == "" {
 		home = env["HOME"]
 	}
-	if cfg == "" && home != "" {
-		cfg = filepath.Join(home, ".config")
-	}
 	var out []string
+	seen := map[string]bool{}
 	add := func(p string) {
 		p = strings.TrimSpace(p)
 		if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) == "/" {
 			return
 		}
-		out = append(out, filepath.Clean(p))
+		p = filepath.Clean(p)
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if h := strings.TrimSpace(home); h != "" && filepath.IsAbs(h) && filepath.Clean(h) != "/" {
+		add(filepath.Join(h, ".config", "spawn"))
 	}
 	if cfg != "" && filepath.IsAbs(cfg) && filepath.Clean(cfg) != "/" {
 		add(filepath.Join(cfg, "spawn"))

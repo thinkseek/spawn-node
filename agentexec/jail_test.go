@@ -218,11 +218,37 @@ func TestMaskSet(t *testing.T) {
 	if slices.Contains(m, "/home/tiger") || slices.Contains(m, "/") {
 		t.Errorf("mask set hides a whole home or /: %v", m)
 	}
-	// XDG_CONFIG_HOME overrides the default ~/.config for the spawn dir.
+	// XDG_CONFIG_HOME differs from ~/.config: both spawn dirs are masked.
 	xdg := MaskSet{Home: "/home/tiger", XDGConfigHome: "/xdg"}.Masks()
-	if !slices.Contains(xdg, "/xdg/spawn") {
-		t.Errorf("XDG_CONFIG_HOME spawn dir not masked: %v", xdg)
+	for _, want := range []string{"/home/tiger/.config/spawn", "/xdg/spawn"} {
+		if n := countString(xdg, want); n != 1 {
+			t.Errorf("XDG_CONFIG_HOME spawn mask %q count=%d, want 1: %v", want, n, xdg)
+		}
 	}
+	// t.Setenv fallback: both ~/.config/spawn and custom XDG_CONFIG_HOME/spawn.
+	home := t.TempDir()
+	customXdg := filepath.Join(t.TempDir(), "other-xdg")
+	t.Setenv("XDG_CONFIG_HOME", customXdg)
+	envMasks := MaskSet{Home: home}.Masks()
+	for _, want := range []string{filepath.Join(home, ".config", "spawn"), filepath.Join(customXdg, "spawn")} {
+		if n := countString(envMasks, want); n != 1 {
+			t.Errorf("custom XDG spawn mask %q count=%d, want 1: %v", want, n, envMasks)
+		}
+	}
+	same := MaskSet{Home: home, XDGConfigHome: filepath.Join(home, ".config")}.Masks()
+	if n := countString(same, filepath.Join(home, ".config", "spawn")); n != 1 {
+		t.Errorf("duplicate home spawn mask count=%d: %v", n, same)
+	}
+}
+
+func countString(xs []string, want string) int {
+	n := 0
+	for _, x := range xs {
+		if x == want {
+			n++
+		}
+	}
+	return n
 }
 
 // Review round 25 (P1-3): a jail mask not reachable (EACCES on the way:

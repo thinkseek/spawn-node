@@ -1594,6 +1594,10 @@ func gateSensitiveMasks(home string, environ []string, herdrSock string, extra [
 		for _, c := range homeCredentials {
 			cands = append(cands, filepath.Join(home, c))
 		}
+		// Always mask the default config dir too: XDG_CONFIG_HOME may be
+		// set elsewhere (e.g. /home/runner/.config) while the node's
+		// credentials still live under ~/.config/spawn.
+		cands = append(cands, filepath.Join(home, ".config", "spawn"))
 		if xdgConfig == "" {
 			xdgConfig = filepath.Join(home, ".config")
 		}

@@ -22,6 +22,11 @@ func TestGatePlanDefaultRootMasksSpawnConfigKeepAndNodeRoot(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cas.RemoveTree(home) })
 	root := filepath.Join(home, ".spawn-node")
+	customXdg := filepath.Join(t.TempDir(), "other-xdg")
+	t.Setenv("XDG_CONFIG_HOME", customXdg)
+	if err := os.MkdirAll(filepath.Join(customXdg, "spawn"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for _, d := range []string{
 		"state", "cas", "results", "raw-archive", "agent-work", "target-cache", "controllers", "repos/other.git",
 		".config/spawn",
@@ -70,6 +75,7 @@ func TestGatePlanDefaultRootMasksSpawnConfigKeepAndNodeRoot(t *testing.T) {
 	}
 	for _, want := range []string{
 		filepath.Join(home, ".config", "spawn"),
+		filepath.Join(customXdg, "spawn"),
 		keyFile,
 		filepath.Join(root, "state"),
 		filepath.Join(root, "cas"),
@@ -155,4 +161,40 @@ func TestGatePlanRootOutsideHomeMasksNodeRootSubdirs(t *testing.T) {
 	if plan.Clone == nil || !slices.Contains(plan.Keep, plan.Clone.Mirror) || slices.Contains(plan.SensitiveMasks, plan.Clone.Mirror) {
 		t.Errorf("own mirror not kept/unmasked: keep=%v masks=%v", plan.Keep, plan.SensitiveMasks)
 	}
+}
+
+// Regression: XDG_CONFIG_HOME may point elsewhere (e.g. GitHub runner's
+// /home/runner/.config) while the node's credentials still live in
+// ~/.config/spawn; both spawn config dirs are always masked and deduplicated.
+func TestGateSensitiveMasksMaskHomeAndCustomXDGSpawnConfig(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	customXdg := filepath.Join(t.TempDir(), "other-xdg")
+	t.Setenv("XDG_CONFIG_HOME", customXdg)
+	masks := gateSensitiveMasks(home, os.Environ(), "", nil)
+	for _, want := range []string{filepath.Join(home, ".config", "spawn"), filepath.Join(customXdg, "spawn")} {
+		if n := countString(masks, want); n != 1 {
+			t.Errorf("gateSensitiveMasks contains %s %d times, want 1: %v", want, n, masks)
+		}
+	}
+	planMasks := gateSensitiveMasksFor(Config{Home: home}, "", "", "", "", "", nil)
+	for _, want := range []string{filepath.Join(home, ".config", "spawn"), filepath.Join(customXdg, "spawn")} {
+		if n := countString(planMasks, want); n != 1 {
+			t.Errorf("gateSensitiveMasksFor contains %s %d times, want 1: %v", want, n, planMasks)
+		}
+	}
+	// Same XDG and home config dir deduplicates.
+	same := gateSensitiveMasks(home, []string{"XDG_CONFIG_HOME=" + filepath.Join(home, ".config")}, "", nil)
+	if n := countString(same, filepath.Join(home, ".config", "spawn")); n != 1 {
+		t.Errorf("duplicate home spawn mask count=%d: %v", n, same)
+	}
+}
+
+func countString(xs []string, want string) int {
+	n := 0
+	for _, x := range xs {
+		if x == want {
+			n++
+		}
+	}
+	return n
 }
