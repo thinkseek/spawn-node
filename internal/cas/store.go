@@ -2,6 +2,7 @@ package cas
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -432,9 +433,107 @@ func (s *Store) HasBlob(d Digest) bool {
 	return s.Has(d) || s.HasChunkIndex(d)
 }
 
-// OpenObject opens the stored object for reading without following symlinks.
+// openPlainDir opens the directory named by parts under s.root through
+// os.Root, rejecting a symlink or non-directory at every component and
+// checking each opened directory is the inode lstat saw.
+func (s *Store) openPlainDir(parts ...string) (*os.Root, error) {
+	cur, err := os.OpenRoot(s.root)
+	if err != nil {
+		return nil, err
+	}
+	for i, part := range parts {
+		display := filepath.Join(append([]string{s.root}, parts[:i+1]...)...)
+		fi, err := cur.Lstat(part)
+		if err != nil {
+			cur.Close()
+			return nil, err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			cur.Close()
+			return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+		}
+		next, err := cur.OpenRoot(part)
+		if err != nil {
+			cur.Close()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+		}
+		nfi, serr := next.Stat(".")
+		if serr != nil || !os.SameFile(fi, nfi) {
+			next.Close()
+			cur.Close()
+			return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+		}
+		cur.Close()
+		cur = next
+	}
+	return cur, nil
+}
+
+func (s *Store) openRootRegular(parts ...string) (*os.File, error) {
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("%w: empty object path", ErrNotPlain)
+	}
+	dir, err := s.openPlainDir(parts[:len(parts)-1]...)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	name := parts[len(parts)-1]
+	display := filepath.Join(append([]string{s.root}, parts...)...)
+	fi, err := dir.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+	}
+	f, err := openRootRegularFile(dir, name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+	}
+	ffi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !ffi.Mode().IsRegular() || !os.SameFile(fi, ffi) {
+		f.Close()
+		return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+	}
+	return f, nil
+}
+
+func (s *Store) removeRootFile(parts ...string) {
+	if len(parts) == 0 {
+		return
+	}
+	dir, err := s.openPlainDir(parts[:len(parts)-1]...)
+	if err != nil {
+		return
+	}
+	defer dir.Close()
+	name := parts[len(parts)-1]
+	fi, err := dir.Lstat(name)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return
+	}
+	_ = dir.Remove(name)
+}
+
+func (s *Store) removeObject(d Digest) {
+	s.removeRootFile("objects", d.Algo(), d.Shard(), d.Hex())
+}
+
+// OpenObject opens the stored object for reading without following
+// symlinks at any path component.
 func (s *Store) OpenObject(d Digest) (*os.File, error) {
-	return openRegularNoFollowReadOnly(s.ObjectPath(d))
+	return s.openRootRegular("objects", d.Algo(), d.Shard(), d.Hex())
 }
 
 // Verify re-hashes the stored object at d and returns ErrMismatch if corrupted.
@@ -471,7 +570,7 @@ func (s *Store) Read(d Digest) ([]byte, error) {
 	got := SHA256Of(data)
 	if got != d {
 		if !s.readOnly {
-			_ = removeMissingOK(s.ObjectPath(d))
+			s.removeObject(d)
 		}
 		return nil, fmt.Errorf("%w: want %s, got %s", ErrMismatch, d, got)
 	}

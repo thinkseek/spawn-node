@@ -79,3 +79,39 @@ func TestCodexTranscriptTailerRefusesSymlinkHomeAndSessions(t *testing.T) {
 		t.Fatalf("symlinked sessions dir err=%v, want ErrTranscript", err)
 	}
 }
+
+func TestCodexTranscriptTailerRefusesAncestorSymlinkSwapAfterDiscovery(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "codex")
+	dir := filepath.Join(home, "sessions", "2026", "12", "18")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name := "rollout-2026-12-18T11-48-35-01a288fb-8a13-7401-a471-007d154d9b13.jsonl"
+	data := `{"timestamp":"2026-12-18T11:48:35Z","type":"turn_context","payload":{"model":"gpt-6.3-astra"}}` + "\n" +
+		`{"timestamp":"2026-12-18T11:48:40Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"output_tokens":10}}}}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tailer := NewCodexTranscriptTailer(home, time.Now().Add(-time.Hour), "")
+	got, complete, err := tailer.Poll(true)
+	if err != nil || !complete || len(got) != 1 {
+		t.Fatalf("initial poll: got=%d complete=%v err=%v", len(got), complete, err)
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, name), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := tailer.Poll(true); !errors.Is(err, ErrTranscript) || len(got) != 0 {
+		t.Fatalf("ancestor symlink swap: got=%+v err=%v, want ErrTranscript", got, err)
+	}
+}

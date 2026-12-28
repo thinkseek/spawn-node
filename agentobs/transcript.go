@@ -272,26 +272,39 @@ func (t *SessionTailer) findFallback(deadline time.Time) (string, bool) {
 			t.foundDir = root
 			return proj, true
 		}
-		ents, rerr := d.ReadDir(findBatch)
-		d.Close()
-		if rerr != nil && !errors.Is(rerr, io.EOF) {
-			continue
+		var proj string
+		found := false
+		for !found {
+			if findNow().After(deadline) {
+				break
+			}
+			ents, rerr := d.ReadDir(findBatch)
+			for _, e := range ents {
+				if findNow().After(deadline) {
+					break
+				}
+				if !e.IsDir() || !strings.HasPrefix(e.Name(), ".claude-seed-cfg-") {
+					continue
+				}
+				cand := filepath.Join(root, e.Name())
+				cd, err := openConfigDirAt(cand)
+				if err != nil {
+					continue
+				}
+				p, ok := t.scanConfigDir(cd, deadline)
+				cd.Close()
+				if ok {
+					proj, t.foundDir, found = p, cand, true
+					break
+				}
+			}
+			if found || rerr != nil {
+				break
+			}
 		}
-		for _, e := range ents {
-			if !e.IsDir() || !strings.HasPrefix(e.Name(), ".claude-seed-cfg-") {
-				continue
-			}
-			cand := filepath.Join(root, e.Name())
-			cd, err := openConfigDirAt(cand)
-			if err != nil {
-				continue
-			}
-			proj, ok := t.scanConfigDir(cd, deadline)
-			cd.Close()
-			if ok {
-				t.foundDir = cand
-				return proj, true
-			}
+		d.Close()
+		if found {
+			return proj, true
 		}
 	}
 	return "", false

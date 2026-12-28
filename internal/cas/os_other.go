@@ -7,6 +7,10 @@ import (
 	"os"
 )
 
+func openRootRegularFile(dir *os.Root, name string) (*os.File, error) {
+	return dir.OpenFile(name, os.O_RDONLY, 0)
+}
+
 func openRegularNoFollowReadOnly(path string) (*os.File, error) {
 	lfi, err := os.Lstat(path)
 	if err != nil {

@@ -1278,11 +1278,16 @@ func isSensitiveKey(k string) bool {
 }
 
 func scrubAny(v any, keyHint string) any {
+	sensitive := keyHint != "" && isSensitiveKey(keyHint)
 	switch tv := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(tv))
 		for k, val := range tv {
-			out[k] = scrubAny(val, k)
+			hint := k
+			if sensitive {
+				hint = keyHint
+			}
+			out[k] = scrubAny(val, hint)
 		}
 		return out
 	case []any:
@@ -1292,7 +1297,7 @@ func scrubAny(v any, keyHint string) any {
 		}
 		return out
 	case string:
-		if keyHint != "" && isSensitiveKey(keyHint) && tv != "" {
+		if sensitive && tv != "" {
 			return Redacted
 		}
 		return RedactString(tv)

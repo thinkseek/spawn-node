@@ -287,7 +287,7 @@ func (s *Store) PutBlob(namespace string, r io.Reader) (StoredBlob, error) {
 
 // ReadChunkIndex reads, decodes, and verifies the spawn-chunks-v1 index for fileID.
 func (s *Store) ReadChunkIndex(fileID Digest) (*ChunkIndex, error) {
-	f, err := openRegularNoFollowReadOnly(s.ChunkIndexPath(fileID))
+	f, err := s.openRootRegular("chunk-index", fileID.Algo(), fileID.Shard(), fileID.Hex())
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +323,7 @@ func (s *Store) StreamBlob(d Digest, w io.Writer) (uint64, error) {
 		h.Sum(got.raw[:0])
 		if got != d {
 			if !s.readOnly {
-				_ = removeMissingOK(s.ObjectPath(d))
+				s.removeObject(d)
 			}
 			return uint64(n), fmt.Errorf("%w: want %s, got %s", ErrMismatch, d, got)
 		}

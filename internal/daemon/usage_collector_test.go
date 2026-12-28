@@ -2,11 +2,22 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -186,5 +197,190 @@ func TestUsageCollectorScansCodexArchivedSessionsWithoutRenameDoubleCount(t *tes
 	}
 	if got := uc.state.Buckets[xk]; got.Messages != 3 || got.InputTokens != 530 || got.CacheReadTokens != 170 || got.OutputTokens != 35 {
 		t.Fatalf("post-rename append mismatch: %+v", got)
+	}
+}
+
+func TestUsageCollectorResetEarlyReturnNeverDoubleSubtractsSibling(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	ts := now.Add(5 * time.Minute).Format(time.RFC3339)
+	line := `{"type":"assistant","timestamp":"` + ts + `","message":{"id":"m1","model":"deepseek-v4-1-flash-261214","usage":{"input_tokens":100,"output_tokens":10}}}` + "\n"
+	hourMs := now.UnixMilli()
+	ck := bucketMapKey("claude", "deepseek-v4-1-flash-261214", hourMs)
+	for name, rewrite := range map[string]string{
+		"truncated-to-zero": "",
+		"no-newline":        "partial line without newline",
+	} {
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			home := filepath.Join(tmp, "user")
+			dir := filepath.Join(home, ".claude", "projects", "proj-a")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			aPath, bPath := filepath.Join(dir, "a.jsonl"), filepath.Join(dir, "b.jsonl")
+			for _, p := range []string{aPath, bPath} {
+				if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			uc := newUsageCollector(filepath.Join(tmp, "state"), nil, nil, func() string { return "c0" },
+				func() []string { return []string{home} }, nil, nil)
+			uc.now = func() time.Time { return now.Add(10 * time.Minute) }
+			if !uc.scanPass(context.Background(), uc.now()) {
+				t.Fatal("initial scan did not find usage")
+			}
+			if got := uc.state.Buckets[ck]; got.Messages != 2 || got.InputTokens != 200 {
+				t.Fatalf("initial bucket = %+v", got)
+			}
+			if err := os.WriteFile(aPath, []byte(rewrite), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// The reset pass returns early; a second pass must not subtract
+			// a's old contribution again from the shared bucket.
+			uc.scanPass(context.Background(), uc.now())
+			uc.scanPass(context.Background(), uc.now())
+			if got := uc.state.Buckets[ck]; got.Messages != 1 || got.InputTokens != 100 || got.OutputTokens != 10 {
+				t.Fatalf("sibling contribution wiped after repeated scan: %+v", got)
+			}
+		})
+	}
+}
+
+func TestUsageCollectorClampsCountsAndSanitizesModel(t *testing.T) {
+	uc := newUsageCollector(filepath.Join(t.TempDir(), "state"), nil, nil, nil, nil, nil, nil)
+	mark := usageFileMark{Contrib: map[string]usageBucketVal{}}
+	at := int64(1_793_771_172_345)
+	ul := agentobs.UsageLine{
+		ModelUsage: proto.ModelUsage{
+			Model:            "bad\nmodel",
+			InputTokens:      math.MaxUint64,
+			OutputTokens:     1 << 63,
+			CacheWriteTokens: math.MaxUint64,
+			CacheReadTokens:  5,
+		},
+		AtMs: at,
+	}
+	uc.addBucket(&mark, "claude", ul)
+	uc.addBucket(&mark, "claude", ul)
+	bucketMs := at - at%proto.HourMs
+	k := bucketMapKey("claude", "unknown", bucketMs)
+	v, ok := uc.state.Buckets[k]
+	if !ok || len(uc.state.Buckets) != 1 {
+		t.Fatalf("bucket key not sanitized to unknown: %+v", uc.state.Buckets)
+	}
+	if v.Messages != 2 || v.InputTokens != math.MaxInt64 || v.OutputTokens != math.MaxInt64 || v.CacheWriteTokens != math.MaxInt64 || v.CacheReadTokens != 10 {
+		t.Fatalf("counts not clamped: %+v", v)
+	}
+	push := proto.NodeUsagePush{V: 1, CellID: "c0", Buckets: []proto.NodeUsageBucket{{
+		Source: "claude", Model: "unknown", BucketMs: bucketMs,
+		Messages: v.Messages, InputTokens: v.InputTokens, OutputTokens: v.OutputTokens,
+		CacheWriteTokens: v.CacheWriteTokens, CacheReadTokens: v.CacheReadTokens, ObservedAtMs: v.ObservedAtMs,
+	}}}
+	if err := push.Validate(); err != nil {
+		t.Fatalf("sanitized bucket invalid: %v", err)
+	}
+	uc.addBucket(&mark, "claude", agentobs.UsageLine{ModelUsage: proto.ModelUsage{Model: "gpt-6.3-astra", InputTokens: 1}, AtMs: at})
+	if _, ok := uc.state.Buckets[bucketMapKey("claude", "gpt-6.3-astra", bucketMs)]; !ok {
+		t.Fatal("valid model not preserved")
+	}
+}
+
+type usageTestSigner struct {
+	priv   ed25519.PrivateKey
+	nodeID string
+	bootID string
+	seq    atomic.Uint64
+}
+
+func (s *usageTestSigner) NewRequest(method, target string, body []byte) (*proto.SignedRequest, error) {
+	return proto.NewSignedRequest(s.priv, method, target, s.nodeID, s.bootID, s.seq.Add(1), 1_795_600_000_000, body)
+}
+
+func TestUsageCollectorUploadValidatesAndVerifiesSignedAnswer(t *testing.T) {
+	primaryPub, primaryPriv, _ := ed25519.GenerateKey(rand.Reader)
+	_, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
+	nodePub := nodePriv.Public().(ed25519.PublicKey)
+	signer := &usageTestSigner{priv: nodePriv, nodeID: proto.KeyID(nodePub), bootID: strings.Repeat("a", 32)}
+	const serverMs = 1_795_600_000_000
+	var mu sync.Mutex
+	var gotBody []byte
+	status, signed := http.StatusOK, true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotBody = append([]byte(nil), body...)
+		st, sg := status, signed
+		mu.Unlock()
+		respBody := []byte(`{"v":1,"server_time_ms":1795600000000,"accepted":1,"skipped":0}`)
+		if st != http.StatusOK {
+			respBody = []byte(`{"error":"busy","server_time_ms":1795600000000}`)
+		}
+		if sg {
+			env := proto.Envelope{NodeID: r.Header.Get(proto.HeaderNodeID), BootID: r.Header.Get(proto.HeaderNodeBoot)}
+			env.Seq, _ = proto.ParseDecimal(r.Header.Get(proto.HeaderNodeSeq))
+			hdr, _ := proto.SignResponse(primaryPriv, env, st, serverMs, respBody)
+			for k, v := range hdr {
+				w.Header()[k] = v
+			}
+		}
+		w.WriteHeader(st)
+		_, _ = w.Write(respBody)
+	}))
+	defer srv.Close()
+	gw, err := transport.ParseGateway(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	uc := newUsageCollector(filepath.Join(t.TempDir(), "state"), gw, signer, func() string { return "c0" }, nil, nil, nil)
+	uc.primary = primaryPub
+	hourMs := int64(serverMs - serverMs%proto.HourMs)
+	uc.state.Buckets[bucketMapKey("claude", "m", hourMs)] = usageBucketVal{Messages: 1, InputTokens: 2, ObservedAtMs: hourMs + 1}
+
+	setMode := func(st int, sg bool) {
+		mu.Lock()
+		status, signed = st, sg
+		mu.Unlock()
+	}
+	if err := uc.upload(context.Background(), hourMs+2); err != nil {
+		t.Fatalf("signed 200 failed: %v", err)
+	}
+	mu.Lock()
+	body := append([]byte(nil), gotBody...)
+	mu.Unlock()
+	push, err := proto.ParseNodeUsagePush(body)
+	if err != nil || push.CellID != "c0" || len(push.Buckets) != 1 {
+		t.Fatalf("uploaded body invalid: %v %+v", err, push)
+	}
+
+	setMode(http.StatusOK, false)
+	if err := uc.upload(context.Background(), hourMs+2); err == nil {
+		t.Fatal("unsigned 200 accepted")
+	}
+	setMode(http.StatusInternalServerError, true)
+	if err := uc.upload(context.Background(), hourMs+2); err == nil {
+		t.Fatal("signed 500 treated as success")
+	}
+	setMode(http.StatusNotFound, false)
+	if err := uc.upload(context.Background(), hourMs+2); err != nil {
+		t.Fatalf("404 should back off cleanly: %v", err)
+	}
+	if !uc.backoffTill.After(time.UnixMilli(hourMs + 2)) {
+		t.Fatal("404 did not set backoff")
+	}
+
+	mu.Lock()
+	gotBody = nil
+	mu.Unlock()
+	uc.state.Buckets = map[string]usageBucketVal{
+		bucketMapKey("claude", "bad\x01model", hourMs): {Messages: 1, InputTokens: 2, ObservedAtMs: hourMs + 1},
+	}
+	if err := uc.upload(context.Background(), hourMs+2); err == nil {
+		t.Fatal("invalid NodeUsagePush was uploaded")
+	}
+	mu.Lock()
+	requested := gotBody != nil
+	mu.Unlock()
+	if requested {
+		t.Fatal("invalid NodeUsagePush reached the network")
 	}
 }

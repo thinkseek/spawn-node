@@ -764,3 +764,93 @@ func TestStageAcceptedPrimary(t *testing.T) {
 		t.Fatalf("primary.pub mode: %v %v", fi, err)
 	}
 }
+
+// StagingSHA256 binds the staged node.key and spec.json: a tampered or
+// partial staging fails closed naming ReplaceDir instead of mixing files.
+func TestLoadReplacementRejectsKeySpecDigestMismatch(t *testing.T) {
+	s, _ := liveIdentity(t)
+	stageNew(t, s)
+	specPath, keyPath := s.replacePath(SpecFile), s.replacePath(KeyFile)
+	origSpec, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origKey, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specPath, []byte(`{"v":1,"name":"tampered"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.LoadReplacement(); err == nil || r != nil || !strings.Contains(err.Error(), ReplaceDir) {
+		t.Fatalf("tampered spec: %+v, %v; want failure naming %s", r, err, ReplaceDir)
+	}
+	if err := os.WriteFile(specPath, origSpec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, append(append([]byte(nil), origKey...), '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.LoadReplacement(); err == nil || r != nil || !strings.Contains(err.Error(), ReplaceDir) {
+		t.Fatalf("tampered key: %+v, %v; want failure naming %s", r, err, ReplaceDir)
+	}
+	if err := os.WriteFile(keyPath, origKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(s.replacePath(StagingSHA256)); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.LoadReplacement(); err == nil || r != nil || !strings.Contains(err.Error(), ReplaceDir) {
+		t.Fatalf("missing digest: %+v, %v; want failure naming %s", r, err, ReplaceDir)
+	}
+}
+
+// Re-staging over a partial earlier staging clears stale primary.pub and
+// receipt files instead of inheriting them for the new candidate.
+func TestStageReplacementClearsStaleAcceptedPrimaryAndReceipt(t *testing.T) {
+	s, _ := liveIdentity(t)
+	_, oldPrimary := stageNew(t, s)
+	if err := s.StageAcceptedPrimary(oldPrimary); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileDurable(s.replacePath(ReceiptFile), []byte("stale\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, priv, _ := ed25519.GenerateKey(nil)
+	r := &Replacement{Key: priv, Spec: []byte(`{"v":1,"name":"newer"}`), BootID: BootID(7, [8]byte{2}), NextSeq: 2, TokenHash: testTokenHash}
+	if err := s.StageReplacement(r); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadReplacement()
+	if err != nil || got == nil || !got.Key.Equal(priv) || !bytes.Equal(got.Spec, r.Spec) ||
+		got.PrimaryPub != nil || got.BootID != r.BootID || got.NextSeq != 2 {
+		t.Fatalf("replacement after re-stage = %+v, %v", got, err)
+	}
+	for _, stale := range []string{PrimaryPubFile, ReceiptFile} {
+		if _, err := os.Lstat(s.replacePath(stale)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale %s left in staging: %v", stale, err)
+		}
+	}
+}
+
+// A failure between writing the new key and the new spec leaves a staging
+// that LoadReplacement refuses (no mixing old spec with new key).
+func TestStageReplacementFailureFailsClosed(t *testing.T) {
+	s, _ := liveIdentity(t)
+	stageNew(t, s)
+	stageWriteHook = func(name string) error {
+		if name == SpecFile {
+			return errors.New("simulated staging failure")
+		}
+		return nil
+	}
+	t.Cleanup(func() { stageWriteHook = nil })
+	_, priv, _ := ed25519.GenerateKey(nil)
+	r := &Replacement{Key: priv, Spec: []byte(`{"v":1,"name":"partial"}`), TokenHash: testTokenHash}
+	if err := s.StageReplacement(r); err == nil {
+		t.Fatal("staged through a failing spec write")
+	}
+	if got, err := s.LoadReplacement(); err == nil || got != nil || !strings.Contains(err.Error(), ReplaceDir) {
+		t.Fatalf("partial staging loaded as %+v, %v; want failure naming %s", got, err, ReplaceDir)
+	}
+}

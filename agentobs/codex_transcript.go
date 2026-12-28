@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -94,6 +93,28 @@ func (t *CodexTranscriptTailer) discover() (string, error) {
 	return bestPath, nil
 }
 
+// openPath reopens t.path step by step below codexHome with openStep,
+// refusing a symlink at any path component (an ancestor swap after
+// discovery must not escape codexHome).
+func (t *CodexTranscriptTailer) openPath() (*os.File, error) {
+	rel, err := filepath.Rel(t.homeDir, t.path)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("%w: %s", ErrTranscript, t.path)
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return nil, fmt.Errorf("%w: %s", ErrTranscript, t.path)
+		}
+	}
+	home, err := openConfigDirAt(t.homeDir)
+	if err != nil {
+		return nil, err
+	}
+	defer home.Close()
+	return openStepChain(home, false, false, parts...)
+}
+
 // Poll reads newly appended complete JSONL lines from the Codex rollout file.
 func (t *CodexTranscriptTailer) Poll(drain bool) ([]UsageLine, bool, error) {
 	if t.path == "" {
@@ -114,7 +135,7 @@ func (t *CodexTranscriptTailer) Poll(drain bool) ([]UsageLine, bool, error) {
 			}
 		}
 	}
-	f, err := os.OpenFile(t.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := t.openPath()
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, true, nil

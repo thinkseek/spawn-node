@@ -3,6 +3,8 @@ package identity
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -40,6 +43,12 @@ const (
 	SpecFile = "spec.json"
 	// ReceiptFile records the last finished re-enrollment (Receipt).
 	ReceiptFile = "replace-receipt.json"
+	// StagingSHA256 holds the SHA-256 over the staged node.key and
+	// spec.json so a partial re-stage fails closed instead of mixing
+	// old and new files.
+	StagingSHA256 = "staging.sha256"
+	// StagingSHA256File aliases StagingSHA256.
+	StagingSHA256File = StagingSHA256
 )
 
 // replacedFiles are the live files a committed replacement renames into
@@ -48,7 +57,14 @@ var replacedFiles = []string{KeyFile, SpecFile, ReceiptFile, PrimaryPubFile}
 
 // stagingTempRE matches what WriteFileDurable leaves behind when a crash
 // stops it before its rename: "." + name + ".tmp" + os.CreateTemp's digits.
-var stagingTempRE = regexp.MustCompile(`^\.(node\.key|spec\.json|primary\.pub|replace-receipt\.json|replace\.json|COMMITTED)\.tmp[0-9]+$`)
+var stagingTempRE = regexp.MustCompile(`^\.(node\.key|spec\.json|primary\.pub|replace-receipt\.json|replace\.json|COMMITTED|staging\.sha256)\.tmp[0-9]+$`)
+
+func stagedKeySpecSHA256(keyPEM, spec []byte) string {
+	h := sha256.New()
+	h.Write(keyPEM)
+	h.Write(spec)
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // stagingEntries checks every entry of the staging directory dir before
 // anything acts on it: only the staging's own names and the temporary
@@ -63,7 +79,7 @@ func stagingEntries(dir string) (own, temps []string, err error) {
 	}
 	for _, e := range ents {
 		n := e.Name()
-		known := n == CommittedFile || n == ReplaceRecordFile || slices.Contains(replacedFiles, n)
+		known := n == CommittedFile || n == ReplaceRecordFile || n == StagingSHA256 || slices.Contains(replacedFiles, n)
 		temp := stagingTempRE.MatchString(n)
 		if !known && !temp {
 			return nil, nil, fmt.Errorf("%s: unexpected entry %q", ReplaceDir, n)
@@ -258,16 +274,27 @@ func (s *State) LoadReplacement() (*Replacement, error) {
 	if exists, err := s.openStaging(); err != nil || !exists {
 		return nil, err
 	}
-	for _, f := range []string{KeyFile, SpecFile, ReplaceRecordFile} {
+	for _, f := range []string{KeyFile, SpecFile, ReplaceRecordFile, StagingSHA256} {
 		if err := checkPrivate(s.replacePath(f), false); err != nil {
 			return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
 		}
 	}
-	priv, err := loadKeyFile(s.replacePath(KeyFile))
+	keyRaw, err := os.ReadFile(s.replacePath(KeyFile))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
 	}
 	spec, err := os.ReadFile(s.replacePath(SpecFile))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
+	}
+	digestRaw, err := os.ReadFile(s.replacePath(StagingSHA256))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
+	}
+	if strings.TrimSpace(string(digestRaw)) != stagedKeySpecSHA256(keyRaw, spec) {
+		return nil, fmt.Errorf("%s: %s does not match staged %s and %s", ReplaceDir, StagingSHA256, KeyFile, SpecFile)
+	}
+	priv, err := loadKeyFile(s.replacePath(KeyFile))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", ReplaceDir, err)
 	}
@@ -339,6 +366,11 @@ func (s *State) StageReplacement(r *Replacement) error {
 	if err := cleanStaging(dir); err != nil {
 		return err
 	}
+	for _, stale := range []string{StagingSHA256, PrimaryPubFile, ReceiptFile, ReplaceRecordFile} {
+		if err := os.Remove(s.replacePath(stale)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	if err := stageWrite(KeyFile, func() error { return writeKeyFile(s.replacePath(KeyFile), r.Key) }); err != nil {
 		if created {
 			// Best effort: no staging is left without a key (os.Remove
@@ -348,6 +380,14 @@ func (s *State) StageReplacement(r *Replacement) error {
 		return err
 	}
 	if err := stageWrite(SpecFile, func() error { return WriteFileDurable(s.replacePath(SpecFile), r.Spec, 0o600) }); err != nil {
+		return err
+	}
+	keyRaw, err := os.ReadFile(s.replacePath(KeyFile))
+	if err != nil {
+		return err
+	}
+	digest := stagedKeySpecSHA256(keyRaw, r.Spec) + "\n"
+	if err := stageWrite(StagingSHA256, func() error { return WriteFileDurable(s.replacePath(StagingSHA256), []byte(digest), 0o600) }); err != nil {
 		return err
 	}
 	rec, _ := json.Marshal(replaceRecord{V: 1, BootID: r.BootID, NextSeq: r.NextSeq, PinPrefix: r.PinPrefix, TokenHash: r.TokenHash})
@@ -458,8 +498,10 @@ func (s *State) rollForward() error {
 	if err := cleanStaging(dir); err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(dir, ReplaceRecordFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, leftover := range []string{ReplaceRecordFile, StagingSHA256} {
+		if err := os.Remove(filepath.Join(dir, leftover)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	// Barrier: those removals are durable before the marker's, so a power
 	// loss never keeps replace.json while losing COMMITTED.

@@ -197,11 +197,13 @@ func (b *TerminalBridge) runOnce(ctx context.Context) error {
 type bridgeStreamEntry struct {
 	st          BridgeAttachStream
 	interactive bool
+	gen         uint64
 }
 
 type pendingAttach struct {
 	cancel   context.CancelFunc
 	canceled bool
+	gen      uint64
 }
 
 type bridgeSession struct {
@@ -212,6 +214,7 @@ type bridgeSession struct {
 	streamMu  sync.Mutex
 	streams   map[string]*bridgeStreamEntry
 	pending   map[string]*pendingAttach
+	genSeq    uint64
 	closed    bool
 	invMu     sync.Mutex
 	invSeq    uint64
@@ -221,18 +224,27 @@ type bridgeSession struct {
 
 func (s *bridgeSession) closeAllStreams() {
 	s.streamMu.Lock()
-	defer s.streamMu.Unlock()
 	if s.closed {
+		s.streamMu.Unlock()
 		return
 	}
 	s.closed = true
+	var streams []BridgeAttachStream
 	for id, e := range s.streams {
-		e.st.Close()
+		streams = append(streams, e.st)
 		delete(s.streams, id)
 	}
+	var pending []*pendingAttach
 	for _, pa := range s.pending {
 		pa.canceled = true
+		pending = append(pending, pa)
+	}
+	s.streamMu.Unlock()
+	for _, pa := range pending {
 		pa.cancel()
+	}
+	for _, st := range streams {
+		st.Close()
 	}
 }
 
@@ -249,6 +261,47 @@ func (s *bridgeSession) removeStream(id string) {
 		pa.cancel()
 	}
 	if ok {
+		e.st.Close()
+	}
+}
+
+func (s *bridgeSession) activeGenLocked(id string, gen uint64) bool {
+	if s.closed {
+		return false
+	}
+	if pa := s.pending[id]; pa != nil && pa.gen == gen && !pa.canceled {
+		return true
+	}
+	if e := s.streams[id]; e != nil && e.gen == gen {
+		return true
+	}
+	return false
+}
+
+func (s *bridgeSession) removeStreamGen(id string, gen uint64) {
+	s.streamMu.Lock()
+	pa := s.pending[id]
+	if pa != nil && pa.gen != gen {
+		pa = nil
+	}
+	if pa != nil {
+		pa.canceled = true
+	}
+	e := s.streams[id]
+	if e != nil && e.gen == gen {
+		delete(s.streams, id)
+	} else {
+		e = nil
+	}
+	if pa == nil && e == nil {
+		s.streamMu.Unlock()
+		return
+	}
+	s.streamMu.Unlock()
+	if pa != nil {
+		pa.cancel()
+	}
+	if e != nil {
 		e.st.Close()
 	}
 }
@@ -449,7 +502,6 @@ func (s *bridgeSession) handleAttachOpen(ctx context.Context, f proto.BridgeFram
 	interactive := proto.IsInteractiveAttachMode(mode)
 	sid := f.StreamID
 	actx, acancel := context.WithCancel(ctx)
-	pa := &pendingAttach{cancel: acancel}
 	s.streamMu.Lock()
 	switch {
 	case s.closed:
@@ -470,34 +522,50 @@ func (s *bridgeSession) handleAttachOpen(ctx context.Context, f proto.BridgeFram
 	if s.pending == nil {
 		s.pending = map[string]*pendingAttach{}
 	}
+	s.genSeq++
+	gen := s.genSeq
+	pa := &pendingAttach{cancel: acancel, gen: gen}
 	s.pending[sid] = pa
 	s.streamMu.Unlock()
+	handedOff := false
 	defer func() {
 		s.streamMu.Lock()
 		if s.pending[sid] == pa {
 			delete(s.pending, sid)
 		}
 		s.streamMu.Unlock()
-		acancel()
+		if !handedOff {
+			acancel()
+		}
 	}()
 	emit := func(wt byte, payload []byte) bool {
+		writeFrame := func(wt byte, pl []byte) bool {
+			raw, err := proto.EncodeBridgeBinaryFrame(sid, wt, pl)
+			if err != nil {
+				return false
+			}
+			s.streamMu.Lock()
+			defer s.streamMu.Unlock()
+			if !s.activeGenLocked(sid, gen) {
+				return false
+			}
+			return s.ws.WriteBinary(raw) == nil
+		}
 		if wt == proto.WireData && len(payload) > maxBinaryChunkBytes {
 			for len(payload) > 0 {
 				n := min(len(payload), maxBinaryChunkBytes)
-				raw, err := proto.EncodeBridgeBinaryFrame(sid, wt, payload[:n])
-				if err != nil || s.ws.WriteBinary(raw) != nil {
+				if !writeFrame(wt, payload[:n]) {
 					return false
 				}
 				payload = payload[n:]
 			}
-			return true
+		} else if !writeFrame(wt, payload) {
+			return false
 		}
-		raw, err := proto.EncodeBridgeBinaryFrame(sid, wt, payload)
-		ok := err == nil && s.ws.WriteBinary(raw) == nil
 		if wt == proto.WireClose {
-			go s.removeStream(sid)
+			go s.removeStreamGen(sid, gen)
 		}
-		return ok
+		return true
 	}
 	st, rn, rpcErr := s.b.cfg.Backend.Attach(actx, f.Local, f.Scope, interactive, *f.Cols, *f.Rows, emit)
 	if rpcErr != nil {
@@ -521,7 +589,9 @@ func (s *bridgeSession) handleAttachOpen(ctx context.Context, f proto.BridgeFram
 		s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: sid, Error: &proto.BridgeRpcError{Status: 409, Kind: "conflict", Message: "duplicate stream_id"}})
 		return
 	}
-	s.streams[sid] = &bridgeStreamEntry{st: st, interactive: interactive}
+	delete(s.pending, sid)
+	s.streams[sid] = &bridgeStreamEntry{st: st, interactive: interactive, gen: gen}
+	handedOff = true
 	s.streamMu.Unlock()
 	s.sendJSON(proto.BridgeFrame{Kind: "attach_ready", StreamID: sid, ResizeNotifications: &rn})
 }
