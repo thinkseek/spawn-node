@@ -2,6 +2,7 @@ package agentexec
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,7 +21,7 @@ import (
 
 const (
 	t3ShowMessages                    = "50"
-	t3ListCacheTTL                    = 15 * time.Second
+	t3ListCacheTTL                    = 3 * time.Second
 	t3AttachPollInterval              = 1500 * time.Millisecond
 	t3MaxListedThreads                = 48
 	t3SnapshotRawTextWithJSONMaxBytes = 24 * 1024
@@ -34,23 +35,29 @@ type t3ListCacheEntry struct {
 }
 
 type t3ThreadEntry struct {
-	ThreadID           string `json:"threadId"`
-	Title              string `json:"title"`
-	Status             string `json:"status"`
-	ProviderInstanceID string `json:"providerInstanceId"`
-	Model              string `json:"model"`
-	Branch             string `json:"branch,omitempty"`
-	WorktreePath       string `json:"worktreePath,omitempty"`
-	RuntimeMode        string `json:"runtimeMode,omitempty"`
-	InteractionMode    string `json:"interactionMode,omitempty"`
-	ActiveRunID        string `json:"activeRunId,omitempty"`
-	ActiveRunStartedAt string `json:"activeRunStartedAt,omitempty"`
-	LastError          string `json:"lastError,omitempty"`
-	WaitingForInput    bool   `json:"waitingForInput"`
-	Settled            bool   `json:"settled"`
-	Archived           bool   `json:"archived"`
-	ItemCount          int    `json:"itemCount"`
-	UpdatedAt          string `json:"updatedAt"`
+	ThreadID               string `json:"threadId"`
+	Title                  string `json:"title"`
+	Status                 string `json:"status"`
+	ActivityRunStatus      string `json:"activityRunStatus,omitempty"`
+	RunningSubagentCount   int    `json:"runningSubagentCount,omitempty"`
+	AwaitedBackgroundTasks int    `json:"awaitedBackgroundTasks,omitempty"`
+	BackgroundTaskSummary  string `json:"backgroundTaskSummary,omitempty"`
+	BlockedOnThreadWait    bool   `json:"blockedOnThreadWait,omitempty"`
+	LatestVisiblePreview   string `json:"latestVisiblePreview,omitempty"`
+	ProviderInstanceID     string `json:"providerInstanceId"`
+	Model                  string `json:"model"`
+	Branch                 string `json:"branch,omitempty"`
+	WorktreePath           string `json:"worktreePath,omitempty"`
+	RuntimeMode            string `json:"runtimeMode,omitempty"`
+	InteractionMode        string `json:"interactionMode,omitempty"`
+	ActiveRunID            string `json:"activeRunId,omitempty"`
+	ActiveRunStartedAt     string `json:"activeRunStartedAt,omitempty"`
+	LastError              string `json:"lastError,omitempty"`
+	WaitingForInput        bool   `json:"waitingForInput"`
+	Settled                bool   `json:"settled"`
+	Archived               bool   `json:"archived"`
+	ItemCount              int    `json:"itemCount"`
+	UpdatedAt              string `json:"updatedAt"`
 }
 
 type t3MessageAttachment struct {
@@ -67,14 +74,21 @@ type t3WireAttachment struct {
 }
 
 type t3ThreadMessage struct {
-	ID          string             `json:"id,omitempty"`
-	Role        string             `json:"role"`
-	RunID       string             `json:"runId,omitempty"`
-	Text        string             `json:"text"`
-	Streaming   bool               `json:"streaming,omitempty"`
-	CreatedAt   string             `json:"createdAt,omitempty"`
-	UpdatedAt   string             `json:"updatedAt,omitempty"`
-	Attachments []t3WireAttachment `json:"attachments,omitempty"`
+	ID                  string             `json:"id,omitempty"`
+	Role                string             `json:"role"`
+	Kind                string             `json:"kind,omitempty"`
+	Title               string             `json:"title,omitempty"`
+	RunID               string             `json:"runId,omitempty"`
+	Text                string             `json:"text"`
+	Streaming           bool               `json:"streaming,omitempty"`
+	CreatedAt           string             `json:"createdAt,omitempty"`
+	UpdatedAt           string             `json:"updatedAt,omitempty"`
+	CreatedBy           string             `json:"createdBy,omitempty"`
+	CreationSource      string             `json:"creationSource,omitempty"`
+	Notification        json.RawMessage    `json:"notification,omitempty"`
+	DelegatedCompletion json.RawMessage    `json:"delegatedCompletion,omitempty"`
+	ScheduledTaskID     *string            `json:"scheduledTaskId,omitempty"`
+	Attachments         []t3WireAttachment `json:"attachments,omitempty"`
 }
 
 type t3WorkItem struct {
@@ -204,15 +218,56 @@ func t3ProviderToAgent(provider string) string {
 	}
 }
 
+func isT3EntryActive(th t3ThreadEntry) bool {
+	return th.WaitingForInput ||
+		th.ActiveRunID != "" ||
+		isActiveT3RunStatus(th.ActivityRunStatus) ||
+		isActiveT3RunStatus(th.Status) ||
+		th.RunningSubagentCount > 0 ||
+		th.AwaitedBackgroundTasks > 0 ||
+		th.BlockedOnThreadWait
+}
+
+func t3EntryToAgentStatus(th t3ThreadEntry) (string, string) {
+	if th.WaitingForInput {
+		return "blocked", "等待确认"
+	}
+	st := strings.ToLower(strings.TrimSpace(th.Status))
+	if th.ActiveRunID != "" || isActiveT3RunStatus(th.ActivityRunStatus) {
+		return "working", cmp.Or(t3Scrub(th.BackgroundTaskSummary, 96), "工作中")
+	}
+	if th.RunningSubagentCount > 0 {
+		return "working", fmt.Sprintf("%d 个子代理运行中", th.RunningSubagentCount)
+	}
+	if th.AwaitedBackgroundTasks > 0 || th.BlockedOnThreadWait {
+		if sum := t3Scrub(th.BackgroundTaskSummary, 84); sum != "" {
+			return "working", "等待后台任务: " + sum
+		}
+		return "working", "等待后台任务"
+	}
+	if isActiveT3RunStatus(st) && st != "waiting" {
+		return "working", cmp.Or(t3Scrub(th.BackgroundTaskSummary, 96), "工作中")
+	}
+	if st == "waiting" {
+		return "working", "等待后台任务"
+	}
+	if st == "failed" {
+		return "blocked", cmp.Or(t3Scrub(th.LastError, 96), "执行失败")
+	}
+	return "idle", cmp.Or(t3Scrub(th.LatestVisiblePreview, 96), "待命")
+}
+
 func t3StatusToAgentStatus(status string, waitingForInput bool) (string, string) {
 	if waitingForInput {
 		return "blocked", "等待确认"
 	}
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "running":
+	case "preparing", "queued", "starting", "running", "working", "in_progress":
 		return "working", "工作中"
-	case "waiting", "failed":
-		return "blocked", "等待确认"
+	case "waiting":
+		return "working", "等待后台任务"
+	case "failed":
+		return "blocked", "执行失败"
 	default:
 		return "idle", "待命"
 	}
@@ -367,7 +422,7 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 			if th.ThreadID == "" || th.Archived {
 				continue
 			}
-			active := th.Status == "running" || th.Status == "waiting" || th.WaitingForInput
+			active := isT3EntryActive(th)
 			if th.Settled && !active {
 				continue
 			}
@@ -377,7 +432,7 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 			coveredIDs[th.ThreadID] = true
 			agent := t3ProviderToAgent(th.ProviderInstanceID)
 			local := t3LocalAddress(agent, th.ThreadID)
-			agentStatus, activity := t3StatusToAgentStatus(th.Status, th.WaitingForInput)
+			agentStatus, activity := t3EntryToAgentStatus(th)
 			title := strings.TrimSpace(th.Title)
 			if title == "" {
 				title = agent + " · " + proto.SHA256Hex([]byte(th.ThreadID))[:8]
@@ -396,13 +451,23 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 				}
 			}
 			b.setT3Target(local, t3ControlTarget{bin: hi.bin, home: home, threadID: th.ThreadID, title: fullTitle, agent: agent})
+			var preview []string
+			if th.BackgroundTaskSummary != "" && (th.AwaitedBackgroundTasks > 0 || th.BlockedOnThreadWait) {
+				preview = append(preview, t3Scrub(th.BackgroundTaskSummary, 96))
+			} else if th.RunningSubagentCount > 0 {
+				preview = append(preview, fmt.Sprintf("%d 个子代理运行中", th.RunningSubagentCount))
+			}
+			if th.LatestVisiblePreview != "" {
+				preview = append(preview, t3Scrub(th.LatestVisiblePreview, 96))
+			}
 			agentCopy := agent
 			out = append(out, proto.NodeTerminalSummary{
 				Local: local, Origin: proto.TerminalOrigin{Kind: "external"},
 				State: liveStateFromFields(true, int(hi.pid), nil, nil, ""),
-				Title: fullTitle, Argv: []string{}, Labels: labels,
+				Cwd:   th.WorktreePath, Title: fullTitle, Argv: []string{}, Labels: labels,
 				Cols: 120, Rows: 40, Agent: &agentCopy, AgentStatus: agentStatus,
 				CurrentActivity: activityPtr(activity),
+				ScreenPreview:   preview,
 			})
 			added++
 			if added >= t3MaxListedThreads {
@@ -411,6 +476,14 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 		}
 	}
 	return out, coveredHomes, coveredIDs
+}
+
+func (b *ObserveBackend) invalidateT3ListCache(home string) {
+	b.t3ListMu.Lock()
+	if b.t3ListCache != nil {
+		delete(b.t3ListCache, home)
+	}
+	b.t3ListMu.Unlock()
 }
 
 func (b *ObserveBackend) listT3ThreadsCached(ctx context.Context, bin, home string, dirs []string) ([]t3ThreadEntry, bool) {
@@ -511,7 +584,7 @@ func (b *ObserveBackend) formatT3ShowResponse(resp t3ThreadShowResponse, target 
 			fmt.Fprintf(&sb, "\n[系统]\n[待回答 · %s] %s\n", pr.Kind, pr.Questions[0].Question)
 		}
 	}
-	if status == "running" {
+	if isActiveT3RunStatus(status) && !resp.Thread.WaitingForInput {
 		sb.WriteString("\n⏳ 运行中...")
 		hint := strings.TrimSpace(resp.LiveActivity)
 		if hint == "" {
@@ -524,7 +597,9 @@ func (b *ObserveBackend) formatT3ShowResponse(resp t3ThreadShowResponse, target 
 	}
 	plain := agentobs.TailUTF8(agentobs.RedactString(sb.String()), proto.MaxSnapshotVTBytes)
 	vt := agentobs.TailUTF8(strings.ReplaceAll(strings.ReplaceAll(plain, "\r\n", "\n"), "\n", "\r\n"), proto.MaxSnapshotVTBytes)
-	agentStatus, _ := t3StatusToAgentStatus(status, resp.Thread.WaitingForInput)
+	th := resp.Thread
+	th.Status = status
+	agentStatus, _ := t3EntryToAgentStatus(th)
 	return plain, vt, agentStatus
 }
 
@@ -533,7 +608,7 @@ func populateT3LiveActivity(resp *t3ThreadShowResponse, target t3ControlTarget, 
 	if status == "" {
 		status = fallbackStatus
 	}
-	if !strings.EqualFold(status, "running") && !strings.EqualFold(status, "working") {
+	if !isActiveT3RunStatus(status) && resp.Thread.RunningSubagentCount == 0 && resp.Thread.AwaitedBackgroundTasks == 0 && !resp.Thread.BlockedOnThreadWait {
 		return
 	}
 	if strings.TrimSpace(resp.LiveActivity) != "" {
@@ -561,6 +636,14 @@ func populateT3LiveActivity(resp *t3ThreadShowResponse, target t3ControlTarget, 
 			resp.LiveActivity = act
 			return
 		}
+	}
+	if resp.Thread.RunningSubagentCount > 0 {
+		resp.LiveActivity = fmt.Sprintf("%d 个子代理运行中", resp.Thread.RunningSubagentCount)
+		return
+	}
+	if sum := t3Scrub(resp.Thread.BackgroundTaskSummary, 96); sum != "" {
+		resp.LiveActivity = sum
+		return
 	}
 	if hint := t3LatestLogActivity(target.home, target.threadID); hint != "" {
 		resp.LiveActivity = hint
@@ -727,6 +810,7 @@ func fitT3SnapshotFrame(snap *proto.RemoteRawSnapshot, resp *t3ThreadShowRespons
 }
 
 func (b *ObserveBackend) sendT3Message(ctx context.Context, target t3ControlTarget, text string) error {
+	defer b.invalidateT3ListCache(target.home)
 	if err := b.t3WSClientFor(target.home, target.bin).SendMessage(ctx, target.threadID, text); err == nil {
 		return nil
 	}
@@ -817,6 +901,7 @@ func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3C
 		if err := b.t3WSClientFor(target.home, target.bin).StopThreadWithOptions(ctx, target.threadID, cmd.Force); err != nil {
 			return nil, rpcErr(502, "t3_stop_failed", agentobs.TruncateUTF8(err.Error(), 240))
 		}
+		b.invalidateT3ListCache(target.home)
 		return &proto.BridgeRpcResult{Method: "terminal.interrupt", Terminal: local, Outcome: "stopped"}, nil
 
 	case "terminal.respond":
@@ -828,6 +913,7 @@ func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3C
 		if err != nil {
 			return nil, rpcErr(502, "t3_respond_failed", agentobs.TruncateUTF8(err.Error(), 240))
 		}
+		b.invalidateT3ListCache(target.home)
 		return &proto.BridgeRpcResult{Method: "terminal.respond", RequestID: reqID, Outcome: outcome}, nil
 
 	default:

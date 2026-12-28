@@ -481,6 +481,7 @@ func (c *t3WSClient) failPending() {
 }
 
 func (c *t3WSClient) applyShellChunks(values []json.RawMessage, markReady func()) {
+	changed := false
 	for _, raw := range values {
 		var env struct {
 			Kind              string          `json:"kind"`
@@ -527,6 +528,7 @@ func (c *t3WSClient) applyShellChunks(values []json.RawMessage, markReady func()
 				c.activeRuns = nextRuns
 				c.mu.Unlock()
 				markReady()
+				changed = true
 			}
 		case "synchronized":
 			markReady()
@@ -544,6 +546,7 @@ func (c *t3WSClient) applyShellChunks(values []json.RawMessage, markReady func()
 					delete(c.activeRuns, ent.ThreadID)
 				}
 				c.mu.Unlock()
+				changed = true
 			}
 		case "thread.patched":
 			id := env.ThreadID
@@ -564,6 +567,7 @@ func (c *t3WSClient) applyShellChunks(values []json.RawMessage, markReady func()
 					delete(c.activeRuns, id)
 				}
 				c.mu.Unlock()
+				changed = true
 			}
 		case "threadRemoved", "thread.removed":
 			id := env.ThreadID
@@ -575,12 +579,18 @@ func (c *t3WSClient) applyShellChunks(values []json.RawMessage, markReady func()
 				delete(c.threads, id)
 				delete(c.activeRuns, id)
 				c.mu.Unlock()
+				changed = true
 			}
 		default:
 			if env.Event != nil && len(env.Event.Payload) > 0 {
-				c.applyShellEvent(env.Event.Type, env.Event.Payload)
+				if c.applyShellEvent(env.Event.Type, env.Event.Payload) {
+					changed = true
+				}
 			}
 		}
+	}
+	if changed && c.backend != nil {
+		c.backend.notifyInventoryChange()
 	}
 }
 
@@ -619,10 +629,52 @@ func applyT3ThreadPatch(cur *t3ThreadEntry, patch map[string]json.RawMessage, lo
 	patchStr(patch, "worktreePath", &cur.WorktreePath, true)
 	patchStr(patch, "activeRunId", &cur.ActiveRunID, true)
 	patchStr(patch, "activityRunStartedAt", &cur.ActiveRunStartedAt, true)
+	patchStr(patch, "activityRunStatus", &cur.ActivityRunStatus, true)
 	patchStr(patch, "lastError", &cur.LastError, true)
 	patchStr(patch, "updatedAt", &cur.UpdatedAt, false)
 	if cur.ActiveRunStartedAt == "" && cur.ActiveRunID != "" {
 		patchStr(patch, "latestRunStartedAt", &cur.ActiveRunStartedAt, false)
+	}
+	if raw, ok := patch["runningSubagentCount"]; ok {
+		if jsonRawIsNull(raw) {
+			cur.RunningSubagentCount = 0
+		} else {
+			var v int
+			if json.Unmarshal(raw, &v) == nil {
+				cur.RunningSubagentCount = max(0, v)
+			}
+		}
+	}
+	if raw, ok := patch["pendingBackgroundTasks"]; ok {
+		if jsonRawIsNull(raw) {
+			cur.AwaitedBackgroundTasks = 0
+			cur.BackgroundTaskSummary = ""
+		} else {
+			var tasks []t3BackgroundTaskWire
+			if json.Unmarshal(raw, &tasks) == nil {
+				cur.AwaitedBackgroundTasks, cur.BackgroundTaskSummary = summarizeBackgroundTasks(tasks)
+			}
+		}
+	}
+	if raw, ok := patch["blockedOnThreadWait"]; ok {
+		if jsonRawIsNull(raw) {
+			cur.BlockedOnThreadWait = false
+		} else {
+			var v bool
+			if json.Unmarshal(raw, &v) == nil {
+				cur.BlockedOnThreadWait = v
+			}
+		}
+	}
+	if raw, ok := patch["latestVisibleMessage"]; ok {
+		if jsonRawIsNull(raw) {
+			cur.LatestVisiblePreview = ""
+		} else {
+			var vm t3VisibleMessageWire
+			if json.Unmarshal(raw, &vm) == nil {
+				cur.LatestVisiblePreview = t3Scrub(vm.Text, 120)
+			}
+		}
 	}
 	if raw, ok := patch["modelSelection"]; ok {
 		if jsonRawIsNull(raw) {
@@ -666,16 +718,37 @@ func applyT3ThreadPatch(cur *t3ThreadEntry, patch map[string]json.RawMessage, lo
 			cur.Archived = true
 		}
 	}
+	_, hasStatus := patch["status"]
+	if !hasStatus {
+		for _, k := range []string{"activeRunId", "activityRunStatus", "runningSubagentCount", "pendingBackgroundTasks", "blockedOnThreadWait", "pendingRuntimeRequest"} {
+			if _, ok := patch[k]; ok {
+				cur.Status = ""
+				break
+			}
+		}
+	}
+	normalizeT3EntryStatus(cur)
 }
 
-func (c *t3WSClient) applyShellEvent(eventType string, payload json.RawMessage) {
+func isT3SubItemEvent(eventType string) bool {
+	lo := strings.ToLower(eventType)
+	for _, tok := range []string{"item", "tool", "message", "plan", "checkpoint", "subagent", "delta", "reasoning", "notification", "task"} {
+		if strings.Contains(lo, tok) && lo != "message.dispatched" {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *t3WSClient) applyShellEvent(eventType string, payload json.RawMessage) bool {
 	var p struct {
 		ThreadID string `json:"threadId"`
+		RunID    string `json:"runId"`
 		Title    string `json:"title"`
 		Status   string `json:"status"`
 	}
 	if json.Unmarshal(payload, &p) != nil || p.ThreadID == "" {
-		return
+		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -683,33 +756,61 @@ func (c *t3WSClient) applyShellEvent(eventType string, payload json.RawMessage) 
 	if !ok {
 		cur = t3ThreadEntry{ThreadID: p.ThreadID, Title: p.Title}
 	}
+	prev := cur
+	lo := strings.ToLower(eventType)
+	subItem := isT3SubItemEvent(lo)
 	switch {
-	case strings.Contains(eventType, "archived"), strings.Contains(eventType, "deleted"):
+	case strings.Contains(lo, "archived"), strings.Contains(lo, "deleted"):
 		cur.Archived = true
-	case strings.Contains(eventType, "settled") && !strings.Contains(eventType, "unsettled"):
+	case strings.Contains(lo, "settled") && !strings.Contains(lo, "unsettled"):
 		cur.Settled = true
-	case strings.Contains(eventType, "unsettled"):
+	case strings.Contains(lo, "unsettled"):
 		cur.Settled = false
-	case strings.Contains(eventType, "started"), strings.Contains(eventType, "dispatched"):
+	case lo == "run.started" || lo == "run.running" || lo == "message.dispatched" || (!subItem && (strings.Contains(lo, "started") || strings.Contains(lo, "dispatched"))):
 		cur.Status = "running"
+		cur.ActivityRunStatus = "running"
+		if p.RunID != "" {
+			cur.ActiveRunID = p.RunID
+			c.activeRuns[p.ThreadID] = p.RunID
+		}
 		cur.Settled = false
-	case strings.Contains(eventType, "completed"), strings.Contains(eventType, "stopped"), strings.Contains(eventType, "interrupted"):
-		cur.Status = "idle"
+	case lo == "run.completed" || lo == "run.stopped" || lo == "run.interrupted" || lo == "run.cancelled" || lo == "thread.stopped":
+		if p.RunID == "" || cur.ActiveRunID == "" || cur.ActiveRunID == p.RunID {
+			cur.ActiveRunID = ""
+			cur.ActivityRunStatus = ""
+			delete(c.activeRuns, p.ThreadID)
+		}
 		cur.WaitingForInput = false
-	case strings.Contains(eventType, "runtime-request") && !strings.Contains(eventType, "responded"):
+		cur.Status = "idle"
+		normalizeT3EntryStatus(&cur)
+	case lo == "run.failed":
+		if p.RunID == "" || cur.ActiveRunID == "" || cur.ActiveRunID == p.RunID {
+			cur.ActiveRunID = ""
+			cur.ActivityRunStatus = ""
+			delete(c.activeRuns, p.ThreadID)
+		}
+		cur.WaitingForInput = false
+		cur.Status = "failed"
+		normalizeT3EntryStatus(&cur)
+	case strings.Contains(lo, "runtime-request") && !strings.Contains(lo, "responded"):
 		cur.WaitingForInput = true
 		cur.Status = "waiting"
-	case strings.Contains(eventType, "runtime-request") && strings.Contains(eventType, "responded"):
+	case strings.Contains(lo, "runtime-request") && strings.Contains(lo, "responded"):
 		cur.WaitingForInput = false
+		normalizeT3EntryStatus(&cur)
 	}
-	if p.Title != "" {
+	if p.Title != "" && !subItem {
 		cur.Title = p.Title
 	}
-	if p.Status != "" {
+	if p.Status != "" && !subItem {
 		cur.Status = p.Status
+		normalizeT3EntryStatus(&cur)
 	}
 	cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	c.threads[p.ThreadID] = cur
+	return cur.Status != prev.Status || cur.WaitingForInput != prev.WaitingForInput ||
+		cur.Archived != prev.Archived || cur.Settled != prev.Settled ||
+		cur.ActiveRunID != prev.ActiveRunID || cur.Title != prev.Title
 }
 
 func (c *t3WSClient) call(ctx context.Context, tag string, payload any) (json.RawMessage, error) {

@@ -91,6 +91,8 @@ type ObserveOptions struct {
 	RunT3Command func(ctx context.Context, bin string, args []string, stdin string) ([]byte, error)
 	// T3PollInterval overrides the live attach poll interval for t3_code threads.
 	T3PollInterval time.Duration
+	// OnInventoryChange is invoked (debounced) when a live WS event alters T3 thread state.
+	OnInventoryChange func()
 }
 
 type t3ControlTarget struct {
@@ -98,15 +100,52 @@ type t3ControlTarget struct {
 }
 
 type ObserveBackend struct {
-	opts        ObserveOptions
-	procRoot    string // only real process listings may consult host /proc
-	tmuxTurn    atomic.Uint64
-	t3Mu        sync.RWMutex
-	t3Targets   map[string]t3ControlTarget
-	t3ListMu    sync.Mutex
-	t3ListCache map[string]t3ListCacheEntry
-	t3WSMu      sync.Mutex
-	t3Clients   map[string]*t3WSClient
+	opts          ObserveOptions
+	procRoot      string // only real process listings may consult host /proc
+	tmuxTurn      atomic.Uint64
+	t3Mu          sync.RWMutex
+	t3Targets     map[string]t3ControlTarget
+	t3ListMu      sync.Mutex
+	t3ListCache   map[string]t3ListCacheEntry
+	t3WSMu        sync.Mutex
+	t3Clients     map[string]*t3WSClient
+	onInvChangeMu sync.RWMutex
+	onInvChange   func()
+	invTimerMu    sync.Mutex
+	invTimer      *time.Timer
+}
+
+// SetOnInventoryChange registers a callback invoked (debounced 250ms) when live
+// T3 Code WS updates change thread inventory or status.
+func (b *ObserveBackend) SetOnInventoryChange(fn func()) {
+	b.onInvChangeMu.Lock()
+	b.onInvChange = fn
+	b.onInvChangeMu.Unlock()
+}
+
+func (b *ObserveBackend) notifyInventoryChange() {
+	b.onInvChangeMu.RLock()
+	fn := b.onInvChange
+	b.onInvChangeMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	b.invTimerMu.Lock()
+	defer b.invTimerMu.Unlock()
+	if b.invTimer != nil {
+		return
+	}
+	b.invTimer = time.AfterFunc(250*time.Millisecond, func() {
+		b.invTimerMu.Lock()
+		b.invTimer = nil
+		b.invTimerMu.Unlock()
+		b.onInvChangeMu.RLock()
+		cb := b.onInvChange
+		b.onInvChangeMu.RUnlock()
+		if cb != nil {
+			cb()
+		}
+	})
 }
 
 func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
@@ -164,7 +203,12 @@ func NewObserveBackendWithOptions(opts ObserveOptions) *ObserveBackend {
 			opts.DiscoverT3Homes = defaultDiscoverT3Homes
 		}
 	}
-	return &ObserveBackend{opts: opts, procRoot: procRoot, t3Targets: map[string]t3ControlTarget{}}
+	return &ObserveBackend{
+		opts:        opts,
+		procRoot:    procRoot,
+		t3Targets:   map[string]t3ControlTarget{},
+		onInvChange: opts.OnInventoryChange,
+	}
 }
 
 type herdrListItem struct {

@@ -109,6 +109,11 @@ func defaultResolveT3Binary(t3Home string) string {
 			return matches[i]
 		}
 	}
+	if _, ok := readT3ServerRuntime(t3Home); ok {
+		if p, err := exec.LookPath("t3"); err == nil && isExec(p) {
+			return p
+		}
+	}
 	return ""
 }
 

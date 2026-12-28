@@ -252,6 +252,8 @@ func buildT3SnapshotJSONWithLimit(resp t3ThreadShowResponse, limit int) *string 
 		ID          string                `json:"id,omitempty"`
 		RunID       string                `json:"run_id,omitempty"`
 		Role        string                `json:"role"`
+		Kind        string                `json:"kind,omitempty"`
+		Title       string                `json:"title,omitempty"`
 		Text        string                `json:"text"`
 		Streaming   bool                  `json:"streaming,omitempty"`
 		CreatedAt   string                `json:"created_at,omitempty"`
@@ -259,23 +261,26 @@ func buildT3SnapshotJSONWithLimit(resp t3ThreadShowResponse, limit int) *string 
 		Attachments []t3MessageAttachment `json:"attachments,omitempty"`
 	}
 	type wirePayload struct {
-		SchemaVersion      int                `json:"schema_version"`
-		Title              string             `json:"title,omitempty"`
-		Status             string             `json:"status,omitempty"`
-		Model              string             `json:"model,omitempty"`
-		Error              string             `json:"error,omitempty"`
-		Branch             string             `json:"branch,omitempty"`
-		WorktreePath       string             `json:"worktree_path,omitempty"`
-		RuntimeMode        string             `json:"runtime_mode,omitempty"`
-		InteractionMode    string             `json:"interaction_mode,omitempty"`
-		LiveActivity       string             `json:"live_activity,omitempty"`
-		ActiveRunStartedAt string             `json:"active_run_started_at,omitempty"`
-		OmittedMessages    int                `json:"omitted_messages,omitempty"`
-		Messages           []wireMsg          `json:"messages"`
-		WorkItems          []t3WorkItem       `json:"work_items,omitempty"`
-		Plans              []t3Plan           `json:"plans,omitempty"`
-		TurnDiffs          []t3TurnDiff       `json:"turn_diffs,omitempty"`
-		PendingRequests    []t3PendingRequest `json:"pending_requests,omitempty"`
+		SchemaVersion          int                `json:"schema_version"`
+		Title                  string             `json:"title,omitempty"`
+		Status                 string             `json:"status,omitempty"`
+		ActiveRunID            string             `json:"active_run_id,omitempty"`
+		RunningSubagentCount   int                `json:"running_subagent_count,omitempty"`
+		PendingBackgroundTasks int                `json:"pending_background_tasks,omitempty"`
+		Model                  string             `json:"model,omitempty"`
+		Error                  string             `json:"error,omitempty"`
+		Branch                 string             `json:"branch,omitempty"`
+		WorktreePath           string             `json:"worktree_path,omitempty"`
+		RuntimeMode            string             `json:"runtime_mode,omitempty"`
+		InteractionMode        string             `json:"interaction_mode,omitempty"`
+		LiveActivity           string             `json:"live_activity,omitempty"`
+		ActiveRunStartedAt     string             `json:"active_run_started_at,omitempty"`
+		OmittedMessages        int                `json:"omitted_messages,omitempty"`
+		Messages               []wireMsg          `json:"messages"`
+		WorkItems              []t3WorkItem       `json:"work_items,omitempty"`
+		Plans                  []t3Plan           `json:"plans,omitempty"`
+		TurnDiffs              []t3TurnDiff       `json:"turn_diffs,omitempty"`
+		PendingRequests        []t3PendingRequest `json:"pending_requests,omitempty"`
 	}
 
 	msgs := make([]wireMsg, 0, len(resp.Messages))
@@ -306,6 +311,8 @@ func buildT3SnapshotJSONWithLimit(resp t3ThreadShowResponse, limit int) *string 
 			ID:          m.ID,
 			RunID:       m.RunID,
 			Role:        m.Role,
+			Kind:        t3Scrub(m.Kind, 64),
+			Title:       t3Scrub(m.Title, 200),
 			Text:        txt,
 			Streaming:   m.Streaming,
 			CreatedAt:   m.CreatedAt,
@@ -392,23 +399,26 @@ func buildT3SnapshotJSONWithLimit(resp t3ThreadShowResponse, limit int) *string 
 		errStr = t3Scrub(*resp.Error, 512)
 	}
 	p := wirePayload{
-		SchemaVersion:      2,
-		Title:              t3Scrub(resp.Thread.Title, 256),
-		Status:             resp.Thread.Status,
-		Model:              t3Scrub(model, 256),
-		Error:              errStr,
-		Branch:             t3Scrub(resp.Thread.Branch, 256),
-		WorktreePath:       t3Scrub(resp.Thread.WorktreePath, 512),
-		RuntimeMode:        t3Scrub(resp.Thread.RuntimeMode, 64),
-		InteractionMode:    t3Scrub(resp.Thread.InteractionMode, 64),
-		LiveActivity:       t3Scrub(resp.LiveActivity, 256),
-		ActiveRunStartedAt: resp.Thread.ActiveRunStartedAt,
-		OmittedMessages:    resp.OmittedMessages,
-		Messages:           msgs,
-		WorkItems:          workItems,
-		Plans:              plans,
-		TurnDiffs:          turnDiffs,
-		PendingRequests:    scrubPendingRequests(resp.PendingRequests),
+		SchemaVersion:          2,
+		Title:                  t3Scrub(resp.Thread.Title, 256),
+		Status:                 resp.Thread.Status,
+		ActiveRunID:            resp.Thread.ActiveRunID,
+		RunningSubagentCount:   resp.Thread.RunningSubagentCount,
+		PendingBackgroundTasks: resp.Thread.AwaitedBackgroundTasks,
+		Model:                  t3Scrub(model, 256),
+		Error:                  errStr,
+		Branch:                 t3Scrub(resp.Thread.Branch, 256),
+		WorktreePath:           t3Scrub(resp.Thread.WorktreePath, 512),
+		RuntimeMode:            t3Scrub(resp.Thread.RuntimeMode, 64),
+		InteractionMode:        t3Scrub(resp.Thread.InteractionMode, 64),
+		LiveActivity:           t3Scrub(resp.LiveActivity, 256),
+		ActiveRunStartedAt:     resp.Thread.ActiveRunStartedAt,
+		OmittedMessages:        resp.OmittedMessages,
+		Messages:               msgs,
+		WorkItems:              workItems,
+		Plans:                  plans,
+		TurnDiffs:              turnDiffs,
+		PendingRequests:        scrubPendingRequests(resp.PendingRequests),
 	}
 
 	marshalFit := func() (*string, bool) {

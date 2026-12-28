@@ -632,7 +632,11 @@ func TestT3WSV2ProjectionRichSchemaAndDerivation(t *testing.T) {
 	if cmdItem["type"] != "command_execution" || cmdItem["command"] != "go test ./..." || cmdItem["exit_code"] != float64(0) {
 		t.Fatalf("command_execution work_item mismatch: %+v", cmdItem)
 	}
-	dynItem := wis[3].(map[string]any)
+	subItem := wis[3].(map[string]any)
+	if subItem["type"] != "subagent" || subItem["run_id"] != "run-1" {
+		t.Fatalf("run-1 subagent work_item mismatch: %+v", subItem)
+	}
+	dynItem := wis[4].(map[string]any)
 	if dynItem["type"] != "dynamic_tool" || dynItem["tool_name"] != "grep_search" {
 		t.Fatalf("dynamic_tool work_item mismatch: %+v", dynItem)
 	}
