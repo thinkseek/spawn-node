@@ -979,6 +979,9 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	if obs, ok := obsBackend.(*agentexec.ObserveBackend); ok && obs != nil {
+		obs.SetOnInventoryChange(n.TerminalBridge.RefreshInventory)
+	}
 	if err := n.initRawArchiver(o, c, st.Dir, initCell, canon, primary, logf); err != nil {
 		return err
 	}

@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -27,27 +30,44 @@ var t3ProjectionFields = []string{
 	"subagents",
 }
 
+type t3BackgroundTaskWire struct {
+	TaskID      string `json:"taskId"`
+	Description string `json:"description"`
+	Kind        string `json:"kind"`
+	Awaited     bool   `json:"awaited"`
+}
+
+type t3VisibleMessageWire struct {
+	Role string `json:"role"`
+	Text string `json:"text"`
+}
+
 type t3ShellThreadWire struct {
-	ID                    string          `json:"id"`
-	ProjectID             string          `json:"projectId"`
-	Title                 string          `json:"title"`
-	Status                string          `json:"status"`
-	ProviderInstanceID    string          `json:"providerInstanceId"`
-	ModelSelection        *t3ModelSelWire `json:"modelSelection"`
-	RuntimeMode           string          `json:"runtimeMode"`
-	InteractionMode       string          `json:"interactionMode"`
-	Branch                *string         `json:"branch"`
-	WorktreePath          *string         `json:"worktreePath"`
-	ActiveRunID           *string         `json:"activeRunId"`
-	ActivityRunStartedAt  *string         `json:"activityRunStartedAt"`
-	LatestRunStartedAt    *string         `json:"latestRunStartedAt"`
-	SettledAt             *string         `json:"settledAt"`
-	ArchivedAt            *string         `json:"archivedAt"`
-	DeletedAt             *string         `json:"deletedAt"`
-	ItemCount             int             `json:"itemCount"`
-	UpdatedAt             string          `json:"updatedAt"`
-	LastError             *string         `json:"lastError"`
-	PendingRuntimeRequest json.RawMessage `json:"pendingRuntimeRequest"`
+	ID                     string                 `json:"id"`
+	ProjectID              string                 `json:"projectId"`
+	Title                  string                 `json:"title"`
+	Status                 string                 `json:"status"`
+	ProviderInstanceID     string                 `json:"providerInstanceId"`
+	ModelSelection         *t3ModelSelWire        `json:"modelSelection"`
+	RuntimeMode            string                 `json:"runtimeMode"`
+	InteractionMode        string                 `json:"interactionMode"`
+	Branch                 *string                `json:"branch"`
+	WorktreePath           *string                `json:"worktreePath"`
+	ActiveRunID            *string                `json:"activeRunId"`
+	ActivityRunStartedAt   *string                `json:"activityRunStartedAt"`
+	ActivityRunStatus      *string                `json:"activityRunStatus"`
+	LatestRunStartedAt     *string                `json:"latestRunStartedAt"`
+	RunningSubagentCount   int                    `json:"runningSubagentCount"`
+	PendingBackgroundTasks []t3BackgroundTaskWire `json:"pendingBackgroundTasks"`
+	BlockedOnThreadWait    bool                   `json:"blockedOnThreadWait"`
+	LatestVisibleMessage   *t3VisibleMessageWire  `json:"latestVisibleMessage"`
+	SettledAt              *string                `json:"settledAt"`
+	ArchivedAt             *string                `json:"archivedAt"`
+	DeletedAt              *string                `json:"deletedAt"`
+	ItemCount              int                    `json:"itemCount"`
+	UpdatedAt              string                 `json:"updatedAt"`
+	LastError              *string                `json:"lastError"`
+	PendingRuntimeRequest  json.RawMessage        `json:"pendingRuntimeRequest"`
 }
 
 type t3ModelSelWire struct {
@@ -62,6 +82,43 @@ func derefStr(p *string) string {
 	return *p
 }
 
+func summarizeBackgroundTasks(tasks []t3BackgroundTaskWire) (int, string) {
+	awaited := 0
+	summary := ""
+	for _, tk := range tasks {
+		if !tk.Awaited {
+			continue
+		}
+		awaited++
+		if summary == "" {
+			if desc := strings.TrimSpace(tk.Description); desc != "" {
+				summary = t3Scrub(desc, 120)
+			} else if kind := strings.TrimSpace(tk.Kind); kind != "" {
+				summary = t3Scrub(kind, 64)
+			}
+		}
+	}
+	return awaited, summary
+}
+
+func normalizeT3EntryStatus(e *t3ThreadEntry) {
+	if e.WaitingForInput {
+		e.Status = "waiting"
+		return
+	}
+	st := strings.ToLower(strings.TrimSpace(e.Status))
+	if e.ActiveRunID != "" || isActiveT3RunStatus(e.ActivityRunStatus) || isActiveT3RunStatus(st) ||
+		e.RunningSubagentCount > 0 || e.AwaitedBackgroundTasks > 0 || e.BlockedOnThreadWait {
+		e.Status = "running"
+		return
+	}
+	if st == "failed" {
+		e.Status = "failed"
+		return
+	}
+	e.Status = "idle"
+}
+
 func (w t3ShellThreadWire) toEntry() t3ThreadEntry {
 	prov := w.ProviderInstanceID
 	model := ""
@@ -71,31 +128,44 @@ func (w t3ShellThreadWire) toEntry() t3ThreadEntry {
 		}
 		model = w.ModelSelection.Model
 	}
-	waiting := len(bytes.TrimSpace(w.PendingRuntimeRequest)) > 0 && string(bytes.TrimSpace(w.PendingRuntimeRequest)) != "null"
+	waiting := !jsonRawIsNull(w.PendingRuntimeRequest)
 	activeRunID := derefStr(w.ActiveRunID)
 	activeStarted := derefStr(w.ActivityRunStartedAt)
 	if activeStarted == "" && activeRunID != "" {
 		activeStarted = derefStr(w.LatestRunStartedAt)
 	}
-	return t3ThreadEntry{
-		ThreadID:           w.ID,
-		Title:              w.Title,
-		Status:             w.Status,
-		ProviderInstanceID: prov,
-		Model:              model,
-		Branch:             derefStr(w.Branch),
-		WorktreePath:       derefStr(w.WorktreePath),
-		RuntimeMode:        w.RuntimeMode,
-		InteractionMode:    w.InteractionMode,
-		ActiveRunID:        activeRunID,
-		ActiveRunStartedAt: activeStarted,
-		LastError:          derefStr(w.LastError),
-		WaitingForInput:    waiting,
-		Settled:            w.SettledAt != nil && *w.SettledAt != "",
-		Archived:           (w.ArchivedAt != nil && *w.ArchivedAt != "") || (w.DeletedAt != nil && *w.DeletedAt != ""),
-		ItemCount:          w.ItemCount,
-		UpdatedAt:          w.UpdatedAt,
+	awaited, bgSummary := summarizeBackgroundTasks(w.PendingBackgroundTasks)
+	preview := ""
+	if w.LatestVisibleMessage != nil {
+		preview = t3Scrub(w.LatestVisibleMessage.Text, 120)
 	}
+	ent := t3ThreadEntry{
+		ThreadID:               w.ID,
+		Title:                  w.Title,
+		Status:                 w.Status,
+		ActivityRunStatus:      derefStr(w.ActivityRunStatus),
+		RunningSubagentCount:   w.RunningSubagentCount,
+		AwaitedBackgroundTasks: awaited,
+		BackgroundTaskSummary:  bgSummary,
+		BlockedOnThreadWait:    w.BlockedOnThreadWait,
+		LatestVisiblePreview:   preview,
+		ProviderInstanceID:     prov,
+		Model:                  model,
+		Branch:                 derefStr(w.Branch),
+		WorktreePath:           derefStr(w.WorktreePath),
+		RuntimeMode:            w.RuntimeMode,
+		InteractionMode:        w.InteractionMode,
+		ActiveRunID:            activeRunID,
+		ActiveRunStartedAt:     activeStarted,
+		LastError:              derefStr(w.LastError),
+		WaitingForInput:        waiting,
+		Settled:                w.SettledAt != nil && *w.SettledAt != "",
+		Archived:               (w.ArchivedAt != nil && *w.ArchivedAt != "") || (w.DeletedAt != nil && *w.DeletedAt != ""),
+		ItemCount:              w.ItemCount,
+		UpdatedAt:              w.UpdatedAt,
+	}
+	normalizeT3EntryStatus(&ent)
+	return ent
 }
 
 func normalizeWorkItemStatus(s string) string {
@@ -138,8 +208,85 @@ func normalizePlanStepStatus(s string) string {
 }
 
 func isActiveT3RunStatus(status string) bool {
-	switch status {
-	case "preparing", "queued", "starting", "running", "waiting":
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "preparing", "queued", "starting", "running", "working", "in_progress", "waiting":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseT3TimeMs(raw string) (int64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UnixMilli(), true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UnixMilli(), true
+	}
+	return 0, false
+}
+
+func t3RunOrdinal(runID string) (int, bool) {
+	idx := strings.LastIndex(runID, ":ordinal:")
+	if idx < 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(runID[idx+len(":ordinal:"):]))
+	return n, err == nil
+}
+
+func t3RoleRank(role string) int {
+	switch role {
+	case "user":
+		return 0
+	case "system":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func t3RunLess(a, b string, runOrder map[string]int) (less, decided bool) {
+	if a == "" || b == "" || a == b {
+		return false, false
+	}
+	oa, oka := runOrder[a]
+	ob, okb := runOrder[b]
+	if oka && okb && oa != ob {
+		return oa < ob, true
+	}
+	na, oka := t3RunOrdinal(a)
+	nb, okb := t3RunOrdinal(b)
+	if oka && okb && na != nb {
+		return na < nb, true
+	}
+	return false, false
+}
+
+func classifySyntheticT3Message(m *t3ThreadMessage) bool {
+	if m.Role != "user" {
+		return false
+	}
+	switch {
+	case !jsonRawIsNull(m.DelegatedCompletion):
+		m.Role = "system"
+		m.Kind = "delegated_completion"
+		return true
+	case !jsonRawIsNull(m.Notification):
+		m.Role = "system"
+		m.Kind = "notification"
+		return true
+	case m.ScheduledTaskID != nil && strings.TrimSpace(*m.ScheduledTaskID) != "":
+		m.Role = "system"
+		m.Kind = "scheduled"
+		return true
+	case m.CreatedBy != "" && m.CreatedBy != "user":
+		m.Role = "system"
+		m.Kind = "system_trigger"
 		return true
 	default:
 		return false
@@ -291,6 +438,11 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			Files      []t3CheckpointFileWire `json:"files"`
 			FilesTotal *t3CheckpointTotalWire `json:"filesTotal"`
 		} `json:"checkpoints"`
+		Subagents []struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+			Title  string `json:"title"`
+		} `json:"subagents"`
 		TurnItems []struct {
 			ID          string          `json:"id"`
 			RunID       string          `json:"runId"`
@@ -363,8 +515,60 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 		return t3ThreadShowResponse{}, err
 	}
 
+	runOrder := make(map[string]int, len(proj.Runs))
+	for i, r := range proj.Runs {
+		if r.ID != "" {
+			runOrder[r.ID] = i
+		}
+	}
+
+	// Build concise summaries for notification turnItems so synthetic system
+	// messages inherit them cleanly without rendering duplicate work rows.
+	notifSummaryByID := map[string]string{}
+	for _, ti := range proj.TurnItems {
+		if ti.Type == "notification" && ti.ID != "" && strings.TrimSpace(ti.Summary) != "" {
+			notifSummaryByID[ti.ID] = t3Scrub(ti.Summary, 200)
+		}
+	}
+
+	syntheticMsgIDs := map[string]bool{}
+	msgs := make([]t3ThreadMessage, len(proj.Messages))
+	copy(msgs, proj.Messages)
+	for i := range msgs {
+		if classifySyntheticT3Message(&msgs[i]) {
+			if msgs[i].ID != "" {
+				syntheticMsgIDs[msgs[i].ID] = true
+				if msgs[i].Title == "" {
+					msgs[i].Title = notifSummaryByID[msgs[i].ID]
+				}
+			}
+			if msgs[i].Title == "" {
+				for _, ln := range strings.Split(strings.TrimSpace(msgs[i].Text), "\n") {
+					if t := strings.TrimSpace(ln); t != "" {
+						msgs[i].Title = t3Scrub(t, 140)
+						break
+					}
+				}
+			}
+		}
+	}
+
+	sort.SliceStable(msgs, func(i, j int) bool {
+		ti, oki := parseT3TimeMs(msgs[i].CreatedAt)
+		tj, okj := parseT3TimeMs(msgs[j].CreatedAt)
+		if oki && okj && ti != tj {
+			return ti < tj
+		}
+		if less, decided := t3RunLess(msgs[i].RunID, msgs[j].RunID, runOrder); decided {
+			return less
+		}
+		if oki && okj && ti == tj {
+			return t3RoleRank(msgs[i].Role) < t3RoleRank(msgs[j].Role)
+		}
+		return false
+	})
+
 	omittedMsgs := 0
-	msgs := proj.Messages
 	if len(msgs) > t3MaxProjectionMsgs {
 		omittedMsgs = len(msgs) - t3MaxProjectionMsgs
 		msgs = msgs[len(msgs)-t3MaxProjectionMsgs:]
@@ -585,6 +789,9 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			case "system_notice":
 				wi.Detail = t3ScrubMarkdown(ti.Message, 2048)
 			case "notification":
+				if ti.ID != "" && syntheticMsgIDs[ti.ID] {
+					continue
+				}
 				if wi.Title == "" {
 					wi.Title = t3Scrub(ti.Summary, 256)
 				}
@@ -603,6 +810,25 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			workItems = append(workItems, wi)
 		}
 	}
+	sort.SliceStable(workItems, func(i, j int) bool {
+		if less, decided := t3RunLess(workItems[i].RunID, workItems[j].RunID, runOrder); decided {
+			return less
+		}
+		si := workItems[i].StartedAt
+		if si == "" {
+			si = workItems[i].CompletedAt
+		}
+		sj := workItems[j].StartedAt
+		if sj == "" {
+			sj = workItems[j].CompletedAt
+		}
+		ti, oki := parseT3TimeMs(si)
+		tj, okj := parseT3TimeMs(sj)
+		if oki && okj && ti != tj {
+			return ti < tj
+		}
+		return false
+	})
 	if len(workItems) > t3MaxWorkItemsInitial {
 		workItems = workItems[len(workItems)-t3MaxWorkItemsInitial:]
 	}
@@ -653,6 +879,10 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			Steps:    steps,
 		})
 	}
+	sort.SliceStable(plans, func(i, j int) bool {
+		less, decided := t3RunLess(plans[i].RunID, plans[j].RunID, runOrder)
+		return decided && less
+	})
 	if len(plans) > t3MaxPlansInitial {
 		plans = plans[len(plans)-t3MaxPlansInitial:]
 	}
@@ -682,6 +912,10 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			addTurnDiff(td)
 		}
 	}
+	sort.SliceStable(turnDiffs, func(i, j int) bool {
+		less, decided := t3RunLess(turnDiffs[i].RunID, turnDiffs[j].RunID, runOrder)
+		return decided && less
+	})
 	if len(turnDiffs) > t3MaxTurnDiffsInitial {
 		turnDiffs = turnDiffs[len(turnDiffs)-t3MaxTurnDiffsInitial:]
 	}
@@ -703,11 +937,32 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 		fill(&entry.UpdatedAt, cached.UpdatedAt)
 		fill(&entry.ActiveRunID, cached.ActiveRunID)
 		fill(&entry.ActiveRunStartedAt, cached.ActiveRunStartedAt)
+		fill(&entry.ActivityRunStatus, cached.ActivityRunStatus)
+		fill(&entry.BackgroundTaskSummary, cached.BackgroundTaskSummary)
+		fill(&entry.LatestVisiblePreview, cached.LatestVisiblePreview)
 		fill(&entry.LastError, cached.LastError)
 		fill(&entry.Status, cached.Status)
+		if entry.RunningSubagentCount == 0 {
+			entry.RunningSubagentCount = cached.RunningSubagentCount
+		}
+		if entry.AwaitedBackgroundTasks == 0 {
+			entry.AwaitedBackgroundTasks = cached.AwaitedBackgroundTasks
+		}
+		if !entry.BlockedOnThreadWait {
+			entry.BlockedOnThreadWait = cached.BlockedOnThreadWait
+		}
 		if entry.ItemCount == 0 {
 			entry.ItemCount = cached.ItemCount
 		}
+	}
+	if len(proj.Subagents) > 0 {
+		runningSubagents := 0
+		for _, sa := range proj.Subagents {
+			if isActiveT3RunStatus(sa.Status) {
+				runningSubagents++
+			}
+		}
+		entry.RunningSubagentCount = runningSubagents
 	}
 
 	var pending []t3PendingRequest
@@ -736,21 +991,20 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 	}
 
 	// Derive V2 status, active_run_started_at, and error from runs, providerSessions,
-	// runtimeRequests, and turnItems (proj.Thread in V2 does not carry status/lastError).
-	var activeRunID, activeRunStatus, activeRunStartedAt string
+	// runtimeRequests, subagents, awaited background tasks, and turnItems.
+	var activeRunID, activeRunStartedAt string
 	var latestRunID, latestRunStatus string
 	for _, r := range proj.Runs {
 		latestRunID = r.ID
 		latestRunStatus = r.Status
 		if isActiveT3RunStatus(r.Status) {
 			activeRunID = r.ID
-			activeRunStatus = r.Status
-			started := r.WorkStartedAt
-			if started == "" {
-				started = r.StartedAt
-			}
+			started := r.StartedAt
 			if started == "" {
 				started = r.RequestedAt
+			}
+			if started == "" {
+				started = r.WorkStartedAt
 			}
 			activeRunStartedAt = started
 		}
@@ -761,7 +1015,7 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			if activeRunStartedAt != "" {
 				entry.ActiveRunStartedAt = activeRunStartedAt
 			}
-			if entry.WaitingForInput || activeRunStatus == "waiting" {
+			if entry.WaitingForInput {
 				entry.Status = "waiting"
 			} else {
 				entry.Status = "running"
@@ -772,6 +1026,8 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			switch {
 			case entry.WaitingForInput:
 				entry.Status = "waiting"
+			case entry.RunningSubagentCount > 0 || entry.AwaitedBackgroundTasks > 0 || entry.BlockedOnThreadWait:
+				entry.Status = "running"
 			case latestRunStatus == "failed":
 				entry.Status = "failed"
 			default:
@@ -787,22 +1043,25 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 		c.mu.Unlock()
 	} else {
 		// No runs in projection: consult providerSessions before falling back to thread/cache.
+		psStatus := ""
 		for _, ps := range proj.ProviderSessions {
-			if ps.Status == "running" && entry.Status == "" {
-				entry.Status = "running"
-			} else if ps.Status == "waiting" && entry.Status == "" {
-				entry.Status = "waiting"
-			} else if ps.Status == "error" && entry.Status == "" {
-				entry.Status = "failed"
+			switch strings.ToLower(strings.TrimSpace(ps.Status)) {
+			case "running", "working", "starting":
+				psStatus = "running"
+			case "waiting":
+				if psStatus == "" {
+					psStatus = "waiting"
+				}
+			case "error", "failed":
+				if psStatus == "" {
+					psStatus = "failed"
+				}
 			}
 		}
-		if entry.Status == "" {
-			if entry.WaitingForInput {
-				entry.Status = "waiting"
-			} else {
-				entry.Status = "idle"
-			}
+		if psStatus != "" {
+			entry.Status = psStatus
 		}
+		normalizeT3EntryStatus(&entry)
 	}
 
 	if entry.ItemCount == 0 {
