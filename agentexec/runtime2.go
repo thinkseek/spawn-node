@@ -1000,7 +1000,7 @@ func copyChecked(jobDir, name, dst string, size int64, sum string) error {
 // workspace) and its staged context pack. The job directory itself, with
 // out/ (the original handoff, report and bundle), stays until no lease
 // holds the job any more: the daemon's GC removes it once the gateway
-// acknowledged the result (daemon.SweepJobDirs), so a crash before the
+// acknowledged the result (the daemon's sweepJobDirs), so a crash before the
 // result is durably published or acknowledged never loses the agent's
 // work.
 func (j *Job) r2Done() {

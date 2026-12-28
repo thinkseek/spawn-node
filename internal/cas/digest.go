@@ -72,18 +72,3 @@ func (d Digest) Bytes() [sha256.Size]byte { return d.raw }
 
 // String returns the canonical "sha256:<64 lowercase hex>" representation.
 func (d Digest) String() string { return sha256Prefix + d.Hex() }
-
-// MarshalText implements encoding.TextMarshaler.
-func (d Digest) MarshalText() ([]byte, error) {
-	return []byte(d.String()), nil
-}
-
-// UnmarshalText implements encoding.TextUnmarshaler.
-func (d *Digest) UnmarshalText(text []byte) error {
-	parsed, err := ParseDigest(string(text))
-	if err != nil {
-		return err
-	}
-	*d = parsed
-	return nil
-}

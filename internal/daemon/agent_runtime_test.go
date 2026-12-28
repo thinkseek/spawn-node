@@ -39,32 +39,6 @@ func TestRootWrites(t *testing.T) {
 	}
 }
 
-// Startup removes the job directories no lease holds, and only those.
-func TestSweepJobDirs(t *testing.T) {
-	root := t.TempDir()
-	mk := func(rel string) string {
-		p := filepath.Join(root, rel)
-		if err := os.MkdirAll(p, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	held := mk("spawn-node/agent/agent-0123456789.2")
-	stale := mk("spawn-node/agent/agent-0123456789.1")
-	staleGate := mk("spawn-node/gate/gate-0123456789ab.7")
-	other := mk("spawn-node/agent/not-a-job")
-	rm := SweepJobDirs([]string{root, filepath.Join(root, "missing")}, map[string]bool{"agent-0123456789.2": true})
-	slices.Sort(rm)
-	if want := []string{stale, staleGate}; !reflect.DeepEqual(rm, want) {
-		t.Fatalf("removed %v, want %v", rm, want)
-	}
-	for _, p := range []string{held, other} {
-		if _, err := os.Stat(p); err != nil {
-			t.Fatalf("%s removed", p)
-		}
-	}
-}
-
 // The spec advertises agent-runtime "2" with agents and context-pack "1"
 // (the r2 context-pack path), both only once an engine home exists;
 // agent-jail is advertised only when the probe passed (never off Linux):
@@ -634,19 +608,20 @@ func TestRecoverFindsJobDirOnRemovedRoot(t *testing.T) {
 			g := proto.Grant{V: 1, JobID: "agent-0123456789", LeaseEpoch: 2, NodeID: "node-1", Kind: proto.JobKindAgent, ExpiresMs: 1,
 				Cost: map[string]int64{"agent_claude": 1}, Inputs: inputs}
 			raw, _ := json.Marshal(g)
-			if err := m.Add(&g, proto.SignedGrant{Grant: proto.B64U(raw), Sig: proto.B64U(ed25519.Sign(primary, proto.GrantSigningInput(raw)))},
-				"b1", nil, time.Now(), time.Hour); err != nil {
-				t.Fatal(err)
-			}
 			jobDir := filepath.Join(root, "removed-ssd", "spawn-node", "agent", "agent-0123456789.2")
 			_ = os.MkdirAll(jobDir, 0o700)
 			if err := os.WriteFile(filepath.Join(jobDir, agentexec.UsageAckedFile), []byte("acked\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			switch via {
-			case "lease":
-				m.SetJobDir(g.JobID, g.LeaseEpoch, jobDir)
-			case "launch":
+			var job leases.Job
+			if via == "lease" {
+				job = &testDirJob{dir: jobDir, done: make(chan struct{})}
+			}
+			if err := m.Add(&g, proto.SignedGrant{Grant: proto.B64U(raw), Sig: proto.B64U(ed25519.Sign(primary, proto.GrantSigningInput(raw)))},
+				"b1", job, time.Now(), time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			if via == "launch" {
 				recs, _ := json.Marshal([]map[string]any{{"job_id": g.JobID, "lease_epoch": 2, "launch": "n", "job_dir": jobDir}})
 				_ = os.WriteFile(filepath.Join(state, agentexec.LaunchesFile), recs, 0o600)
 			}

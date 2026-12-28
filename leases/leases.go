@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/thinkseek/spawn-node/internal/safedir"
@@ -422,17 +423,6 @@ func (m *Manager) Add(g *proto.Grant, signed proto.SignedGrant, bootID string, j
 	return nil
 }
 
-// SetJobDir records dir as the job directory of the lease (jobID, epoch),
-// persisted at once; no-op for a lease not held.
-func (m *Manager) SetJobDir(jobID string, epoch uint64, dir string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if l, ok := m.leases[key{jobID, epoch}]; ok && l.JobDir != dir {
-		l.JobDir = dir
-		m.save()
-	}
-}
-
 // MarkFinished records a job that ended without a process (for example a
 // wrapper error before start).
 func (m *Manager) MarkFinished(je proto.JobEpoch, exitCode int) {
@@ -754,4 +744,40 @@ func (m *Manager) GCList() []proto.JobEpoch {
 
 func less(a, b proto.JobEpoch) bool {
 	return a.JobID < b.JobID || a.JobID == b.JobID && a.LeaseEpoch < b.LeaseEpoch
+}
+
+// Job is a running job: a process group the manager can signal.
+type Job interface {
+	Pgid() int
+	Done() <-chan struct{}
+	// ExitCode is valid after Done: the exit status, or -1 for a signal.
+	ExitCode() int
+}
+
+// KillGroup sends SIGTERM to the job's process group, waits up to grace
+// for the leader to exit, then sends SIGKILL to whatever is left of the
+// group. It returns when the leader has been reaped (or after a further
+// grace if it never is).
+func KillGroup(j Job, grace time.Duration) {
+	pgid := j.Pgid()
+	if pgid <= 1 {
+		// No group (yet): a Canceler stops by itself; wait for it.
+		if _, ok := j.(Canceler); ok {
+			select {
+			case <-j.Done():
+			case <-time.After(2*grace + time.Second):
+			}
+		}
+		return // never signal init's group or "every process"
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	select {
+	case <-j.Done():
+	case <-time.After(grace):
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL) // ESRCH when the group is gone
+	select {
+	case <-j.Done():
+	case <-time.After(grace + time.Second):
+	}
 }

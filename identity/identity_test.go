@@ -70,9 +70,6 @@ func TestBootCounterPersistsAndOrders(t *testing.T) {
 	if err != nil || n2 != 2 || b2[:16] != "0000000000000002" || b2 <= b1 {
 		t.Fatalf("second boot %s (%d) %v", b2, n2, err)
 	}
-	if c, _ := identity.BootCounter(b2); c != 2 {
-		t.Fatalf("BootCounter = %d", c)
-	}
 	if identity.BootID(1, [8]byte{0x87, 0x96, 0xa5, 0xb4, 0xc3, 0xd2, 0xe1, 0xf0}) != "00000000000000018796a5b4c3d2e1f0" {
 		t.Fatal("boot_id format differs from the fixture")
 	}

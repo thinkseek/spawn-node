@@ -234,7 +234,7 @@ type Executor struct {
 	launches map[proto.JobEpoch]launchRecord // what LaunchesFile holds (launchMu)
 
 	// PR-C2 hot-reload adoption state (adoptMu): the report and sessions
-	// AdoptDetached produced at this boot, the monotonic handover sequence
+	// Adopt produced at this boot, the monotonic handover sequence
 	// and the handing-over phase the heartbeat reports.
 	adoptMu     sync.Mutex
 	adoption    *hotreload.Report

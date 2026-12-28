@@ -34,7 +34,6 @@ const gateTimesSlotDir = "h/.cache/spawn/gate-times"
 
 const (
 	gateTimeMaxMS    = 86400000 // a scenario time, whole milliseconds
-	gateTimeMaxBytes = 32
 	gateWeightsName  = "check-tests-weights.tsv"
 	gateWeightsBytes = 64 << 10
 	gateWeightsKeys  = 512

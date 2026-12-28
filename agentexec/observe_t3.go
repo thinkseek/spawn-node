@@ -257,22 +257,6 @@ func t3EntryToAgentStatus(th t3ThreadEntry) (string, string) {
 	return "idle", cmp.Or(t3Scrub(th.LatestVisiblePreview, 96), "待命")
 }
 
-func t3StatusToAgentStatus(status string, waitingForInput bool) (string, string) {
-	if waitingForInput {
-		return "blocked", "等待确认"
-	}
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "preparing", "queued", "starting", "running", "working", "in_progress":
-		return "working", "工作中"
-	case "waiting":
-		return "working", "等待后台任务"
-	case "failed":
-		return "blocked", "执行失败"
-	default:
-		return "idle", "待命"
-	}
-}
-
 func t3LocalAddress(agent, threadID string) string {
 	key := "t3_code/" + agent + "/" + threadID
 	return "proc-" + proto.SHA256Hex([]byte(key))[:20]

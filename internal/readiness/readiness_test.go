@@ -39,10 +39,11 @@ type probe struct {
 	logs     []string
 	pressure []readiness.Pressure
 	missing  []string
+	floors   readiness.Floors
 }
 
 func newProbe(h *fakehost.Host, f readiness.Floors) *probe {
-	p := &probe{}
+	p := &probe{floors: f}
 	p.Monitor = readiness.New(readiness.Config{
 		Floors:     f,
 		WorkDirs:   []string{"/data/spawn", "/data2/agent-work"},
@@ -76,6 +77,10 @@ func (p *probe) takePressure() []readiness.Pressure {
 }
 
 func reasons(rs ...proto.UnreadyReason) []proto.UnreadyReason { return rs }
+
+func (p *probe) relieved(pr readiness.Pressure) bool {
+	return p.RelievedAt(p.floors, []string{"/data/spawn", "/data2/agent-work"}, pr)
+}
 
 // Each resource drains the node under its floor and makes it ready again
 // only at 5/4 of it for a disk, twice it for memory (W2; hysteresis), with
@@ -145,7 +150,7 @@ func TestMemFloor(t *testing.T) {
 			}
 		})
 	}
-	if readiness.DefaultMemFloor(2048*gib) != 128*gib || readiness.DefaultMemFloor(24*gib) != readiness.MinMemFloor {
+	if readiness.DefaultMemFloor(2048*gib) != 128*gib || readiness.DefaultMemFloor(24*gib) != 4*gib {
 		t.Fatal("DefaultMemFloor is not max(4 GiB, RAM/16)")
 	}
 }
@@ -200,7 +205,7 @@ func TestMemoryReadErrorKeepsVerdict(t *testing.T) {
 	if p.logged("no mem_low gate") != 1 {
 		t.Fatalf("logged %q, want the missing probe once", p.logs)
 	}
-	if !p.Relieved(readiness.Pressure{Memory: true}) {
+	if !p.relieved(readiness.Pressure{Memory: true}) {
 		t.Fatal("no memory probe: memory pressure can never be relieved")
 	}
 }
@@ -287,11 +292,11 @@ func TestRelieved(t *testing.T) {
 	if got := p.Check(); !reflect.DeepEqual(got, reasons(proto.UnreadyDiskLowRoot)) {
 		t.Fatalf("%v", got)
 	}
-	if p.Relieved(readiness.Pressure{Disk: true}) || !p.Relieved(readiness.Pressure{Memory: true}) {
+	if p.relieved(readiness.Pressure{Disk: true}) || !p.relieved(readiness.Pressure{Memory: true}) {
 		t.Fatal("Relieved: disk relieved under the floor, or memory not relieved with room")
 	}
 	h.SetAvail("/", 9*gib)
-	if !p.Relieved(readiness.Pressure{Disk: true}) {
+	if !p.relieved(readiness.Pressure{Disk: true}) {
 		t.Fatal("over twice the floor: not relieved")
 	}
 	// Had Relieved updated the verdict at 9 GiB, 4.5 GiB (over the floor)
@@ -301,7 +306,7 @@ func TestRelieved(t *testing.T) {
 		t.Fatalf("Relieved touched the verdict: %v", got)
 	}
 	h.Fail("/data2", errors.New("EIO"))
-	if p.Relieved(readiness.Pressure{Disk: true}) {
+	if p.relieved(readiness.Pressure{Disk: true}) {
 		t.Fatal("an unmeasurable filesystem counts as relieved")
 	}
 }

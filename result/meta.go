@@ -221,55 +221,6 @@ func (m Meta) OutcomeKind() SpawnResultOutcomeOutcomeKind {
 	})
 }
 
-// ClassifyWrapperKind maps a wire `wrapper_error` token onto its Cairn-verified
-// closed enum discriminant (exact parity with Rust `WrapperErrorKind::classify`).
-func ClassifyWrapperKind(code string) SpawnResultOutcomeWrapperKind {
-	switch code {
-	case WrapTmpfsBudgetExceeded:
-		return SpawnResultOutcomeWrapperKindTmpfsBudgetExceeded
-	case WrapScratchBudgetExceeded:
-		return SpawnResultOutcomeWrapperKindScratchBudgetExceeded
-	case WrapAgentDrained:
-		return SpawnResultOutcomeWrapperKindAgentDrained
-	case WrapPaneKilled:
-		return SpawnResultOutcomeWrapperKindPaneKilled
-	case WrapFetchFailed:
-		return SpawnResultOutcomeWrapperKindFetchFailed
-	case WrapDigestMismatch:
-		return SpawnResultOutcomeWrapperKindDigestMismatch
-	case WrapInputsMissing:
-		return SpawnResultOutcomeWrapperKindInputsMissing
-	case WrapScenariosMismatch:
-		return SpawnResultOutcomeWrapperKindScenariosMismatch
-	case WrapRequiresNotHeld:
-		return SpawnResultOutcomeWrapperKindRequiresNotHeld
-	case WrapFloorOverCap:
-		return SpawnResultOutcomeWrapperKindFloorOverCap
-	case WrapMountFailed:
-		return SpawnResultOutcomeWrapperKindMountFailed
-	case WrapForbiddenPathReadable:
-		return SpawnResultOutcomeWrapperKindForbiddenPathReadable
-	case WrapCapDropFailed:
-		return SpawnResultOutcomeWrapperKindCapDropFailed
-	case WrapPopulateFailed:
-		return SpawnResultOutcomeWrapperKindPopulateFailed
-	case WrapSandboxFailed:
-		return SpawnResultOutcomeWrapperKindSandboxFailed
-	case WrapUnsupported:
-		return SpawnResultOutcomeWrapperKindUnsupportedKind
-	case WrapQuotaExhausted:
-		return SpawnResultOutcomeWrapperKindQuotaExhausted
-	case "rate_limited":
-		return SpawnResultOutcomeWrapperKindRateLimited
-	case "auth_failure":
-		return SpawnResultOutcomeWrapperKindAuthFailure
-	case "auth_revoked":
-		return SpawnResultOutcomeWrapperKindAuthRevoked
-	default:
-		return SpawnResultOutcomeWrapperKindUnknown
-	}
-}
-
 // Validate is upstream's ResultMeta::validate on a metadata line already
 // decoded: v 1; a job_id of upstream's form (isUpstreamJobID); a
 // verdict_raw of at most MaxVerdict bytes; seconds, stdout_bytes and log_bytes not negative,

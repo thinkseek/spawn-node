@@ -2,6 +2,7 @@ package heartbeat
 
 import (
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,12 +20,53 @@ import (
 	"github.com/thinkseek/spawn-node/proto"
 )
 
+type testProc struct {
+	pid  int
+	done chan struct{}
+	mu   sync.Mutex
+	code int
+}
+
+func startProc(cmd *exec.Cmd) (*testProc, error) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setpgid = true
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	p := &testProc{pid: cmd.Process.Pid, done: make(chan struct{})}
+	go func() {
+		err := cmd.Wait()
+		code := 0
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode()
+		} else if err != nil {
+			code = -1
+		}
+		p.mu.Lock()
+		p.code = code
+		p.mu.Unlock()
+		close(p.done)
+	}()
+	return p, nil
+}
+
+func (p *testProc) Pgid() int             { return p.pid }
+func (p *testProc) Done() <-chan struct{} { return p.done }
+func (p *testProc) ExitCode() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.code
+}
+
 // shRunner runs every granted job as `sh -c script` in its own process
 // group, with RESULT_DIR set to the job's result directory.
 type shRunner struct {
 	script string
 	mu     sync.Mutex
-	jobs   map[string]*leases.Proc
+	jobs   map[string]*testProc
 }
 
 func (r *shRunner) Start(g *proto.Grant, dir string) (leases.Job, error) {
@@ -32,20 +75,20 @@ func (r *shRunner) Start(g *proto.Grant, dir string) (leases.Job, error) {
 	}
 	cmd := exec.Command("sh", "-c", r.script)
 	cmd.Env = append(os.Environ(), "RESULT_DIR="+dir)
-	p, err := leases.StartCommand(cmd)
+	p, err := startProc(cmd)
 	if err != nil {
 		return nil, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.jobs == nil {
-		r.jobs = map[string]*leases.Proc{}
+		r.jobs = map[string]*testProc{}
 	}
 	r.jobs[g.JobID] = p
 	return p, nil
 }
 
-func (r *shRunner) job(id string) *leases.Proc {
+func (r *shRunner) job(id string) *testProc {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.jobs[id]

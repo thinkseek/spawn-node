@@ -2,10 +2,12 @@ package leases_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -13,6 +15,47 @@ import (
 	"github.com/thinkseek/spawn-node/leases"
 	"github.com/thinkseek/spawn-node/proto"
 )
+
+type testProc struct {
+	pid  int
+	done chan struct{}
+	mu   sync.Mutex
+	code int
+}
+
+func startProc(cmd *exec.Cmd) (*testProc, error) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.Setpgid = true
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	p := &testProc{pid: cmd.Process.Pid, done: make(chan struct{})}
+	go func() {
+		err := cmd.Wait()
+		code := 0
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			code = ee.ExitCode() // -1 when killed by a signal
+		} else if err != nil {
+			code = -1
+		}
+		p.mu.Lock()
+		p.code = code
+		p.mu.Unlock()
+		close(p.done)
+	}()
+	return p, nil
+}
+
+func (p *testProc) Pgid() int             { return p.pid }
+func (p *testProc) Done() <-chan struct{} { return p.done }
+func (p *testProc) ExitCode() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.code
+}
 
 func open(t *testing.T, dir string) *leases.Manager {
 	t.Helper()
@@ -64,7 +107,7 @@ func TestTableRewrittenWhole(t *testing.T) {
 
 // A cooperative job ends on SIGTERM, well before the grace.
 func TestKillGroupTermFirst(t *testing.T) {
-	p, err := leases.StartCommand(exec.Command("sh", "-c", "sleep 300 & wait"))
+	p, err := startProc(exec.Command("sh", "-c", "sleep 300 & wait"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +128,7 @@ func TestSelfFenceDeadline(t *testing.T) {
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, "state"), 0o700)
 	m := open(t, dir)
-	p, err := leases.StartCommand(exec.Command("sleep", "300"))
+	p, err := startProc(exec.Command("sleep", "300"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +199,7 @@ func TestSelfFenceKillInsideMargin(t *testing.T) {
 	}
 	t.Cleanup(m.Close)
 	// SIGTERM is ignored by the shell and (inherited) by its children.
-	p, err := leases.StartCommand(exec.Command("sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"))
+	p, err := startProc(exec.Command("sh", "-c", "trap '' TERM; while :; do sleep 0.1; done"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +254,7 @@ func TestAdaptiveSelfFenceMarginAndLongTurnRenewal(t *testing.T) {
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, "state"), 0o700)
 	m := open(t, dir)
-	p, err := leases.StartCommand(exec.Command("sleep", "300"))
+	p, err := startProc(exec.Command("sleep", "300"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +282,7 @@ func TestAdaptiveSelfFenceMarginAndLongTurnRenewal(t *testing.T) {
 
 	// Short adaptive TTL (900ms => margin 300ms => self-fences at ~600ms, SIGKILL before 900ms).
 	jeShort := proto.JobEpoch{JobID: "agent-shortttl1", LeaseEpoch: 1}
-	pShort, err := leases.StartCommand(exec.Command("sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"))
+	pShort, err := startProc(exec.Command("sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,8 +368,8 @@ func (d dirJob) ExitCode() int         { return 0 }
 func (d dirJob) JobDir() string        { return d.dir }
 
 // Round 10 (P2-4): a lease records its job's own directory (Add, from a
-// JobDirOwner; SetJobDir), persisted with the table, so a restart finds it
-// on a root since removed from the configuration.
+// JobDirOwner), persisted with the table, so a restart finds it on a root
+// since removed from the configuration.
 func TestLeaseRecordsJobDir(t *testing.T) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "state")
@@ -336,14 +379,13 @@ func TestLeaseRecordsJobDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	job := dirJob{dir: "/removed/spawn-node/agent/agent-a.1", done: make(chan struct{})}
+	jobB := dirJob{dir: "/old/spawn-node/agent/agent-b.1", done: make(chan struct{})}
 	if err := m.Add(grant("agent-a", 1), proto.SignedGrant{}, "b", job, time.Now(), time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Add(grant("agent-b", 1), proto.SignedGrant{}, "b", nil, time.Now(), time.Hour); err != nil {
+	if err := m.Add(grant("agent-b", 1), proto.SignedGrant{}, "b", jobB, time.Now(), time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	m.SetJobDir("agent-b", 1, "/old/spawn-node/agent/agent-b.1")
-	m.SetJobDir("agent-none", 9, "/x") // not held: nothing
 	b, err := os.ReadFile(filepath.Join(state, leases.FileName))
 	if err != nil {
 		t.Fatal(err)
@@ -358,9 +400,10 @@ func TestLeaseRecordsJobDir(t *testing.T) {
 	for _, e := range f.Leases {
 		got[e.JobID] = e.JobDir
 	}
-	if len(got) != 2 || got["agent-a"] != job.dir || got["agent-b"] != "/old/spawn-node/agent/agent-b.1" {
+	if len(got) != 2 || got["agent-a"] != job.dir || got["agent-b"] != jobB.dir {
 		t.Fatalf("persisted job dirs %v", got)
 	}
 	close(job.done)
+	close(jobB.done)
 	m.Close()
 }

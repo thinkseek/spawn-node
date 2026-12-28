@@ -13,11 +13,8 @@ import (
 // evaluated by the Cairn-verified kernel shared with `thinkseek/spawn`
 // (`spec/cairn/tier_watermarks.ca`).
 
-// MinMemLow and MinPreOOM are the least memory floors.
-const (
-	MinMemLow uint64 = 4 << 30
-	MinPreOOM uint64 = 2 << 30
-)
+// MinMemLow is the least memory floor.
+const MinMemLow uint64 = 4 << 30
 
 func clampInt64(v uint64) int64 {
 	if v > math.MaxInt64 {
@@ -52,12 +49,7 @@ func NextHysteresisLow(wasLow bool, avail, floor, clear uint64) bool {
 	return SpawnTierWatermarksNextHysteresisLow(wasLow, clampInt64(avail), clampInt64(floor), clampInt64(clear))
 }
 
-// PreOOMFloor is W3's floor: max(2 GiB, T/32).
-func PreOOMFloor(total uint64) uint64 {
-	return uint64(SpawnTierWatermarksPreOomFloorBytes(clampInt64(total)))
-}
-
-// PreOOM reports W3: available memory under PreOOMFloor.
+// PreOOM reports W3: available memory under W3's floor (max(2 GiB, T/32)).
 func PreOOM(s hostmem.Sample) bool {
 	return SpawnTierWatermarksIsPreOom(clampInt64(s.TotalBytes), clampInt64(s.AvailBytes))
 }

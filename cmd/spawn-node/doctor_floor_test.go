@@ -21,7 +21,7 @@ func TestDoctorF4BudgetMatchesFloorOverCap(t *testing.T) {
 		if rep.F4BudgetOK == over {
 			t.Errorf("floor %d GiB, cap %d MiB: doctor F4 ok=%v, executor over=%v", floor, capMB, rep.F4BudgetOK, over)
 		}
-		if reloadOK := cfg.CheckGateFloor() == nil; reloadOK != rep.F4BudgetOK {
+		if reloadOK := cfg.CheckGateFloorFor(0) == nil; reloadOK != rep.F4BudgetOK {
 			t.Errorf("floor %d GiB, cap %d MiB: doctor F4 ok=%v, reload ok=%v", floor, capMB, rep.F4BudgetOK, reloadOK)
 		}
 	}

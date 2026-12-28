@@ -78,6 +78,16 @@ func masked(t *testing.T, n *Node, kept, root string, want bool) {
 	}
 }
 
+type testDirJob struct {
+	dir  string
+	done chan struct{}
+}
+
+func (j *testDirJob) Pgid() int             { return 0 }
+func (j *testDirJob) Done() <-chan struct{} { return j.done }
+func (j *testDirJob) ExitCode() int         { return 0 }
+func (j *testDirJob) JobDir() string        { return j.dir }
+
 // addFinished adds a finished, unacknowledged lease whose job directory
 // is dir.
 func addFinished(t *testing.T, m *leases.Manager, jobID string, epoch uint64, dir string) proto.JobEpoch {
@@ -86,11 +96,11 @@ func addFinished(t *testing.T, m *leases.Manager, jobID string, epoch uint64, di
 	g := proto.Grant{V: 1, JobID: jobID, LeaseEpoch: epoch, NodeID: "node-1", Kind: proto.JobKindAgent, ExpiresMs: 1,
 		Cost: map[string]int64{"agent_claude": 1}, Inputs: json.RawMessage(`{}`)}
 	raw, _ := json.Marshal(g)
+	job := &testDirJob{dir: dir, done: make(chan struct{})}
 	if err := m.Add(&g, proto.SignedGrant{Grant: proto.B64U(raw), Sig: proto.B64U(ed25519.Sign(primary, proto.GrantSigningInput(raw)))},
-		"b1", nil, time.Now(), time.Hour); err != nil {
+		"b1", job, time.Now(), time.Hour); err != nil {
 		t.Fatal(err)
 	}
-	m.SetJobDir(jobID, epoch, dir)
 	je := proto.JobEpoch{JobID: jobID, LeaseEpoch: epoch}
 	m.MarkFinished(je, 0)
 	return je

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 )
 
 const (
@@ -54,21 +53,6 @@ type RawSessionSegmentAnswer struct {
 	Deduplicated   bool   `json:"deduplicated"`
 	StorageBackend string `json:"storage_backend"`
 	StorageKey     string `json:"storage_key"`
-}
-
-// ValidRawArchivePubKey reports whether raw is a syntactically valid srw1pub_<43 b64url> key.
-func ValidRawArchivePubKey(raw string) bool {
-	enc, ok := strings.CutPrefix(strings.TrimSpace(raw), SRW1PubKeyPrefix)
-	if !ok || len(enc) != 43 {
-		return false
-	}
-	for i := 0; i < len(enc); i++ {
-		c := enc[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-			return false
-		}
-	}
-	return true
 }
 
 // MarshalRawSessionSegmentMeta serializes m to compact single-line JSON for signing.

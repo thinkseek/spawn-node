@@ -102,21 +102,6 @@ func NewSecretKey(raw [32]byte) (*SecretKey, error) {
 	return &SecretKey{raw: raw, key: k}, nil
 }
 
-// ParseSecretKey parses "srw1sec_<43 base64url chars>".
-func ParseSecretKey(raw string) (*SecretKey, error) {
-	enc, ok := strings.CutPrefix(strings.TrimSpace(raw), SecKeyPrefix)
-	if !ok {
-		return nil, fmt.Errorf("secret key must start with %s", SecKeyPrefix)
-	}
-	b, err := base64.RawURLEncoding.DecodeString(enc)
-	if err != nil || len(b) != 32 {
-		return nil, errors.New("invalid archive secret key")
-	}
-	var arr [32]byte
-	copy(arr[:], b)
-	return NewSecretKey(arr)
-}
-
 // PublicKey derives the corresponding recipient PublicKey.
 func (sk *SecretKey) PublicKey() *PublicKey {
 	pub := sk.key.PublicKey()

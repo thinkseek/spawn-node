@@ -336,8 +336,8 @@ func TestIsActionableHostProcess(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isActionableHostProcess(tc.p); got != tc.want {
-				t.Fatalf("isActionableHostProcess(%+v) = %v, want %v", tc.p, got, tc.want)
+			if got := !isInfrastructure(tc.p) && !isHeadlessAgent(tc.p); got != tc.want {
+				t.Fatalf("actionable(%+v) = %v, want %v", tc.p, got, tc.want)
 			}
 		})
 	}

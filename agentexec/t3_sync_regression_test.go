@@ -62,20 +62,6 @@ func TestT3StatusNormalizationAndSubagentBackgroundTasks(t *testing.T) {
 	if st != "idle" || act != "All checks green" {
 		t.Fatalf("got status=%q act=%q, want idle / All checks green", st, act)
 	}
-
-	// t3StatusToAgentStatus must never invert working/starting/queued/waiting(no input) into idle/blocked.
-	for _, raw := range []string{"preparing", "queued", "starting", "running", "working", "in_progress", "waiting"} {
-		gotSt, _ := t3StatusToAgentStatus(raw, false)
-		if gotSt != "working" {
-			t.Fatalf("t3StatusToAgentStatus(%q, false) = %q, want working", raw, gotSt)
-		}
-	}
-	if gotSt, _ := t3StatusToAgentStatus("completed", true); gotSt != "blocked" {
-		t.Fatalf("waitingForInput=true must be blocked, got %q", gotSt)
-	}
-	if gotSt, _ := t3StatusToAgentStatus("failed", false); gotSt != "blocked" {
-		t.Fatalf("failed must be blocked, got %q", gotSt)
-	}
 }
 
 func TestT3ShellEventDoesNotClobberActiveRunOnSubItemCompletion(t *testing.T) {

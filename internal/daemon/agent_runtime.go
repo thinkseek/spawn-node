@@ -339,23 +339,6 @@ func recoverAgentResult(e leases.Entry, resultDir string, primary ed25519.Public
 	return 0, false
 }
 
-// SweepJobDirs claims then removes, through each root's held directories
-// (openL1), the job directories held does not report (one caller at a
-// time holding no admission lock: tests, tools).
-func SweepJobDirs(roots []string, held map[string]bool) []string {
-	var claimed []string
-	for _, r := range roots {
-		h, err := openL1(r, nil)
-		if err != nil {
-			continue
-		}
-		claimed = append(claimed, h.claim(func(name string) bool { return held[name] })...)
-		h.removeClaimed()
-		h.close()
-	}
-	return claimed
-}
-
 // l1RootsFor is every L1 root a job may sit under for c: c's, and those
 // the tiers hold now (a restored or running job on a root since removed
 // included); sorted, once each.

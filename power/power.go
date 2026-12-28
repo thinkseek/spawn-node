@@ -318,30 +318,6 @@ func ReadSysfsDir(dir string) *proto.PowerTelemetry {
 	return summarizeSysfs(supplies)
 }
 
-// ParseSysfs parses the `supply <name>` / `<key>=<value>` text format matching `power.rs::sysfs`.
-func ParseSysfs(text string) *proto.PowerTelemetry {
-	if text == "" {
-		return nil
-	}
-	var supplies []sysfsSupply
-	for _, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "supply ") {
-			supplies = append(supplies, sysfsSupply{})
-			continue
-		}
-		if len(supplies) == 0 {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		supplies[len(supplies)-1].applyAttr(k, v)
-	}
-	return summarizeSysfs(supplies)
-}
-
 func summarizeSysfs(supplies []sysfsSupply) *proto.PowerTelemetry {
 	var mains []sysfsSupply
 	var battery *sysfsSupply

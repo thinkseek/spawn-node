@@ -249,7 +249,7 @@ func TestCrashLoopRollback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !rec.rolled() || rec.RolledBack != shaNew || rec.Reason != proto.UpgradeReasonCrashLoop || rec.Seq != 7 {
+		if rec.RolledBack == "" || rec.RolledBack != shaNew || rec.Reason != proto.UpgradeReasonCrashLoop || rec.Seq != 7 {
 			t.Fatalf("rolled record = %+v", rec)
 		}
 		r := m.Report()

@@ -25,12 +25,12 @@ func TestLoadConfigKeepFieldsAndValidation(t *testing.T) {
 		return p
 	}
 	cfg, err := LoadConfig(write("valid.json", `{"keep_agent_socket":"/run/user/1000/keep-agent/keep-agent.sock","keep_routes":{"claude":"claude-main","codex":"codex-pool"}}`))
-	if err != nil || cfg.ValidateKeep() != nil || cfg.KeepAgentSocket != "/run/user/1000/keep-agent/keep-agent.sock" || cfg.KeepRoutes["claude"] != "claude-main" {
+	if err != nil || spec.ValidateKeepConfig(cfg.KeepAgentSocket, cfg.KeepRoutes) != nil || cfg.KeepAgentSocket != "/run/user/1000/keep-agent/keep-agent.sock" || cfg.KeepRoutes["claude"] != "claude-main" {
 		t.Fatalf("valid keep config: cfg=%+v err=%v", cfg, err)
 	}
 	cfg2, err := LoadConfig(write("nosock.json", `{"keep_routes":{"claude":"claude-main"}}`))
-	if err != nil || cfg2.ValidateKeep() == nil {
-		t.Fatalf("nosock config: err=%v validate=%v", err, cfg2.ValidateKeep())
+	if err != nil || spec.ValidateKeepConfig(cfg2.KeepAgentSocket, cfg2.KeepRoutes) == nil {
+		t.Fatalf("nosock config: err=%v validate=%v", err, spec.ValidateKeepConfig(cfg2.KeepAgentSocket, cfg2.KeepRoutes))
 	}
 	if _, err := LoadConfig(write("badroute.json", `{"keep_agent_socket":"/run/keep.sock","keep_routes":{"claude":"BAD ROUTE"}}`)); err == nil {
 		t.Fatal("LoadConfig accepted bad route")
@@ -52,8 +52,8 @@ func TestLoadConfigKeepRouteSkipModelPrefixes(t *testing.T) {
 	const body = `{"keep_agent_socket":"/run/keep.sock","keep_routes":{"claude":"claude-main"},` +
 		`"keep_route_skip_model_prefixes":{"claude":["model_api/","ark/"]}}`
 	cfg, err := LoadConfig(write("skip.json", body))
-	if err != nil || !slices.Equal(cfg.KeepRouteSkipModelPrefixes["claude"], []string{"model_api/", "ark/"}) || cfg.ValidateKeep() != nil {
-		t.Fatalf("skip config: prefixes=%v err=%v keep=%v", cfg.KeepRouteSkipModelPrefixes, err, cfg.ValidateKeep())
+	if err != nil || !slices.Equal(cfg.KeepRouteSkipModelPrefixes["claude"], []string{"model_api/", "ark/"}) || spec.ValidateKeepConfig(cfg.KeepAgentSocket, cfg.KeepRoutes) != nil {
+		t.Fatalf("skip config: prefixes=%v err=%v keep=%v", cfg.KeepRouteSkipModelPrefixes, err, spec.ValidateKeepConfig(cfg.KeepAgentSocket, cfg.KeepRoutes))
 	}
 	round, err := json.Marshal(cfg)
 	if err != nil || !strings.Contains(string(round), `"keep_route_skip_model_prefixes":{"claude":["model_api/","ark/"]}`) {

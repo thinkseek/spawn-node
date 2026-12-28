@@ -24,7 +24,6 @@ const (
 	ReasonHashMismatch   = "hash_mismatch"
 	ReasonExtractFailed  = "extract_failed"
 	ReasonProbeFailed    = "probe_failed"
-	ReasonDriftDetected  = "drift_detected"
 )
 
 // Error classifies a Gate Toolchain failure into a closed wire reason.

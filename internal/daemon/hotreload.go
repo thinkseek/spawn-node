@@ -131,7 +131,7 @@ func (n *Node) reregisterAdoptedLeases(rep *hotreload.Report) {
 // handoverLoop services SIGUSR2 handover requests: persist the detached
 // lease manifest from the live/adopted sessions, then invoke OnHandover
 // (the command cancels the run context so the process exits 0 and
-// systemd Restart=always boots the new image, whose AdoptDetached
+// systemd Restart=always boots the new image, whose Adopt
 // reconnects the hc-* sessions).
 func (n *Node) handoverLoop(ctx context.Context, handover <-chan struct{}, onHandover func()) {
 	if handover == nil {

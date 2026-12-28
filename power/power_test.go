@@ -4,10 +4,38 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/proto"
 )
+
+// sysfsDir writes text (the `supply <name>` / `<key>=<value>` fixture
+// format) as a /sys/class/power_supply-shaped directory.
+func sysfsDir(t *testing.T, text string) string {
+	t.Helper()
+	dir := t.TempDir()
+	cur := ""
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if name, ok := strings.CutPrefix(line, "supply "); ok {
+			cur = name
+			if err := os.MkdirAll(filepath.Join(dir, cur), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if cur == "" {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			if err := os.WriteFile(filepath.Join(dir, cur, k), []byte(v), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return dir
+}
 
 func u8(v uint8) *uint8    { return &v }
 func u32(v uint32) *uint32 { return &v }
@@ -65,7 +93,7 @@ func TestParsePMSetMatchesAllMacOSCases(t *testing.T) {
 	}
 }
 
-func TestParseSysfsMatchesAllLinuxCases(t *testing.T) {
+func TestReadSysfsDirMatchesAllLinuxCases(t *testing.T) {
 	cases := []struct {
 		name string
 		text string
@@ -115,7 +143,7 @@ func TestParseSysfsMatchesAllLinuxCases(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := ParseSysfs(tc.text)
+			got := ReadSysfsDir(sysfsDir(t, tc.text))
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
 			}
@@ -170,11 +198,11 @@ func TestRemainingMinsClampedToMax(t *testing.T) {
 		t.Fatalf("pmset huge remaining_mins = %+v, want %d", got, MaxRemainingMins)
 	}
 	hugeSysfs := "supply BAT0\ntype=Battery\nstatus=Discharging\ncapacity=50\ntime_to_empty_now=18446744073709551615"
-	if got := ParseSysfs(hugeSysfs); got == nil || got.RemainingMins == nil || *got.RemainingMins != MaxRemainingMins {
+	if got := ReadSysfsDir(sysfsDir(t, hugeSysfs)); got == nil || got.RemainingMins == nil || *got.RemainingMins != MaxRemainingMins {
 		t.Fatalf("sysfs huge time_to_empty_now = %+v, want %d", got, MaxRemainingMins)
 	}
 	hugeRate := "supply BAT0\ntype=Battery\nstatus=Discharging\ncapacity=50\nenergy_now=18446744073709551615\npower_now=1"
-	if got := ParseSysfs(hugeRate); got == nil || got.RemainingMins == nil || *got.RemainingMins != MaxRemainingMins {
+	if got := ReadSysfsDir(sysfsDir(t, hugeRate)); got == nil || got.RemainingMins == nil || *got.RemainingMins != MaxRemainingMins {
 		t.Fatalf("sysfs huge energy/power = %+v, want %d", got, MaxRemainingMins)
 	}
 }
