@@ -14,7 +14,7 @@ import (
 // never read. repos is expanded around the gate's own mirror and
 // target-cache around a bound target seed by expandRootMasks.
 var nodeRootMaskSubdirs = []string{
-	"state", "cas", "results", "raw-archive", "agent-work", "target-cache", "controllers", "repos",
+	"state", "cas", "d6-cas", "results", "raw-archive", "agent-work", "target-cache", "controllers", "repos",
 }
 
 func nodeRootMaskPaths(root string) []string {

@@ -130,9 +130,10 @@ func (m *Manager) logf(format string, a ...any) { m.cfg.Logf("upgrade: "+format,
 
 func (m *Manager) layout() Layout { return Layout{Dir: m.cfg.BinDir} }
 
-// Bootstrap runs the top-of-`run` trial bookkeeping before flag parsing.
-// It returns a non-zero exit code when the 4th-start crash_loop rollback
-// was performed and the command must exit immediately with that code.
+// Bootstrap runs the trial bookkeeping at the start of a real daemon run
+// (after flags are parsed and the identity lock is held). It returns a
+// non-zero exit code when the 4th-start crash_loop rollback was performed
+// and the command must exit immediately with that code.
 func (m *Manager) Bootstrap() int {
 	m.trialMu.Lock()
 	defer m.trialMu.Unlock()
@@ -472,7 +473,7 @@ func (m *Manager) handleOffer(ctx context.Context, r *proto.Release) {
 
 	rec := &Record{Seq: r.Seq, To: r.BuildSHA, Starts: 0}
 	m.trialMu.Lock()
-	if err := Swap(m.layout(), rec); err != nil {
+	if err := Swap(m.layout(), rec, m.logf); err != nil {
 		m.trialMu.Unlock()
 		_ = os.Remove(m.layout().New()) // best-effort; harmless if the rename already consumed it
 		m.failOffer(r, proto.UpgradeReasonFetchFailed, fmt.Errorf("swap binary: %w", err))

@@ -81,11 +81,9 @@ func TestPrepareCommitSeed(t *testing.T) {
 	check(t, err == nil && committed && Has(cache, key) && EntryDir(cache, key) != "", "commit = %v, %v", committed, err)
 	dst := filepath.Join(t.TempDir(), "target")
 	st, err := Seed(cache, key, dst)
-	check(t, err == nil && st.Hit && st.Files > 0 && st.Hardlinked+st.Cloned > 0, "seed %+v %v", st, err)
+	check(t, err == nil && st.Hit && st.Files > 0 && st.Hardlinked == 0 && st.Copied+st.Cloned > 0, "seed %+v %v", st, err)
 	fi := modeIs(t, filepath.Join(dst, "debug/deps/libserde-"+tpHash+".rlib"), 0o444)
-	if st.Hardlinked > 0 {
-		check(t, fi.Sys().(*syscall.Stat_t).Nlink == 2, "hardlinked nlink = %d", fi.Sys().(*syscall.Stat_t).Nlink)
-	}
+	check(t, fi.Sys().(*syscall.Stat_t).Nlink == 1, "seeded nlink = %d", fi.Sys().(*syscall.Stat_t).Nlink)
 	fp := modeIs(t, filepath.Join(dst, "debug/.fingerprint/serde-"+tpHash+"/lib-serde"), 0o600)
 	check(t, fp.Mode().Perm()&0o200 != 0 && fp.Sys().(*syscall.Stat_t).Nlink == 1, "fingerprint %v nlink", fp.Mode())
 	modeIs(t, filepath.Join(dst, ".rustc_info.json"), 0o644)
@@ -346,7 +344,7 @@ func TestPreservesMtimeAndPermissions(t *testing.T) {
 	fi, err := os.Lstat(filepath.Join(dst, "debug/.fingerprint/serde-"+tpHash+"/lib-serde"))
 	check(t, err == nil && fi.ModTime().Equal(old) && fi.Mode().Perm()&0o200 != 0 && fi.Sys().(*syscall.Stat_t).Nlink == 1, "fingerprint %v %v", fi.ModTime(), fi.Mode())
 	rlib := modeIs(t, filepath.Join(dst, "debug/deps/libserde-"+tpHash+".rlib"), 0o444)
-	check(t, st.Hardlinked > 0 && rlib.Sys().(*syscall.Stat_t).Nlink == 2, "rlib hardlink st=%+v", st)
+	check(t, st.Hardlinked == 0 && rlib.Sys().(*syscall.Stat_t).Nlink == 1, "rlib nlink st=%+v", st)
 	dep := modeIs(t, filepath.Join(dst, "debug/deps/serde-"+tpHash+".d"), 0o644)
 	check(t, dep.Sys().(*syscall.Stat_t).Nlink == 1, "d nlink = %d", dep.Sys().(*syscall.Stat_t).Nlink)
 	check(t, dep.ModTime().Equal(old.Add(2*time.Second)), "d mtime = %v", dep.ModTime())
@@ -392,6 +390,35 @@ func TestPreservesMtimeAndPermissions(t *testing.T) {
 	fatal(t, err)
 	modeIs(t, filepath.Join(EntryDir(cache, key), "debug/deps/libserde-"+tpHash+".rlib"), 0o444)
 	modeIs(t, filepath.Join(EntryDir(cache, key), "debug/deps/serde-"+tpHash+".d"), 0o444)
+}
+
+// TestSeedNeverHardlinksAndProtectsCacheInode verifies the copy/reflink
+// seed path never shares an inode with the cached tree: modifying a seeded
+// file in the workspace (after chmod) must not mutate the cache entry.
+func TestSeedNeverHardlinksAndProtectsCacheInode(t *testing.T) {
+	ws, src := fixture(t)
+	stage := filepath.Join(t.TempDir(), "stage")
+	fatal(t, Prepare3pRO(src, stage, ws))
+	key, _ := Key(ws, "tool-1")
+	cache := t.TempDir()
+	ok, err := CommitStaged(cache, key, stage)
+	check(t, ok && err == nil, "commit %v %v", ok, err)
+	dst := filepath.Join(t.TempDir(), "target")
+	st, err := Seed(cache, key, dst)
+	check(t, err == nil && st.Hit && st.Hardlinked == 0, "seed %+v %v", st, err)
+	seeded := filepath.Join(dst, "debug/deps/libserde-"+tpHash+".rlib")
+	cached := filepath.Join(EntryDir(cache, key), "debug/deps/libserde-"+tpHash+".rlib")
+	before, err := os.ReadFile(cached)
+	fatal(t, err)
+	fi := modeIs(t, seeded, 0o444)
+	check(t, fi.Sys().(*syscall.Stat_t).Nlink == 1, "seeded nlink = %d", fi.Sys().(*syscall.Stat_t).Nlink)
+	// An agent that can chmod its workspace file must not reach the cache.
+	fatal(t, os.Chmod(seeded, 0o644))
+	fatal(t, os.WriteFile(seeded, []byte("MUTATED"), 0o644))
+	after, err := os.ReadFile(cached)
+	fatal(t, err)
+	check(t, string(after) == string(before), "cache mutated through seeded file: got %q want %q", after, before)
+	modeIs(t, cached, 0o444)
 }
 
 // CommitStaged validates the key and the stage path before it schedules

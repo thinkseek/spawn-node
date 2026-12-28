@@ -22,9 +22,10 @@ import (
 
 // Exit codes.
 const (
-	exitOK      = 0
-	exitFailure = 1
-	exitUsage   = 2
+	exitOK             = 0
+	exitFailure        = 1
+	exitUsage          = 2
+	exitIdentityLocked = 76 // another process owns this identity (stale_boot); RestartPreventExitStatus
 )
 
 func main() {

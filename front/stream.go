@@ -2,15 +2,16 @@ package front
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,6 +24,12 @@ const (
 	MaxNDJSONLineBytes = 4 * 1024 * 1024
 	// ClientBufferSize bounds each SSE subscriber channel before slow-consumer drop.
 	ClientBufferSize = 256
+	// MaxSubscriberQueueBytes caps queued bytes per SSE subscriber (16 MiB).
+	MaxSubscriberQueueBytes int64 = 16 * 1024 * 1024
+	// MaxStreamSubscribers caps concurrent SSE subscribers per StreamHub.
+	MaxStreamSubscribers = 1024
+	// SSEWriteTimeout bounds each SSE write so a stalled client cannot hang the handler.
+	SSEWriteTimeout = 15 * time.Second
 	// SSEProbeInterval triggers periodic comment probes to detect closed clients quickly.
 	SSEProbeInterval = 500 * time.Millisecond
 )
@@ -100,9 +107,10 @@ type RingEvent struct {
 }
 
 type sseSubscriber struct {
-	ch     chan []byte
-	closed bool
-	minID  uint64
+	ch          chan []byte
+	closed      bool
+	minID       uint64
+	queuedBytes atomic.Int64
 }
 
 // StreamHub fans out upstream `GET /ipc/v1/events` NDJSON events over an
@@ -131,6 +139,10 @@ type StreamHub struct {
 	closed        bool
 	shutdownCh    chan struct{}
 	shutdownOnce  sync.Once
+
+	maxSubBytes    int64
+	maxSubscribers int
+	writeTimeout   time.Duration
 }
 
 // NewStreamHub creates a StreamHub backed by an empty ring of capacity >= StreamRingCapacity
@@ -150,13 +162,16 @@ func NewStreamHubWithMaxBytes(transport *http.Transport, cache *Cache, maxRingBy
 		client = &http.Client{Transport: transport}
 	}
 	return &StreamHub{
-		client:       client,
-		cache:        cache,
-		ring:         make([]RingEvent, StreamRingCapacity),
-		maxRingBytes: maxRingBytes,
-		readyNotify:  make(chan struct{}),
-		subscribers:  make(map[*sseSubscriber]struct{}),
-		shutdownCh:   make(chan struct{}),
+		client:         client,
+		cache:          cache,
+		ring:           make([]RingEvent, StreamRingCapacity),
+		maxRingBytes:   maxRingBytes,
+		maxSubBytes:    MaxSubscriberQueueBytes,
+		maxSubscribers: MaxStreamSubscribers,
+		writeTimeout:   SSEWriteTimeout,
+		readyNotify:    make(chan struct{}),
+		subscribers:    make(map[*sseSubscriber]struct{}),
+		shutdownCh:     make(chan struct{}),
 	}
 }
 
@@ -373,7 +388,7 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 			}
 			if resyncBytes != nil {
 				sub.minID = 0
-				if !trySendNonBlocking(sub, resyncBytes) {
+				if !h.trySendLocked(sub, resyncBytes) {
 					sub.closed = true
 					close(sub.ch)
 					delete(h.subscribers, sub)
@@ -383,7 +398,7 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 			} else if sub.minID > 0 && msg.ID <= sub.minID {
 				continue
 			}
-			if !trySendNonBlocking(sub, wire) {
+			if !h.trySendLocked(sub, wire) {
 				sub.closed = true
 				close(sub.ch)
 				delete(h.subscribers, sub)
@@ -441,7 +456,7 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 				continue
 			}
 			sub.minID = resetMinID
-			if !trySendNonBlocking(sub, wire) {
+			if !h.trySendLocked(sub, wire) {
 				sub.closed = true
 				close(sub.ch)
 				delete(h.subscribers, sub)
@@ -451,11 +466,36 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 	}
 }
 
+// trySendLocked enqueues data without blocking while enforcing both the
+// per-subscriber channel capacity and the byte budget. Caller holds h.mu.
+func (h *StreamHub) trySendLocked(sub *sseSubscriber, data []byte) bool {
+	limit := h.maxSubBytes
+	if limit <= 0 {
+		limit = MaxSubscriberQueueBytes
+	}
+	return trySendBounded(sub, data, limit)
+}
+
 func trySendNonBlocking(sub *sseSubscriber, data []byte) bool {
+	return trySendBounded(sub, data, MaxSubscriberQueueBytes)
+}
+
+func trySendBounded(sub *sseSubscriber, data []byte, limit int64) bool {
+	n := int64(len(data))
+	for {
+		cur := sub.queuedBytes.Load()
+		if cur+n > limit {
+			return false
+		}
+		if sub.queuedBytes.CompareAndSwap(cur, cur+n) {
+			break
+		}
+	}
 	select {
 	case sub.ch <- data:
 		return true
 	default:
+		sub.queuedBytes.Add(-n)
 		return false
 	}
 }
@@ -566,37 +606,52 @@ func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	replay, resyncReason, latestSnapshot, sub := h.attachSubscriber(cursor, hasCursor)
-	if sub == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "stream hub closed")
+	replay, resyncReason, latestSnapshot, sub, aerr := h.attachSubscriberChecked(cursor, hasCursor)
+	if aerr != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", aerr.Error())
 		return
 	}
 	defer h.detachSubscriber(sub)
 
 	flusher, _ := w.(http.Flusher)
+	rc := http.NewResponseController(w)
+	writeTimeout := h.writeTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = SSEWriteTimeout
+	}
+	writeBytes := func(p []byte) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
+		_, werr := w.Write(p)
+		return werr
+	}
+	writeString := func(s string) error { return writeBytes([]byte(s)) }
+
+	_ = rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
 	w.WriteHeader(http.StatusOK)
 
-	if _, err := io.WriteString(w, "retry: 3000\n\n"); err != nil {
+	if err := writeString("retry: 3000\n\n"); err != nil {
 		return
 	}
+	lastID := cursor
 	if resyncReason != "" {
-		if _, err := w.Write(formatSSEResync(resyncReason, cursor, int64(latestSnapshot))); err != nil {
+		if err := writeBytes(formatSSEResync(resyncReason, cursor, int64(latestSnapshot))); err != nil {
 			return
 		}
 	} else {
 		for _, frame := range replay {
-			if _, err := w.Write(frame.WireBytes); err != nil {
+			if err := writeBytes(frame.WireBytes); err != nil {
 				return
 			}
+			lastID = int64(frame.ID)
 		}
 	}
 	readyJSON, _ := json.Marshal(map[string]any{
 		"latest_event_id": latestSnapshot,
 		"replayed":        len(replay),
 	})
-	if _, err := fmt.Fprintf(w, "event: ready\ndata: %s\n\n", readyJSON); err != nil {
+	if err := writeString(fmt.Sprintf("event: ready\ndata: %s\n\n", readyJSON)); err != nil {
 		return
 	}
 	if flusher != nil {
@@ -610,7 +665,7 @@ func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-h.shutdownCh:
-			_, _ = w.Write(formatSSEResync("server_shutdown", cursor, -1))
+			_ = writeBytes(formatSSEResync("server_shutdown", lastID, -1))
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -622,20 +677,24 @@ func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 					reason = "server_shutdown"
 				}
 				// Slow consumer dropped by publisher, or server shutdown: emit resync frame best-effort before closing.
-				_, _ = w.Write(formatSSEResync(reason, cursor, -1))
+				_ = writeBytes(formatSSEResync(reason, lastID, -1))
 				if flusher != nil {
 					flusher.Flush()
 				}
 				return
 			}
-			if _, err := w.Write(msg); err != nil {
+			sub.queuedBytes.Add(-int64(len(msg)))
+			if err := writeBytes(msg); err != nil {
 				return
+			}
+			if id, ok := sseFrameEventID(msg); ok {
+				lastID = id
 			}
 			if flusher != nil {
 				flusher.Flush()
 			}
 		case <-ticker.C:
-			if _, err := io.WriteString(w, ":\n\n"); err != nil {
+			if err := writeString(":\n\n"); err != nil {
 				return
 			}
 			if flusher != nil {
@@ -645,46 +704,66 @@ func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var (
+	errStreamClosed     = errors.New("stream hub closed")
+	errStreamAtCapacity = errors.New("stream subscriber limit reached")
+)
+
 func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent, string, uint64, *sseSubscriber) {
+	replay, resyncReason, latest, sub, err := h.attachSubscriberChecked(cursor, hasCursor)
+	if err != nil {
+		return nil, "", 0, nil
+	}
+	return replay, resyncReason, latest, sub
+}
+
+func (h *StreamHub) attachSubscriberChecked(cursor int64, hasCursor bool) ([]RingEvent, string, uint64, *sseSubscriber, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
-		return nil, "", 0, nil
+		return nil, "", 0, nil, errStreamClosed
+	}
+	limit := h.maxSubscribers
+	if limit <= 0 {
+		limit = MaxStreamSubscribers
+	}
+	if len(h.subscribers) >= limit {
+		return nil, "", 0, nil, errStreamAtCapacity
 	}
 	sub := &sseSubscriber{ch: make(chan []byte, ClientBufferSize), minID: h.latestID}
 	h.subscribers[sub] = struct{}{}
 
 	if !hasCursor {
-		return nil, "", h.latestID, sub
+		return nil, "", h.latestID, sub, nil
 	}
 	if cursor < 0 {
-		return nil, "bad_request", h.latestID, sub
+		return nil, "bad_request", h.latestID, sub, nil
 	}
 	c := uint64(cursor)
 	if c > h.latestID {
-		return nil, "cursor_ahead", h.latestID, sub
+		return nil, "cursor_ahead", h.latestID, sub, nil
 	}
 	if c == h.latestID {
-		return nil, "", h.latestID, sub
+		return nil, "", h.latestID, sub, nil
 	}
 	if h.ringCount == 0 {
 		if c < h.ringBaseID || (h.tailTruncated && c < h.latestID) {
-			return nil, "behind", h.latestID, sub
+			return nil, "behind", h.latestID, sub, nil
 		}
 		sub.minID = c
-		return nil, "", h.latestID, sub
+		return nil, "", h.latestID, sub, nil
 	}
 
 	oldest := h.ring[h.ringStart]
 	evicted := h.totalEvents > uint64(h.ringCount)
 	if evicted && c < h.ringBaseID {
-		return nil, "behind", h.latestID, sub
+		return nil, "behind", h.latestID, sub, nil
 	}
 	if h.tailTruncated && c < oldest.ID {
-		return nil, "behind", h.latestID, sub
+		return nil, "behind", h.latestID, sub, nil
 	}
 	if !h.tailTruncated && h.ringBaseID > 0 && c < h.ringBaseID {
-		return nil, "behind", h.latestID, sub
+		return nil, "behind", h.latestID, sub, nil
 	}
 
 	sub.minID = c
@@ -696,7 +775,7 @@ func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent,
 			sub.minID = ev.ID
 		}
 	}
-	return out, "", h.latestID, sub
+	return out, "", h.latestID, sub, nil
 }
 
 func (h *StreamHub) detachSubscriber(sub *sseSubscriber) {
@@ -772,6 +851,22 @@ func formatSSEEvent(msg upstreamMsg) []byte {
 		"recorded_at_ms": msg.RecordedAtMs,
 	})
 	return []byte(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", msg.ID, msg.EventName, payload))
+}
+
+// sseFrameEventID returns the event id of a formatted SSE event frame.
+func sseFrameEventID(frame []byte) (int64, bool) {
+	if !bytes.HasPrefix(frame, []byte("id: ")) {
+		return 0, false
+	}
+	rest := frame[4:]
+	if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+		rest = rest[:i]
+	}
+	n, err := strconv.ParseInt(string(rest), 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func formatSSEResync(reason string, afterEventID, latestEventID int64) []byte {

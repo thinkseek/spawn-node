@@ -32,11 +32,8 @@ package device
 import "slices"
 
 // Capability is the node label that advertises an attached android_gui
-// device; ProtocolVersion is this package's wire version.
-const (
-	Capability      = "android_gui"
-	ProtocolVersion = 1
-)
+// device.
+const Capability = "android_gui"
 
 // HasCapability reports whether a node's labels advertise android_gui.
 func HasCapability(labels []string) bool {

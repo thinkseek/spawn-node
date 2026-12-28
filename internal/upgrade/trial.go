@@ -7,8 +7,9 @@
 //
 // Safety is the trial file `spawn-node.trial` beside the binary:
 //
-//   - a pending record {"seq","to","starts"} counts process starts at the
-//     very top of `spawn-node run`; the 4th start rolls back (crash_loop);
+//   - a pending record {"seq","to","starts"} counts process starts after
+//     `spawn-node run` has parsed its flags and acquired the identity lock;
+//     the 4th start rolls back (crash_loop);
 //   - a trial build that gets no signed beat within NoBeatTimeout rolls
 //     back (no_beat);
 //   - a non-zero exit before the first signed beat rolls back too, while
@@ -227,12 +228,25 @@ func StageBinary(blobPath, binDir string) (string, error) {
 	return final, nil
 }
 
+// syncDirFn is the directory fsync Swap uses; tests may replace it to
+// inject a failure after the rename commit point.
+var syncDirFn = SyncDir
+
 // Swap installs a verified, version-checked new binary: write the pending
 // trial first, hard-link the running binary to `.spawn-node.prev` (via a
 // temp name renamed over spawn-node.prev), rename `.spawn-node.new` over
 // spawn-node, then fsync the directory. `spawn-node` exists at every
 // instant and the running old inode stays alive via spawn-node.prev.
-func Swap(l Layout, rec *Record) error {
+//
+// The rename over spawn-node is the commit point. Once it succeeds the
+// new binary is installed even if the directory fsync reports an error;
+// that error is logged and the swap still returns nil so the caller never
+// records RolledBack while the new image is actually in place.
+func Swap(l Layout, rec *Record, logf ...func(string, ...any)) error {
+	var log func(string, ...any)
+	if len(logf) > 0 {
+		log = logf[0]
+	}
 	if err := WriteRecordAtomic(l.Trial(), rec); err != nil {
 		return fmt.Errorf("write trial: %w", err)
 	}
@@ -249,8 +263,10 @@ func Swap(l Layout, rec *Record) error {
 	if err := os.Rename(l.New(), l.Bin()); err != nil {
 		return fmt.Errorf("install new binary over %s: %w", BinFile, err)
 	}
-	if err := SyncDir(l.Dir); err != nil {
-		return fmt.Errorf("fsync binary directory: %w", err)
+	// Commit point reached: the new binary is installed. A directory fsync
+	// failure here weakens crash durability, not the installed state.
+	if err := syncDirFn(l.Dir); err != nil && log != nil {
+		log("fsync binary directory after installing %s: %v", BinFile, err)
 	}
 	return nil
 }

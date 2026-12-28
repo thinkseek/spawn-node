@@ -492,7 +492,7 @@ func Run(ctx context.Context, o Options) error {
 		scratch = c.L1Roots[0]
 	}
 	baseMasks := agentexec.MaskSet{
-		StateDir: st.Dir, CAS: store.Root, Results: n.results, AgentRoot: agentWorkRoot, ReposDir: filepath.Join(o.Root, "repos"),
+		StateDir: st.Dir, CAS: store.Root, D6CAS: filepath.Join(o.Root, "d6-cas"), Results: n.results, AgentRoot: agentWorkRoot, ReposDir: filepath.Join(o.Root, "repos"),
 		GateJobs: filepath.Join(workRoot, "w"), ConfigFile: o.ConfigPath, ForbidReadable: c.ForbidReadablePaths,
 		Home: home, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"),
 		HerdrSocket: c.HerdrSocket, KeepAgentSocket: keepSocket, Environ: os.Environ(),

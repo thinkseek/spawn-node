@@ -47,8 +47,6 @@ const (
 	// spec.json so a partial re-stage fails closed instead of mixing
 	// old and new files.
 	StagingSHA256 = "staging.sha256"
-	// StagingSHA256File aliases StagingSHA256.
-	StagingSHA256File = StagingSHA256
 )
 
 // replacedFiles are the live files a committed replacement renames into

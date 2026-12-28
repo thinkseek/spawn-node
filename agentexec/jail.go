@@ -508,6 +508,7 @@ func underAny(roots []string, p string) bool {
 type MaskSet struct {
 	StateDir        string   // node.key
 	CAS             string   // <root>/cas
+	D6CAS           string   // <root>/d6-cas: plaintext snapshot/checkpoint CAS
 	Results         string   // the results spool
 	AgentRoot       string   // every agent job directory (this job's is bound back)
 	ReposDir        string   // <root>/repos: other repositories' mirrors (this job's is bound back read-only)
@@ -537,7 +538,7 @@ func (s MaskSet) Masks() []string {
 			}
 		}
 	}
-	add(s.StateDir, s.CAS, s.Results, s.AgentRoot, s.ReposDir, s.GateJobs, s.ConfigFile, s.XDGRuntimeDir)
+	add(s.StateDir, s.CAS, s.D6CAS, s.Results, s.AgentRoot, s.ReposDir, s.GateJobs, s.ConfigFile, s.XDGRuntimeDir)
 	add(s.EngineHomeRoots...)
 	add(s.L1JobDirs...)
 	add(s.ForbidReadable...)

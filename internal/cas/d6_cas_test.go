@@ -411,6 +411,82 @@ func TestFastCDCBoundariesAndCorruptionRecovery(t *testing.T) {
 	}
 }
 
+// forceMaxChunk builds a ChunkMax-byte buffer whose FastCDC v1 fingerprint
+// never matches a cut mask before the position cap, so NextChunkLen returns
+// ChunkMax deterministically.
+func forceMaxChunk(n int) []byte {
+	gear := FastCDCGearTable()
+	buf := make([]byte, n)
+	var fp uint64
+	for i := ChunkMin; i < n; i++ {
+		l := i + 1
+		if l == ChunkMax {
+			break // NextChunkLen returns ChunkMax at the cap before testing the mask
+		}
+		mask := fastCDCMaskS
+		if l >= ChunkAvg {
+			mask = fastCDCMaskL
+		}
+		for c := 0; c < 256; c++ {
+			nf := (fp << 1) + gear[c]
+			if nf&mask != 0 {
+				buf[i] = byte(c)
+				fp = nf
+				break
+			}
+			if c == 255 {
+				panic("no non-matching gear byte")
+			}
+		}
+	}
+	return buf
+}
+
+// TestPutBlobMultipleMaxChunksRegression verifies streams whose first two
+// FastCDC cuts each hit ChunkMax are neither truncated nor rejected (the
+// 2*ChunkMax+35 byte shape used to stop after the second full chunk).
+func TestPutBlobMultipleMaxChunksRegression(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "cas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const totalLen = 2*ChunkMax + 35 // 8388643
+	payload := make([]byte, 0, totalLen)
+	payload = append(payload, forceMaxChunk(ChunkMax)...)
+	payload = append(payload, forceMaxChunk(ChunkMax)...)
+	payload = append(payload, splitMix64Bytes(35, 0x3333)...)
+	res, err := store.PutBlob(NSBlob, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("PutBlob(%d bytes): %v", totalLen, err)
+	}
+	if !res.Chunked || res.Size != totalLen || res.ChunkCount != 3 {
+		t.Fatalf("PutBlob result = %+v, want chunked size=%d chunks=3", res, totalLen)
+	}
+	idx, err := store.ReadChunkIndex(res.Digest)
+	if err != nil {
+		t.Fatalf("ReadChunkIndex: %v", err)
+	}
+	if idx.FileSize != totalLen || len(idx.Chunks) != 3 {
+		t.Fatalf("index = %+v, want file_size=%d 3 chunks", idx, totalLen)
+	}
+	wantLens := []uint32{ChunkMax, ChunkMax, 35}
+	for i, c := range idx.Chunks {
+		if c.Len != wantLens[i] {
+			t.Fatalf("chunk[%d] len=%d, want %d", i, c.Len, wantLens[i])
+		}
+	}
+	got, err := store.ReadBlob(res.Digest)
+	if err != nil {
+		t.Fatalf("ReadBlob: %v", err)
+	}
+	if len(got) != totalLen || !bytes.Equal(got, payload) {
+		t.Fatalf("round-trip mismatch: len=%d want=%d", len(got), totalLen)
+	}
+	if gotDigest := SHA256Of(payload); gotDigest != res.Digest {
+		t.Fatalf("digest = %s, want %s", res.Digest, gotDigest)
+	}
+}
+
 func TestStoreLayoutSymlinkAndValidationEdgeCases(t *testing.T) {
 	// Non-empty directory without .spawn-cas is rejected.
 	nonCas := t.TempDir()

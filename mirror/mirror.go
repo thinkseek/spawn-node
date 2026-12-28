@@ -94,6 +94,15 @@ func (m *Mirror) Has(ctx context.Context, commit string) bool {
 	if !ValidCommit(commit) {
 		return false
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hasLocked(ctx, commit)
+}
+
+func (m *Mirror) hasLocked(ctx context.Context, commit string) bool {
+	if !ValidCommit(commit) {
+		return false
+	}
 	_, err := m.git(ctx, "cat-file", "-e", commit+"^{commit}")
 	return err == nil
 }
@@ -159,6 +168,10 @@ func (m *Mirror) Keep(ctx context.Context, name, commit string) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.keepLocked(ctx, name, commit)
+}
+
+func (m *Mirror) keepLocked(ctx context.Context, name, commit string) error {
 	_, err := m.git(ctx, "update-ref", "refs/spawn/"+name, commit)
 	return err
 }
@@ -170,6 +183,10 @@ func (m *Mirror) Release(ctx context.Context, name string) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.releaseLocked(ctx, name)
+}
+
+func (m *Mirror) releaseLocked(ctx context.Context, name string) error {
 	_, err := m.git(ctx, "update-ref", "-d", "refs/spawn/"+name)
 	return err
 }
@@ -179,10 +196,16 @@ func (m *Mirror) warmFile() string { return filepath.Join(m.Dir, "spawn-warm-bas
 // WarmBases lists the last bases fetched, newest first, at most four, and
 // only those still present.
 func (m *Mirror) WarmBases(ctx context.Context) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.warmBasesLocked(ctx)
+}
+
+func (m *Mirror) warmBasesLocked(ctx context.Context) []string {
 	b, _ := os.ReadFile(m.warmFile())
 	var out []string
 	for _, c := range strings.Fields(string(b)) {
-		if ValidCommit(c) && len(out) < MaxWarm && m.Has(ctx, c) {
+		if ValidCommit(c) && len(out) < MaxWarm && m.hasLocked(ctx, c) {
 			out = append(out, c)
 		}
 	}
@@ -190,14 +213,18 @@ func (m *Mirror) WarmBases(ctx context.Context) []string {
 }
 
 // MarkWarm puts base first in warm_bases (keeping it with a ref) and
-// drops the oldest beyond four. It returns the bases dropped.
+// drops the oldest beyond four. It returns the bases dropped. The whole
+// read-modify-write holds m.mu so concurrent jobs cannot race the warm
+// list or leak refs/spawn/warm/* refs.
 func (m *Mirror) MarkWarm(ctx context.Context, base string) ([]string, error) {
-	if !m.Has(ctx, base) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.hasLocked(ctx, base) {
 		return nil, fmt.Errorf("mirror: base %s not present", base)
 	}
 	list := []string{base}
 	var dropped []string
-	for _, c := range m.WarmBases(ctx) {
+	for _, c := range m.warmBasesLocked(ctx) {
 		if c == base {
 			continue
 		}
@@ -207,7 +234,7 @@ func (m *Mirror) MarkWarm(ctx context.Context, base string) ([]string, error) {
 			dropped = append(dropped, c)
 		}
 	}
-	if err := m.Keep(ctx, "warm/"+base, base); err != nil {
+	if err := m.keepLocked(ctx, "warm/"+base, base); err != nil {
 		return nil, err
 	}
 	tmp, err := os.CreateTemp(m.Dir, ".warm-*")
@@ -221,10 +248,11 @@ func (m *Mirror) MarkWarm(ctx context.Context, base string) ([]string, error) {
 		return nil, errors.Join(werr, cerr)
 	}
 	if err := os.Rename(tmp.Name(), m.warmFile()); err != nil {
+		os.Remove(tmp.Name())
 		return nil, err
 	}
 	for _, c := range dropped {
-		_ = m.Release(ctx, "warm/"+c)
+		_ = m.releaseLocked(ctx, "warm/"+c)
 	}
 	return dropped, nil
 }
