@@ -141,8 +141,10 @@ func TestGuardianBeatFailoverWireValidation(t *testing.T) {
 		"ctrl_in_cand":      func(g *proto.GuardianBeat) { g.Candidates = []string{"a\nb"} },
 		"last_error_gt_256": func(g *proto.GuardianBeat) { g.LastError = string(bytes.Repeat([]byte("x"), 257)) },
 		"too_many_preview":  func(g *proto.GuardianBeat) { g.ScreenPreview = make([]string, proto.MaxScreenPreviewLines+1) },
-		"long_preview_line": func(g *proto.GuardianBeat) { g.ScreenPreview = []string{strings.Repeat("x", proto.MaxScreenPreviewLineChars+1)} },
-		"nul_preview_line":  func(g *proto.GuardianBeat) { g.ScreenPreview = []string{"ok\x00bad"} },
+		"long_preview_line": func(g *proto.GuardianBeat) {
+			g.ScreenPreview = []string{strings.Repeat("x", proto.MaxScreenPreviewLineChars+1)}
+		},
+		"nul_preview_line": func(g *proto.GuardianBeat) { g.ScreenPreview = []string{"ok\x00bad"} },
 	} {
 		g := *hb.Guardian
 		g.Candidates = append([]string(nil), hb.Guardian.Candidates...)
