@@ -2,6 +2,7 @@ package agentexec
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -361,6 +362,12 @@ func buildGuardianLaunch(cfg *GuardianConfig, cand resolvedGuardianCandidate, ag
 			args = append(args, "--dangerously-skip-permissions")
 		}
 	}
+	if codexEngine(cand.engine) && !slices.ContainsFunc(args, func(a string) bool { return strings.Contains(a, "check_for_update_on_startup") }) {
+		args = append([]string{"-c", "check_for_update_on_startup=false"}, args...)
+	}
+	if claudeEngine(cand.engine) && cand.home != "" {
+		ensureClaudeGuardianOnboarding(cand.home)
+	}
 	env, stripEnv := map[string]string{}, cand.autoPooled || zeroKeep
 	if !cand.autoPooled {
 		maps.Copy(env, cand.env)
@@ -406,6 +413,64 @@ func buildGuardianLaunch(cfg *GuardianConfig, cand resolvedGuardianCandidate, ag
 		argv = append(append(prefix, "--"), argv...)
 	}
 	return argv, env, nil
+}
+
+// ensureClaudeGuardianOnboarding marks Claude onboarding/theme complete in
+// <home>/.claude.json (best-effort atomic 0600 write, preserving existing keys).
+func ensureClaudeGuardianOnboarding(home string) {
+	if strings.TrimSpace(home) == "" {
+		return
+	}
+	target := filepath.Join(home, ".claude.json")
+	data := map[string]any{}
+	mode := os.FileMode(0o600)
+	if st, err := os.Stat(target); err == nil {
+		mode = st.Mode().Perm()
+		raw, rerr := os.ReadFile(target)
+		if rerr != nil || json.Unmarshal(raw, &data) != nil || data == nil {
+			return
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	changed := false
+	if v, ok := data["hasCompletedOnboarding"].(bool); !ok || !v {
+		data["hasCompletedOnboarding"] = true
+		changed = true
+	}
+	if theme, _ := data["theme"].(string); strings.TrimSpace(theme) == "" {
+		data["theme"] = "dark"
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	encoded, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return
+	}
+	encoded = append(encoded, '\n')
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return
+	}
+	f, err := os.CreateTemp(home, ".claude.json.*.tmp")
+	if err != nil {
+		return
+	}
+	tmp := f.Name()
+	if err := os.Chmod(tmp, mode); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	_, werr := f.Write(encoded)
+	if cmp.Or(werr, f.Close()) != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 // quotaExhaustedForCandidate checks exact (engine, profile, family) windows;

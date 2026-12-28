@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/proto"
@@ -121,6 +122,7 @@ func TestGuardianBeatFailoverWireValidation(t *testing.T) {
 		Engine: "agy", Model: "gemini-helium-low", PrimaryEngine: "claude", PrimaryModel: "model_a",
 		Fallback: true, FallbackReason: proto.GuardianFallbackReasonRateLimited, Switches: 1,
 		PoolSize: 3, HealthyCandidates: 2, Candidates: []string{"claude/model_a", "agy/gemini-helium-low"}, LastError: "rate limited",
+		ScreenPreview: []string{"❯ ready"},
 	}
 	raw, err := hb.Marshal()
 	if err != nil {
@@ -138,6 +140,9 @@ func TestGuardianBeatFailoverWireValidation(t *testing.T) {
 		"too_many_cands":    func(g *proto.GuardianBeat) { g.Candidates = make([]string, 9) },
 		"ctrl_in_cand":      func(g *proto.GuardianBeat) { g.Candidates = []string{"a\nb"} },
 		"last_error_gt_256": func(g *proto.GuardianBeat) { g.LastError = string(bytes.Repeat([]byte("x"), 257)) },
+		"too_many_preview":  func(g *proto.GuardianBeat) { g.ScreenPreview = make([]string, proto.MaxScreenPreviewLines+1) },
+		"long_preview_line": func(g *proto.GuardianBeat) { g.ScreenPreview = []string{strings.Repeat("x", proto.MaxScreenPreviewLineChars+1)} },
+		"nul_preview_line":  func(g *proto.GuardianBeat) { g.ScreenPreview = []string{"ok\x00bad"} },
 	} {
 		g := *hb.Guardian
 		g.Candidates = append([]string(nil), hb.Guardian.Candidates...)

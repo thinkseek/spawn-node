@@ -27,6 +27,9 @@ var (
 	apiErrorCues  = [][2]string{
 		{"no eligible upstream account", "API 故障 (无可用账号/503)"},
 		{"\"no_account\"", "API 故障 (无可用账号/503)"},
+		{"upstream account quota", "API 故障 (配额耗尽)"},
+		{"quota usage limit", "API 故障 (配额耗尽)"},
+		{"request rejected (429)", "API 故障 (429 限流)"},
 		{"api error: 429", "API 故障 (429 限流)"},
 		{"rate_limit_error", "API 故障 (429 限流)"},
 		{"rate limit exceeded", "API 故障 (429 限流)"},
@@ -61,6 +64,18 @@ func apiErrorActivity(text string) string {
 	return ""
 }
 
+func cliBlockerActivity(text string) string {
+	lo := strings.ToLower(text)
+	switch {
+	case (strings.Contains(lo, "update available") && (strings.Contains(lo, "enter continue") || strings.Contains(lo, "esc skip") || strings.Contains(lo, "update now"))) || (strings.Contains(lo, "enter continue") && strings.Contains(lo, "esc skip")):
+		return "等待终端确认 (CLI 更新提示)"
+	case strings.Contains(lo, "syntax theme:") || strings.Contains(lo, "choose the text style") || strings.Contains(lo, "yes, i trust this folder") || strings.Contains(lo, "make auto mode your default"):
+		return "等待终端确认 (首次引导)"
+	default:
+		return ""
+	}
+}
+
 // classifyGuardianAPIFault maps bounded raw screen/transcript text to a closed
 // 6-value GuardianFallbackReason plus any trusted retry wait duration.
 func classifyGuardianAPIFault(rawScreen, rawTail string, now func() time.Time) (string, time.Duration, bool) {
@@ -82,10 +97,10 @@ func classifyGuardianAPIFault(rawScreen, rawTail string, now func() time.Time) (
 	}
 	lo := strings.ToLower(combined)
 	switch {
-	case hasAnySubstr(lo, []string{"insufficient balance", "api error: 402", "quota_exhausted", "quota reached", "insufficient_quota"}):
+	case hasAnySubstr(lo, []string{"insufficient balance", "api error: 402", "quota_exhausted", "quota reached", "insufficient_quota", "upstream account quota", "quota usage limit"}):
 		n, trusted := keepRetryWindowTrusted(combined, now, 0)
 		return proto.GuardianFallbackReasonQuotaExhausted, time.Duration(n) * time.Second, trusted
-	case hasAnySubstr(lo, []string{"rate_limit", "rate limit exceeded", "too many requests", "resource_exhausted", "api error: 429"}):
+	case hasAnySubstr(lo, []string{"rate_limit", "rate limit exceeded", "too many requests", "resource_exhausted", "api error: 429", "request rejected (429)"}):
 		n, trusted := keepRetryWindowTrusted(combined, now, 0)
 		return proto.GuardianFallbackReasonRateLimited, time.Duration(n) * time.Second, trusted
 	case hasAnySubstr(lo, []string{"api error: 403", "api error: 401", "authentication_error", "invalid x-api-key"}):
@@ -300,6 +315,8 @@ func deriveTerminalStatusAndActivity(in statusInput) (*string, string, *string) 
 		return agentPtr, "blocked", activityPtr("等待确认")
 	case apiErrorActivity(screenTail) != "":
 		return agentPtr, "blocked", activityPtr(apiErrorActivity(screenTail))
+	case cliBlockerActivity(screenTail) != "":
+		return agentPtr, "blocked", activityPtr(cliBlockerActivity(screenTail))
 	case strings.ContainsAny(in.Title, spinnerRunes):
 		return agentPtr, "working", activityPtr(strings.TrimSpace(strings.TrimLeft(in.Title, spinnerRunes+" ")))
 	case agentName != "" || (cmd0 != "" && isShellComm(cmd0)) || (in.FgCommand != "" && isShellComm(in.FgCommand)):

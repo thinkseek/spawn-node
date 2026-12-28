@@ -47,7 +47,7 @@ func TestGuardianCandidatesTrimmedBeforeDisksAndQuotas(t *testing.T) {
 	}
 	h := newHarness(t, opts{script: `sleep 300`, cfg: func(c *Config) {
 		c.GuardianReport = func() *proto.GuardianBeat {
-			return &proto.GuardianBeat{Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident, Engine: "claude", Model: "model-a", PoolSize: 8, HealthyCandidates: 8, Candidates: cands}
+			return &proto.GuardianBeat{Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident, Engine: "claude", Model: "model-a", PoolSize: 8, HealthyCandidates: 8, Candidates: cands, ScreenPreview: []string{"line 1", "line 2"}}
 		}
 		c.LocalQuotasReport = func() []proto.LocalQuotaBeat {
 			return []proto.LocalQuotaBeat{{Engine: "agy", Profile: "default", Family: "gemini", RemainingPct: &p, ProbedAtMs: 1795600000000}}
@@ -64,7 +64,44 @@ func TestGuardianCandidatesTrimmedBeforeDisksAndQuotas(t *testing.T) {
 		t.Fatalf("BuildBeat=(fits=%v err=%v len=%d)", fits, err, len(raw))
 	}
 	got, err := proto.ParseHeartbeat(raw)
-	if err != nil || got.Guardian == nil || len(got.Guardian.Candidates) != 0 || got.Guardian.PoolSize != 8 || len(got.LocalQuotas) != 1 {
+	if err != nil || got.Guardian == nil || len(got.Guardian.ScreenPreview) != 0 || len(got.Guardian.Candidates) != 0 || got.Guardian.PoolSize != 8 || len(got.LocalQuotas) != 1 {
 		t.Fatalf("trim order failed: err=%v g=%+v quotas=%+v", err, got.Guardian, got.LocalQuotas)
+	}
+}
+
+func TestGuardianScreenPreviewTrimmedBeforeCandidates(t *testing.T) {
+	preview := make([]string, proto.MaxScreenPreviewLines)
+	for i := range preview {
+		preview[i] = fmt.Sprintf("line-%d-%080d", i, i)
+	}
+	cands := []string{"claude/model-a", "agy/model-b"}
+	h := newHarness(t, opts{script: `sleep 300`, cfg: func(c *Config) {
+		c.GuardianReport = func() *proto.GuardianBeat {
+			return &proto.GuardianBeat{Enabled: true, State: proto.GuardianStateLive, Mode: proto.GuardianModeResident, Engine: "claude", Model: "model-a", PoolSize: 2, HealthyCandidates: 2, Candidates: cands, ScreenPreview: preview}
+		}
+	}})
+	defer h.mgr.StopAll()
+	crossed := false
+	for n := 20; n <= 90; n++ {
+		pools := make(proto.Pools, n)
+		for i := range pools {
+			pools[i] = proto.Pool{Name: fmt.Sprintf("pool_pad_%03d_xxxxxxxxxxxxxxxxxxxx", i), Free: 1, Total: 1}
+		}
+		h.loop.SetSpecPools(h.loop.Spec(), pools)
+		raw, fits, err := h.loop.BuildBeat(proto.EdgeTimer)
+		if err != nil || !fits {
+			continue
+		}
+		got, err := proto.ParseHeartbeat(raw)
+		if err != nil || got.Guardian == nil {
+			t.Fatalf("n=%d: ParseHeartbeat err=%v g=%+v", n, err, got.Guardian)
+		}
+		if len(got.Guardian.ScreenPreview) == 0 && len(got.Guardian.Candidates) == len(cands) {
+			crossed = true
+			break
+		}
+	}
+	if !crossed {
+		t.Fatalf("never observed ScreenPreview trimmed before Candidates")
 	}
 }

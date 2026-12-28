@@ -204,6 +204,7 @@ type GuardianBeat struct {
 	Restarts          uint32   `json:"restarts,omitempty"`
 	LastError         string   `json:"last_error,omitempty"`
 	Activity          string   `json:"activity,omitempty"`
+	ScreenPreview     []string `json:"screen_preview,omitempty"`
 	UpdatedAtMs       int64    `json:"updated_at_ms,omitempty"`
 }
 

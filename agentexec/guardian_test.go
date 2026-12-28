@@ -380,6 +380,80 @@ func TestDeriveStatusDetectsAPIError502And503(t *testing.T) {
 	if stIdle != "idle" {
 		t.Fatalf("healthy prompt = %q, want idle", stIdle)
 	}
+
+	// Request rejected (429) + upstream account quota usage limit.
+	_, st429, act429 := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 103, KnownAgent: "claude",
+		ScreenText: ":: API Error: Request rejected (429) · upstream account quota usage limit",
+	})
+	if st429 != "blocked" || act429 == nil || !strings.Contains(*act429, "配额") {
+		t.Fatalf("429 quota = (%q, %v), want blocked quota", st429, act429)
+	}
+	reasonQ, _, _ := classifyGuardianAPIFault(":: API Error: Request rejected (429) · upstream account quota usage limit", "", time.Now)
+	if reasonQ != proto.GuardianFallbackReasonQuotaExhausted {
+		t.Fatalf("quota reason = %q, want quota_exhausted", reasonQ)
+	}
+	reasonR, _, _ := classifyGuardianAPIFault("Request rejected (429) slow down", "", time.Now)
+	if reasonR != proto.GuardianFallbackReasonRateLimited {
+		t.Fatalf("rate reason = %q, want rate_limited", reasonR)
+	}
+
+	// Codex update modal and Claude onboarding theme picker.
+	_, stCodex, actCodex := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 104, KnownAgent: "codex",
+		ScreenText: "Update available · 0.177.3 -> 0.180.0\nenter continue · esc skip",
+	})
+	if stCodex != "blocked" || actCodex == nil || !strings.Contains(*actCodex, "CLI 更新提示") {
+		t.Fatalf("codex modal = (%q, %v), want blocked CLI update", stCodex, actCodex)
+	}
+	_, stClaude, actClaude := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 105, KnownAgent: "claude",
+		ScreenText: "Choose the text style\nSyntax theme: Monokai Extended (ctrl+t to disable)",
+	})
+	if stClaude != "blocked" || actClaude == nil || !strings.Contains(*actClaude, "首次引导") {
+		t.Fatalf("claude modal = (%q, %v), want blocked onboarding", stClaude, actClaude)
+	}
+	// Bare footer matches even if "Update available" scrolled off the short tail.
+	_, stCodexBare, actCodexBare := deriveTerminalStatusAndActivity(statusInput{
+		Alive: true, PID: 106, KnownAgent: "codex",
+		ScreenText: "enter continue · esc skip",
+	})
+	if stCodexBare != "blocked" || actCodexBare == nil || !strings.Contains(*actCodexBare, "CLI 更新提示") {
+		t.Fatalf("codex bare footer = (%q, %v), want blocked CLI update", stCodexBare, actCodexBare)
+	}
+}
+
+func TestGuardianLaunchInjectsCodexNoUpdateAndClaudeOnboarding(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(t.TempDir(), "codex")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argv, _, err := buildGuardianLaunch(
+		&GuardianConfig{Enabled: true, Engine: "codex", Command: bin},
+		resolvedGuardianCandidate{engine: "codex", model: "gpt-6.3-astra", command: bin},
+		nil, "", false, "mac24", "/c", "", "a", "s",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(argv, " ")
+	if !strings.Contains(joined, "-c check_for_update_on_startup=false") {
+		t.Fatalf("codex argv missing update suppression: %s", joined)
+	}
+
+	cpath := filepath.Join(home, ".claude.json")
+	if err := os.WriteFile(cpath, []byte(`{"existing":"keep","hasCompletedOnboarding":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ensureClaudeGuardianOnboarding(home)
+	raw, err := os.ReadFile(cpath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"existing": "keep"`) || !strings.Contains(string(raw), `"theme": "dark"`) || !strings.Contains(string(raw), `"hasCompletedOnboarding": true`) {
+		t.Fatalf("unexpected .claude.json: %s", raw)
+	}
 }
 
 func TestGuardianDegradesOnAPIBlockedAndRecoversWithoutRespawn(t *testing.T) {
