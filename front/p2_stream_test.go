@@ -61,6 +61,72 @@ func TestStreamHubSubscriberQueueByteCap(t *testing.T) {
 	}
 }
 
+// Audit 62 P2-5: the hub-wide queued-bytes budget caps aggregate subscriber
+// memory, drops slow subscribers cleanly on exhaustion, and releases budget
+// on dequeue and disconnect.
+func TestStreamHubGlobalQueuedBytesBudget(t *testing.T) {
+	hub := NewStreamHub(nil, nil)
+	msg := func(id uint64, rec int64) upstreamMsg {
+		return upstreamMsg{
+			Type: "event", ID: id, EventName: "e",
+			Detail: json.RawMessage(`{"pad":"x"}`), RecordedAtMs: rec,
+		}
+	}
+	frameLen := int64(len(formatSSEEvent(msg(1, 1010))))
+	if frameLen == 0 {
+		t.Fatal("empty formatted frame")
+	}
+	hub.IngestMessage(upstreamMsg{Type: "ready", LatestID: 0, RecordedAtMs: 1000})
+	hub.maxHubQueuedBytes = frameLen // only one frame across the whole hub
+	sub := &sseSubscriber{ch: make(chan []byte, 8)}
+	hub.mu.Lock()
+	hub.subscribers[sub] = struct{}{}
+	hub.mu.Unlock()
+
+	hub.IngestMessage(msg(1, 1010))
+	if got := hub.QueuedBytes(); got != frameLen {
+		t.Fatalf("hub queued bytes = %d, want %d", got, frameLen)
+	}
+	// A second frame exceeds the hub-wide cap and drops the subscriber.
+	hub.IngestMessage(msg(2, 1020))
+	hub.mu.Lock()
+	_, present := hub.subscribers[sub]
+	hub.mu.Unlock()
+	if present {
+		t.Fatal("subscriber over hub-wide byte budget was not dropped")
+	}
+	if got := hub.QueuedBytes(); got != 0 {
+		t.Fatalf("hub queued bytes after drop = %d, want 0", got)
+	}
+
+	// Dequeue releases the budget for an attached subscriber.
+	sub2 := &sseSubscriber{ch: make(chan []byte, 8)}
+	hub.mu.Lock()
+	hub.subscribers[sub2] = struct{}{}
+	hub.mu.Unlock()
+	hub.IngestMessage(msg(3, 1030))
+	if got := hub.QueuedBytes(); got != frameLen {
+		t.Fatalf("hub queued bytes after second attach = %d, want %d", got, frameLen)
+	}
+	select {
+	case gotMsg := <-sub2.ch:
+		hub.releaseSubQueued(sub2, int64(len(gotMsg)))
+	default:
+		t.Fatal("expected queued frame for sub2")
+	}
+	if got := hub.QueuedBytes(); got != 0 {
+		t.Fatalf("hub queued bytes after dequeue = %d, want 0", got)
+	}
+	hub.IngestMessage(msg(4, 1040))
+	if got := hub.QueuedBytes(); got != frameLen {
+		t.Fatalf("hub queued bytes after release/re-enqueue = %d, want %d", got, frameLen)
+	}
+	hub.detachSubscriber(sub2)
+	if got := hub.QueuedBytes(); got != 0 {
+		t.Fatalf("hub queued bytes after detach = %d, want 0", got)
+	}
+}
+
 func TestStreamHubConcurrentSubscriberCap(t *testing.T) {
 	hub := NewStreamHub(nil, nil)
 	hub.maxSubscribers = 2

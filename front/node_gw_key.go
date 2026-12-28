@@ -77,6 +77,13 @@ func (c *NodeKeyCache) Get(nodeID string) (CachedNodeKey, bool) {
 func (c *NodeKeyCache) Put(nodeID string, pub ed25519.PublicKey, bootID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if bootID == "" {
+		// An empty boot_id from core must never erase a known boot id;
+		// artifact routes fail closed on empty when no cached value exists.
+		if prev, ok := c.entries[nodeID]; ok && prev.cached.BootID != "" {
+			bootID = prev.cached.BootID
+		}
+	}
 	now := c.now()
 	if _, exists := c.entries[nodeID]; !exists && len(c.entries) >= c.cap {
 		for k, v := range c.entries {

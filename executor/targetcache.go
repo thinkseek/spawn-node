@@ -256,6 +256,14 @@ func (p *gatePrewarm) prewarmMasks(work, rustup, cargoHome string) []string {
 	sensitive = append(sensitive, gateSensitiveMasks(cfg.Home, env, cfg.HerdrSocket, extra)...)
 	sensitive = append(sensitive, nodeRootMaskPaths(cfg.Root)...)
 	sensitive = append(sensitive, agentexec.KeepMaskDirs(cfg.KeepAgentSocket, cfg.Home, env)...)
+	if cargoHome != "" {
+		// Custom CARGO_HOME / syncer registry homes live outside ~/.cargo:
+		// mask their credentials too, while protectCands below only protects
+		// the subpaths prewarm's bwrap actually binds.
+		sensitive = append(sensitive,
+			filepath.Join(cargoHome, "credentials"),
+			filepath.Join(cargoHome, "credentials.toml"))
+	}
 	optional := gateOptionalMasks(env)
 	// Protect only the cargoHome subpaths the prewarm bwrap actually needs
 	// (PATH's bin, the registry/git caches and config.toml), never

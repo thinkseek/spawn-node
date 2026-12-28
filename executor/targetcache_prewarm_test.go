@@ -242,3 +242,68 @@ func TestPrewarmMasksCargoCredentialsWhenCargoHomeIsHomeCargo(t *testing.T) {
 		t.Errorf("prewarmArgv lacks registry bind: %v", argv)
 	}
 }
+
+// Audit 62 P2-3: a custom CARGO_HOME (including one reached through a
+// symlinked ~/.cargo) must mask credentials and credentials.toml during
+// prewarm even though those paths are outside protectCands.
+func TestPrewarmMasksCustomCargoHomeCredentialsAndSymlink(t *testing.T) {
+	home := t.TempDir()
+	realCargo := filepath.Join(t.TempDir(), "registry-cargo-home")
+	cargoLink := filepath.Join(home, ".cargo")
+	for _, d := range []string{
+		filepath.Join(realCargo, "bin"),
+		filepath.Join(realCargo, "registry"),
+		filepath.Join(realCargo, "git"),
+		filepath.Join(home, ".spawn-node", "target-cache", "gate", ".prewarm-x", "home"),
+		filepath.Join(home, ".spawn-node", "target-cache", "gate", ".prewarm-x", "tmp"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(realCargo, cargoLink); err != nil {
+		t.Fatal(err)
+	}
+	creds := filepath.Join(realCargo, "credentials")
+	credsToml := filepath.Join(realCargo, "credentials.toml")
+	config := filepath.Join(realCargo, "config.toml")
+	for path, body := range map[string]string{
+		creds:     "canary\n",
+		credsToml: "token = \"canary\"\n",
+		config:    "[net]\noffline = true\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	work := filepath.Join(home, ".spawn-node", "target-cache", "gate", ".prewarm-x")
+	rustup := filepath.Join(home, ".rustup")
+	e := &Executor{cfg: Config{Home: home}}
+	p := &gatePrewarm{e: e}
+	masks := p.prewarmMasks(work, rustup, cargoLink)
+	for _, want := range []string{
+		filepath.Join(cargoLink, "credentials"),
+		filepath.Join(cargoLink, "credentials.toml"),
+		creds,
+		credsToml,
+	} {
+		if !slices.Contains(masks, want) {
+			t.Errorf("prewarmMasks missing custom CARGO_HOME credential mask %s: %v", want, masks)
+		}
+	}
+	for _, keep := range []string{
+		filepath.Join(cargoLink, "bin"),
+		filepath.Join(cargoLink, "registry"),
+		filepath.Join(cargoLink, "git"),
+		filepath.Join(cargoLink, "config.toml"),
+		filepath.Join(realCargo, "registry"),
+		config,
+	} {
+		if slices.Contains(masks, keep) {
+			t.Errorf("prewarmMasks masks needed cargo path %s: %v", keep, masks)
+		}
+	}
+	if slices.Contains(masks, realCargo) || slices.Contains(masks, cargoLink) {
+		t.Errorf("prewarmMasks masks cargoHome whole: %v", masks)
+	}
+}

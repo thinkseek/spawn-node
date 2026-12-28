@@ -101,6 +101,9 @@ func (s *stagedInputs) prepare(plan *Plan) (*Plan, error) {
 		if err := bindHeld(s.items[i].held, dst); err != nil {
 			return nil, err
 		}
+		if err := remountReadOnly(dst, dst); err != nil {
+			return nil, err
+		}
 		s.bound = append(s.bound, dst)
 		lookup[s.items[i].target] = dst
 	}

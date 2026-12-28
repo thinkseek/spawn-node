@@ -318,7 +318,8 @@ func (h *NodeGWHandler) route(w http.ResponseWriter, r *http.Request, nowMs uint
 	if verb == verbArtifactGet || verb == verbManifest || verb == verbArtifactPut {
 		class = limitClassArtifact
 	}
-	if !h.limiter.Allow(class, sourceAddress(r), nodeID) {
+	peer, source := sourceAddresses(r)
+	if !h.limiter.AllowPeer(class, source, peer, nodeID) {
 		return refRateLimited
 	}
 
@@ -466,6 +467,15 @@ func isClockSkewed(tsMs, nowMs uint64) bool {
 }
 
 func sourceAddress(r *http.Request) netip.Addr {
+	_, source := sourceAddresses(r)
+	return source
+}
+
+// sourceAddresses returns the actual TCP peer address and the effective
+// per-source address (the last X-Forwarded-For hop only for a loopback peer).
+// Callers must always rate-limit the peer too: a loopback proxy caller can
+// otherwise rotate X-Forwarded-For to bypass per-source limits.
+func sourceAddresses(r *http.Request) (peer, source netip.Addr) {
 	host := r.RemoteAddr
 	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		host = h
@@ -474,17 +484,18 @@ func sourceAddress(r *http.Request) netip.Addr {
 	if err != nil {
 		peer = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 	}
+	source = peer
 	if peer.IsLoopback() {
 		xffs := r.Header.Values("X-Forwarded-For")
 		if len(xffs) > 0 {
 			lastHdr := xffs[len(xffs)-1]
 			parts := strings.Split(lastHdr, ",")
 			if cand, perr := netip.ParseAddr(strings.TrimSpace(parts[len(parts)-1])); perr == nil {
-				return cand
+				source = cand
 			}
 		}
 	}
-	return peer
+	return peer, source
 }
 
 func readExactBytes(r io.Reader, n uint64) ([]byte, bool) {
@@ -1239,7 +1250,7 @@ func (h *NodeGWHandler) handleArtifactGet(w http.ResponseWriter, r *http.Request
 	if ref != nil {
 		return ref
 	}
-	if boot != "" && boot != env.BootID {
+	if boot == "" || boot != env.BootID {
 		return refBeatFirst
 	}
 	path, found := ResolveArtifactPath(h.casDir, h.artifactsDir, hexStr)
@@ -1256,7 +1267,7 @@ func (h *NodeGWHandler) handleArtifactPut(w http.ResponseWriter, r *http.Request
 	if ref != nil {
 		return ref
 	}
-	if boot != "" && boot != env.BootID {
+	if boot == "" || boot != env.BootID {
 		return refBeatFirst
 	}
 
@@ -1324,7 +1335,7 @@ func (h *NodeGWHandler) handleManifest(w http.ResponseWriter, r *http.Request, e
 	if ref != nil {
 		return ref
 	}
-	if boot != "" && boot != env.BootID {
+	if boot == "" || boot != env.BootID {
 		return refBeatFirst
 	}
 	body, err := LoadRegistryManifest(h.artifactsDir, nowMs)

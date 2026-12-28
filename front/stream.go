@@ -26,6 +26,8 @@ const (
 	ClientBufferSize = 256
 	// MaxSubscriberQueueBytes caps queued bytes per SSE subscriber (16 MiB).
 	MaxSubscriberQueueBytes int64 = 16 * 1024 * 1024
+	// MaxHubQueuedBytes caps aggregate queued bytes across all SSE subscribers (64 MiB).
+	MaxHubQueuedBytes int64 = 64 * 1024 * 1024
 	// MaxStreamSubscribers caps concurrent SSE subscribers per StreamHub.
 	MaxStreamSubscribers = 1024
 	// SSEWriteTimeout bounds each SSE write so a stalled client cannot hang the handler.
@@ -140,9 +142,11 @@ type StreamHub struct {
 	shutdownCh    chan struct{}
 	shutdownOnce  sync.Once
 
-	maxSubBytes    int64
-	maxSubscribers int
-	writeTimeout   time.Duration
+	maxSubBytes       int64
+	maxHubQueuedBytes int64
+	queuedBytes       int64 // aggregate queued subscriber bytes, guarded by mu
+	maxSubscribers    int
+	writeTimeout      time.Duration
 }
 
 // NewStreamHub creates a StreamHub backed by an empty ring of capacity >= StreamRingCapacity
@@ -162,17 +166,25 @@ func NewStreamHubWithMaxBytes(transport *http.Transport, cache *Cache, maxRingBy
 		client = &http.Client{Transport: transport}
 	}
 	return &StreamHub{
-		client:         client,
-		cache:          cache,
-		ring:           make([]RingEvent, StreamRingCapacity),
-		maxRingBytes:   maxRingBytes,
-		maxSubBytes:    MaxSubscriberQueueBytes,
-		maxSubscribers: MaxStreamSubscribers,
-		writeTimeout:   SSEWriteTimeout,
-		readyNotify:    make(chan struct{}),
-		subscribers:    make(map[*sseSubscriber]struct{}),
-		shutdownCh:     make(chan struct{}),
+		client:            client,
+		cache:             cache,
+		ring:              make([]RingEvent, StreamRingCapacity),
+		maxRingBytes:      maxRingBytes,
+		maxSubBytes:       MaxSubscriberQueueBytes,
+		maxHubQueuedBytes: MaxHubQueuedBytes,
+		maxSubscribers:    MaxStreamSubscribers,
+		writeTimeout:      SSEWriteTimeout,
+		readyNotify:       make(chan struct{}),
+		subscribers:       make(map[*sseSubscriber]struct{}),
+		shutdownCh:        make(chan struct{}),
 	}
+}
+
+// QueuedBytes returns the aggregate bytes currently queued across all SSE subscribers.
+func (h *StreamHub) QueuedBytes() int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.queuedBytes
 }
 
 func ringEventBytes(ev RingEvent) int64 {
@@ -389,9 +401,7 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 			if resyncBytes != nil {
 				sub.minID = 0
 				if !h.trySendLocked(sub, resyncBytes) {
-					sub.closed = true
-					close(sub.ch)
-					delete(h.subscribers, sub)
+					h.dropSubscriberLocked(sub)
 					dropped = append(dropped, sub)
 					continue
 				}
@@ -399,9 +409,7 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 				continue
 			}
 			if !h.trySendLocked(sub, wire) {
-				sub.closed = true
-				close(sub.ch)
-				delete(h.subscribers, sub)
+				h.dropSubscriberLocked(sub)
 				dropped = append(dropped, sub)
 				continue
 			}
@@ -457,23 +465,56 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 			}
 			sub.minID = resetMinID
 			if !h.trySendLocked(sub, wire) {
-				sub.closed = true
-				close(sub.ch)
-				delete(h.subscribers, sub)
+				h.dropSubscriberLocked(sub)
 			}
 		}
 		h.mu.Unlock()
 	}
 }
 
-// trySendLocked enqueues data without blocking while enforcing both the
-// per-subscriber channel capacity and the byte budget. Caller holds h.mu.
+// trySendLocked enqueues data without blocking while enforcing the
+// per-subscriber channel capacity, the per-subscriber byte budget and the
+// hub-wide aggregate queued-bytes budget. Caller holds h.mu.
 func (h *StreamHub) trySendLocked(sub *sseSubscriber, data []byte) bool {
 	limit := h.maxSubBytes
 	if limit <= 0 {
 		limit = MaxSubscriberQueueBytes
 	}
-	return trySendBounded(sub, data, limit)
+	hubLimit := h.maxHubQueuedBytes
+	if hubLimit <= 0 {
+		hubLimit = MaxHubQueuedBytes
+	}
+	n := int64(len(data))
+	if sub.queuedBytes.Load()+n > limit {
+		return false
+	}
+	if h.queuedBytes+n > hubLimit {
+		return false
+	}
+	select {
+	case sub.ch <- data:
+		sub.queuedBytes.Add(n)
+		h.queuedBytes += n
+		return true
+	default:
+		return false
+	}
+}
+
+// dropSubscriberLocked closes and removes sub, releasing all bytes it still
+// accounted to the hub-wide queue. Caller holds h.mu.
+func (h *StreamHub) dropSubscriberLocked(sub *sseSubscriber) {
+	if !sub.closed {
+		sub.closed = true
+		close(sub.ch)
+	}
+	if q := sub.queuedBytes.Swap(0); q > 0 {
+		h.queuedBytes -= q
+		if h.queuedBytes < 0 {
+			h.queuedBytes = 0
+		}
+	}
+	delete(h.subscribers, sub)
 }
 
 func trySendNonBlocking(sub *sseSubscriber, data []byte) bool {
@@ -561,11 +602,7 @@ func (h *StreamHub) shutdownSubscribers() {
 	}
 	h.closed = true
 	for sub := range h.subscribers {
-		if !sub.closed {
-			sub.closed = true
-			close(sub.ch)
-		}
-		delete(h.subscribers, sub)
+		h.dropSubscriberLocked(sub)
 	}
 }
 
@@ -683,7 +720,7 @@ func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			sub.queuedBytes.Add(-int64(len(msg)))
+			h.releaseSubQueued(sub, int64(len(msg)))
 			if err := writeBytes(msg); err != nil {
 				return
 			}
@@ -781,11 +818,25 @@ func (h *StreamHub) attachSubscriberChecked(cursor int64, hasCursor bool) ([]Rin
 func (h *StreamHub) detachSubscriber(sub *sseSubscriber) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !sub.closed {
-		sub.closed = true
-		close(sub.ch)
+	h.dropSubscriberLocked(sub)
+}
+
+// releaseSubQueued decrements both the per-subscriber and hub-wide queued
+// byte counters when a subscriber dequeues one frame. It is a no-op when the
+// subscriber was already dropped and its remaining bytes released.
+func (h *StreamHub) releaseSubQueued(sub *sseSubscriber, n int64) {
+	if n <= 0 {
+		return
 	}
-	delete(h.subscribers, sub)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if cur := sub.queuedBytes.Load(); cur >= n {
+		sub.queuedBytes.Add(-n)
+		h.queuedBytes -= n
+		if h.queuedBytes < 0 {
+			h.queuedBytes = 0
+		}
+	}
 }
 
 func parseSSECursor(lastEventID, rawQuery string) (int64, bool, error) {
