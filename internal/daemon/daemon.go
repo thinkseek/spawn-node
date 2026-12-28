@@ -188,7 +188,6 @@ type Node struct {
 	syncWG          sync.WaitGroup
 	syncMu          sync.Mutex
 	syncing         bool
-	syncErrs        int
 
 	// Config reload (reload.go); reloadMu guards cfg and agentRouted.
 	reloadMu    sync.Mutex

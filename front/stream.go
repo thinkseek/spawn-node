@@ -27,6 +27,10 @@ const (
 	SSEProbeInterval = 500 * time.Millisecond
 )
 
+// streamHealthyOpenThreshold is how long an upstream connection must stay
+// open (without delivering an event) before it counts as healthy for backoff.
+var streamHealthyOpenThreshold = 5 * time.Second
+
 type upstreamMsg struct {
 	Type         string          `json:"type"`
 	ID           uint64          `json:"id,omitempty"`
@@ -157,15 +161,15 @@ func (h *StreamHub) Run(ctx context.Context) {
 		}
 		h.mu.Unlock()
 
-		connected, err := h.consumeOnce(ctx, reqURL)
+		healthy, _ := h.consumeOnce(ctx, reqURL)
 		if ctx.Err() != nil {
 			h.shutdownSubscribers()
 			return
 		}
-		if connected {
+		if healthy {
 			startedOnce = true
 			backoff = 200 * time.Millisecond
-		} else if err != nil {
+		} else {
 			backoff *= 2
 			if backoff > 5*time.Second {
 				backoff = 5 * time.Second
@@ -200,18 +204,24 @@ func (h *StreamHub) consumeOnce(ctx context.Context, reqURL string) (bool, error
 		return false, fmt.Errorf("front: upstream /ipc/v1/events status %d", resp.StatusCode)
 	}
 
+	openedAt := time.Now()
+	delivered := false
+	healthy := func() bool {
+		return delivered || time.Since(openedAt) >= streamHealthyOpenThreshold
+	}
 	reader := bufio.NewReaderSize(resp.Body, 64*1024)
 	for {
 		line, readErr := readNDJSONLine(reader, MaxNDJSONLineBytes)
 		if len(line) > 0 {
 			var msg upstreamMsg
 			if err := json.Unmarshal(line, &msg); err != nil {
-				return true, err
+				return healthy(), err
 			}
 			h.IngestMessage(msg)
+			delivered = true
 		}
 		if readErr != nil {
-			return true, readErr
+			return healthy(), readErr
 		}
 	}
 }

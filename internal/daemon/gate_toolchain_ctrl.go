@@ -44,6 +44,8 @@ type gateToolchainController struct {
 	wg        sync.WaitGroup
 
 	mu                sync.Mutex
+	closed            bool
+	pendingOffer      *proto.GateToolchainOffer
 	hasSpec, hasBeat  bool
 	activeSpec        gatetoolchain.Spec
 	activeSeq         uint64
@@ -205,13 +207,22 @@ func (c *gateToolchainController) TriggerDeepProbe(cause string) {
 // Run drives periodic idle and fault-triggered Tier-2 probes until ctx ends,
 // then waits for any in-flight sync goroutine to exit cleanly.
 func (c *gateToolchainController) Run(ctx context.Context) {
-	defer c.wg.Wait()
+	defer func() {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
+		c.wg.Wait()
+	}()
 	ticker := time.NewTicker(c.opt.ProbeInterval)
 	defer ticker.Stop()
+	retry := time.NewTicker(50 * time.Millisecond)
+	defer retry.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-retry.C:
+			c.retryPendingOffer(ctx)
 		case <-ticker.C:
 			if !c.opt.GateOffered() || c.opt.IsBusy() {
 				continue
@@ -300,7 +311,7 @@ func (c *gateToolchainController) OnOffer(ctx context.Context, offer proto.GateT
 	}
 
 	c.mu.Lock()
-	if c.syncing || (c.hasBeat && offer.Seq < c.beat.Seq) {
+	if c.closed || c.syncing || (c.hasBeat && offer.Seq < c.beat.Seq) {
 		c.mu.Unlock()
 		return
 	}
@@ -315,7 +326,7 @@ func (c *gateToolchainController) OnOffer(ctx context.Context, offer proto.GateT
 		if rep := c.opt.QuickInspect(spec, c.opt.Root); rep != nil && rep.Ready &&
 			gatetoolchain.VerifyFastPath(spec, c.opt.Root, offer.Seq) {
 			c.mu.Lock()
-			if !c.syncing && !c.unhealthy && c.beat.State == proto.GateToolchainStateReady &&
+			if !c.closed && !c.syncing && !c.unhealthy && c.beat.State == proto.GateToolchainStateReady &&
 				c.activeSpec.Version == offer.Version && c.activeSpec.SHA256 == offer.SHA256 && offer.Seq > c.beat.Seq {
 				c.activeSpec, c.activeSeq, c.beat.Seq = spec, offer.Seq, offer.Seq
 				c.mu.Unlock()
@@ -326,7 +337,7 @@ func (c *gateToolchainController) OnOffer(ctx context.Context, offer proto.GateT
 			return
 		}
 		c.mu.Lock()
-		if c.syncing || (c.hasBeat && offer.Seq < c.beat.Seq) {
+		if c.closed || c.syncing || (c.hasBeat && offer.Seq < c.beat.Seq) {
 			c.mu.Unlock()
 			return
 		}
@@ -339,6 +350,19 @@ func (c *gateToolchainController) OnOffer(ctx context.Context, offer proto.GateT
 	forceRedownload := c.unhealthy ||
 		(sameSpec && offer.Seq > c.beat.Seq) ||
 		(c.hasBeat && c.beat.State == proto.GateToolchainStateFailed && sameSpec)
+	if c.hasSpec && c.activeSpec.Version == offer.Version && c.opt.IsBusy() {
+		// Never displace the release directory an in-flight gate job is
+		// executing from: defer same-version repair until the node is idle.
+		cp := offer
+		if c.pendingOffer == nil || offer.Seq >= c.pendingOffer.Seq {
+			c.pendingOffer = &cp
+		}
+		c.mu.Unlock()
+		return
+	}
+	if c.pendingOffer != nil && c.pendingOffer.Seq <= offer.Seq {
+		c.pendingOffer = nil
+	}
 	c.syncing, c.hasBeat = true, true
 	c.beat.State, c.beat.Seq, c.beat.Reason = proto.GateToolchainStateSyncing, offer.Seq, ""
 	c.wg.Add(1)
@@ -351,13 +375,28 @@ func (c *gateToolchainController) OnOffer(ctx context.Context, offer proto.GateT
 	}()
 }
 
+func (c *gateToolchainController) retryPendingOffer(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed || c.pendingOffer == nil || c.syncing || c.opt.IsBusy() {
+		c.mu.Unlock()
+		return
+	}
+	offer := *c.pendingOffer
+	c.pendingOffer = nil
+	c.mu.Unlock()
+	c.OnOffer(ctx, offer)
+}
+
 func (c *gateToolchainController) runSync(ctx context.Context, offer proto.GateToolchainOffer, spec gatetoolchain.Spec, forceRedownload bool) {
 	if forceRedownload {
 		_ = gatetoolchain.InvalidateVerifiedMarker(spec, c.opt.Root)
 	}
 	st, err := c.opt.Ensure(ctx, spec, gatetoolchain.Options{
 		Root: c.opt.Root, HTTP: c.opt.HTTP, Probe: c.opt.Probe, Logf: c.opt.Logf,
-		ForceRedownload: forceRedownload, Seq: offer.Seq,
+		ForceRedownload: forceRedownload, Seq: offer.Seq, IsBusy: c.opt.IsBusy,
 	})
 	if err == nil {
 		c.opt.OnHotSwap(spec, spec.EffectivePaths(c.opt.Root))

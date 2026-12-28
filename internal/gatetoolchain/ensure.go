@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/thinkseek/spawn-node/internal/untar"
@@ -58,11 +59,12 @@ func Ensure(ctx context.Context, spec Spec, opt Options) (Status, error) {
 	if err := os.MkdirAll(releasesDir, 0o755); err != nil {
 		return Status{}, wrapErr(ReasonExtractFailed, fmt.Errorf("gatetoolchain: mkdir %s: %w", releasesDir, err))
 	}
-	unlock, err := lockFile(filepath.Join(dir, ".lock"))
+	unlock, err := lockFile(ctx, filepath.Join(dir, ".lock"))
 	if err != nil {
 		return Status{}, wrapErr(ReasonExtractFailed, fmt.Errorf("gatetoolchain: lock: %w", err))
 	}
 	defer unlock()
+	sweepStaleTemps(dir, releasesDir, time.Now())
 
 	probeFn := opt.Probe
 	if probeFn == nil {
@@ -75,7 +77,7 @@ func Ensure(ctx context.Context, spec Spec, opt Options) (Status, error) {
 		if err := atomicSymlink(curLink, wantRel); err != nil {
 			return Status{}, wrapErr(ReasonExtractFailed, fmt.Errorf("gatetoolchain: activate %s: %w", spec.Version, err))
 		}
-		gcReleases(releasesDir, spec.Version, spec.EffectiveKeep())
+		gcReleases(releasesDir, spec.Version, spec.EffectiveKeep(), opt.IsBusy)
 		return Status{
 			Ready: true, Version: spec.Version, Dir: dir, ActiveDir: curLink,
 			ReleaseDir: releaseDir, Downloaded: downloaded, Adopted: adopted, ProbeSHA256: probeSHA,
@@ -156,6 +158,11 @@ func Ensure(ctx context.Context, spec Spec, opt Options) (Status, error) {
 	}
 	if err := writeVerifiedMarker(filepath.Join(stagingDir, ".verified-"+spec.SHA256), spec, opt.Seq, contentSHA, pr.ProbeSHA256); err != nil {
 		return Status{}, wrapErr(ReasonExtractFailed, fmt.Errorf("gatetoolchain: write marker: %w", err))
+	}
+	if opt.IsBusy != nil && opt.IsBusy() && isActiveRelease(dir, spec.Version) {
+		if err := waitIdle(ctx, opt.IsBusy); err != nil {
+			return Status{}, wrapErr(ReasonExtractFailed, fmt.Errorf("gatetoolchain: wait for active release %s idle: %w", spec.Version, err))
+		}
 	}
 	if err := replaceReleaseDir(releasesDir, stagingDir, releaseDir, spec.Version); err != nil {
 		return Status{}, wrapErr(ReasonExtractFailed, err)
@@ -340,28 +347,101 @@ func manifestMatchesSpec(p, wantVersion, wantSHA256 string) bool {
 		doc.Version == wantVersion && doc.SHA256 == wantSHA256
 }
 
-func downloadAndVerify(ctx context.Context, client *http.Client, spec Spec, dstPath string) error {
-	if client == nil {
-		client = &http.Client{Transport: http.DefaultTransport}
+var downloadResponseHeaderTimeout, downloadIdleTimeout, downloadTotalTimeout = 30 * time.Second, 30 * time.Second, 30 * time.Minute
+
+func downloadClientWithTimeouts(client *http.Client, headerTimeout time.Duration) *http.Client {
+	rt := http.RoundTripper(http.DefaultTransport)
+	if client != nil {
+		rt = client.Transport
+		if rt == nil {
+			rt = http.DefaultTransport
+		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.URL, nil)
+	if tr, ok := rt.(*http.Transport); ok {
+		cp := tr.Clone()
+		if cp.ResponseHeaderTimeout == 0 || cp.ResponseHeaderTimeout > headerTimeout {
+			cp.ResponseHeaderTimeout = headerTimeout
+		}
+		rt = cp
+	}
+	if client == nil {
+		return &http.Client{Transport: rt}
+	}
+	cp := *client
+	cp.Transport = rt
+	return &cp
+}
+
+type idleReadWatchdog struct {
+	timeout time.Duration
+	timer   *time.Timer
+	expired atomic.Bool
+}
+
+func newIdleReadWatchdog(timeout time.Duration, cancel context.CancelFunc) *idleReadWatchdog {
+	w := &idleReadWatchdog{timeout: timeout}
+	if timeout > 0 {
+		w.timer = time.AfterFunc(timeout, func() { w.expired.Store(true); cancel() })
+	}
+	return w
+}
+
+func (w *idleReadWatchdog) touch() {
+	if w.timer != nil {
+		w.timer.Reset(w.timeout)
+	}
+}
+
+func (w *idleReadWatchdog) stop() {
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+}
+
+type watchdogReader struct {
+	r io.Reader
+	w *idleReadWatchdog
+}
+
+func (r *watchdogReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if n > 0 {
+		r.w.touch()
+	}
+	return n, err
+}
+
+func downloadAndVerify(ctx context.Context, client *http.Client, spec Spec, dstPath string) error {
+	client = downloadClientWithTimeouts(client, downloadResponseHeaderTimeout)
+	totalCtx, totalCancel := context.WithTimeout(ctx, downloadTotalTimeout)
+	defer totalCancel()
+	wd := newIdleReadWatchdog(downloadIdleTimeout, totalCancel)
+	defer wd.stop()
+	req, err := http.NewRequestWithContext(totalCtx, http.MethodGet, spec.URL, nil)
 	if err != nil {
 		return wrapErr(ReasonDownloadFailed, fmt.Errorf("gatetoolchain: request: %w", err))
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if wd.expired.Load() {
+			return wrapErr(ReasonDownloadFailed, fmt.Errorf("gatetoolchain: download stalled (no progress for %s): %w", downloadIdleTimeout, err))
+		}
 		return wrapErr(ReasonDownloadFailed, fmt.Errorf("gatetoolchain: download: %w", err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return wrapErr(ReasonDownloadFailed, fmt.Errorf("gatetoolchain: download HTTP %d", resp.StatusCode))
 	}
+	wd.touch()
 	f, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return wrapErr(ReasonDownloadFailed, fmt.Errorf("gatetoolchain: open download: %w", err))
 	}
 	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, MaxDownloadBytes+1))
+	n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(&watchdogReader{r: resp.Body, w: wd}, MaxDownloadBytes+1))
+	if copyErr != nil && wd.expired.Load() {
+		copyErr = fmt.Errorf("download stalled (no progress for %s): %w", downloadIdleTimeout, copyErr)
+	}
 	if err := errors.Join(copyErr, f.Close()); err != nil {
 		return wrapErr(ReasonDownloadFailed, fmt.Errorf("gatetoolchain: download io: %w", err))
 	}
@@ -390,7 +470,14 @@ func atomicSymlink(linkPath, target string) error {
 	return nil
 }
 
-func gcReleases(releasesDir, activeVersion string, keep int) {
+func gcReleases(releasesDir, activeVersion string, keep int, isBusy func() bool) {
+	if isBusy != nil && isBusy() {
+		return // releases may still be in use by in-flight gate jobs
+	}
+	protect := map[string]bool{activeVersion: true}
+	if link, err := os.Readlink(filepath.Join(filepath.Dir(releasesDir), "current")); err == nil && strings.HasPrefix(link, "releases/") {
+		protect[strings.TrimPrefix(link, "releases/")] = true
+	}
 	entries, err := os.ReadDir(releasesDir)
 	if err != nil {
 		return
@@ -401,7 +488,7 @@ func gcReleases(releasesDir, activeVersion string, keep int) {
 	}
 	var others []relEntry
 	for _, e := range entries {
-		if e.Name() == activeVersion || strings.HasPrefix(e.Name(), ".") || !e.IsDir() {
+		if protect[e.Name()] || strings.HasPrefix(e.Name(), ".") || !e.IsDir() {
 			continue
 		}
 		if fi, err := e.Info(); err == nil {
@@ -416,6 +503,49 @@ func gcReleases(releasesDir, activeVersion string, keep int) {
 	})
 	for i := max(keep, 1) - 1; i < len(others); i++ {
 		_ = removeTree(filepath.Join(releasesDir, others[i].name))
+	}
+}
+
+func isActiveRelease(dir, version string) bool {
+	link, err := os.Readlink(filepath.Join(dir, "current"))
+	if err != nil {
+		return false
+	}
+	if link == path.Join("releases", version) {
+		return true
+	}
+	a, e1 := filepath.EvalSymlinks(filepath.Join(dir, "current"))
+	b, e2 := filepath.EvalSymlinks(filepath.Join(dir, "releases", version))
+	return e1 == nil && e2 == nil && a == b
+}
+
+func waitIdle(ctx context.Context, isBusy func() bool) error {
+	for isBusy != nil && isBusy() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+func sweepStaleTemps(dir, releasesDir string, now time.Time) {
+	cutoff := now.Add(-time.Hour)
+	for _, root := range []string{dir, releasesDir} {
+		entries, _ := os.ReadDir(root)
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasPrefix(name, ".download-") && !strings.HasPrefix(name, ".staging-") && !strings.HasPrefix(name, ".replaced-") {
+				continue
+			}
+			if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+				_ = removeTree(filepath.Join(root, name))
+			}
+		}
 	}
 }
 

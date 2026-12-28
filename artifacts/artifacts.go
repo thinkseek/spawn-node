@@ -56,6 +56,9 @@ type Fetcher struct {
 	NoProgress time.Duration
 	// Attempts per Fetch (default 4); a digest mismatch restarts from zero.
 	Attempts int
+	// MaxBytes overrides the default hard cap enforced when an artifact does
+	// not declare a positive Size (default MaxArtifactBytes).
+	MaxBytes int64
 	Logf     func(format string, a ...any)
 	// Sleep between attempts (tests make it instant).
 	Sleep func(ctx context.Context, d time.Duration) bool
@@ -130,6 +133,18 @@ func (f *Fetcher) cached(ns string, d cas.Digest, removeCorrupt bool) (FetchStat
 		_ = os.Remove(f.Store.Path(d))
 	}
 	return FetchStats{}, false, nil
+}
+
+// MaxArtifactBytes is the hard download cap enforced when an ArtifactURL
+// omits its declared Size, preventing a hostile or misconfigured server from
+// exhausting local disk.
+const MaxArtifactBytes int64 = 256 << 20
+
+func (f *Fetcher) maxArtifactBytes() int64 {
+	if f.MaxBytes > 0 {
+		return f.MaxBytes
+	}
+	return MaxArtifactBytes
 }
 
 // Error codes a job reports as wrapper_error.
@@ -304,7 +319,8 @@ func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactUR
 	if fi, err := os.Stat(part); err == nil {
 		have = fi.Size()
 	}
-	if a.Size > 0 && have > a.Size {
+	maxBytes := f.maxArtifactBytes()
+	if (a.Size > 0 && have > a.Size) || (a.Size <= 0 && have > maxBytes) {
 		_ = os.Remove(part) // longer than the object can be: corrupt
 		have = 0
 	}
@@ -354,7 +370,7 @@ func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactUR
 	if err != nil {
 		return 0, resp.StatusCode, err
 	}
-	limit := int64(1) << 62
+	limit := maxBytes - have + 1
 	if a.Size > 0 {
 		limit = a.Size - have + 1 // one more byte proves "too long"
 	}
@@ -368,6 +384,10 @@ func (f *Fetcher) download(ctx context.Context, d cas.Digest, a proto.ArtifactUR
 			_ = os.Remove(part)
 		}
 		return 0, resp.StatusCode, fmt.Errorf("got %d of %d bytes", have+n, a.Size)
+	}
+	if a.Size <= 0 && have+n > maxBytes {
+		_ = os.Remove(part)
+		return 0, resp.StatusCode, fmt.Errorf("artifact exceeds %d byte cap", maxBytes)
 	}
 	return have + n, resp.StatusCode, nil
 }
@@ -470,7 +490,8 @@ func (f *Fetcher) writeWholeStream(part string, size int64, body io.Reader, prog
 	if err != nil {
 		return 0, status, err
 	}
-	limit := int64(1 << 62)
+	maxBytes := f.maxArtifactBytes()
+	limit := maxBytes + 1
 	if size > 0 {
 		limit = size + 1 // one more byte proves "too long"
 	}
@@ -486,6 +507,10 @@ func (f *Fetcher) writeWholeStream(part string, size int64, body io.Reader, prog
 			_ = os.Remove(part)
 		}
 		return 0, status, fmt.Errorf("got %d of %d bytes", n, size)
+	}
+	if size <= 0 && n > maxBytes {
+		_ = os.Remove(part)
+		return 0, status, fmt.Errorf("artifact exceeds %d byte cap", maxBytes)
 	}
 	return n, status, nil
 }
@@ -910,6 +935,9 @@ func (f *Fetcher) downloadPeer(ctx context.Context, mirrorURL, part string, size
 		return fmt.Errorf("status %d", resp.StatusCode)
 	}
 
+	if size <= 0 && expectedSize > f.maxArtifactBytes() {
+		return fmt.Errorf("peer artifact exceeds %d byte cap", f.maxArtifactBytes())
+	}
 	if _, _, err := f.writeWholeStream(part, expectedSize, resp.Body, prog, resp.StatusCode); err != nil {
 		_ = os.Remove(part)
 		return err

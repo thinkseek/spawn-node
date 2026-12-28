@@ -63,6 +63,13 @@ type Config struct {
 type Manager struct {
 	cfg Config
 
+	// trialMu serializes every trial-state transition (Bootstrap, signed beat
+	// confirmation, no-beat watchdog rollback, pre-beat exit rollback, swap
+	// and failure markers) so a rollback can never interleave with a healthy
+	// build's first signed beat.
+	trialMu        sync.Mutex
+	testWatchTrial func()
+
 	mu     sync.Mutex
 	trial  *Record
 	report *proto.Upgrade
@@ -127,6 +134,8 @@ func (m *Manager) layout() Layout { return Layout{Dir: m.cfg.BinDir} }
 // It returns a non-zero exit code when the 4th-start crash_loop rollback
 // was performed and the command must exit immediately with that code.
 func (m *Manager) Bootstrap() int {
+	m.trialMu.Lock()
+	defer m.trialMu.Unlock()
 	if m.cfg.BinDir == "" {
 		exe, err := os.Executable()
 		if err != nil || exe == "" {
@@ -239,6 +248,8 @@ func (m *Manager) Report() *proto.Upgrade {
 // first signed beat of a trial build is the good end: delete the trial and
 // clear the progress block.
 func (m *Manager) OnSignedBeat() {
+	m.trialMu.Lock()
+	defer m.trialMu.Unlock()
 	m.beatOnce.Do(func() { close(m.beatConfirmed) })
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -351,16 +362,27 @@ func (m *Manager) watchNoBeat(ctx context.Context) {
 		return
 	case <-t.C:
 	}
+	if m.testWatchTrial != nil {
+		m.testWatchTrial()
+	}
+	m.trialMu.Lock()
 	m.mu.Lock()
+	if m.beatConfirmedOnce() {
+		m.mu.Unlock()
+		m.trialMu.Unlock()
+		return
+	}
 	rec := m.trial
 	stillTrial := rec != nil && rec.To != "" && proto.BuildSHASame(rec.To, m.cfg.CurrentSHA)
 	m.mu.Unlock()
 	if !stillTrial {
+		m.trialMu.Unlock()
 		return
 	}
 	m.logf("no signed beat within %s for trial seq=%d; rolling back no_beat", timeout, rec.Seq)
 	rb, err := Rollback(m.layout(), rec, proto.UpgradeReasonNoBeat)
 	if err != nil {
+		m.trialMu.Unlock()
 		m.logf("no_beat rollback failed: %v", err)
 		return
 	}
@@ -370,6 +392,7 @@ func (m *Manager) watchNoBeat(ctx context.Context) {
 		BuildSHA: rb.RolledBack, Reason: proto.UpgradeReasonNoBeat}
 	m.trialBuild = false
 	m.mu.Unlock()
+	m.trialMu.Unlock()
 	m.requestExit(1)
 }
 
@@ -448,7 +471,9 @@ func (m *Manager) handleOffer(ctx context.Context, r *proto.Release) {
 	}
 
 	rec := &Record{Seq: r.Seq, To: r.BuildSHA, Starts: 0}
+	m.trialMu.Lock()
 	if err := Swap(m.layout(), rec); err != nil {
+		m.trialMu.Unlock()
 		_ = os.Remove(m.layout().New()) // best-effort; harmless if the rename already consumed it
 		m.failOffer(r, proto.UpgradeReasonFetchFailed, fmt.Errorf("swap binary: %w", err))
 		return
@@ -459,6 +484,7 @@ func (m *Manager) handleOffer(ctx context.Context, r *proto.Release) {
 	m.busy = true // stay busy through asynchronous drain until process restart
 	swapped = true
 	m.mu.Unlock()
+	m.trialMu.Unlock()
 	m.logf("release seq=%d installed as %s; requesting graceful drain for restart", r.Seq, BinFile)
 	if m.cfg.Drain != nil {
 		m.cfg.Drain()
@@ -470,11 +496,13 @@ func (m *Manager) handleOffer(ctx context.Context, r *proto.Release) {
 // rolled-back marker or overwriting any existing trial state.
 func (m *Manager) cancelOffer(r *proto.Release, stage string, cause error) {
 	m.logf("release seq=%d cancelled during %s (%v); leaving trial state untouched", r.Seq, stage, cause)
+	m.trialMu.Lock()
 	m.mu.Lock()
 	if m.report != nil && m.report.Seq == r.Seq && m.report.State == proto.UpgradeStateUpgrading {
 		m.report = nil
 	}
 	m.mu.Unlock()
+	m.trialMu.Unlock()
 }
 
 // failOffer records a failed attempt as a rolled-back marker (persisted so
@@ -484,6 +512,7 @@ func (m *Manager) cancelOffer(r *proto.Release, stage string, cause error) {
 func (m *Manager) failOffer(r *proto.Release, reason string, cause error) {
 	m.logf("release seq=%d failed: reason=%s: %v", r.Seq, reason, cause)
 	rb := &Record{Seq: r.Seq, RolledBack: r.BuildSHA, Reason: reason}
+	m.trialMu.Lock()
 	if err := WriteRecordAtomic(m.layout().Trial(), rb); err != nil {
 		m.logf("persist rolled-back trial: %v", err)
 	}
@@ -492,6 +521,7 @@ func (m *Manager) failOffer(r *proto.Release, reason string, cause error) {
 	m.report = &proto.Upgrade{Seq: r.Seq, State: proto.UpgradeStateRolledBack,
 		BuildSHA: r.BuildSHA, Reason: reason}
 	m.mu.Unlock()
+	m.trialMu.Unlock()
 }
 
 // AfterRun applies the "non-zero exit before the first signed beat"
@@ -504,6 +534,8 @@ func (m *Manager) AfterRun(exitCode int) (int, bool) {
 	if c, ok := m.ExitCode(); ok {
 		return c, true // no-beat watchdog already rolled back and requested exit
 	}
+	m.trialMu.Lock()
+	defer m.trialMu.Unlock()
 	m.mu.Lock()
 	trialBuild := m.trial != nil && m.trial.To != "" &&
 		proto.BuildSHASame(m.trial.To, m.cfg.CurrentSHA) && !m.beatConfirmedOnce()

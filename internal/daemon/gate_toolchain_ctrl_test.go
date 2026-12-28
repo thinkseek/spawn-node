@@ -825,3 +825,93 @@ func TestGateToolchainDeepProbeAndDriftDuringFailedUpgrade(t *testing.T) {
 		}
 	})
 }
+
+func TestGateToolchainSameVersionRepairDeferredWhileBusy(t *testing.T) {
+	root, tcDir := t.TempDir(), filepath.Join(t.TempDir(), "tc")
+	_, sha := makeGateToolchainTarGz(t, "v1-busy")
+	var calls atomic.Int32
+	var busy atomic.Bool
+	c := newGateToolchainController(gateToolchainCtrlOptions{
+		Root: root, InstallDir: tcDir,
+		Ensure: func(_ context.Context, sp gatetoolchain.Spec, _ gatetoolchain.Options) (gatetoolchain.Status, error) {
+			calls.Add(1)
+			return gatetoolchain.Status{Ready: true, Version: sp.Version, Dir: tcDir, ActiveDir: filepath.Join(tcDir, "current"), ProbeSHA256: tcProbeHex}, nil
+		},
+		Probe: func(context.Context, string) (gatetoolchain.ProbeResult, error) {
+			return gatetoolchain.ProbeResult{ProbeSHA256: tcProbeHex}, nil
+		},
+		QuickInspect: func(sp gatetoolchain.Spec, _ string) *gatetoolchain.InspectReport {
+			return &gatetoolchain.InspectReport{Version: sp.Version, Issues: []string{"drift"}}
+		},
+		IsBusy: busy.Load, ProbeInterval: time.Hour,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() { c.Run(ctx); close(runDone) }()
+	t.Cleanup(func() { cancel(); <-runDone })
+	offer := proto.GateToolchainOffer{Seq: 1, Version: "v1-busy", URL: "https://example.test/v1.tar.gz", SHA256: sha, Size: 1}
+	c.OnOffer(ctx, offer)
+	eventually(t, 5*time.Second, "seq 1 ready", func() bool {
+		b := c.Beat()
+		return b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 1
+	})
+	busy.Store(true)
+	offer.Seq = 2
+	c.OnOffer(ctx, offer)
+	time.Sleep(180 * time.Millisecond)
+	if calls.Load() != 1 {
+		t.Fatalf("Ensure ran while busy calls=%d", calls.Load())
+	}
+	busy.Store(false)
+	eventually(t, 5*time.Second, "deferred repair completes", func() bool {
+		b := c.Beat()
+		return calls.Load() == 2 && b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 2
+	})
+}
+
+func TestGateToolchainOnOfferNeverAddsWaitGroupOnShutdown(t *testing.T) {
+	for iter := 0; iter < 20; iter++ {
+		c := newGateToolchainController(gateToolchainCtrlOptions{
+			Root: t.TempDir(), InstallDir: t.TempDir(),
+			Ensure: func(ctx context.Context, _ gatetoolchain.Spec, _ gatetoolchain.Options) (gatetoolchain.Status, error) {
+				<-ctx.Done()
+				return gatetoolchain.Status{}, ctx.Err()
+			},
+			Probe: func(context.Context, string) (gatetoolchain.ProbeResult, error) {
+				return gatetoolchain.ProbeResult{ProbeSHA256: tcProbeHex}, nil
+			},
+			ProbeInterval: time.Hour,
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { c.Run(ctx); close(done) }()
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(w int) {
+				defer wg.Done()
+				for seq := uint64(1); ; seq++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					c.OnOffer(ctx, proto.GateToolchainOffer{Seq: seq + uint64(w)*100000, Version: "v1-shutdown", URL: "https://example.test/a.tar.gz", SHA256: tcProbeHex, Size: 1})
+				}
+			}(w)
+		}
+		time.Sleep(2 * time.Millisecond)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			close(stop)
+			wg.Wait()
+			t.Fatalf("Run did not shut down")
+		}
+		close(stop)
+		wg.Wait()
+		c.OnOffer(context.Background(), proto.GateToolchainOffer{Seq: 999999, Version: "v1-shutdown", URL: "https://example.test/a.tar.gz", SHA256: tcProbeHex, Size: 1})
+	}
+}

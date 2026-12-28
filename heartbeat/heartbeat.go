@@ -46,6 +46,12 @@ type Runner interface {
 	Start(g *proto.Grant, resultDir string) (leases.Job, error)
 }
 
+// ContextRunner is an optional Runner extension whose StartContext receives
+// the current cycle context so slow provisioning stays bounded/cancellable.
+type ContextRunner interface {
+	StartContext(ctx context.Context, g *proto.Grant, resultDir string) (leases.Job, error)
+}
+
 // ErrRefused, wrapped in a Runner's error, refuses a grant locally (the
 // second lock: a cost that does not fit, a kind this node does not run).
 // The lease is not recorded; the next beat does not list it and the ledger
@@ -1046,7 +1052,7 @@ func (l *Loop) beat(ctx context.Context, edge string) outcome {
 	if res.Status != 200 {
 		return l.refusal("/node/v1/heartbeat", res.Status, ack, res.Body)
 	}
-	l.applyAck(ack, sent)
+	l.applyAck(ctx, ack, sent)
 	if wasDraining {
 		l.markDrainBeatSent()
 	}
@@ -1076,7 +1082,7 @@ func (l *Loop) beat(ctx context.Context, edge string) outcome {
 	return outcome{kind: beatOK}
 }
 
-func (l *Loop) applyAck(ack *proto.Ack, sent time.Time) {
+func (l *Loop) applyAck(ctx context.Context, ack *proto.Ack, sent time.Time) {
 	l.mu.Lock()
 	if ack.NextBeatMs > 0 {
 		nb := time.Duration(ack.NextBeatMs) * time.Millisecond
@@ -1114,6 +1120,13 @@ func (l *Loop) applyAck(ack *proto.Ack, sent time.Time) {
 	if ack.Drain {
 		l.cfg.Leases.RequestDrain(sent.Add(l.cfg.DrainTimeout))
 	}
+	// Grant admission may provision slowly (Keep lease RPC, etc.): release
+	// cycleMu while starting jobs so reloads/GC/Between never block behind
+	// Runner.Start. The cycle reacquires it before returning.
+	if len(ack.Grants) > 0 {
+		l.cycleMu.Unlock()
+		defer l.cycleMu.Lock()
+	}
 	// The pre-claim check: readiness again, now, since room or memory may
 	// have gone between the beat and its answer.
 	var unready []proto.UnreadyReason
@@ -1134,7 +1147,7 @@ func (l *Loop) applyAck(ack *proto.Ack, sent time.Time) {
 			l.cfg.Logf("heartbeat: grant not accepted: unready (%s)", joinReasons(unready))
 			continue
 		}
-		if l.acceptGrant(sg, sent, ttl) {
+		if l.acceptGrant(ctx, sg, sent, ttl) {
 			accepted++
 		}
 	}
@@ -1151,7 +1164,7 @@ func joinReasons(rs []proto.UnreadyReason) string {
 	return strings.Join(s, ", ")
 }
 
-func (l *Loop) acceptGrant(sg proto.SignedGrant, sent time.Time, ttl time.Duration) bool {
+func (l *Loop) acceptGrant(ctx context.Context, sg proto.SignedGrant, sent time.Time, ttl time.Duration) bool {
 	g, _, err := proto.VerifyGrant(l.cfg.Primary, sg, l.nodeID, l.tsMs())
 	if err != nil {
 		l.cfg.Logf("heartbeat: grant refused: %v", err)
@@ -1166,7 +1179,12 @@ func (l *Loop) acceptGrant(sg proto.SignedGrant, sent time.Time, ttl time.Durati
 		return false
 	}
 	dir := l.cfg.Leases.ResultDir(g.JobID, g.LeaseEpoch)
-	job, err := l.cfg.Runner.Start(g, dir)
+	var job leases.Job
+	if cr, ok := l.cfg.Runner.(ContextRunner); ok {
+		job, err = cr.StartContext(ctx, g, dir)
+	} else {
+		job, err = l.cfg.Runner.Start(g, dir)
+	}
 	if errors.Is(err, ErrRefused) {
 		l.cfg.Logf("heartbeat: grant %s@%d: %v", g.JobID, g.LeaseEpoch, err)
 		return false
