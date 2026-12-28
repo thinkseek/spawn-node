@@ -253,18 +253,18 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 		h.mu.Lock()
 		wasReady := h.readySeen
 		h.readySeen = true
-		if !wasReady {
+		// Keep latestID/latestTsMs anchored to consumed events so a drop during
+		// replay or before a resync frame never skips unconsumed events.
+		if h.latestID == 0 {
 			if msg.Replayed == 0 {
 				h.ringBaseID = msg.LatestID
+				h.latestID = msg.LatestID
+				if msg.RecordedAtMs > h.latestTsMs {
+					h.latestTsMs = msg.RecordedAtMs
+				}
 			} else if msg.Replayed >= 500 {
 				h.tailTruncated = true
 			}
-		}
-		if msg.LatestID > h.latestID {
-			h.latestID = msg.LatestID
-		}
-		if msg.RecordedAtMs > h.latestTsMs {
-			h.latestTsMs = msg.RecordedAtMs
 		}
 		h.mu.Unlock()
 		if !wasReady {
@@ -272,14 +272,8 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 		}
 
 	case "hb":
-		h.mu.Lock()
-		if msg.LatestID > h.latestID {
-			h.latestID = msg.LatestID
-		}
-		if msg.RecordedAtMs > h.latestTsMs {
-			h.latestTsMs = msg.RecordedAtMs
-		}
-		h.mu.Unlock()
+		// Keepalive only: never advance the reconnect cursor past events that
+		// have actually been consumed (event, resync, or empty-replay ready).
 
 	case "event":
 		if h.cache != nil {

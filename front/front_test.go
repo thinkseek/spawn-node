@@ -277,6 +277,101 @@ func TestStreamHubRingRollbackGapsAndSlowConsumer(t *testing.T) {
 	}
 }
 
+func TestStreamHubReconnectDoesNotSkipUnconsumedReplay(t *testing.T) {
+	var mu sync.Mutex
+	var queries []string
+	attempt := 0
+	secondDone := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempt++
+		n := attempt
+		queries = append(queries, r.URL.RawQuery)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fl, _ := w.(http.Flusher)
+		switch n {
+		case 1:
+			// Upstream announces latest_id=43 with 3 replay lines, then drops after event 41.
+			_, _ = io.WriteString(w, `{"type":"ready","latest_id":43,"recorded_at_ms":430,"replayed":3}`+"\n")
+			_, _ = io.WriteString(w, `{"type":"event","id":41,"event_name":"TurnCompleted","recorded_at_ms":410}`+"\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		case 2:
+			// Must reconnect at after=41&after_ts=410 (never after=43).
+			_, _ = io.WriteString(w, `{"type":"ready","latest_id":43,"recorded_at_ms":430,"replayed":2}`+"\n")
+			_, _ = io.WriteString(w, `{"type":"event","id":42,"event_name":"TurnCompleted","recorded_at_ms":420}`+"\n")
+			_, _ = io.WriteString(w, `{"type":"event","id":43,"event_name":"TurnCompleted","recorded_at_ms":430}`+"\n")
+			// Keepalive hb and a subsequent reconnect ready with replayed=0 must not jump past 43.
+			_, _ = io.WriteString(w, `{"type":"hb","latest_id":99,"recorded_at_ms":990}`+"\n")
+			if fl != nil {
+				fl.Flush()
+			}
+		default:
+			_, _ = io.WriteString(w, `{"type":"ready","latest_id":9000,"recorded_at_ms":9000,"replayed":0}`+"\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			if n == 3 {
+				close(secondDone)
+			}
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, srv.Listener.Addr().String())
+		},
+	}
+	hub := NewStreamHub(tr, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		hub.Run(ctx)
+	}()
+
+	select {
+	case <-secondDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for reconnect attempts")
+	}
+	// Let the hub finish ingesting attempt 3's ready frame.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	<-done
+
+	mu.Lock()
+	gotQueries := append([]string(nil), queries...)
+	mu.Unlock()
+	if len(gotQueries) < 3 {
+		t.Fatalf("got queries %v, want >= 3", gotQueries)
+	}
+	if gotQueries[0] != "tail=500" || gotQueries[1] != "after=41&after_ts=410" || gotQueries[2] != "after=43&after_ts=430" {
+		t.Fatalf("reconnect queries = %v, want [tail=500 after=41&after_ts=410 after=43&after_ts=430]", gotQueries)
+	}
+
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.latestID != 43 || hub.latestTsMs != 430 {
+		t.Fatalf("cursor jumped prematurely: latestID=%d latestTsMs=%d, want 43/430", hub.latestID, hub.latestTsMs)
+	}
+	var gotIDs []uint64
+	for i := 0; i < hub.ringCount; i++ {
+		gotIDs = append(gotIDs, hub.ring[(hub.ringStart+i)%len(hub.ring)].ID)
+	}
+	if !reflect.DeepEqual(gotIDs, []uint64{41, 42, 43}) {
+		t.Fatalf("ring event IDs = %v, want [41 42 43]", gotIDs)
+	}
+}
+
 func TestEdgeHTTPIntegrationWithMockUDSCore(t *testing.T) {
 	sock := shortTempSock(t, "core.sock")
 	ln, err := net.Listen("unix", sock)

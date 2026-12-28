@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,8 +55,7 @@ func (e *Executor) PrepareHandover(reason, nodeID, bootID string) (*hotreload.Ma
 	e.mu.Unlock()
 
 	e.adoptMu.Lock()
-	e.handoverSeq++
-	seq := e.handoverSeq
+	seq := e.handoverSeq + 1
 	e.adoptMu.Unlock()
 
 	now := e.cfg.Now().UnixMilli()
@@ -78,13 +78,13 @@ func (e *Executor) PrepareHandover(reason, nodeID, bootID string) (*hotreload.Ma
 
 	if e.cfg.HandoverPath != "" {
 		if err := hotreload.WriteManifest(e.cfg.HandoverPath, m); err != nil {
-			e.adoptMu.Lock()
-			e.handingOver = false
-			e.adoptMu.Unlock()
-			return m, fmt.Errorf("write handover manifest: %w", err)
+			return nil, fmt.Errorf("write handover manifest: %w", err)
 		}
 	}
 	e.adoptMu.Lock()
+	if seq > e.handoverSeq {
+		e.handoverSeq = seq
+	}
 	e.handingOver = true
 	e.adoptMu.Unlock()
 	e.cfg.Logf("hot-reload: handover seq=%d reason=%s persisted %d detached session(s)",
@@ -140,6 +140,7 @@ func (j *Job) handoverSession(e *Executor) hotreload.Session {
 		s.SnapshotDir = snapDir
 		s.Tier = st.ask.Tier.String()
 		s.ScratchMB = st.ask.MB
+		s.ScratchRoot = st.root
 	}
 	if !j.started.IsZero() {
 		s.StartedAtMs = j.started.UnixMilli()
@@ -202,11 +203,13 @@ func (e *Executor) Adopt(ctx context.Context, held map[proto.JobEpoch]bool) (*ho
 
 	panes := []hotreload.LivePane{}
 	client, _ := e.herdrClient()
+	var listErr error
 	if lister, ok := client.(LabeledLister); ok {
 		lctx, cancel := context.WithTimeout(ctx, HerdrListTimeout)
 		listed, err := lister.ListTerminalLabels(lctx)
 		cancel()
 		if err != nil {
+			listErr = err
 			e.cfg.Logf("adopt: list spawn-hc panes: %v", err)
 		} else {
 			listingOK = true
@@ -226,6 +229,12 @@ func (e *Executor) Adopt(ctx context.Context, held map[proto.JobEpoch]bool) (*ho
 				panes = append(panes, lp)
 			}
 		}
+	}
+	if manifest != nil && len(manifest.Sessions) > 0 && !listingOK {
+		if listErr == nil {
+			listErr = errors.New("herdr client does not support terminal label listing")
+		}
+		return nil, fmt.Errorf("list spawn-hc panes for %d handover session(s): %w", len(manifest.Sessions), listErr)
 	}
 
 	cursors := map[string]hotreload.Cursor{}
@@ -251,15 +260,21 @@ func (e *Executor) Adopt(ctx context.Context, held map[proto.JobEpoch]bool) (*ho
 	e.adoptMu.Unlock()
 
 	// Genuine re-attachment: real Jobs in e.live with the observation loop
-	// and checkpoint worker running. A failure to attach one session is
-	// logged (the report still names it); the others proceed.
+	// and checkpoint worker running. Fail closed before removing the
+	// handover manifest if any attachment fails so recovery state and live
+	// job directories are preserved.
 	all := make([]hotreload.AdoptedSession, 0, rep.AdoptedCount())
 	all = append(all, rep.Adopted...)
 	all = append(all, rep.Discovered...)
+	var attachErrs []error
 	for _, a := range all {
 		if err := e.attachAdoptedJob(client, a); err != nil {
 			e.cfg.Logf("adopt: attach %s@%d (%s): %v", a.JobID, a.LeaseEpoch, a.PaneAddress, err)
+			attachErrs = append(attachErrs, fmt.Errorf("attach %s@%d (%s): %w", a.JobID, a.LeaseEpoch, a.PaneAddress, err))
 		}
+	}
+	if len(attachErrs) > 0 {
+		return rep, errors.Join(attachErrs...)
 	}
 
 	// A successfully planned manifest is consumed: the launches file and
@@ -304,16 +319,18 @@ func (e *Executor) attachAdoptedJob(client HerdrAPI, a hotreload.AdoptedSession)
 	if err != nil {
 		return err
 	}
+	if a.ResultDir != "" {
+		if err := os.MkdirAll(a.ResultDir, 0o700); err != nil {
+			return fmt.Errorf("create adopted result dir: %w", err)
+		}
+	}
 	localTerm := a.CursorTerminal
 	if !proto.ValidNodeLocalTerminal(localTerm) {
 		localTerm = LocalTerminalName(a.JobID)
 	}
-	ask := tiers.Ask{Tier: tiers.L1}
-	if a.Tier == tiers.L0.String() {
+	ask := tiers.Ask{Tier: tiers.L1, MB: a.ScratchMB}
+	if a.Tier == tiers.L0.String() && a.ScratchMB > 0 {
 		ask.Tier = tiers.L0
-		ask.MB = a.ScratchMB
-	} else if a.ScratchMB > 0 {
-		ask.MB = a.ScratchMB
 	}
 	agyHome := strings.TrimSpace(a.AgyHome)
 	if agyHome == "" && agyEngine(in.Engine) {
@@ -399,6 +416,26 @@ func (e *Executor) attachAdoptedJob(client HerdrAPI, a hotreload.AdoptedSession)
 		tailer := agentobs.NewSessionTailer(st.tailDir, st.session, j.usageKey)
 		tailer.SeekOffset(seek)
 		st.tailer = tailer
+	}
+	// Restore scratch tier reservation and watchdog registration matching
+	// runtime2 admission/forget so L0/L1 capacity cannot be double-booked
+	// while the adopted pane lives.
+	id := a.JobID + "." + strconv.FormatUint(a.LeaseEpoch, 10)
+	if t := e.cfg.Tiers; t != nil && (ask.MB > 0 || a.JobDir != "" || len(t.Roots()) > 0) {
+		root := a.ScratchRoot
+		if root == "" && a.JobDir != "" {
+			root = t.RootForPath(a.JobDir)
+		}
+		lease := t.ForceHold(id, ask, root)
+		st.reserved = true
+		st.root = lease.Root
+	}
+	if e.cfg.Watchdog != nil && ask.MB > 0 {
+		var charge int64
+		if ask.Tier == tiers.L0 {
+			charge = ask.MB << 20
+		}
+		e.cfg.Watchdog.Watch(id, charge, j.Cancel)
 	}
 	// Re-account the charges the surviving turn holds (mirrors newJob's
 	// registration); forget releases them when the adopted turn settles.

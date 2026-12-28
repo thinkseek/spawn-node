@@ -102,10 +102,12 @@ type Session struct {
 	// ResultDir is the lease result directory the adopted Job writes meta/log
 	// into (leases.Manager.ResultDir).
 	ResultDir string `json:"result_dir,omitempty"`
-	// Tier and ScratchMB reconstruct the runtime-2 tier ask for cleanup and
+	// Tier, ScratchMB and ScratchRoot reconstruct the runtime-2 tier ask
+	// and pinned L1 root for reservation restoration, cleanup and
 	// checkpoint path resolution.
-	Tier      string `json:"tier,omitempty"`
-	ScratchMB int64  `json:"scratch_mb,omitempty"`
+	Tier        string `json:"tier,omitempty"`
+	ScratchMB   int64  `json:"scratch_mb,omitempty"`
+	ScratchRoot string `json:"scratch_root,omitempty"`
 	// Charges are the reserved capacity costs (e.g. agent_claude:1) the
 	// adopting executor re-accounts so new grants never over-admit.
 	Charges map[string]int64 `json:"charges,omitempty"`
