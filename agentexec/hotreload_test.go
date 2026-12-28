@@ -282,6 +282,20 @@ func TestAdoptFailsClosedWhenListTerminalLabelsFails(t *testing.T) {
 	}
 }
 
+func TestAdoptFailsClosedOnHeldLeaseWithoutManifestWhenListingFails(t *testing.T) {
+	missingManifest := filepath.Join(t.TempDir(), "absent-handover.json")
+	api := &failingListHerdr{
+		detachedHerdr: newDetachedHerdr(false, nil),
+		err:           errors.New("spawn-hc temporarily unavailable"),
+	}
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.HandoverPath = missingManifest })
+
+	rep, err := exec.Adopt(context.Background(), map[proto.JobEpoch]bool{{JobID: "agent-held01", LeaseEpoch: 1}: true})
+	if err == nil || !strings.Contains(err.Error(), "list spawn-hc panes") {
+		t.Fatalf("Adopt = (%+v, %v), want list spawn-hc panes error", rep, err)
+	}
+}
+
 func TestAdoptRecreatesMissingResultDirAndWritesResult(t *testing.T) {
 	dir := t.TempDir()
 	resultDir := filepath.Join(dir, "results", "agent-adopt01.3")

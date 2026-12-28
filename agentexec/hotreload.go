@@ -232,11 +232,16 @@ func (e *Executor) Adopt(ctx context.Context, held map[proto.JobEpoch]bool) (*ho
 			}
 		}
 	}
-	if manifest != nil && len(manifest.Sessions) > 0 && !listingOK {
+	manifestSessions := 0
+	if manifest != nil {
+		manifestSessions = len(manifest.Sessions)
+	}
+	if !listingOK && (len(held) > 0 || manifestSessions > 0) {
 		if listErr == nil {
 			listErr = errors.New("herdr client does not support terminal label listing")
 		}
-		return nil, fmt.Errorf("list spawn-hc panes for %d handover session(s): %w", len(manifest.Sessions), listErr)
+		sessCount := max(len(held), manifestSessions)
+		return nil, fmt.Errorf("list spawn-hc panes for %d handover/held session(s): %w", sessCount, listErr)
 	}
 
 	cursors := map[string]hotreload.Cursor{}
