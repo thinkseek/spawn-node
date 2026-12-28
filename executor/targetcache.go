@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/internal/targetcache"
 	"github.com/thinkseek/spawn-node/mirror"
 	"github.com/thinkseek/spawn-node/sandbox"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -187,8 +189,27 @@ func (p *gatePrewarm) exec(r prewarmReq) error {
 		return err
 	}
 	defer targetcache.RemoveTreeForced(stage)
-	argv := []string{bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid", "--unshare-net", "--die-with-parent", "--new-session", "--clearenv"}
-	for _, m := range p.prewarmMasks(work, r.rustup, r.cargoHome) {
+	argv, err := p.prewarmArgv(bwrap, work, empty, emptyDir, path, r.rustup, r.cargoHome)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Env = []string{}
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("cargo test: %w", err)
+	}
+	if err := targetcache.Prepare3pRO(filepath.Join(ws, "target"), stage, ws); err != nil {
+		return err
+	}
+	_, err = targetcache.CommitStaged(root, r.key, stage)
+	return err
+}
+func (p *gatePrewarm) prewarmArgv(bwrap, work, empty, emptyDir, path, rustup, cargoHome string) ([]string, error) {
+	argv := []string{bwrap, "--ro-bind", "/", "/", "--dev", "/dev",
+		"--ro-bind", emptyDir, "/dev/shm", "--remount-ro", "/dev",
+		"--proc", "/proc", "--unshare-pid", "--unshare-ipc", "--unshare-net",
+		"--die-with-parent", "--new-session", "--clearenv"}
+	for _, m := range p.prewarmMasks(work, rustup, cargoHome) {
 		fi, err := os.Lstat(m)
 		if err != nil || fi.Mode()&os.ModeSymlink != 0 {
 			continue
@@ -201,19 +222,19 @@ func (p *gatePrewarm) exec(r prewarmReq) error {
 	}
 	argv = append(argv, "--bind", work, work, "--bind", filepath.Join(work, "tmp"), "/tmp", "--dir", "/tmp/cargo-home")
 	for _, name := range []string{"registry", "git"} {
-		src := filepath.Join(r.cargoHome, name)
+		src := filepath.Join(cargoHome, name)
 		if fi, err := os.Stat(src); err == nil && fi.IsDir() {
 			argv = append(argv, "--ro-bind", src, "/tmp/cargo-home/"+name)
 		}
 	}
-	src := filepath.Join(r.cargoHome, "config.toml")
+	src := filepath.Join(cargoHome, "config.toml")
 	if fi, err := os.Stat(src); err == nil && fi.Mode().IsRegular() {
 		argv = append(argv, "--ro-bind", src, "/tmp/cargo-home/config.toml")
 	}
 	cores := max(p.e.cfg.Cores, runtime.NumCPU())
-	env := []string{"HOME=" + filepath.Join(work, "home"), "PATH=" + path, "TMPDIR=" + filepath.Join(work, "tmp"), "CARGO_HOME=/tmp/cargo-home", "CARGO_NET_OFFLINE=true", "RUSTUP_HOME=" + r.rustup, "LANG=C.UTF-8", "CARGO_BUILD_JOBS=" + strconv.Itoa(min(max(cores/4, 2), 16))}
+	env := []string{"HOME=" + filepath.Join(work, "home"), "PATH=" + path, "TMPDIR=" + filepath.Join(work, "tmp"), "CARGO_HOME=/tmp/cargo-home", "CARGO_NET_OFFLINE=true", "RUSTUP_HOME=" + rustup, "LANG=C.UTF-8", "CARGO_BUILD_JOBS=" + strconv.Itoa(min(max(cores/4, 2), 16))}
 	if sandbox.CheckZeroDatabaseEnv(env) != nil {
-		return errors.New("targetcache: forbidden database environment")
+		return nil, errors.New("targetcache: forbidden database environment")
 	}
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
@@ -221,31 +242,99 @@ func (p *gatePrewarm) exec(r prewarmReq) error {
 			argv = append(argv, "--setenv", k, v)
 		}
 	}
-	argv = append(argv, "--chdir", ws, "--", "cargo", "test", "--workspace", "--no-run", "--locked")
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Env = []string{}
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("cargo test: %w", err)
-	}
-	if err := targetcache.Prepare3pRO(filepath.Join(ws, "target"), stage, ws); err != nil {
-		return err
-	}
-	_, err = targetcache.CommitStaged(root, r.key, stage)
-	return err
+	return append(argv, "--chdir", filepath.Join(work, "ws"), "--", "cargo", "test", "--workspace", "--no-run", "--locked"), nil
 }
+
 func (p *gatePrewarm) prewarmMasks(work, rustup, cargoHome string) []string {
 	cfg := p.e.cfg
 	var extra []string
 	if cfg.ExtraMasks != nil {
 		extra = cfg.ExtraMasks()
 	}
-	cands := append(append([]string{cfg.StateDir, cfg.AgentWorkRoot}, cfg.ForbidReadable...), gateSensitiveMasks(cfg.Home, os.Environ(), cfg.HerdrSocket, extra)...)
+	env := os.Environ()
+	sensitive := append([]string{cfg.StateDir, cfg.AgentWorkRoot}, cfg.ForbidReadable...)
+	sensitive = append(sensitive, gateSensitiveMasks(cfg.Home, env, cfg.HerdrSocket, extra)...)
+	sensitive = append(sensitive, agentexec.KeepMaskDirs(os.Getenv("SPAWN_KEEP_AGENT_SOCKET"), cfg.Home, env)...)
+	optional := gateOptionalMasks(env)
 	protects := maskForms([]string{work, rustup, cargoHome})
+	seen := map[string]bool{}
 	var out []string
-	for _, m := range maskForms(cands) {
-		if m != "/" && !slices.ContainsFunc(protects, func(pr string) bool { return pr != "" && sandbox.WithinDir(m, pr) }) {
+	add := func(m string) {
+		if m != "" && m != "/" && !seen[m] {
+			seen[m] = true
 			out = append(out, m)
 		}
 	}
-	return out
+	var addSiblings func(dir string, depth int)
+	addSiblings = func(dir string, depth int) {
+		if depth > 64 {
+			return
+		}
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, e := range ents {
+			child := filepath.Join(dir, e.Name())
+			fi, err := os.Lstat(child)
+			if err != nil {
+				continue
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				// Mask what the link resolves to: a masked target left
+				// the sibling reachable through its symlink.
+				real, rerr := filepath.EvalSymlinks(child)
+				if rerr != nil || real == "" {
+					continue
+				}
+				rfi, rerr := os.Lstat(real)
+				if rerr != nil || rfi.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				child, fi = real, rfi
+			}
+			if slices.ContainsFunc(protects, func(pr string) bool { return pr != "" && pr == child }) {
+				continue
+			}
+			if slices.ContainsFunc(protects, func(pr string) bool { return pr != "" && sandbox.WithinDir(child, pr) }) {
+				if fi.IsDir() {
+					addSiblings(child, depth+1)
+				}
+				continue
+			}
+			add(child)
+		}
+	}
+	process := func(cands []string, expandAncestor bool) {
+		for _, m := range maskForms(cands) {
+			if m == "" || m == "/" {
+				continue
+			}
+			if slices.ContainsFunc(protects, func(pr string) bool { return pr != "" && sandbox.WithinDir(pr, m) }) {
+				continue
+			}
+			if slices.ContainsFunc(protects, func(pr string) bool { return pr != "" && sandbox.WithinDir(m, pr) }) {
+				if expandAncestor {
+					addSiblings(m, 0)
+				}
+				continue
+			}
+			add(m)
+		}
+	}
+	process(sensitive, true)
+	process(optional, false)
+	sort.Slice(out, func(i, j int) bool {
+		if len(out[i]) != len(out[j]) {
+			return len(out[i]) < len(out[j])
+		}
+		return out[i] < out[j]
+	})
+	var pruned []string
+	for _, m := range out {
+		if !slices.ContainsFunc(pruned, func(q string) bool { return sandbox.WithinDir(q, m) }) {
+			pruned = append(pruned, m)
+		}
+	}
+	return pruned
 }

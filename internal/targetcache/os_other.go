@@ -4,8 +4,43 @@ package targetcache
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 )
+
+func checkStageDir(stageDir string) error {
+	if stageDir == "" || filepath.Clean(stageDir) != stageDir || stageDir == "/" || stageDir == "." {
+		return fmt.Errorf("targetcache: invalid stage path %q", stageDir)
+	}
+	cur := ""
+	for _, c := range strings.Split(strings.TrimPrefix(stageDir, "/"), "/") {
+		if c == "" {
+			continue
+		}
+		if c == "." || c == ".." {
+			return fmt.Errorf("targetcache: unsafe stage path %q", stageDir)
+		}
+		if cur == "" {
+			if filepath.IsAbs(stageDir) {
+				cur = string(filepath.Separator) + c
+			} else {
+				cur = c
+			}
+		} else {
+			cur = filepath.Join(cur, c)
+		}
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return fmt.Errorf("targetcache: unsafe stage path %q: %w", stageDir, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("targetcache: stage path %q is not a real directory", stageDir)
+		}
+	}
+	return nil
+}
 
 func openNoFollowRead(path string) (*os.File, error) { return os.Open(path) }
 func openLockNoFollow(path string, exclusive bool) (*os.File, error) {

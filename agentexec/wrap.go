@@ -457,11 +457,7 @@ func (o WrapOptions) saveHandoff(ctx context.Context, ws *workspace, h Handoff) 
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(o.Out, HandoffFile+".part")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Join(o.Out, HandoffFile))
+	return writeOutAtomic(filepath.Join(o.Out, HandoffFile), b, 0o600)
 }
 
 // SpawnHandoffPath is the engine's handoff in the workspace, the one file
@@ -565,7 +561,33 @@ func saveReport(b []byte, dst string) error {
 	}
 	b = []byte(strings.ToValidUTF8(string(b), "")) // only ever shrinks
 	b = bytes.ReplaceAll(b, []byte{0}, nil)        // so does this
-	return os.WriteFile(dst, b, 0o600)
+	return writeOutAtomic(dst, b, 0o600)
+}
+
+// writeOutAtomic writes b through a fresh exclusive temp file in dst's
+// directory, then renames it over dst. A pre-planted FIFO or symlink in
+// the agent-writable out directory is replaced, never opened (so it can
+// neither block nor redirect the write to a host file).
+func writeOutAtomic(dst string, b []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(dst), ".out-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, werr := f.Write(b)
+	if werr == nil {
+		werr = f.Chmod(perm)
+	}
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Rename(tmp, dst)
+	}
+	if werr != nil {
+		_ = os.Remove(tmp)
+	}
+	return werr
 }
 
 // readReport reads at most MaxAgentReport bytes of .spawn/report.md

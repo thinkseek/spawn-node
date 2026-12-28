@@ -298,11 +298,14 @@ func (a *Archiver) EnqueueFile(in SegmentInput, filePath string) error {
 		}
 		return err
 	}
-	if !fi.Mode().IsRegular() || fi.Size() == 0 {
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() == 0 {
 		return nil
 	}
-	f, err := os.Open(filePath)
+	f, _, err := openRegularAt(filePath, 0)
 	if err != nil {
+		if errors.Is(err, errNotRegular) || os.IsNotExist(err) {
+			return nil
+		}
 		return err
 	}
 	defer f.Close()

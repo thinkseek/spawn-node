@@ -1,0 +1,125 @@
+package executor
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"testing"
+)
+
+func TestPrewarmMasksCoverRuntimeAndSpawnNodeSubtrees(t *testing.T) {
+	home := t.TempDir()
+	xdg := filepath.Join(home, "xdg-runtime")
+	for _, d := range []string{
+		xdg,
+		filepath.Join(home, ".spawn-node", "state"),
+		filepath.Join(home, ".spawn-node", "cas"),
+		filepath.Join(home, ".spawn-node", "results"),
+		filepath.Join(home, ".spawn-node", "raw-archive"),
+		filepath.Join(home, ".spawn-node", "mirrors"),
+		filepath.Join(home, ".spawn-node", "target-cache", "agent"),
+		filepath.Join(home, ".spawn-node", "target-cache", "gate", ".prewarm-x"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("XDG_RUNTIME_DIR", xdg)
+	work := filepath.Join(home, ".spawn-node", "target-cache", "gate", ".prewarm-x")
+	rustup, cargo := filepath.Join(home, ".rustup"), filepath.Join(home, ".cargo")
+	e := &Executor{cfg: Config{Home: home, StateDir: filepath.Join(home, ".spawn-node", "state")}}
+	p := &gatePrewarm{e: e}
+	masks := p.prewarmMasks(work, rustup, cargo)
+	for _, want := range []string{
+		filepath.Join("/run/user", strconv.Itoa(os.Getuid())),
+		xdg,
+		filepath.Join(home, ".spawn-node", "state"),
+		filepath.Join(home, ".spawn-node", "cas"),
+		filepath.Join(home, ".spawn-node", "results"),
+		filepath.Join(home, ".spawn-node", "raw-archive"),
+		filepath.Join(home, ".spawn-node", "mirrors"),
+		filepath.Join(home, ".spawn-node", "target-cache", "agent"),
+	} {
+		if !slices.Contains(masks, want) {
+			t.Errorf("prewarmMasks missing %s: %v", want, masks)
+		}
+	}
+	if slices.Contains(masks, work) {
+		t.Errorf("prewarmMasks masks work %s", work)
+	}
+	if slices.Contains(masks, filepath.Join(home, ".spawn-node")) {
+		t.Errorf("prewarmMasks masks whole .spawn-node, hiding work: %v", masks)
+	}
+}
+
+func TestPrewarmArgvUnsharesIPCAndMasksShm(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, ".spawn-node", "target-cache", "gate")
+	work := filepath.Join(root, ".prewarm-x")
+	for _, d := range []string{
+		filepath.Join(work, "tmp"),
+		filepath.Join(work, "home"),
+		filepath.Join(work, "empty.d"),
+		filepath.Join(home, ".spawn-node", "state"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty := filepath.Join(work, "empty")
+	if err := os.WriteFile(empty, nil, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	e := &Executor{cfg: Config{Home: home, StateDir: filepath.Join(home, ".spawn-node", "state")}}
+	p := &gatePrewarm{e: e}
+	argv, err := p.prewarmArgv("bwrap", work, empty, filepath.Join(work, "empty.d"), "/usr/bin", filepath.Join(home, ".rustup"), filepath.Join(home, ".cargo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(argv, "--unshare-ipc") {
+		t.Errorf("argv lacks --unshare-ipc: %v", argv)
+	}
+	foundShm := false
+	for i := 0; i+2 < len(argv); i++ {
+		if argv[i] == "--ro-bind" && argv[i+1] == filepath.Join(work, "empty.d") && argv[i+2] == "/dev/shm" {
+			foundShm = true
+		}
+	}
+	if !foundShm {
+		t.Errorf("argv lacks read-only empty /dev/shm mask: %v", argv)
+	}
+	foundState := false
+	for i := 0; i+2 < len(argv); i++ {
+		if argv[i] == "--ro-bind" && argv[i+1] == filepath.Join(work, "empty.d") && argv[i+2] == filepath.Join(home, ".spawn-node", "state") {
+			foundState = true
+		}
+	}
+	if !foundState {
+		t.Errorf("argv lacks .spawn-node/state mask: %v", argv)
+	}
+}
+
+func TestPrewarmMasksFollowSensitiveSymlink(t *testing.T) {
+	home := t.TempDir()
+	store := filepath.Join(t.TempDir(), "cas-store")
+	if err := os.MkdirAll(store, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(store, "node-key"), []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".spawn-node", "target-cache", "gate", ".prewarm-x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(store, filepath.Join(home, ".spawn-node", "cas")); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(home, ".spawn-node", "target-cache", "gate", ".prewarm-x")
+	e := &Executor{cfg: Config{Home: home}}
+	p := &gatePrewarm{e: e}
+	masks := p.prewarmMasks(work, filepath.Join(home, ".rustup"), filepath.Join(home, ".cargo"))
+	if !slices.Contains(masks, store) {
+		t.Fatalf("prewarmMasks did not mask sensitive symlink target %s: %v", store, masks)
+	}
+}

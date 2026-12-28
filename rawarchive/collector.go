@@ -245,6 +245,11 @@ func (a *Archiver) discoverRoots() []scanRoot {
 }
 
 func (a *Archiver) scanRoot(ctx context.Context, root scanRoot, budget int) (int, bool) {
+	rh, err := os.OpenRoot(root.path)
+	if err != nil {
+		return 0, false
+	}
+	defer rh.Close()
 	enqueued := 0
 	dirty := false
 	_ = filepath.WalkDir(root.path, func(p string, d fs.DirEntry, err error) error {
@@ -281,7 +286,7 @@ func (a *Archiver) scanRoot(ctx context.Context, root scanRoot, budget int) (int
 				return nil
 			}
 		}
-		n, changed := a.syncFile(root, p, relSlash, budget-enqueued)
+		n, changed := a.syncFile(rh, root, p, relSlash, budget-enqueued)
 		enqueued += n
 		if changed {
 			dirty = true
@@ -291,9 +296,9 @@ func (a *Archiver) scanRoot(ctx context.Context, root scanRoot, budget int) (int
 	return enqueued, dirty
 }
 
-func (a *Archiver) syncFile(root scanRoot, fullPath, relSlash string, budget int) (int, bool) {
+func (a *Archiver) syncFile(rh *os.Root, root scanRoot, fullPath, relSlash string, budget int) (int, bool) {
 	fi, err := os.Lstat(fullPath)
-	if err != nil || !fi.Mode().IsRegular() {
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return 0, false
 	}
 	size := fi.Size()
@@ -313,8 +318,8 @@ func (a *Archiver) syncFile(root scanRoot, fullPath, relSlash string, budget int
 		return 0, false
 	}
 
-	f, err := os.Open(fullPath)
-	if err != nil {
+	f, ffi, err := openRegularInRoot(rh, relSlash, maxTrackedFile)
+	if err != nil || !os.SameFile(fi, ffi) {
 		return 0, false
 	}
 	defer f.Close()

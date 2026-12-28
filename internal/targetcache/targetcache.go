@@ -484,10 +484,16 @@ func collectWsHashes(depsDir string, prefixes []string, hashes map[string]bool) 
 	return nil
 }
 func CommitStaged(cacheRoot, key, stageDir string) (bool, error) {
-	defer RemoveTreeForced(stageDir)
 	if cacheRoot == "" || !validKey(key) {
 		return false, errors.New("targetcache: invalid cache root or key")
 	}
+	if err := checkStageDir(stageDir); err != nil {
+		return false, err
+	}
+	if stageHoldsCache(stageDir, cacheRoot) {
+		return false, errors.New("targetcache: stage directory holds the cache root")
+	}
+	defer RemoveTreeForced(stageDir)
 	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
 		return false, err
 	}
@@ -555,6 +561,20 @@ func lockKey(cacheRoot, key string, exclusive bool) (*os.File, bool, error) {
 	}
 	return nil, false, err
 }
+
+// stageHoldsCache reports whether stageDir is cacheRoot or an ancestor of it.
+func stageHoldsCache(stageDir, cacheRoot string) bool {
+	a, err := filepath.Abs(stageDir)
+	if err != nil {
+		return true
+	}
+	b, err := filepath.Abs(cacheRoot)
+	if err != nil {
+		return true
+	}
+	return a == b || strings.HasPrefix(b, a+string(filepath.Separator))
+}
+
 func verifyStaged(stageDir string) error {
 	if !realDir(stageDir) || !realDir(filepath.Join(stageDir, "target")) {
 		return fmt.Errorf("targetcache: invalid stage %s", stageDir)

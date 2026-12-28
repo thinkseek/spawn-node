@@ -509,7 +509,7 @@ func defaultReadAgentTail(claudeFn func(string) string) func(agent, cwd string) 
 }
 
 func codexMatchesCwd(path, cwd string) bool {
-	f, err := os.Open(path)
+	f, _, err := openRegularPinned(path)
 	if err != nil {
 		return false
 	}
@@ -526,15 +526,15 @@ func readFileTailIfFresh(path string, maxAge time.Duration) string {
 }
 func readFileTail(path string, maxAge time.Duration, limit int64) string {
 	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() || (maxAge > 0 && time.Since(fi.ModTime()) > maxAge) {
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || (maxAge > 0 && time.Since(fi.ModTime()) > maxAge) {
 		return ""
 	}
-	f, err := os.Open(path)
+	f, ffi, err := openRegularPinned(path)
 	if err != nil {
 		return ""
 	}
 	defer f.Close()
-	if fi.Size() > limit {
+	if ffi.Size() > limit {
 		_, _ = f.Seek(-limit, io.SeekEnd)
 	}
 	raw, _ := io.ReadAll(io.LimitReader(f, limit))

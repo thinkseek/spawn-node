@@ -838,10 +838,10 @@ func (j *Job) run() {
 			j.r2.tailer.Close() // no poll after the run's last
 		}
 		settled := j.ensureSettled()
-		if j.r2 != nil {
-			j.e.commitTargetSeed(OutDir(j.r2.dir))
-		}
 		if settled {
+			if j.r2 != nil {
+				j.commitTargetSeed()
+			}
 			j.e.forget(j)
 			j.r2Done()
 		} else {

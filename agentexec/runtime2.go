@@ -176,6 +176,8 @@ type r2 struct {
 	// snapshotDir is the materialized snapshot_digest workspace staged
 	// under the job directory for crash-safe resume ("": no snapshot).
 	snapshotDir string
+	// toolchainID is the toolchain channel the launch's target cache key uses.
+	toolchainID string
 	// pending are usage lines read but not queued yet (the terminal's
 	// queue full of usage, perhaps another job's): queued first, in order.
 	pending []agentobs.UsageLine
@@ -633,6 +635,7 @@ func (j *Job) r2Argv(env map[string]string) ([]string, error) {
 	if j.e.cfg.ToolchainID != nil {
 		tcID = j.e.cfg.ToolchainID()
 	}
+	st.toolchainID = tcID
 	l := Launch{Ask: st.ask, Dir: st.dir, Home: st.home, HomeDev: st.pin.Dev, HomeIno: st.pin.Ino, Self: self, Mirror: mirror,
 		Base: base, Engine: j.r2EngineArgv(), Env: env, ContextDigest: contextDigest, SnapshotDir: st.snapshotDir,
 		TargetCache: j.e.cfg.TargetCache, ToolchainID: tcID}
