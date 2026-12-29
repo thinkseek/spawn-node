@@ -11,12 +11,12 @@ import (
 	"syscall"
 )
 
-// readPlainRegularRoot is the zero-dependency stdlib fallback for non-Linux
-// Unix targets (which lack syscall.Openat). It confines every step to the
-// open parent *os.Root, prevents FIFO hangs via part+"/." (O_DIRECTORY) and
-// O_NONBLOCK, and rejects escaping or stable symlinks via pre/post Lstat and
-// SameFile checks (note: Go 1.26 *os.Root still retries in-root symlinks
-// during doInRoot).
+// readPlainRegularRoot is the zero-dependency stdlib *os.Root fallback used on
+// non-Linux Unix targets (including Darwin, where Go's syscall package omits
+// Openat). It confines every step to the open parent *os.Root, prevents FIFO
+// hangs via part+"/." (O_DIRECTORY) and O_NONBLOCK, and rejects escaping or
+// stable symlinks via pre/post Lstat and SameFile checks (note: Go 1.26
+// *os.Root can still retry an in-root symlink during doInRoot).
 func readPlainRegularRoot(rootDir string, parents []string, base, path string, maxBytes int64) ([]byte, error) {
 	cur, err := os.OpenRoot(rootDir)
 	if err != nil {

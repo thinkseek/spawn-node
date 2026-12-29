@@ -366,11 +366,11 @@ func (s *Syncer) currentToolchain() string {
 
 // readPlainRegular reads a regular non-symlink file. On Linux it walks parent
 // directories and opens the leaf via kernel-atomic syscall.Openat with
-// O_NOFOLLOW so symlinks are never followed. On non-Linux Unix targets (where
-// Go's zero-dependency stdlib omits syscall.Openat), it uses
-// descriptor-relative *os.Root traversal (O_DIRECTORY/O_NONBLOCK) plus pre/post
-// Lstat and SameFile checks to confine traversal and reject symlinks and FIFOs
-// without blocking.
+// O_NOFOLLOW so symlinks are never followed. On non-Linux Unix targets this
+// implementation uses Go's zero-dependency *os.Root (O_DIRECTORY/O_NONBLOCK)
+// plus pre/post Lstat and SameFile checks to confine traversal to the open
+// parent FD, prevent FIFO hangs, and reject escaping or stable symlinks
+// (Go 1.26 *os.Root can still retry an in-root symlink during doInRoot).
 func readPlainRegular(path string, maxBytes int64) ([]byte, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
