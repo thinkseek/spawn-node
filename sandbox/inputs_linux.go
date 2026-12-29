@@ -3,10 +3,13 @@
 package sandbox
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -18,6 +21,12 @@ type stagedInputs struct {
 	items []stagedInput
 	dir   string
 	bound []string
+
+	// Test seams; nil uses the real syscall/package functions.
+	bind    func(h heldTarget, dst string) error
+	remount func(dst, statPath string) error
+	unmount func(target string, flags int) error
+	mounts  func() ([]mountEntry, error)
 }
 
 type stagedInput struct {
@@ -95,16 +104,23 @@ func (s *stagedInputs) prepare(plan *Plan) (*Plan, error) {
 		return nil, err
 	}
 	s.dir = dir
+	bind := s.bind
+	if bind == nil {
+		bind = bindHeld
+	}
 	lookup := map[string]string{}
 	for i := range s.items {
 		dst := filepath.Join(dir, strconv.Itoa(i))
-		if err := bindHeld(s.items[i].held, dst); err != nil {
+		if err := bind(s.items[i].held, dst); err != nil {
 			return nil, err
 		}
-		if err := remountReadOnly(dst, dst); err != nil {
-			return nil, err
-		}
+		// Record the bind before the read-only remount (which can fail) so a
+		// later release always unmounts it before removing s.dir and never
+		// traverses a still-mounted host CAS/source directory.
 		s.bound = append(s.bound, dst)
+		if err := s.lockStagedReadOnly(dst); err != nil {
+			return nil, err
+		}
 		lookup[s.items[i].target] = dst
 	}
 	cp := *plan
@@ -123,11 +139,100 @@ func (s *stagedInputs) prepare(plan *Plan) (*Plan, error) {
 	return &cp, nil
 }
 
+// stagedRemountTargets returns dst and every topmost mount at or below dst,
+// deepest first, so a recursive bind's writable submounts are remounted
+// read-only alongside the bind itself.
+func stagedRemountTargets(ms []mountEntry, dst string) []string {
+	clean := filepath.Clean(dst)
+	prefix := strings.TrimSuffix(clean, "/") + "/"
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range topmostMounts(ms) {
+		mp := filepath.Clean(m.MountPoint)
+		if mp == clean || strings.HasPrefix(mp, prefix) {
+			if !seen[mp] {
+				seen[mp] = true
+				out = append(out, mp)
+			}
+		}
+	}
+	if !seen[clean] {
+		out = append(out, clean)
+	}
+	sort.SliceStable(out, func(a, b int) bool {
+		da := strings.Count(out[a], "/")
+		db := strings.Count(out[b], "/")
+		if da != db {
+			return da > db
+		}
+		return len(out[a]) > len(out[b])
+	})
+	return out
+}
+
+// stagedMountWritableOn reports the first topmost mount at or below dst that
+// is still writable.
+func stagedMountWritableOn(ms []mountEntry, dst string) (string, bool) {
+	clean := filepath.Clean(dst)
+	prefix := strings.TrimSuffix(clean, "/") + "/"
+	for _, m := range topmostMounts(ms) {
+		mp := filepath.Clean(m.MountPoint)
+		if (mp == clean || strings.HasPrefix(mp, prefix)) && m.Writable {
+			return mp, true
+		}
+	}
+	return "", false
+}
+
+// lockStagedReadOnly remounts a staged bind and every submount beneath it
+// read-only (a recursive bind replicates writable submounts from the host),
+// failing closed if any target cannot be remounted or remains writable.
+func (s *stagedInputs) lockStagedReadOnly(dst string) error {
+	mounts := s.mounts
+	if mounts == nil {
+		mounts = readMountinfo
+	}
+	remount := s.remount
+	if remount == nil {
+		remount = remountReadOnly
+	}
+	ms, err := mounts()
+	if err != nil {
+		return err
+	}
+	for _, mp := range stagedRemountTargets(ms, dst) {
+		if err := remount(mp, mp); err != nil {
+			return fmt.Errorf("staged input %s read-only: %w", mp, err)
+		}
+	}
+	ms, err = mounts()
+	if err != nil {
+		return err
+	}
+	if mp, writable := stagedMountWritableOn(ms, dst); writable {
+		return fmt.Errorf("staged input %s remains writable after read-only remount", mp)
+	}
+	return nil
+}
+
 // release unmounts the staged binds, closes the held handles and removes
-// the private input directory from the slot. It is idempotent.
+// the private input directory from the slot. It is idempotent. If any
+// unmount fails (other than an already absent mount) the directory is left
+// in place: os.RemoveAll must never traverse a still-mounted bind into the
+// host CAS/source tree.
 func (s *stagedInputs) release() {
+	unmount := s.unmount
+	if unmount == nil {
+		unmount = func(target string, flags int) error {
+			return syscall.Unmount(target, flags)
+		}
+	}
+	unmountFailed := false
 	for _, d := range s.bound {
-		_ = syscall.Unmount(d, syscall.MNT_DETACH)
+		if err := unmount(d, syscall.MNT_DETACH); err != nil &&
+			!errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
+			unmountFailed = true
+		}
 	}
 	s.bound = nil
 	for _, it := range s.items {
@@ -137,7 +242,10 @@ func (s *stagedInputs) release() {
 	}
 	s.items = nil
 	if s.dir != "" {
-		_ = os.RemoveAll(s.dir)
+		dir := s.dir
 		s.dir = ""
+		if !unmountFailed {
+			_ = os.RemoveAll(dir)
+		}
 	}
 }

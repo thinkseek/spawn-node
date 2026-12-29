@@ -466,23 +466,36 @@ func isClockSkewed(tsMs, nowMs uint64) bool {
 	return nowMs-tsMs > MaxNodeClockSkewMs
 }
 
-func sourceAddress(r *http.Request) netip.Addr {
-	_, source := sourceAddresses(r)
-	return source
+// parseSourceAddr parses a bare IP, `v4:port` or `[v6]:port`, then unmaps
+// IPv4-mapped IPv6 and strips any IPv6 zone so equivalent spellings share
+// one rate-limit bucket (a zone cannot mint unlimited buckets).
+func parseSourceAddr(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return addr.Unmap().WithZone(""), true
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
+			return addr.Unmap().WithZone(""), true
+		}
+	}
+	return netip.Addr{}, false
 }
 
 // sourceAddresses returns the actual TCP peer address and the effective
 // per-source address (the last X-Forwarded-For hop only for a loopback peer).
-// Callers must always rate-limit the peer too: a loopback proxy caller can
-// otherwise rotate X-Forwarded-For to bypass per-source limits.
+// Both are normalized (no zone, IPv4-mapped unmapped). An unparseable
+// RemoteAddr fails closed to the shared invalid address and never trusts
+// X-Forwarded-For. Callers must always rate-limit the peer too: a loopback
+// proxy caller can otherwise rotate X-Forwarded-For to bypass per-source
+// limits.
 func sourceAddresses(r *http.Request) (peer, source netip.Addr) {
-	host := r.RemoteAddr
-	if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		host = h
-	}
-	peer, err := netip.ParseAddr(strings.TrimSpace(host))
-	if err != nil {
-		peer = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	peer, ok := parseSourceAddr(r.RemoteAddr)
+	if !ok {
+		return netip.Addr{}, netip.Addr{}
 	}
 	source = peer
 	if peer.IsLoopback() {
@@ -490,7 +503,7 @@ func sourceAddresses(r *http.Request) (peer, source netip.Addr) {
 		if len(xffs) > 0 {
 			lastHdr := xffs[len(xffs)-1]
 			parts := strings.Split(lastHdr, ",")
-			if cand, perr := netip.ParseAddr(strings.TrimSpace(parts[len(parts)-1])); perr == nil {
+			if cand, candOK := parseSourceAddr(parts[len(parts)-1]); candOK {
 				source = cand
 			}
 		}
