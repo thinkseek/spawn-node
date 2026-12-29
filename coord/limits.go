@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -71,4 +72,21 @@ func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
 		"error": msg,
 		"code":  code,
 	})
+}
+
+// parseWaitMs parses the optional /recv wait_ms query parameter and enforces
+// the Cairn-verified 0..=30000 ms window (absent => 0).
+func parseWaitMs(raw string) (int64, bool) {
+	if raw == "" {
+		return 0, true
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	clamped := SpawnCoordLimitsClampWaitMs(v)
+	if clamped != v {
+		return 0, false
+	}
+	return clamped, true
 }

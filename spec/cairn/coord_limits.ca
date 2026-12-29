@@ -1,0 +1,214 @@
+// Formally verified Cairn v2.0 zero-FFI admission / queue budget / TTL clamp
+// kernel for `thinkseek/spawn-node` (`coord/coord.go`, `coord/queue.go`,
+// `coord/limits.go`).
+//
+// Models the pure numeric admission and clamping decisions currently
+// hand-written in the coordinator blind relay, with closed ADTs and i64
+// overflow-free rules proved by Cairn's SMT backend (Z3 QF_LIA):
+//   1. Waiter / SSE subscriber slot admission (target cap or global cap).
+//   2. Per-peer enqueue budget admission (queue length, payload cap, byte
+//      budget) with explicit negative/overflow rejection.
+//   3. Hub-wide combined byte budget admission (offline + SSE + payload) and
+//      per-consumer byte budget admission with explicit overflow rejection.
+//   4. Envelope TTL sweep-interval clamp [50ms, 5s] (`sweepLoop`).
+//   5. Long-poll `wait_ms` clamp [0, 30000] ms (`handleRecv`).
+//   6. Queued-byte release accounting floor at zero (`releaseOfflineLocked`,
+//      `dropSSESubLocked`, `releaseSSEQueued`).
+
+unit spawn.coord_limits v1
+
+// Waiter and SSE subscriber slot admission:
+//   - RejectTargetCap when the per-target count is negative, the per-target
+//     cap is non-positive, or per_target >= cap.
+//   - RejectGlobalCap when the target is admissible but the global count is
+//     negative, the global cap is non-positive, or global >= cap.
+//   - Allow only when both counts are non-negative and strictly below caps.
+type WaiterAdmission = Allow | RejectGlobalCap | RejectTargetCap
+
+// Per-peer offline queue admission decision. `EnqueueAllow` requires all
+// counts/bytes non-negative, payload <= max_payload, queue_len < max_queue_len,
+// an overflow-free queue_bytes + payload_bytes sum, and that sum <= cap.
+type EnqueueDecision = EnqueueAllow | RejectPayloadTooLarge | RejectQueueLen | RejectByteOverflow | RejectQueueBytes
+
+// Shared byte-budget decision for hub-wide and per-consumer budgets.
+type BudgetDecision = BudgetAllow | RejectByteOverflow | RejectBudgetCap
+
+// Decide waiter / SSE subscriber admission without performing any addition on
+// the counts (so no i64 overflow is possible). Matches coord/coord.go
+// handleRecv (`len(ch.waiters[peer]) >= MaxWaitersPerPeer ||
+// waitersTotal >= MaxWaitersTotal`) and handleStream SSE caps, with negative
+// counts or non-positive caps always rejected.
+op decide_waiter_admission(
+  global_waiters: i64,
+  max_global_waiters: i64,
+  per_target_waiters: i64,
+  max_per_target_waiters: i64
+) -> WaiterAdmission
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when per_target_waiters < 0i64 || max_per_target_waiters <= 0i64 || per_target_waiters >= max_per_target_waiters => out == WaiterAdmission.RejectTargetCap
+  rule   when per_target_waiters >= 0i64 && max_per_target_waiters > 0i64 && per_target_waiters < max_per_target_waiters && (global_waiters < 0i64 || max_global_waiters <= 0i64 || global_waiters >= max_global_waiters) => out == WaiterAdmission.RejectGlobalCap
+  rule   when out == WaiterAdmission.Allow => global_waiters >= 0i64 && max_global_waiters > 0i64 && global_waiters < max_global_waiters && per_target_waiters >= 0i64 && max_per_target_waiters > 0i64 && per_target_waiters < max_per_target_waiters
+{
+  if per_target_waiters < 0i64 || max_per_target_waiters <= 0i64 || per_target_waiters >= max_per_target_waiters {
+    return WaiterAdmission.RejectTargetCap;
+  }
+  if global_waiters < 0i64 || max_global_waiters <= 0i64 || global_waiters >= max_global_waiters {
+    return WaiterAdmission.RejectGlobalCap;
+  }
+  return WaiterAdmission.Allow;
+}
+
+// Decide per-peer offline queue admission:
+//   payload_too_large -> queue length -> byte overflow -> byte cap -> allow.
+// The byte sum is only formed after checking queue_bytes <= MaxInt64 -
+// payload_bytes, so the addition can never overflow; negative counts/bytes
+// and non-positive caps are always rejected.
+op decide_enqueue_budget(
+  queue_len: i64,
+  max_queue_len: i64,
+  queue_bytes: i64,
+  payload_bytes: i64,
+  max_queue_bytes: i64,
+  max_payload_bytes: i64
+) -> EnqueueDecision
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when payload_bytes < 0i64 || max_payload_bytes <= 0i64 || payload_bytes > max_payload_bytes => out == EnqueueDecision.RejectPayloadTooLarge
+  rule   when payload_bytes >= 0i64 && max_payload_bytes > 0i64 && payload_bytes <= max_payload_bytes && (queue_len < 0i64 || max_queue_len <= 0i64 || queue_len >= max_queue_len) => out == EnqueueDecision.RejectQueueLen
+  rule   when payload_bytes >= 0i64 && max_payload_bytes > 0i64 && payload_bytes <= max_payload_bytes && queue_len >= 0i64 && max_queue_len > 0i64 && queue_len < max_queue_len && (queue_bytes < 0i64 || max_queue_bytes <= 0i64 || queue_bytes > 9223372036854775807i64 - payload_bytes) => out == EnqueueDecision.RejectByteOverflow
+  rule   when payload_bytes >= 0i64 && max_payload_bytes > 0i64 && payload_bytes <= max_payload_bytes && queue_len >= 0i64 && max_queue_len > 0i64 && queue_len < max_queue_len && queue_bytes >= 0i64 && max_queue_bytes > 0i64 && queue_bytes <= 9223372036854775807i64 - payload_bytes && queue_bytes + payload_bytes > max_queue_bytes => out == EnqueueDecision.RejectQueueBytes
+  rule   when out == EnqueueDecision.EnqueueAllow => queue_len >= 0i64 && max_queue_len > 0i64 && queue_len < max_queue_len && queue_bytes >= 0i64 && max_queue_bytes > 0i64 && payload_bytes >= 0i64 && max_payload_bytes > 0i64 && payload_bytes <= max_payload_bytes && queue_bytes <= 9223372036854775807i64 - payload_bytes && queue_bytes + payload_bytes <= max_queue_bytes
+{
+  if payload_bytes < 0i64 || max_payload_bytes <= 0i64 || payload_bytes > max_payload_bytes {
+    return EnqueueDecision.RejectPayloadTooLarge;
+  }
+  if queue_len < 0i64 || max_queue_len <= 0i64 || queue_len >= max_queue_len {
+    return EnqueueDecision.RejectQueueLen;
+  }
+  if queue_bytes < 0i64 || max_queue_bytes <= 0i64 || queue_bytes > 9223372036854775807i64 - payload_bytes {
+    return EnqueueDecision.RejectByteOverflow;
+  }
+  let total: i64 = queue_bytes + payload_bytes;
+  if total > max_queue_bytes {
+    return EnqueueDecision.RejectQueueBytes;
+  }
+  return EnqueueDecision.EnqueueAllow;
+}
+
+// Decide the hub-wide combined SSE + offline + payload byte budget
+// (`h.sseQueuedBytes + h.offlineQueuedBytes + n > h.maxHubQueuedBytes`).
+// Rejects negative operands and guards both additions against i64 overflow.
+op decide_hub_budget(
+  offline_bytes: i64,
+  sse_bytes: i64,
+  payload_bytes: i64,
+  max_hub_bytes: i64
+) -> BudgetDecision
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when offline_bytes < 0i64 || sse_bytes < 0i64 || payload_bytes < 0i64 => out == BudgetDecision.RejectByteOverflow
+  rule   when offline_bytes >= 0i64 && sse_bytes >= 0i64 && payload_bytes >= 0i64 && offline_bytes > 9223372036854775807i64 - sse_bytes => out == BudgetDecision.RejectByteOverflow
+  rule   when offline_bytes >= 0i64 && sse_bytes >= 0i64 && payload_bytes >= 0i64 && offline_bytes <= 9223372036854775807i64 - sse_bytes && payload_bytes > 9223372036854775807i64 - (offline_bytes + sse_bytes) => out == BudgetDecision.RejectByteOverflow
+  rule   when offline_bytes >= 0i64 && sse_bytes >= 0i64 && payload_bytes >= 0i64 && offline_bytes <= 9223372036854775807i64 - sse_bytes && payload_bytes <= 9223372036854775807i64 - (offline_bytes + sse_bytes) && (max_hub_bytes <= 0i64 || offline_bytes + sse_bytes + payload_bytes > max_hub_bytes) => out == BudgetDecision.RejectBudgetCap
+  rule   when out == BudgetDecision.BudgetAllow => offline_bytes >= 0i64 && sse_bytes >= 0i64 && payload_bytes >= 0i64 && offline_bytes <= 9223372036854775807i64 - sse_bytes && payload_bytes <= 9223372036854775807i64 - (offline_bytes + sse_bytes) && max_hub_bytes > 0i64 && offline_bytes + sse_bytes + payload_bytes <= max_hub_bytes
+{
+  if offline_bytes < 0i64 || sse_bytes < 0i64 || payload_bytes < 0i64 {
+    return BudgetDecision.RejectByteOverflow;
+  }
+  if offline_bytes > 9223372036854775807i64 - sse_bytes {
+    return BudgetDecision.RejectByteOverflow;
+  }
+  let partial: i64 = offline_bytes + sse_bytes;
+  if payload_bytes > 9223372036854775807i64 - partial {
+    return BudgetDecision.RejectByteOverflow;
+  }
+  let total: i64 = partial + payload_bytes;
+  if max_hub_bytes <= 0i64 || total > max_hub_bytes {
+    return BudgetDecision.RejectBudgetCap;
+  }
+  return BudgetDecision.BudgetAllow;
+}
+
+// Decide a single queued-byte budget (`sub.queuedBytes + n > maxSubQueueBytes`)
+// with explicit negative and overflow rejection.
+op decide_byte_budget(
+  used_bytes: i64,
+  payload_bytes: i64,
+  max_bytes: i64
+) -> BudgetDecision
+  budget mem <= 0B, steps <= 20
+  trace  forbid io
+  rule   when used_bytes < 0i64 || payload_bytes < 0i64 => out == BudgetDecision.RejectByteOverflow
+  rule   when used_bytes >= 0i64 && payload_bytes >= 0i64 && used_bytes > 9223372036854775807i64 - payload_bytes => out == BudgetDecision.RejectByteOverflow
+  rule   when used_bytes >= 0i64 && payload_bytes >= 0i64 && used_bytes <= 9223372036854775807i64 - payload_bytes && (max_bytes <= 0i64 || used_bytes + payload_bytes > max_bytes) => out == BudgetDecision.RejectBudgetCap
+  rule   when out == BudgetDecision.BudgetAllow => used_bytes >= 0i64 && payload_bytes >= 0i64 && used_bytes <= 9223372036854775807i64 - payload_bytes && max_bytes > 0i64 && used_bytes + payload_bytes <= max_bytes
+{
+  if used_bytes < 0i64 || payload_bytes < 0i64 {
+    return BudgetDecision.RejectByteOverflow;
+  }
+  if used_bytes > 9223372036854775807i64 - payload_bytes {
+    return BudgetDecision.RejectByteOverflow;
+  }
+  let total: i64 = used_bytes + payload_bytes;
+  if max_bytes <= 0i64 || total > max_bytes {
+    return BudgetDecision.RejectBudgetCap;
+  }
+  return BudgetDecision.BudgetAllow;
+}
+
+// Clamp the TTL sweep interval (`EnvelopeTTL / 2`) into [50ms, 5s] expressed
+// in nanoseconds to match `time.Duration` in coord/coord.go `sweepLoop`.
+op clamp_ttl_sweep_ns(envelope_ttl_ns: i64) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when true => out >= 50000000i64 && out <= 5000000000i64
+  rule   when envelope_ttl_ns < 100000000i64 => out == 50000000i64
+  rule   when envelope_ttl_ns > 10000000000i64 => out == 5000000000i64
+  rule   when envelope_ttl_ns >= 100000000i64 && envelope_ttl_ns <= 10000000000i64 => out == envelope_ttl_ns / 2i64
+{
+  let interval: i64 = envelope_ttl_ns / 2i64;
+  if interval < 50000000i64 {
+    interval = 50000000i64;
+  }
+  if interval > 5000000000i64 {
+    interval = 5000000000i64;
+  }
+  return interval;
+}
+
+// Clamp the long-poll `wait_ms` parameter into [0, 30000] ms. Production
+// rejects any input whose clamped value differs from the original, preserving
+// the exact 0..=30000 validation window in coord/coord.go handleRecv.
+op clamp_wait_ms(wait_ms: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when true => out >= 0i64 && out <= 30000i64
+  rule   when wait_ms < 0i64 => out == 0i64
+  rule   when wait_ms > 30000i64 => out == 30000i64
+  rule   when wait_ms >= 0i64 && wait_ms <= 30000i64 => out == wait_ms
+{
+  if wait_ms < 0i64 {
+    return 0i64;
+  }
+  if wait_ms > 30000i64 {
+    return 30000i64;
+  }
+  return wait_ms;
+}
+
+// Clamp a queued-byte accounting counter to be non-negative after release,
+// matching coord/queue.go releaseOfflineLocked and coord/coord.go
+// dropSSESubLocked / releaseSSEQueued.
+op clamp_queued_bytes(bytes: i64) -> i64
+  budget mem <= 0B, steps <= 8
+  trace  forbid io
+  rule   when true => out >= 0i64
+  rule   when bytes <= 0i64 => out == 0i64
+  rule   when bytes > 0i64 => out == bytes
+{
+  if bytes < 0i64 {
+    return 0i64;
+  }
+  return bytes;
+}
