@@ -4,10 +4,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/cas"
+	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/sandbox"
 )
 
 // P0-1/P0-2/P1-2/P1-3: with the shipped default Root = Home/.spawn-node
@@ -179,7 +182,7 @@ func TestGateSensitiveMasksMaskHomeAndCustomXDGSpawnConfig(t *testing.T) {
 			t.Errorf("gateSensitiveMasks contains %s %d times, want 1: %v", want, n, masks)
 		}
 	}
-	planMasks := gateSensitiveMasksFor(Config{Home: home}, "", "", "", "", "", nil)
+	planMasks := gateSensitiveMasksFor(Config{Home: home}, "", "", "", "", "", "", nil)
 	for _, want := range []string{filepath.Join(home, ".config", "spawn"), filepath.Join(customXdg, "spawn")} {
 		if n := countString(planMasks, want); n != 1 {
 			t.Errorf("gateSensitiveMasksFor contains %s %d times, want 1: %v", want, n, planMasks)
@@ -189,6 +192,107 @@ func TestGateSensitiveMasksMaskHomeAndCustomXDGSpawnConfig(t *testing.T) {
 	same := gateSensitiveMasks(home, []string{"XDG_CONFIG_HOME=" + filepath.Join(home, ".config")}, "", nil)
 	if n := countString(same, filepath.Join(home, ".config", "spawn")); n != 1 {
 		t.Errorf("duplicate home spawn mask count=%d: %v", n, same)
+	}
+}
+
+// Audit 76 P2-4: a gate plan for a --root outside $HOME keeps only the
+// needed custom CARGO_HOME subpaths and explicitly masks its credentials.
+func TestGatePlanOutsideHomeCustomCargoHomeMasksCredentials(t *testing.T) {
+	h := newHarness(t)
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := strings.Repeat("a", 64)
+	cargo := h.syncer.RegistryDir(r)
+	for _, d := range []string{"bin", "registry", "git"} {
+		if err := os.MkdirAll(filepath.Join(cargo, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(cargo, "config.toml"), "[net]\noffline = true\n")
+	writeFile(t, filepath.Join(cargo, "credentials"), "canary\n")
+	writeFile(t, filepath.Join(cargo, "credentials.toml"), "token = \"canary\"\n")
+	// The node root (and its cargo-homes) is outside the node's HOME.
+	h.exec.cfg.Home = home
+	spy := &planSpy{}
+	h.exec.cfg.Launcher = spy
+	ctl := h.controller(fakeGate{Verdict: ptr(`{"v":1,"verdict":"accepted"}`)}, nil)
+	g := h.grant(1, ctl, 60, func(g *proto.Grant) {
+		g.Requires["registry"] = r
+	})
+	j, err := h.exec.Start(g, h.dir(g))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait(j.(*Job))
+	spy.mu.Lock()
+	plan := spy.plan
+	spy.mu.Unlock()
+	if plan == nil {
+		t.Fatal("no plan launched")
+	}
+	rCargo := resolved(cargo)
+	if rCargo == "" {
+		rCargo = cargo
+	}
+	for _, name := range []string{"credentials", "credentials.toml"} {
+		want, wantReal := filepath.Join(cargo, name), filepath.Join(rCargo, name)
+		if !slices.Contains(plan.SensitiveMasks, want) && !slices.Contains(plan.SensitiveMasks, wantReal) {
+			t.Errorf("SensitiveMasks lacks %s (or %s): %v", want, wantReal, plan.SensitiveMasks)
+		}
+		if slices.Contains(plan.Keep, want) || slices.Contains(plan.Keep, wantReal) {
+			t.Errorf("Keep includes credential %s: %v", want, plan.Keep)
+		}
+	}
+	if slices.Contains(plan.Keep, cargo) || slices.Contains(plan.Keep, rCargo) {
+		t.Errorf("Keep includes whole cargoHome %s: %v", cargo, plan.Keep)
+	}
+	for _, sub := range []string{"bin", "registry", "git", "config.toml"} {
+		want, wantReal := filepath.Join(cargo, sub), filepath.Join(rCargo, sub)
+		if !slices.Contains(plan.Keep, want) && !slices.Contains(plan.Keep, wantReal) {
+			t.Errorf("Keep lacks needed cargoHome subpath %s: %v", want, plan.Keep)
+		}
+	}
+	if !slices.Contains(plan.Guarded, cargo) && !slices.Contains(plan.Guarded, rCargo) {
+		t.Errorf("Guarded lacks cargoHome %s: %v", cargo, plan.Guarded)
+	}
+}
+
+// Audit 76 P2-4: a relative custom CARGO_HOME is normalized with
+// filepath.Abs for masking, and an empty HOME gate keeps only the needed
+// cargoHome subpaths.
+func TestGateSensitiveMasksForRelativeCargoHomeAndEmptyHomeGateKeep(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cargo := filepath.Join(base, "cargo-home")
+	for _, d := range []string{"bin", "registry", "git"} {
+		if err := os.MkdirAll(filepath.Join(cargo, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(cargo, "config.toml"), "[net]\noffline = true\n")
+	writeFile(t, filepath.Join(cargo, "credentials"), "canary\n")
+	writeFile(t, filepath.Join(cargo, "credentials.toml"), "token = \"canary\"\n")
+	t.Chdir(base)
+	masks := gateSensitiveMasksFor(Config{Root: base}, "", "", "", "", "", "cargo-home", nil)
+	for _, name := range []string{"credentials", "credentials.toml"} {
+		if want := filepath.Join(cargo, name); !slices.Contains(masks, want) {
+			t.Errorf("gateSensitiveMasksFor(relative cargoHome) lacks %s: %v", want, masks)
+		}
+	}
+	keep := gateKeep(&sandbox.Plan{}, "", "", cargo, "", "", "", nil)
+	for _, sub := range []string{"bin", "registry", "git", "config.toml"} {
+		if want := filepath.Join(cargo, sub); !slices.Contains(keep, want) {
+			t.Errorf("gateKeep(empty HOME) lacks %s: %v", want, keep)
+		}
+	}
+	for _, bad := range []string{cargo, filepath.Join(cargo, "credentials"), filepath.Join(cargo, "credentials.toml")} {
+		if slices.Contains(keep, bad) {
+			t.Errorf("gateKeep(empty HOME) kept %s: %v", bad, keep)
+		}
 	}
 }
 
@@ -225,7 +329,7 @@ func TestGateMasksNodeRootGuardianAndAgyHomes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	masks := gateSensitiveMasksFor(Config{Home: home, Root: root}, "", "", "", "", "", nil)
+	masks := gateSensitiveMasksFor(Config{Home: home, Root: root}, "", "", "", "", "", "", nil)
 	for _, sub := range []string{"guardian", "d6-cas", "agy-homes"} {
 		if want := filepath.Join(root, sub); !slices.Contains(masks, want) {
 			t.Errorf("gateSensitiveMasksFor lacks %s: %v", want, masks)
@@ -237,7 +341,7 @@ func TestGateMasksNodeRootGuardianAndAgyHomes(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dm := gateSensitiveMasksFor(Config{Home: home, Root: defHome}, "", "", "", "", "", nil)
+	dm := gateSensitiveMasksFor(Config{Home: home, Root: defHome}, "", "", "", "", "", "", nil)
 	if slices.Contains(dm, defHome) {
 		t.Errorf("default ~/.spawn-node masked whole: %v", dm)
 	}

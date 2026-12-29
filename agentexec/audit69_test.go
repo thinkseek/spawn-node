@@ -375,6 +375,56 @@ func TestAtomicWritersIgnorePreplantedSymlinks(t *testing.T) {
 	}
 }
 
+// Audit 76 P2-4: the agent jail masks the credentials inside every
+// <root>/cargo-homes/<R> registry home while leaving its bin, registry,
+// git and cargo-homes itself readable.
+func TestMaskSetMasksCargoHomesCredentials(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := strings.Repeat("a", 64)
+	reg := filepath.Join(root, "cargo-homes", r)
+	for _, d := range []string{"bin", "registry", "git"} {
+		if err := os.MkdirAll(filepath.Join(reg, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	creds := filepath.Join(reg, "credentials")
+	credsToml := filepath.Join(reg, "credentials.toml")
+	if err := os.WriteFile(creds, []byte("canary\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credsToml, []byte("token = \"canary\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const home = "/home/u"
+	m := MaskSet{NodeRoot: root, StateDir: filepath.Join(root, "state"), Home: home}.Masks()
+	for _, want := range []string{creds, credsToml} {
+		if n := countString(m, want); n != 1 {
+			t.Errorf("MaskSet.Masks lacks %s once (count=%d): %v", want, n, m)
+		}
+	}
+	for _, keep := range []string{
+		filepath.Join(root, "cargo-homes"),
+		reg,
+		filepath.Join(reg, "bin"),
+		filepath.Join(reg, "registry"),
+		filepath.Join(reg, "git"),
+	} {
+		if slices.Contains(m, keep) {
+			t.Errorf("MaskSet.Masks over-masks %s: %v", keep, m)
+		}
+	}
+	// The node root is inferred from the MaskSet paths when NodeRoot is empty.
+	inf := MaskSet{StateDir: filepath.Join(root, "state"), Home: home}.Masks()
+	for _, want := range []string{creds, credsToml} {
+		if !slices.Contains(inf, want) {
+			t.Errorf("inferred-root MaskSet.Masks lacks %s: %v", want, inf)
+		}
+	}
+}
+
 func TestValidateAdoptedSnapshotDir(t *testing.T) {
 	job := "/tmp/jobs/agent-a.1"
 	for _, tc := range []struct {

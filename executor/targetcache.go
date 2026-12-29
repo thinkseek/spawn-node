@@ -23,6 +23,11 @@ import (
 
 const prewarmTimeout = 15 * time.Minute
 
+// cargoHomeKeepSubdirs are the only CARGO_HOME entries a gate or prewarm
+// may read or bind; credentials and everything else stay masked even when
+// CARGO_HOME is a custom directory outside the node's home.
+var cargoHomeKeepSubdirs = []string{"bin", "registry", "git", "config.toml"}
+
 func (e *Executor) gateTargetSeed(ctx context.Context, m *mirror.Mirror, base, cargoHome, rustup, slotDir string) (string, string) {
 	if e.cfg.GateTargetCache == "" || m == nil || m.Dir == "" {
 		return "", ""
@@ -257,6 +262,9 @@ func (p *gatePrewarm) prewarmMasks(work, rustup, cargoHome string) []string {
 	sensitive = append(sensitive, nodeRootMaskPaths(cfg.Root)...)
 	sensitive = append(sensitive, agentexec.KeepMaskDirs(cfg.KeepAgentSocket, cfg.Home, env)...)
 	if cargoHome != "" {
+		if abs, err := filepath.Abs(cargoHome); err == nil {
+			cargoHome = abs
+		}
 		// Custom CARGO_HOME / syncer registry homes live outside ~/.cargo:
 		// mask their credentials too, while protectCands below only protects
 		// the subpaths prewarm's bwrap actually binds.
@@ -270,7 +278,7 @@ func (p *gatePrewarm) prewarmMasks(work, rustup, cargoHome string) []string {
 	// cargoHome whole: otherwise ~/.cargo/credentials* masks are dropped
 	// when cargoHome is $HOME/.cargo.
 	protectCands := []string{work, rustup}
-	for _, sub := range []string{"bin", "registry", "git", "config.toml"} {
+	for _, sub := range cargoHomeKeepSubdirs {
 		if cargoHome != "" {
 			protectCands = append(protectCands, filepath.Join(cargoHome, sub))
 		}

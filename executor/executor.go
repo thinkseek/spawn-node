@@ -1214,7 +1214,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if w != "" {
 		webNM = filepath.Join(e.cfg.Syncer.WebDir(w), "node_modules")
 	}
-	plan.SensitiveMasks = gateSensitiveMasksFor(e.cfg, slotDir, m.Dir, seedSrc, timesSrc, webNM, extra)
+	plan.SensitiveMasks = gateSensitiveMasksFor(e.cfg, slotDir, m.Dir, seedSrc, timesSrc, webNM, cargoHome, extra)
 	plan.OptionalMasks = gateOptionalMasks(os.Environ())
 	roots := shieldRoots(e.cfg.Home, os.Environ())
 	// Every other gate's slot is hidden: the slot's parent, the tmpfs slots
@@ -1658,14 +1658,13 @@ func maskForms(cands []string) []string {
 
 // gateKeep is what a gate reads outside its slot: the mirror, the CAS
 // roots, the tarballs, the bound directories, the toolchain (RUSTUP_HOME;
-// CARGO_HOME, of which only bin, registry and git that exist when it is in
-// the node's home; SPAWN_GATE_PG_BIN and, for a .../bin, its install prefix:
-// pgPrefixKeep), PATH's directories and git; each clean and absolute, as
-// given and as resolved. One filter decides every one (keepFilter): none
-// may be or hold a shield root (roots: shieldRoots) or the node's home,
-// nor, when CARGO_HOME is in the home, CARGO_HOME (its credentials); none
-// may be over or under a mask the plan already has (plan.Mask,
-// plan.SensitiveMasks).
+// CARGO_HOME, of which only cargoHomeKeepSubdirs that exist are kept;
+// SPAWN_GATE_PG_BIN and, for a .../bin, its install prefix: pgPrefixKeep),
+// PATH's directories and git; each clean and absolute, as given and as
+// resolved. One filter decides every one (keepFilter): none may be or hold
+// a shield root (roots: shieldRoots) or the node's home, nor CARGO_HOME
+// (its credentials); none may be over or under a mask the plan already
+// has (plan.Mask, plan.SensitiveMasks).
 func gateKeep(plan *sandbox.Plan, home, rustup, cargoHome, pgBin, path, git string, roots []string) []string {
 	var cands []string
 	if plan.Clone != nil {
@@ -1679,15 +1678,16 @@ func gateKeep(plan *sandbox.Plan, home, rustup, cargoHome, pgBin, path, git stri
 	}
 	cands = append(cands, rustup, pgBin, git)
 	guarded := append([]string{home}, roots...)
-	if inHome(home, cargoHome) {
+	if cargoHome != "" {
+		if abs, err := filepath.Abs(cargoHome); err == nil {
+			cargoHome = abs
+		}
 		guarded = append(guarded, cargoHome)
-		for _, d := range []string{"bin", "registry", "git"} {
+		for _, d := range cargoHomeKeepSubdirs {
 			if sub := filepath.Join(cargoHome, d); resolved(sub) != "" {
 				cands = append(cands, sub) // one there now: resolved below
 			}
 		}
-	} else {
-		cands = append(cands, cargoHome)
 	}
 	cands = append(cands, filepath.SplitList(path)...)
 	keep := keepFilter(guarded, append(slices.Clone(plan.Mask), plan.SensitiveMasks...))
@@ -1750,7 +1750,7 @@ func keepFilter(guarded, masks []string) func(string) bool {
 }
 
 // gateGuarded is what no kept path may be or hold (Plan.Guarded): the
-// node's home, CARGO_HOME when in it, and the shield roots; each clean.
+// node's home, CARGO_HOME, and the shield roots; each clean.
 func gateGuarded(home, cargoHome string, roots []string) []string {
 	var out []string
 	add := func(p string) {
@@ -1759,7 +1759,10 @@ func gateGuarded(home, cargoHome string, roots []string) []string {
 		}
 	}
 	add(home)
-	if inHome(home, cargoHome) {
+	if cargoHome != "" {
+		if abs, err := filepath.Abs(cargoHome); err == nil {
+			cargoHome = abs
+		}
 		add(cargoHome)
 	}
 	for _, r := range roots {

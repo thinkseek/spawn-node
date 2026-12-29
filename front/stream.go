@@ -400,20 +400,27 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 			}
 			if resyncBytes != nil {
 				sub.minID = 0
-				if !h.trySendLocked(sub, resyncBytes) {
+				switch h.trySendLocked(sub, resyncBytes) {
+				case sendDropped:
 					h.dropSubscriberLocked(sub)
 					dropped = append(dropped, sub)
+					continue
+				case sendDeferred:
 					continue
 				}
 			} else if sub.minID > 0 && msg.ID <= sub.minID {
 				continue
 			}
-			if !h.trySendLocked(sub, wire) {
+			switch h.trySendLocked(sub, wire) {
+			case sendOK:
+				sub.minID = msg.ID
+			case sendDropped:
 				h.dropSubscriberLocked(sub)
 				dropped = append(dropped, sub)
-				continue
+			case sendDeferred:
+				// No consumer could be evicted to make hub room: skip this
+				// event for sub without closing an innocent subscriber.
 			}
-			sub.minID = msg.ID
 		}
 		h.mu.Unlock()
 		_ = dropped
@@ -464,7 +471,7 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 				continue
 			}
 			sub.minID = resetMinID
-			if !h.trySendLocked(sub, wire) {
+			if h.trySendLocked(sub, wire) == sendDropped {
 				h.dropSubscriberLocked(sub)
 			}
 		}
@@ -472,10 +479,26 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 	}
 }
 
+// sendOutcome distinguishes a per-subscriber failure (drop this
+// subscriber) from hub-wide budget exhaustion (skip without blaming an
+// innocent subscriber).
+type sendOutcome int
+
+const (
+	sendOK sendOutcome = iota
+	sendDropped
+	sendDeferred
+)
+
 // trySendLocked enqueues data without blocking while enforcing the
 // per-subscriber channel capacity, the per-subscriber byte budget and the
-// hub-wide aggregate queued-bytes budget. Caller holds h.mu.
-func (h *StreamHub) trySendLocked(sub *sseSubscriber, data []byte) bool {
+// hub-wide aggregate queued-bytes budget. When the hub-wide budget is
+// exhausted it evicts the subscriber(s) holding the largest queuedBytes
+// (the actual memory consumers); never closing an innocent healthy
+// subscriber solely because another slow subscriber exhausted the cap.
+// sendDeferred means no consumer could be evicted to make room. Caller
+// holds h.mu.
+func (h *StreamHub) trySendLocked(sub *sseSubscriber, data []byte) sendOutcome {
 	limit := h.maxSubBytes
 	if limit <= 0 {
 		limit = MaxSubscriberQueueBytes
@@ -485,19 +508,53 @@ func (h *StreamHub) trySendLocked(sub *sseSubscriber, data []byte) bool {
 		hubLimit = MaxHubQueuedBytes
 	}
 	n := int64(len(data))
-	if sub.queuedBytes.Load()+n > limit {
-		return false
+	if sub.closed || sub.queuedBytes.Load()+n > limit {
+		return sendDropped
 	}
 	if h.queuedBytes+n > hubLimit {
-		return false
+		h.evictForHubBudgetLocked(sub, n, hubLimit)
+		if sub.closed {
+			return sendDropped
+		}
+		if h.queuedBytes+n > hubLimit {
+			return sendDeferred
+		}
 	}
 	select {
 	case sub.ch <- data:
 		sub.queuedBytes.Add(n)
 		h.queuedBytes += n
-		return true
+		return sendOK
 	default:
-		return false
+		return sendDropped
+	}
+}
+
+// evictForHubBudgetLocked drops subscribers holding queued bytes, largest
+// first, until need more bytes fit under hubLimit. On a tie a consumer
+// other than current is preferred, so the subscriber being sent to is
+// dropped only when it is itself the (or a tied) largest consumer or no
+// other consumer holds any bytes. Caller holds h.mu.
+func (h *StreamHub) evictForHubBudgetLocked(current *sseSubscriber, need, hubLimit int64) {
+	for h.queuedBytes+need > hubLimit {
+		var victim *sseSubscriber
+		var most int64
+		for s := range h.subscribers {
+			if s.closed {
+				continue
+			}
+			q := s.queuedBytes.Load()
+			if q <= 0 {
+				continue
+			}
+			if victim == nil || q > most || (q == most && s != current) {
+				victim, most = s, q
+			}
+		}
+		if victim == nil {
+			return
+		}
+		h.dropSubscriberLocked(victim)
 	}
 }
 
