@@ -401,9 +401,16 @@ func openPlainDirNoFollow(rootDir string, create bool, parts ...string) (*os.Roo
 }
 
 func openRootRegularNoFollow(root *os.Root, name string) (*os.File, error) {
+	lfi, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return nil, cas.ErrNotPlain
+	}
 	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if errors.Is(err, syscall.ELOOP) || strings.Contains(err.Error(), "path escapes from parent") {
 			return nil, cas.ErrNotPlain
 		}
 		return nil, err
@@ -413,7 +420,7 @@ func openRootRegularNoFollow(root *os.Root, name string) (*os.File, error) {
 		f.Close()
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() {
+	if !fi.Mode().IsRegular() || !os.SameFile(lfi, fi) {
 		f.Close()
 		return nil, cas.ErrNotPlain
 	}
@@ -470,33 +477,72 @@ func ResolveArtifactPath(casDir, artifactsDir, hexStr string) (string, bool) {
 	return "", false
 }
 
+// openRegularPathNoFollow opens path by walking every component through
+// held *os.Root descriptors with O_NOFOLLOW/O_NONBLOCK and inode checks, then
+// verifies the opened fd itself is a regular file. No path string is re-opened
+// after verification.
 func openRegularPathNoFollow(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return nil, cas.ErrNotPlain
-		}
 		return nil, err
 	}
-	fi, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, err
-	}
-	if !fi.Mode().IsRegular() {
-		f.Close()
+	vol := filepath.VolumeName(abs)
+	root := vol + string(filepath.Separator)
+	rest := strings.TrimPrefix(abs[len(vol):], string(filepath.Separator))
+	if rest == "" {
 		return nil, cas.ErrNotPlain
 	}
-	return f, nil
+	parts := strings.Split(rest, string(filepath.Separator))
+	base := parts[len(parts)-1]
+	dir, err := openPlainDirNoFollow(root, false, parts[:len(parts)-1]...)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return openRootRegularNoFollow(dir, base)
 }
 
-// ServeArtifactFile serves a regular artifact file with 200, single-Range 206, or 416.
-func ServeArtifactFile(w http.ResponseWriter, r *http.Request, path string) bool {
-	f, err := openRegularPathNoFollow(path)
-	if err != nil {
-		return false
+// openArtifactCandidate opens and verifies one artifact candidate fd directly
+// through a held *os.Root chain instead of a path string round-trip.
+func openArtifactCandidate(rootDir string, parts ...string) (*os.File, bool) {
+	if len(parts) < 2 {
+		return nil, false
 	}
-	defer f.Close()
+	dir, err := openPlainDirNoFollow(rootDir, false, parts[:len(parts)-1]...)
+	if err != nil {
+		return nil, false
+	}
+	defer dir.Close()
+	f, err := openRootRegularNoFollow(dir, parts[len(parts)-1])
+	if err != nil {
+		return nil, false
+	}
+	return f, true
+}
+
+// openArtifactFile opens the verified artifact descriptor for hexStr under
+// casDir or artifactsDir via held *os.Root descriptors.
+func openArtifactFile(casDir, artifactsDir, hexStr string) (*os.File, bool) {
+	if !proto.IsLowerHex(hexStr, 64) {
+		return nil, false
+	}
+	shard := hexStr[:2]
+	if casDir != "" {
+		if f, ok := openArtifactCandidate(casDir, "objects", "sha256", shard, hexStr); ok {
+			return f, true
+		}
+	}
+	if artifactsDir != "" {
+		if f, ok := openArtifactCandidate(artifactsDir, "sha256", shard, hexStr); ok {
+			return f, true
+		}
+	}
+	return nil, false
+}
+
+// serveArtifactFileFD serves an already-open, verified regular artifact file
+// descriptor with 200, single-Range 206, or 416.
+func serveArtifactFileFD(w http.ResponseWriter, r *http.Request, f *os.File) bool {
 	fstat, err := f.Stat()
 	if err != nil || !fstat.Mode().IsRegular() {
 		return false
@@ -535,6 +581,16 @@ func ServeArtifactFile(w http.ResponseWriter, r *http.Request, path string) bool
 		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 	}
 	return true
+}
+
+// ServeArtifactFile serves a regular artifact file with 200, single-Range 206, or 416.
+func ServeArtifactFile(w http.ResponseWriter, r *http.Request, path string) bool {
+	f, err := openRegularPathNoFollow(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	return serveArtifactFileFD(w, r, f)
 }
 
 type rangeKind int
@@ -618,25 +674,21 @@ func LoadRegistryManifest(artifactsDir string, nowMs uint64) ([]byte, error) {
 	if artifactsDir == "" {
 		return nil, errManifestMissing
 	}
-	path := filepath.Join(artifactsDir, RegistryManifestFile)
-	fi, err := os.Lstat(path)
+	f, err := openRegularPathNoFollow(filepath.Join(artifactsDir, RegistryManifestFile))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, cas.ErrNotPlain) {
 			return nil, errManifestMissing
 		}
-		return nil, errManifestInvalid
+		return nil, fmt.Errorf("%w: %v", errManifestInvalid, err)
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
 		return nil, errManifestMissing
 	}
 	if fi.Size() > MaxManifestBytes {
 		return nil, fmt.Errorf("%w: over 1 MiB", errManifestInvalid)
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errManifestInvalid, err)
-	}
-	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, MaxManifestBytes+1))
 	if err != nil || len(raw) > MaxManifestBytes {
 		return nil, fmt.Errorf("%w: over 1 MiB", errManifestInvalid)

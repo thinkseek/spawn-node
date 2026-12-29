@@ -876,12 +876,12 @@ func (h *Handler) enqueueSSELocked(ch *channelState, peer string, sub *sseSubscr
 		h.dropSSESubLocked(ch, peer, sub)
 		return false
 	}
-	if h.sseQueuedBytes+n > h.maxHubQueuedBytes {
+	if h.sseQueuedBytes+h.offlineQueuedBytes+n > h.maxHubQueuedBytes {
 		h.evictSSEForHubBudgetLocked(sub, n)
 		if sub.closed {
 			return false
 		}
-		if h.sseQueuedBytes+n > h.maxHubQueuedBytes {
+		if h.sseQueuedBytes+h.offlineQueuedBytes+n > h.maxHubQueuedBytes {
 			return false
 		}
 	}
@@ -900,7 +900,7 @@ func (h *Handler) enqueueSSELocked(ch *channelState, peer string, sub *sseSubscr
 // largest first, until need more bytes fit under the hub-wide budget. Caller
 // holds h.mu.
 func (h *Handler) evictSSEForHubBudgetLocked(current *sseSubscriber, need int64) {
-	for h.sseQueuedBytes+need > h.maxHubQueuedBytes {
+	for h.sseQueuedBytes+h.offlineQueuedBytes+need > h.maxHubQueuedBytes {
 		var victim *sseSubscriber
 		var victimCh *channelState
 		var victimPeer string

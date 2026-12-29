@@ -113,8 +113,16 @@ func TestUsageCollectorUnterminatedLinesAudit154(t *testing.T) {
 	if !uc.scanPass(context.Background(), uc.now()) {
 		t.Fatal("unterminated oversized line was not skipped")
 	}
-	if mark, ok := uc.state.Files[bigPath]; !ok || mark.Offset != int64(len(big)) {
-		t.Fatalf("state for %s = (%+v, %v), want offset %d", bigPath, mark, ok, len(big))
+	// Audit 164 P2-5: one pass skips at most the pass budget; the persisted
+	// Skipping mark resumes limited by the budget on subsequent passes.
+	if mark, ok := uc.state.Files[bigPath]; !ok || mark.Offset != int64(agentobs.MaxUsageLineBytes) || !mark.Skipping {
+		t.Fatalf("state for %s = (%+v, %v), want bounded offset %d with skipping", bigPath, mark, ok, agentobs.MaxUsageLineBytes)
+	}
+	if !uc.scanPass(context.Background(), uc.now()) {
+		t.Fatal("unterminated oversized line remainder was not skipped")
+	}
+	if mark, ok := uc.state.Files[bigPath]; !ok || mark.Offset != int64(len(big)) || mark.Skipping {
+		t.Fatalf("state for %s = (%+v, %v), want final offset %d without skipping", bigPath, mark, ok, len(big))
 	}
 	if uc.scanPass(context.Background(), uc.now()) {
 		t.Fatal("unterminated oversized line caused another state change")

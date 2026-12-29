@@ -1300,8 +1300,12 @@ func (h *NodeGWHandler) handleArtifactGet(w http.ResponseWriter, r *http.Request
 	if boot == "" || boot != env.BootID {
 		return refBeatFirst
 	}
-	path, found := ResolveArtifactPath(h.casDir, h.artifactsDir, hexStr)
-	if !found || !ServeArtifactFile(w, r, path) {
+	f, found := openArtifactFile(h.casDir, h.artifactsDir, hexStr)
+	if !found {
+		return refNotFound
+	}
+	defer f.Close()
+	if !serveArtifactFileFD(w, r, f) {
 		return refNotFound
 	}
 	return nil
