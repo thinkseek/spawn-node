@@ -28,7 +28,9 @@ func SHA256Of(data []byte) Digest {
 // SHA256Reader hashes r until EOF and returns its Digest and total byte count.
 func SHA256Reader(r io.Reader) (Digest, int64, error) {
 	h := sha256.New()
-	n, err := io.Copy(h, r)
+	bp := streamBufPool.Get().(*[64 << 10]byte)
+	n, err := io.CopyBuffer(h, r, bp[:])
+	streamBufPool.Put(bp)
 	if err != nil {
 		return Digest{}, n, err
 	}
@@ -66,9 +68,6 @@ func (d Digest) Hex() string { return hex.EncodeToString(d.raw[:]) }
 
 // Shard returns the 2-character hex directory shard prefix.
 func (d Digest) Shard() string { return d.Hex()[:2] }
-
-// Bytes returns a copy of the 32 raw SHA-256 bytes.
-func (d Digest) Bytes() [sha256.Size]byte { return d.raw }
 
 // String returns the canonical "sha256:<64 lowercase hex>" representation.
 func (d Digest) String() string { return sha256Prefix + d.Hex() }

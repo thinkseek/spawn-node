@@ -88,7 +88,7 @@ func TestDoctorHealthyCASAndCounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Pin("active_snapshot", blob.Digest); err != nil {
+	if err := os.WriteFile(filepath.Join(store.PinsDir(), "active_snapshot"), []byte(blob.Digest.String()+"\n"), 0o444); err != nil {
 		t.Fatal(err)
 	}
 

@@ -55,13 +55,6 @@ func EffectiveSelfFenceMargin(ttl time.Duration) time.Duration {
 	return time.Duration(SpawnLeaseFenceEffectiveSelfFenceMarginNs(int64(ttl)))
 }
 
-// EffectiveSelfFenceGrace returns the maximum SIGTERM->SIGKILL grace for a
-// self-fence under ttl (`EffectiveSelfFenceMargin(ttl) / 2`), fitting strictly
-// inside the adaptive safety margin before primary lease expiration.
-func EffectiveSelfFenceGrace(ttl time.Duration) time.Duration {
-	return time.Duration(SpawnLeaseFenceEffectiveSelfFenceGraceNs(int64(ttl)))
-}
-
 // ClassifyKillReason maps a wire kill-reason string onto its Cairn-verified
 // closed enum discriminant.
 func ClassifyKillReason(reason string) SpawnLeaseFenceKillReason {

@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thinkseek/spawn-node/cas"
 	"github.com/thinkseek/spawn-node/enroll"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -60,6 +61,7 @@ type NodeGWHandler struct {
 	primaryPub    ed25519.PublicKey
 	primaryKeyID  string
 	casDir        string
+	casStore      *cas.Store
 	artifactsDir  string
 	resultsDir    string
 	publicPrefix  string
@@ -105,6 +107,16 @@ func NewNodeGWHandler(cfg NodeGWConfig) (*NodeGWHandler, error) {
 		}
 	}
 
+	var casStore *cas.Store
+	if cfg.CASDir != "" {
+		s, err := cas.Open(cfg.CASDir)
+		if err != nil {
+			transport.CloseIdleConnections()
+			return nil, err
+		}
+		casStore = s
+	}
+
 	clk := cfg.Clock
 	if clk == nil {
 		clk = time.Now
@@ -126,6 +138,7 @@ func NewNodeGWHandler(cfg NodeGWConfig) (*NodeGWHandler, error) {
 		primaryPub:   pub,
 		primaryKeyID: proto.KeyID(pub),
 		casDir:       cfg.CASDir,
+		casStore:     casStore,
 		artifactsDir: cfg.ArtifactsDir,
 		resultsDir:   cfg.ResultsDir,
 		publicPrefix: prefix,
@@ -1302,7 +1315,11 @@ func (h *NodeGWHandler) handleArtifactPut(w http.ResponseWriter, r *http.Request
 		return refBeatFirst
 	}
 
-	written, err := WriteCASObject(h.casDir, hexStr, cl, h.maxUpload, r.Body)
+	casRoot := ""
+	if h.casStore != nil {
+		casRoot = h.casStore.Root
+	}
+	written, err := writeCASObject(casRoot, hexStr, cl, h.maxUpload, r.Body)
 	if err != nil {
 		switch {
 		case errors.Is(err, errCASUploadTooLarge):

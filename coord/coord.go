@@ -45,6 +45,12 @@ const (
 	DefaultRatePerSec = 50.0
 	// DefaultRateBurst allows short bursts per peer/source.
 	DefaultRateBurst = 100.0
+	// ratePruneAt triggers lazy bucket pruning when the rate table grows large.
+	ratePruneAt = 16 * 1024
+	// rateMaxBuckets caps rate limiter table growth under spoofed-key floods.
+	rateMaxBuckets = 64 * 1024
+	// ratePruneCooldown limits full-table bucket pruning to at most once per second.
+	ratePruneCooldown = time.Second
 	// MaxCoordTokenLen bounds SPAWN_COORD_TOKEN length.
 	MaxCoordTokenLen = 256
 	// MaxClockSkewMs enforces request timestamp window (±120s).
@@ -113,10 +119,12 @@ type Handler struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
-	mu       sync.Mutex
-	channels map[string]*channelState
-	buckets  map[string]rateBucket
-	sseTotal int
+	mu        sync.Mutex
+	closed    bool
+	channels  map[string]*channelState
+	buckets   map[string]rateBucket
+	lastPrune time.Time
+	sseTotal  int
 }
 
 // NewHandler validates the zero-DB boundary and token rules and returns a blind relay Handler.
@@ -174,6 +182,7 @@ func (h *Handler) Close() {
 	h.stopOnce.Do(func() {
 		close(h.stopCh)
 		h.mu.Lock()
+		h.closed = true
 		for _, ch := range h.channels {
 			for _, subs := range ch.sseSubs {
 				for sub := range subs {
@@ -220,29 +229,43 @@ func (h *Handler) SweepExpired() {
 	h.sweepLocked(now)
 }
 
+func expireQueueLocked(ch *channelState, peer string, now time.Time) []queuedEnvelope {
+	q := ch.queues[peer]
+	if len(q) == 0 {
+		return nil
+	}
+	kept := q[:0]
+	for _, env := range q {
+		if now.Before(env.expiresAt) {
+			kept = append(kept, env)
+		}
+	}
+	if len(kept) < len(q) {
+		clear(q[len(kept):len(q)])
+	}
+	if len(kept) == 0 {
+		delete(ch.queues, peer)
+		return nil
+	}
+	ch.queues[peer] = kept
+	return kept
+}
+
+func (h *Handler) channelExpiredLocked(ch *channelState, now time.Time) bool {
+	for _, subs := range ch.sseSubs {
+		if len(subs) > 0 {
+			return false
+		}
+	}
+	return now.Sub(ch.lastActive) >= h.cfg.ChannelTTL
+}
+
 func (h *Handler) sweepLocked(now time.Time) {
 	for id, ch := range h.channels {
-		for peer, q := range ch.queues {
-			kept := q[:0]
-			for _, env := range q {
-				if now.Before(env.expiresAt) {
-					kept = append(kept, env)
-				}
-			}
-			if len(kept) == 0 {
-				delete(ch.queues, peer)
-			} else {
-				ch.queues[peer] = kept
-			}
+		for peer := range ch.queues {
+			expireQueueLocked(ch, peer, now)
 		}
-		hasSubs := false
-		for _, subs := range ch.sseSubs {
-			if len(subs) > 0 {
-				hasSubs = true
-				break
-			}
-		}
-		if !hasSubs && now.Sub(ch.lastActive) >= h.cfg.ChannelTTL {
+		if h.channelExpiredLocked(ch, now) {
 			delete(h.channels, id)
 		}
 	}
@@ -369,10 +392,16 @@ func (h *Handler) handlePair(w http.ResponseWriter, r *http.Request, channelID s
 	now := h.clock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.sweepLocked(now)
 
 	ch, exists := h.channels[channelID]
+	if exists && h.channelExpiredLocked(ch, now) {
+		delete(h.channels, channelID)
+		exists = false
+	}
 	if !exists {
+		if len(h.channels) >= h.cfg.MaxChannels {
+			h.sweepLocked(now)
+		}
 		if len(h.channels) >= h.cfg.MaxChannels {
 			writeJSONError(w, http.StatusServiceUnavailable, "busy", "coordinator channel limit reached")
 			return
@@ -467,8 +496,11 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID s
 	srcIP := clientIP(r.RemoteAddr)
 
 	h.mu.Lock()
-	h.sweepLocked(now)
 	ch, exists := h.channels[channelID]
+	if exists && h.channelExpiredLocked(ch, now) {
+		delete(h.channels, channelID)
+		exists = false
+	}
 	if !exists {
 		h.mu.Unlock()
 		writeJSONError(w, http.StatusForbidden, "forbidden", "channel not paired")
@@ -498,7 +530,7 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID s
 			}
 		}
 	}
-	q := ch.queues[meta.To]
+	q := expireQueueLocked(ch, meta.To, now)
 	if !deliveredSSE {
 		if len(q) >= h.cfg.MaxQueuePerPeer {
 			h.mu.Unlock()
@@ -562,8 +594,20 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 		}
 		now := h.clock()
 		h.mu.Lock()
-		h.sweepLocked(now)
+		if h.closed {
+			h.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{
+				"channel_id": channelID,
+				"peer":       peer,
+				"envelopes":  []json.RawMessage{},
+			})
+			return
+		}
 		ch, exists := h.channels[channelID]
+		if exists && h.channelExpiredLocked(ch, now) {
+			delete(h.channels, channelID)
+			exists = false
+		}
 		if !exists {
 			h.mu.Unlock()
 			writeJSONError(w, http.StatusForbidden, "forbidden", "channel not paired")
@@ -575,7 +619,7 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 			return
 		}
 		ch.lastActive = now
-		q := ch.queues[peer]
+		q := expireQueueLocked(ch, peer, now)
 		if len(q) > 0 {
 			out := make([]json.RawMessage, 0, len(q))
 			for _, item := range q {
@@ -631,7 +675,7 @@ func (h *Handler) removeWaiter(channelID, peer string, target chan struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	ch := h.channels[channelID]
-	if ch == nil {
+	if ch == nil || ch.waiters == nil {
 		return
 	}
 	ws := ch.waiters[peer]
@@ -657,8 +701,16 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 
 	now := h.clock()
 	h.mu.Lock()
-	h.sweepLocked(now)
+	if h.closed {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "coordinator closed")
+		return
+	}
 	ch, exists := h.channels[channelID]
+	if exists && h.channelExpiredLocked(ch, now) {
+		delete(h.channels, channelID)
+		exists = false
+	}
 	if !exists {
 		h.mu.Unlock()
 		writeJSONError(w, http.StatusForbidden, "forbidden", "channel not paired")
@@ -680,8 +732,9 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 		return
 	}
 	ch.lastActive = now
-	backlog := make([]json.RawMessage, 0, len(ch.queues[peer]))
-	for _, item := range ch.queues[peer] {
+	q := expireQueueLocked(ch, peer, now)
+	backlog := make([]json.RawMessage, 0, len(q))
+	for _, item := range q {
 		backlog = append(backlog, item.raw)
 	}
 	delete(ch.queues, peer)
@@ -791,7 +844,8 @@ func flushSSE(rc *http.ResponseController, flusher http.Flusher) error {
 }
 
 func (h *Handler) allowRateLocked(key string, now time.Time) bool {
-	if len(h.buckets) > 16384 {
+	if len(h.buckets) >= ratePruneAt && (h.lastPrune.IsZero() || now.Sub(h.lastPrune) >= ratePruneCooldown) {
+		h.lastPrune = now
 		for k, b := range h.buckets {
 			if b.tokens+now.Sub(b.at).Seconds()*h.cfg.RatePerSec >= h.cfg.RateBurst {
 				delete(h.buckets, k)
@@ -799,6 +853,9 @@ func (h *Handler) allowRateLocked(key string, now time.Time) bool {
 		}
 	}
 	b, ok := h.buckets[key]
+	if !ok && len(h.buckets) >= rateMaxBuckets {
+		return false
+	}
 	tokens := h.cfg.RateBurst
 	if ok {
 		elapsed := now.Sub(b.at).Seconds()

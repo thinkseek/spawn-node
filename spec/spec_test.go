@@ -5,6 +5,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/spec"
 )
 
@@ -24,7 +25,7 @@ func TestReproducesFixture(t *testing.T) {
 	if err != nil || string(got) != string(want) {
 		t.Fatalf("marshal:\n%s\nwant\n%s (%v)", got, want, err)
 	}
-	if sum, _ := s.SHA256(); sum != "9d45101b5c0e737a0f54529ff68d874651d84e9255f90ce2f9935f15e8458960" {
+	if sum := proto.SHA256Hex(got); sum != "9d45101b5c0e737a0f54529ff68d874651d84e9255f90ce2f9935f15e8458960" {
 		t.Fatalf("spec_sha256 %s", sum)
 	}
 	built := &spec.Spec{
@@ -52,9 +53,9 @@ func TestHoldsCanonical(t *testing.T) {
 	if string(a) != want {
 		t.Fatalf("got %s", a)
 	}
-	s1, _ := base.WithHolds(map[string]string{"pg": "16"}).SHA256()
-	s2, _ := base.WithHolds(map[string]string{"pg": "16", "registry": "r"}).SHA256()
-	if s1 == s2 {
+	b1, _ := base.WithHolds(map[string]string{"pg": "16"}).Marshal()
+	b2, _ := base.WithHolds(map[string]string{"pg": "16", "registry": "r"}).Marshal()
+	if proto.SHA256Hex(b1) == proto.SHA256Hex(b2) {
 		t.Fatal("holds change did not change spec_sha256")
 	}
 }

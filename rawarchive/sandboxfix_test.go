@@ -84,7 +84,7 @@ func TestCollectorRejectsSymlinkFIFOAndSymlinkedParent(t *testing.T) {
 		{"fifo.jsonl", "fifo.jsonl"},
 		{"sneak/canary.jsonl", "sneak/canary.jsonl"},
 	} {
-		if n, ch := a.syncFile(rh, scan, filepath.Join(srcDir, tc.name), tc.rel, 4); n != 0 || ch {
+		if n, ch := a.syncFile(rh, scan, filepath.Join(srcDir, tc.name), tc.rel, 4, nil); n != 0 || ch {
 			t.Errorf("syncFile(%s) = %d,%v want 0,false", tc.name, n, ch)
 		}
 	}

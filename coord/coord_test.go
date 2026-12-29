@@ -391,3 +391,119 @@ func TestCoordGracefulShutdownDrainsWaitersAndRejectsNew(t *testing.T) {
 		t.Fatalf("goroutine leak after coord shutdown: got %d, baseline %d", runtime.NumGoroutine(), baseG)
 	}
 }
+
+func TestCoordCloseRaceWithRecvAndStream(t *testing.T) {
+	peerA := strings.Repeat("a", 64)
+	pairBody, _ := json.Marshal(map[string]string{"peer_id": peerA})
+
+	for iter := 0; iter < 20; iter++ {
+		h, err := NewHandler(Config{Clock: time.Now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recPair := httptest.NewRecorder()
+		h.ServeHTTP(recPair, httptest.NewRequest(http.MethodPost, "/coord/v1/channels/race-ch/pair", bytes.NewReader(pairBody)))
+		if recPair.Code != http.StatusOK {
+			t.Fatalf("pair = %d", recPair.Code)
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < 4; i++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/coord/v1/channels/race-ch/recv?peer="+peerA+"&wait_ms=200", nil))
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/coord/v1/channels/race-ch/stream?peer="+peerA, nil))
+			}()
+		}
+		close(start)
+		h.Close()
+		wg.Wait()
+
+		// Direct post-Close calls must not panic on nil waiters/sseSubs maps.
+		recRecv := httptest.NewRecorder()
+		h.ServeHTTP(recRecv, httptest.NewRequest(http.MethodGet, "/coord/v1/channels/race-ch/recv?peer="+peerA+"&wait_ms=100", nil))
+		if recRecv.Code != http.StatusOK {
+			t.Fatalf("post-Close recv = %d, want 200", recRecv.Code)
+		}
+		recStream := httptest.NewRecorder()
+		h.ServeHTTP(recStream, httptest.NewRequest(http.MethodGet, "/coord/v1/channels/race-ch/stream?peer="+peerA, nil))
+		if recStream.Code != http.StatusServiceUnavailable {
+			t.Fatalf("post-Close stream = %d, want 503", recStream.Code)
+		}
+	}
+}
+
+func TestCoordExpireQueueClearsTrailingPayloads(t *testing.T) {
+	now := time.Unix(1_795_600_000, 0)
+	peer := strings.Repeat("a", 64)
+	backing := []queuedEnvelope{
+		{raw: json.RawMessage(`{"expired":1}`), expiresAt: now.Add(-time.Second)},
+		{raw: json.RawMessage(`{"live":2}`), expiresAt: now.Add(time.Minute)},
+		{raw: json.RawMessage(`{"expired":3}`), expiresAt: now.Add(-time.Second)},
+	}
+	ch := &channelState{
+		queues: map[string][]queuedEnvelope{peer: backing},
+	}
+	kept := expireQueueLocked(ch, peer, now)
+	if len(kept) != 1 || string(kept[0].raw) != `{"live":2}` {
+		t.Fatalf("kept = %+v", kept)
+	}
+	if backing[1].raw != nil || backing[2].raw != nil {
+		t.Fatalf("trailing backing slots were not cleared for GC: %+v", backing[1:])
+	}
+}
+
+func TestCoordRateBucketCapAndPruneCooldown(t *testing.T) {
+	now := time.Unix(1_795_600_000, 0)
+	h, err := NewHandler(Config{Clock: func() time.Time { return now }, RatePerSec: 1, RateBurst: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	h.mu.Lock()
+	// Fill to rateMaxBuckets with freshly used (non-full) buckets.
+	for i := 0; i < rateMaxBuckets; i++ {
+		h.buckets[fmt.Sprintf("k-%d", i)] = rateBucket{tokens: 0, at: now}
+	}
+	// First call triggers prune (finds nothing full) and rejects new key due to cap.
+	if h.allowRateLocked("brand-new", now) {
+		h.mu.Unlock()
+		t.Fatal("expected refusal when buckets at rateMaxBuckets")
+	}
+	firstPrune := h.lastPrune
+	if !firstPrune.Equal(now) {
+		h.mu.Unlock()
+		t.Fatalf("lastPrune = %v, want %v", firstPrune, now)
+	}
+	// Within cooldown, prune must not re-run even if buckets refilled slightly earlier.
+	now2 := now.Add(500 * time.Millisecond)
+	if h.allowRateLocked("brand-new-2", now2) {
+		h.mu.Unlock()
+		t.Fatal("expected refusal during prune cooldown")
+	}
+	if !h.lastPrune.Equal(firstPrune) {
+		h.mu.Unlock()
+		t.Fatalf("prune ran before cooldown elapsed: lastPrune=%v", h.lastPrune)
+	}
+	// After cooldown AND full refill, prune clears stale buckets and allows new key.
+	now3 := now.Add(3 * time.Second)
+	if !h.allowRateLocked("brand-new-3", now3) {
+		h.mu.Unlock()
+		t.Fatal("expected allow after cooldown and bucket refill")
+	}
+	if len(h.buckets) != 1 {
+		h.mu.Unlock()
+		t.Fatalf("expected stale buckets pruned, len=%d", len(h.buckets))
+	}
+	h.mu.Unlock()
+}

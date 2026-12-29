@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -200,6 +201,14 @@ func IsLoopbackListenAddr(addr string) bool {
 	return false
 }
 
+const maxStaticETagEntries = 4096
+
+type staticETagEntry struct {
+	mtimeNs int64
+	size    int64
+	etag    string
+}
+
 // EdgeHandler serves browser/PWA `/api/*` and `/api/stream` traffic by validating
 // L4 caches and forwarding over UDS (`core.sock`) to Rust `spawn serve --ipc`.
 type EdgeHandler struct {
@@ -209,6 +218,9 @@ type EdgeHandler struct {
 	stream                *StreamHub
 	proxy                 *httputil.ReverseProxy
 	webDir                string
+	webDirReal            string
+	etagMu                sync.RWMutex
+	etagCache             map[string]staticETagEntry
 	serveToken            string
 	allowInsecureLoopback bool
 	seq                   atomic.Uint64
@@ -254,6 +266,15 @@ func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 		writeJSONError(w, http.StatusBadGateway, "upstream_unavailable", fmt.Sprintf("core ipc error: %v", err))
 	}
 
+	var webDirReal string
+	if cfg.WebDir != "" {
+		if resolved, err := filepath.EvalSymlinks(cfg.WebDir); err == nil {
+			if abs, aerr := filepath.Abs(resolved); aerr == nil {
+				webDirReal = abs
+			}
+		}
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	streamDone := make(chan struct{})
 	h := &EdgeHandler{
@@ -263,6 +284,8 @@ func NewEdgeHandler(cfg Config) (*EdgeHandler, error) {
 		stream:                stream,
 		proxy:                 proxy,
 		webDir:                cfg.WebDir,
+		webDirReal:            webDirReal,
+		etagCache:             make(map[string]staticETagEntry),
 		serveToken:            serveToken,
 		allowInsecureLoopback: cfg.AllowInsecureLoopback,
 		cancel:                cancel,
@@ -659,11 +682,6 @@ func staticCacheControl(rel string) string {
 	return "no-cache"
 }
 
-func weakFileETag(data []byte) string {
-	sum := sha256.Sum256(data)
-	return fmt.Sprintf("W/\"%x\"", sum[:8])
-}
-
 func shouldDenySPAFallback(rel string) bool {
 	if rel == "sw.js" || rel == "manifest.webmanifest" || rel == "icon.svg" {
 		return true
@@ -674,7 +692,28 @@ func shouldDenySPAFallback(rel string) bool {
 	return filepath.Ext(rel) != ""
 }
 
-func serveStaticFile(w http.ResponseWriter, r *http.Request, resolvedPath, rel string) {
+func (h *EdgeHandler) lookupStaticETag(path string, mtimeNs, size int64) (string, bool) {
+	h.etagMu.RLock()
+	ent, ok := h.etagCache[path]
+	h.etagMu.RUnlock()
+	if ok && ent.mtimeNs == mtimeNs && ent.size == size {
+		return ent.etag, true
+	}
+	return "", false
+}
+
+func (h *EdgeHandler) storeStaticETag(path string, ent staticETagEntry) {
+	h.etagMu.Lock()
+	if h.etagCache == nil {
+		h.etagCache = make(map[string]staticETagEntry)
+	} else if len(h.etagCache) >= maxStaticETagEntries {
+		clear(h.etagCache)
+	}
+	h.etagCache[path] = ent
+	h.etagMu.Unlock()
+}
+
+func (h *EdgeHandler) serveStaticFile(w http.ResponseWriter, r *http.Request, resolvedPath, rel string) {
 	f, err := os.Open(resolvedPath)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
@@ -686,12 +725,18 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, resolvedPath, rel s
 		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
 		return
 	}
-	data, err := io.ReadAll(f)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
-		return
+	size := fi.Size()
+	mtimeNs := fi.ModTime().UnixNano()
+	etag, hit := h.lookupStaticETag(resolvedPath, mtimeNs, size)
+	if !hit {
+		sum := sha256.New()
+		if _, err := io.Copy(sum, f); err != nil {
+			writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+			return
+		}
+		etag = fmt.Sprintf("W/\"%x\"", sum.Sum(nil)[:8])
+		h.storeStaticETag(resolvedPath, staticETagEntry{mtimeNs: mtimeNs, size: size, etag: etag})
 	}
-	etag := weakFileETag(data)
 	cc := staticCacheControl(rel)
 	if WeakETagMatches(r.Header.Get("If-None-Match"), etag) {
 		w.Header().Set("ETag", etag)
@@ -699,13 +744,19 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, resolvedPath, rel s
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
+	if r.Method != http.MethodHead && size > 0 && !hit {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", staticContentType(rel))
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", cc)
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(data)
+	if r.Method != http.MethodHead && size > 0 {
+		_, _ = io.CopyN(w, f, size)
 	}
 }
 
@@ -715,15 +766,19 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 		return
 	}
-	rootResolved, err := filepath.EvalSymlinks(h.webDir)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
-		return
-	}
-	rootReal, err := filepath.Abs(rootResolved)
-	if err != nil {
-		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
-		return
+	rootReal := h.webDirReal
+	if rootReal == "" {
+		rootResolved, err := filepath.EvalSymlinks(h.webDir)
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+			return
+		}
+		absRoot, err := filepath.Abs(rootResolved)
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+			return
+		}
+		rootReal = absRoot
 	}
 
 	trailingSlash := r.URL.Path != "/" && strings.HasSuffix(r.URL.Path, "/")
@@ -753,7 +808,7 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 				dirIdx := filepath.Join(absEval, "index.html")
 				if evalIdx, derr := filepath.EvalSymlinks(dirIdx); derr == nil {
 					if absIdx, aerr := filepath.Abs(evalIdx); aerr == nil && isPathWithin(rootReal, absIdx) {
-						serveStaticFile(w, r, absIdx, dirRel)
+						h.serveStaticFile(w, r, absIdx, dirRel)
 						return
 					}
 					writeJSONError(w, http.StatusForbidden, "forbidden", "path escapes web root")
@@ -764,7 +819,7 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 					writeJSONError(w, http.StatusNotFound, "not_found", "not found")
 					return
 				}
-				serveStaticFile(w, r, absEval, rel)
+				h.serveStaticFile(w, r, absEval, rel)
 				return
 			}
 		}
@@ -786,7 +841,7 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "forbidden", "index.html escapes web root")
 			return
 		}
-		serveStaticFile(w, r, absIdx, "index.html")
+		h.serveStaticFile(w, r, absIdx, "index.html")
 		return
 	}
 	writeJSONError(w, http.StatusNotFound, "not_found", "not found")

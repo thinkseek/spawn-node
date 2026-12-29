@@ -136,7 +136,7 @@ func TestEmptyDiskHoldsRequires(t *testing.T) {
 				}
 				if changed {
 					b, _ := base.WithHolds(sy.Holds()).Marshal()
-					loop.SetSpec(b)
+					loop.SetSpecPools(b, nil)
 				}
 			}()
 		},

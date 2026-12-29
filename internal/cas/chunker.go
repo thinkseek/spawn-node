@@ -32,6 +32,7 @@ const (
 var (
 	fastCDCGearOnce sync.Once
 	fastCDCGear     [256]uint64
+	streamBufPool   = sync.Pool{New: func() any { return new([64 << 10]byte) }}
 )
 
 // FastCDCGearTable returns the deterministic 256-entry FastCDC v1 gear table
@@ -290,12 +291,15 @@ func (s *Store) PutBlob(namespace string, r io.Reader) (StoredBlob, error) {
 
 // ReadChunkIndex reads, decodes, and verifies the spawn-chunks-v1 index for fileID.
 func (s *Store) ReadChunkIndex(fileID Digest) (*ChunkIndex, error) {
-	f, err := s.openRootRegular("chunk-index", fileID.Algo(), fileID.Shard(), fileID.Hex())
+	f, size, err := s.openRootRegularSized("chunk-index", fileID.Algo(), fileID.Shard(), fileID.Hex())
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, ChunkMax+1))
+	if size > ChunkMax {
+		return nil, fmt.Errorf("%w: chunk index %d exceeds %d", ErrTooLarge, size, ChunkMax)
+	}
+	raw, err := readAllSized(io.LimitReader(f, ChunkMax+1), size)
 	if err != nil {
 		return nil, err
 	}
@@ -314,11 +318,14 @@ func (s *Store) ReadChunkIndex(fileID Digest) (*ChunkIndex, error) {
 
 // StreamBlob streams the verified content of blob d (single object or chunked) into w.
 func (s *Store) StreamBlob(d Digest, w io.Writer) (uint64, error) {
+	bp := streamBufPool.Get().(*[64 << 10]byte)
+	defer streamBufPool.Put(bp)
+
 	f, err := s.OpenObject(d)
 	if err == nil {
 		defer f.Close()
 		h := sha256.New()
-		n, err := io.Copy(io.MultiWriter(w, h), f)
+		n, err := io.CopyBuffer(io.MultiWriter(w, h), f, bp[:])
 		if err != nil {
 			return uint64(n), err
 		}
@@ -341,20 +348,32 @@ func (s *Store) StreamBlob(d Digest, w io.Writer) (uint64, error) {
 		return 0, err
 	}
 	h := sha256.New()
+	chunkHasher := sha256.New()
+	mw := io.MultiWriter(w, chunkHasher, h)
 	var written uint64
 	for _, c := range idx.Chunks {
-		chunkBytes, err := s.Read(c.ID)
+		cf, err := s.OpenObject(c.ID)
 		if err != nil {
 			return written, err
 		}
-		if uint64(len(chunkBytes)) != uint64(c.Len) {
-			return written, fmt.Errorf("%w: chunk %s len %d != index len %d", ErrCorruptIndex, c.ID, len(chunkBytes), c.Len)
+		chunkHasher.Reset()
+		n, cerr := io.CopyBuffer(mw, cf, bp[:])
+		_ = cf.Close()
+		if cerr != nil {
+			return written + uint64(n), cerr
 		}
-		_, _ = h.Write(chunkBytes)
-		if _, err := w.Write(chunkBytes); err != nil {
-			return written, err
+		var gotChunk Digest
+		chunkHasher.Sum(gotChunk.raw[:0])
+		if gotChunk != c.ID {
+			if !s.readOnly {
+				s.removeObject(c.ID)
+			}
+			return written + uint64(n), fmt.Errorf("%w: want %s, got %s", ErrMismatch, c.ID, gotChunk)
 		}
-		written += uint64(len(chunkBytes))
+		if uint64(n) != uint64(c.Len) {
+			return written + uint64(n), fmt.Errorf("%w: chunk %s len %d != index len %d", ErrCorruptIndex, c.ID, n, c.Len)
+		}
+		written += uint64(n)
 	}
 	var got Digest
 	h.Sum(got.raw[:0])

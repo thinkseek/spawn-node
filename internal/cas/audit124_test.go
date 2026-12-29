@@ -29,13 +29,13 @@ func TestPutReplacesSameSizeCorruptObjectAudit124(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Put must not dedupe against the corrupt bytes.
-	if _, err := store.Put(NSBlob, bytes.NewReader(data), d); err != nil {
-		t.Fatalf("Put over corrupt same-size object: %v", err)
+	// PutBytes must not dedupe against the corrupt bytes.
+	if _, err := store.PutBytes(NSBlob, data); err != nil {
+		t.Fatalf("PutBytes over corrupt same-size object: %v", err)
 	}
 	got, err := os.ReadFile(target)
 	if err != nil || !bytes.Equal(got, data) {
-		t.Fatalf("object after Put = %q (%v), want %q", got, err, data)
+		t.Fatalf("object after PutBytes = %q (%v), want %q", got, err, data)
 	}
 	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o444 {
 		t.Fatalf("replaced object mode = %v (%v), want 0444", fi, err)
@@ -61,8 +61,8 @@ func TestPutReplacesSameSizeCorruptObjectAudit124(t *testing.T) {
 	}
 
 	// Identical valid dedupe still succeeds.
-	if _, err := store.Put(NSBlob, bytes.NewReader(data), d); err != nil {
-		t.Fatalf("dedupe Put of valid object: %v", err)
+	if _, err := store.PutBytes(NSBlob, data); err != nil {
+		t.Fatalf("dedupe PutBytes of valid object: %v", err)
 	}
 	entries, err := os.ReadDir(store.TmpDir())
 	if err != nil {

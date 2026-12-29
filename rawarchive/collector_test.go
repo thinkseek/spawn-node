@@ -311,3 +311,69 @@ func TestCollectorDetectsInPlaceGrowthOfSmallFile(t *testing.T) {
 		t.Fatal("no generation 1 segment enqueued after in-place small-file growth")
 	}
 }
+
+func TestCollectorPrunesVanishedCursors(t *testing.T) {
+	sk, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	srcDir := filepath.Join(root, "sessions")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keepPath := filepath.Join(srcDir, "keep.jsonl")
+	gonePath := filepath.Join(srcDir, "gone.jsonl")
+	if err := os.WriteFile(keepPath, []byte("{\"k\":1}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gonePath, []byte("{\"g\":2}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewArchiver(UploaderOptions{
+		StateDir: filepath.Join(root, "state"),
+		CellID:   "c0",
+		Config: &Config{
+			PublicKey:  sk.PublicKey().Encode(),
+			ExtraRoots: []ExtraRoot{{Path: srcDir, SourceKind: "t3_code", Engine: "claude"}},
+		},
+		SkipDefaultRoots: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if n := a.ScanOnce(ctx); n != 2 {
+		t.Fatalf("initial scan enqueued %d, want 2", n)
+	}
+	a.cursorMu.Lock()
+	if len(a.cursors) != 2 {
+		a.cursorMu.Unlock()
+		t.Fatalf("cursors = %d, want 2", len(a.cursors))
+	}
+	a.cursorMu.Unlock()
+
+	if err := os.Remove(gonePath); err != nil {
+		t.Fatal(err)
+	}
+	if n := a.ScanOnce(ctx); n != 0 {
+		t.Fatalf("post-delete scan enqueued %d, want 0", n)
+	}
+	a.cursorMu.Lock()
+	got := len(a.cursors)
+	a.cursorMu.Unlock()
+	if got != 1 {
+		t.Fatalf("cursors after delete = %d, want 1", got)
+	}
+	raw, err := os.ReadFile(a.cursorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted map[string]fileCursor
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted) != 1 {
+		t.Fatalf("persisted cursors = %d, want 1", len(persisted))
+	}
+}

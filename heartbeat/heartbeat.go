@@ -426,22 +426,6 @@ func (l *Loop) Spec() []byte {
 	return l.spec
 }
 
-// SetSpec replaces the registered spec (a sync finished, holds changed).
-// When its SHA-256 differs, the spec is posted before the next beat and a
-// `sync` edge asks for that beat now.
-func (l *Loop) SetSpec(b []byte) {
-	l.mu.Lock()
-	changed := proto.SHA256Hex(b) != proto.SHA256Hex(l.spec)
-	if changed {
-		l.spec = append([]byte(nil), b...)
-		l.specChanged = true
-	}
-	l.mu.Unlock()
-	if changed {
-		l.Notify(proto.EdgeSync)
-	}
-}
-
 // NewRequest signs a request with this boot's key, boot id, next seq and
 // learned clock offset. Every request of a boot draws from the one seq.
 func (l *Loop) NewRequest(method, target string, body []byte) (*proto.SignedRequest, error) {

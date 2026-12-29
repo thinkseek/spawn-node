@@ -308,11 +308,11 @@ func readNDJSONLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 			return nil, fmt.Errorf("front: NDJSON line exceeded %d bytes", maxBytes)
 		}
 		if !errors.Is(err, bufio.ErrBufferFull) {
-			trimmed := strings.TrimSpace(string(line))
+			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) == 0 {
 				return nil, err
 			}
-			return []byte(trimmed), err
+			return trimmed, err
 		}
 	}
 }
@@ -363,7 +363,6 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 			EventName:    msg.EventName,
 			WireBytes:    wire,
 		}
-		var dropped []*sseSubscriber
 		var resyncBytes []byte
 
 		h.mu.Lock()
@@ -403,7 +402,6 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 				switch h.trySendLocked(sub, resyncBytes) {
 				case sendDropped:
 					h.dropSubscriberLocked(sub)
-					dropped = append(dropped, sub)
 					continue
 				case sendDeferred:
 					continue
@@ -416,14 +414,12 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 				sub.minID = msg.ID
 			case sendDropped:
 				h.dropSubscriberLocked(sub)
-				dropped = append(dropped, sub)
 			case sendDeferred:
 				// No consumer could be evicted to make hub room: skip this
 				// event for sub without closing an innocent subscriber.
 			}
 		}
 		h.mu.Unlock()
-		_ = dropped
 
 	case "resync":
 		if h.cache != nil {

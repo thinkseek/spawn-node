@@ -70,10 +70,16 @@ func (c *Client) PullSnapshot(ctx context.Context, lease proto.JobEpoch, snapsho
 			large = append(large, id)
 		}
 	}
+	var verifyLocal []cas.Digest
+	for _, id := range small.ids {
+		if c.store.Has(id) {
+			verifyLocal = append(verifyLocal, id)
+		}
+	}
 	if err := c.pullChunks(ctx, lease, small); err != nil {
 		return err
 	}
-	for _, id := range small.ids {
+	for _, id := range verifyLocal {
 		if err := c.verifyLocalBlob(id, small.sizes[id]); err != nil {
 			return err
 		}
