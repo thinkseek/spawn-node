@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/thinkseek/spawn-node/sandbox"
 )
@@ -84,13 +86,20 @@ func (e *Executor) gateTimesRead() string {
 }
 
 // readPlain reads p, a regular file that is not a symlink, of at most max
-// bytes; ok is false when it is anything else.
+// bytes; ok is false when it is anything else. It opens without following a
+// symlink or blocking on a fifo, checks regular-file mode on the opened fd,
+// and bounds the read.
 func readPlain(p string, max int64) (b []byte, ok bool) {
-	fi, err := os.Lstat(p)
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() > max {
 		return nil, false
 	}
-	b, err = os.ReadFile(p)
+	b, err = io.ReadAll(io.LimitReader(f, max+1))
 	return b, err == nil && int64(len(b)) <= max
 }
 

@@ -11,12 +11,17 @@ import (
 
 // What ReadHarvestDir reads: at most MaxHarvestRoots subdirectories named as
 // a repository root commit, MaxHarvestFiles regular files of at most
-// MaxHarvestFile bytes each, MaxHarvestBytes in all.
+// MaxHarvestFile bytes each, MaxHarvestBytes in all. Each directory listing
+// is read in bounded batches and at most maxHarvestDirEntries entries, so a
+// hostile gate directory is never read whole.
 const (
 	MaxHarvestRoots = 16
 	MaxHarvestFiles = 64
 	MaxHarvestFile  = 64 << 10
 	MaxHarvestBytes = 96 << 10
+
+	maxHarvestDirEntries = 256
+	maxHarvestReadBatch  = 32
 )
 
 var harvestRootName = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -32,7 +37,7 @@ func ReadHarvestDir(root string) map[string][]byte {
 		return nil
 	}
 	defer dir.Close()
-	ents, err := readSorted(dir)
+	ents, err := readSorted(dir, maxHarvestDirEntries)
 	if err != nil {
 		return nil
 	}
@@ -58,7 +63,7 @@ func readHarvestRoot(dir *os.File, root string, count, size int, files map[strin
 		return count, size, files
 	}
 	defer sub.Close()
-	ents, err := readSorted(sub)
+	ents, err := readSorted(sub, maxHarvestDirEntries)
 	if err != nil {
 		return count, size, files
 	}
@@ -80,12 +85,26 @@ func readHarvestRoot(dir *os.File, root string, count, size int, files map[strin
 	return count, size, files
 }
 
-// readSorted lists dir by name (a File's own ReadDir does not sort), so the
-// caps below always fall on the same entries.
-func readSorted(dir *os.File) ([]os.DirEntry, error) {
-	ents, err := dir.ReadDir(-1)
+// readSorted reads at most limit entries from dir in batches and sorts them
+// by name (a File's own ReadDir does not sort), so the caps below always fall
+// on the same entries among those read.
+func readSorted(dir *os.File, limit int) ([]os.DirEntry, error) {
+	ents := make([]os.DirEntry, 0, min(limit, maxHarvestReadBatch))
+	for len(ents) < limit {
+		batch, err := dir.ReadDir(min(maxHarvestReadBatch, limit-len(ents)))
+		ents = append(ents, batch...)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+	}
 	slices.SortFunc(ents, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
-	return ents, err
+	return ents, nil
 }
 
 // openDirPath opens the absolute path as a directory, each of its components

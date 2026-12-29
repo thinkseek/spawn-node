@@ -254,7 +254,7 @@ func TestReadVerdictRejectsSymlinkAndFIFO(t *testing.T) {
 	if err := os.Symlink(hostFile, sym); err != nil {
 		t.Fatal(err)
 	}
-	if b, ok := readVerdict(sym); ok || len(b) != 0 {
+	if b, ok := readVerdict(dir, "sym.verdict"); ok || len(b) != 0 {
 		t.Fatalf("symlink verdict should be rejected, got (%q, %v)", b, ok)
 	}
 
@@ -262,8 +262,48 @@ func TestReadVerdictRejectsSymlinkAndFIFO(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if b, ok := readVerdict(fifo); ok || len(b) != 0 {
+	if b, ok := readVerdict(dir, "fifo.verdict"); ok || len(b) != 0 {
 		t.Fatalf("FIFO verdict should be rejected without blocking, got (%q, %v)", b, ok)
+	}
+}
+
+// Audit 188 P2-11: a symlinked intermediate directory (slot/o -> ...) is
+// never followed when reading the verdict.
+func TestReadVerdictRejectsIntermediateSymlink(t *testing.T) {
+	base := t.TempDir()
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "verdict"), []byte(`{"v":1,"verdict":"accepted"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	slot := filepath.Join(base, "slot")
+	if err := os.MkdirAll(slot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(slot, "o")); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := readVerdict(slot, "o/verdict"); ok || len(b) != 0 {
+		t.Fatalf("verdict through symlinked intermediate dir accepted: (%q, %v)", b, ok)
+	}
+	// A real o directory below the slot still reads normally.
+	if err := os.Remove(filepath.Join(slot, "o")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(slot, "o"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(slot, "o", "verdict"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := readVerdict(slot, "o/verdict"); !ok || string(b) != "ok" {
+		t.Fatalf("plain slot/o/verdict: (%q, %v), want ok", b, ok)
+	}
+	// Traversal out of the slot is rejected.
+	if b, ok := readVerdict(slot, "../outside/verdict"); ok || len(b) != 0 {
+		t.Fatalf("traversal verdict accepted: (%q, %v)", b, ok)
 	}
 }
 
@@ -275,14 +315,14 @@ func TestReadVerdictMaxCap(t *testing.T) {
 	if err := os.WriteFile(exact, bytes.Repeat([]byte("a"), MaxVerdict), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if b, ok := readVerdict(exact); !ok || len(b) != MaxVerdict {
+	if b, ok := readVerdict(dir, "exact.verdict"); !ok || len(b) != MaxVerdict {
 		t.Fatalf("exact-cap verdict: len=%d ok=%v, want len=%d ok=true", len(b), ok, MaxVerdict)
 	}
 	over := filepath.Join(dir, "over.verdict")
 	if err := os.WriteFile(over, bytes.Repeat([]byte("a"), MaxVerdict+1), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if b, ok := readVerdict(over); ok || len(b) != 0 {
+	if b, ok := readVerdict(dir, "over.verdict"); ok || len(b) != 0 {
 		t.Fatalf("over-cap verdict: len=%d ok=%v, want rejected", len(b), ok)
 	}
 

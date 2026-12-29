@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/thinkseek/spawn-node/internal/testrepo"
@@ -449,5 +450,33 @@ func TestWebDepsSkippedWhenUnderMaskedRoot(t *testing.T) {
 				t.Fatalf("unexpected wrapper_error or missing verdict: %s", meta)
 			}
 		})
+	}
+}
+
+// Audit 188 P2-13: readPlain rejects symlinks, FIFOs and files over the cap,
+// checking the opened fd rather than a look-then-open path.
+func TestReadPlainRejectsSymlinkFIFOAndOverCap(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	must(t, os.WriteFile(target, []byte("1234"), 0o600))
+	link := filepath.Join(dir, "link")
+	must(t, os.Symlink(target, link))
+	if b, ok := readPlain(link, 8); ok || b != nil {
+		t.Fatalf("symlink read as %q, ok=%v", b, ok)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	must(t, syscall.Mkfifo(fifo, 0o600))
+	if b, ok := readPlain(fifo, 8); ok || b != nil {
+		t.Fatalf("FIFO read as %q, ok=%v", b, ok)
+	}
+	exact := filepath.Join(dir, "exact")
+	must(t, os.WriteFile(exact, []byte("1234"), 0o600))
+	if b, ok := readPlain(exact, 4); !ok || string(b) != "1234" {
+		t.Fatalf("exact-cap read = %q, ok=%v", b, ok)
+	}
+	over := filepath.Join(dir, "over")
+	must(t, os.WriteFile(over, []byte("12345"), 0o600))
+	if b, ok := readPlain(over, 4); ok || b != nil {
+		t.Fatalf("over-cap read as %q, ok=%v", b, ok)
 	}
 }

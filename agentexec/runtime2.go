@@ -450,6 +450,7 @@ func (e *Executor) startRuntime2Ctx(ctx context.Context, g *proto.Grant, in prot
 	j := e.newJob(g, in, resultDir, ScratchDir(st.dir, ask.Tier), charges, bin)
 	j.r2 = st
 	if err := j.prepareNative(); err != nil {
+		e.discardLive(j)
 		undo()
 		_ = safedir.RemovePath(st.dir, e.cfg.fsOf)
 		return nil, refuse("%v", err)

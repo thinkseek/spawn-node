@@ -60,6 +60,22 @@ func (r launchRecord) key() proto.JobEpoch {
 
 func (r launchRecord) id() string { return r.JobID + "." + strconv.FormatUint(r.LeaseEpoch, 10) }
 
+// validLaunch bounds a launch nonce to a plain token: pane labels are
+// untrusted, and a record persisted from one must never make the next
+// boot's loadLaunches fail.
+func validLaunch(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // reapQuery is the scan for this launch (Job.reapQuery, as recorded).
 func (r launchRecord) reapQuery() ReapQuery {
 	return ReapQuery{Markers: r.markers(), MinStartTick: r.MinStartTick, Jailed: r.Jailed, JailComm: r.JailComm}
@@ -216,7 +232,7 @@ func loadLaunches(path string) (map[proto.JobEpoch]launchRecord, error) {
 		if err := json.Unmarshal(raw, &r); err != nil {
 			return nil, fmt.Errorf("%s: record %d: %w", name, i, err)
 		}
-		if !proto.ValidJobID(r.JobID) || r.LeaseEpoch == 0 || r.Launch == "" {
+		if !proto.ValidJobID(r.JobID) || r.LeaseEpoch == 0 || !validLaunch(r.Launch) {
 			return nil, fmt.Errorf("%s: record %d: no valid job_id, lease_epoch or launch", name, i)
 		}
 		if r.JobDir != "" && !ValidRecordedJobDir(r.JobID, r.LeaseEpoch, r.JobDir) {
@@ -283,8 +299,8 @@ func (e *Executor) ReconcileDetached(ctx context.Context, leased func(proto.JobE
 			}
 			epoch, perr := strconv.ParseUint(p.Labels["spawn_job_epoch"], 10, 64)
 			r := launchRecord{JobID: p.Labels["spawn_job_id"], LeaseEpoch: epoch, Launch: p.Labels["spawn_launch"], HerdrAddr: p.Address}
-			if r.JobID == "" || r.Launch == "" || perr != nil {
-				continue
+			if perr != nil || epoch == 0 || !proto.ValidJobID(r.JobID) || !validLaunch(r.Launch) {
+				continue // malformed pane label: never persisted as a launch record
 			}
 			known, ok := recs[r.key()]
 			switch {

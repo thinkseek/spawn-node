@@ -540,7 +540,7 @@ func RunInit() int {
 	// Ensure no setsid()/stray child remains inside the namespace before reading
 	// verdict and dissolving tmpfs.
 	ReapDescendants(os.Getpid(), 2*time.Second)
-	o.Verdict, o.HasVerdict = readVerdict(plan.at(plan.Verdict))
+	o.Verdict, o.HasVerdict = readVerdict(plan.Slot, plan.Verdict)
 	// A slot on tmpfs (L0) ends with this namespace: what the node asked of
 	// it goes with the verdict, over the same pipe.
 	if o.ExitCode != nil && *o.ExitCode == 0 && o.HasVerdict && plan.HarvestDir != "" {

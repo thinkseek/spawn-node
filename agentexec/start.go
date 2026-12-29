@@ -42,18 +42,25 @@ func (e *Executor) StartContext(ctx context.Context, g *proto.Grant, resultDir s
 		return nil, refuse("%s: an unattended (oneshot) grant needs a workspace/snapshot and the agent jail", proto.UnreadyExecutorMissing)
 	}
 	if in.Workspace != nil || in.SnapshotDigest != "" {
+		// Resolve the herdr endpoint before admitting the runtime-2 job, so
+		// an unavailable spawn-hc leaks no slot, tier, job dir, or Keep lease.
+		var client HerdrAPI
+		var sock string
+		if !in.StructuredDriver {
+			// Human-interactive runtime-2 jobs keep the herdr PTY path.
+			// Structured jobs are supervised over direct pipes with no
+			// spawn-hc dependency (j.client stays nil).
+			var err error
+			client, sock, err = e.herdrEndpoint()
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
+			}
+		}
 		j, err := e.startRuntime2Ctx(ctx, g, in, resultDir)
 		if err != nil {
 			return nil, err
 		}
 		if !in.StructuredDriver {
-			// Human-interactive runtime-2 jobs keep the herdr PTY path.
-			// Structured jobs are supervised over direct pipes with no
-			// spawn-hc dependency (j.client stays nil).
-			client, sock, err := e.herdrEndpoint()
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", heartbeat.ErrRefused, err)
-			}
 			j.client = client
 			j.r2.herdrSock = sock
 		}
@@ -128,6 +135,20 @@ func (e *Executor) newJob(g *proto.Grant, in proto.AgentGrantInputs, resultDir, 
 	e.live[proto.JobEpoch{JobID: g.JobID, LeaseEpoch: g.LeaseEpoch}] = j
 	e.mu.Unlock()
 	return j
+}
+
+// discardLive unregisters a job that never started (its admission refused)
+// from the live registry and releases its context.
+func (e *Executor) discardLive(j *Job) {
+	je := proto.JobEpoch{JobID: j.g.JobID, LeaseEpoch: j.g.LeaseEpoch}
+	e.mu.Lock()
+	if e.live[je] == j {
+		delete(e.live, je)
+	}
+	e.mu.Unlock()
+	if j.cancel != nil {
+		j.cancel()
+	}
 }
 
 func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resultDir string) (*Job, error) {

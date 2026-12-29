@@ -642,3 +642,30 @@ func TestLaunchJobDirs(t *testing.T) {
 		}
 	}
 }
+
+// Audit 188 P1-7: malformed spawn-hc pane labels are ignored, never persisted
+// as launch records that would brick the next daemon boot's loadLaunches.
+func TestReconcileIgnoresMalformedPaneLabels(t *testing.T) {
+	path := filepath.Join(t.TempDir(), agentexec.LaunchesFile)
+	api := newDetachedHerdr(true, map[string]map[string]string{
+		"bad-id":      launchLabels("BAD!", "2", "nonce-bad-id"),
+		"zero-epoch":  launchLabels("agent-zero01", "0", "nonce-zero"),
+		"bad-epoch":   launchLabels("agent-badepoch", "notanumber", "nonce-bad-epoch"),
+		"bad-launch":  launchLabels("agent-badlaun", "2", "bad launch"),
+		"long-launch": launchLabels("agent-toolong1", "2", strings.Repeat("a", 129)),
+	})
+	exec := newSettleExec(t, api, func(c *agentexec.Config) { c.LaunchesPath = path })
+	reconcile(t, exec, 500*time.Millisecond)
+	if len(api.killed) != 0 || len(api.removed) != 0 {
+		t.Fatalf("malformed panes touched: killed %v removed %v", api.killed, api.removed)
+	}
+	if recs := readLaunches(t, path); len(recs) != 0 {
+		t.Fatalf("malformed panes persisted: %+v", recs)
+	}
+	if w := exec.Withheld(nil); len(w) != 0 || exec.InFlight() != 0 || len(exec.Faults()) != 0 || len(exec.HeldJobDirs()) != 0 {
+		t.Fatalf("withheld %v inflight %d faults %v held %v", w, exec.InFlight(), exec.Faults(), exec.HeldJobDirs())
+	}
+	if got, err := agentexec.LaunchJobDirs(path); err != nil || len(got) != 0 {
+		t.Fatalf("next boot loadLaunches = %v, %v; want empty", got, err)
+	}
+}
