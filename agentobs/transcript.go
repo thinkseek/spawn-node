@@ -554,7 +554,9 @@ func (t *SessionTailer) PollLimit(drain bool, maxLines int) (lines []UsageLine, 
 		t.seen[k] = true
 		out = append(out, u)
 	}
-	buf := make([]byte, min(int64(MaxUsageLineBytes), max(fi.Size()-t.offset, 0)))
+	// Read one byte past the line cap so a line of exactly MaxUsageLineBytes
+	// followed by '\n' is parsed rather than dropped whole.
+	buf := make([]byte, min(int64(MaxUsageLineBytes)+1, max(fi.Size()-t.offset, 0)))
 	for budget > 0 && time.Now().Before(deadline) && fi.Size() > t.offset {
 		if len(out) >= maxLines {
 			return out, false, nil
@@ -581,7 +583,7 @@ func (t *SessionTailer) PollLimit(drain bool, maxLines int) (lines []UsageLine, 
 		}
 		lastNL := bytes.LastIndexByte(chunk, '\n')
 		if lastNL < 0 {
-			if int64(got) < MaxUsageLineBytes {
+			if int64(got) <= MaxUsageLineBytes {
 				if drain && t.offset+int64(got) == fi.Size() {
 					add(chunk) // the engine is gone: its last line ends at EOF
 					t.offset = fi.Size()
