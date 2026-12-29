@@ -560,16 +560,29 @@ func TestAdoptRejectsSnapshotDirOutsideJobDir(t *testing.T) {
 	if err := os.MkdirAll(jobDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for i, snap := range []string{
-		filepath.Join(base, "outside"),
-		jobDir,
-		filepath.Join(base, "agent-adopt01.3", "..", "escape"),
-		"relative/snap",
-		"/",
-	} {
+	cases := []struct{ job, snap string }{
+		{jobDir, filepath.Join(base, "outside")},
+		{jobDir, jobDir},
+		{jobDir, filepath.Join(base, "agent-adopt01.3", "..", "escape")},
+		{jobDir, "relative/snap"},
+		{jobDir, "/"},
+		{"/", filepath.Join(base, "inside")},
+		{jobDir + "/", filepath.Join(jobDir, "snap")},
+		{base + "/agent-adopt01.3/../agent-adopt01.3", filepath.Join(jobDir, "snap")},
+	}
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(jobDir, "escape-link")); err != nil {
+		t.Fatal(err)
+	}
+	cases = append(cases, struct{ job, snap string }{jobDir, filepath.Join(jobDir, "escape-link", "snap")})
+	for i, tc := range cases {
+		snap := tc.snap
 		dir := t.TempDir()
 		s := adoptSession()
-		s.JobDir = jobDir
+		s.JobDir = tc.job
 		s.SnapshotDir = snap
 		manifestPath := writeHandoverManifest(t, dir, s)
 		api := newDetachedHerdr(false, map[string]map[string]string{

@@ -263,3 +263,94 @@ func TestSyncRegistryPresignedGzipPack(t *testing.T) {
 		t.Fatalf("fallback TreeSHA256V1 = %s (err=%v), want %s", gotTree2, err, r)
 	}
 }
+
+// Audit 84 P2-12: install verifies staging completeness, rejects symlink
+// destinations, replaces incomplete versions, re-applies read-only on an
+// already promoted version, and promoteExisting checks plain directories.
+func TestInstallAndPromoteValidation(t *testing.T) {
+	s, _, root := setup(t)
+	webRoot := filepath.Join(root, "web-deps")
+	mkStaging := func(nodeModules bool, marker string) string {
+		t.Helper()
+		st, err := os.MkdirTemp(webRoot, ".staging-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nodeModules {
+			nm := filepath.Join(st, "node_modules")
+			if err := os.MkdirAll(nm, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if marker != "" {
+				if err := os.WriteFile(filepath.Join(nm, "marker"), []byte(marker), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return st
+	}
+	w1 := strings.Repeat("1", 64)
+	if err := s.install("web-deps", mkStaging(false, ""), w1); err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Fatalf("incomplete staging: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(webRoot, w1)); !os.IsNotExist(err) {
+		t.Fatalf("incomplete web version promoted: %v", err)
+	}
+
+	w2 := strings.Repeat("2", 64)
+	if err := s.install("web-deps", mkStaging(true, "fresh"), w2); err != nil {
+		t.Fatalf("complete staging: %v", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(webRoot, w2)); err != nil || fi.Mode().Perm() != 0o555 {
+		t.Fatalf("promoted version mode = %v (%v), want 0555", fi.Mode().Perm(), err)
+	}
+
+	// An existing complete version is kept and made read-only again.
+	if err := os.Chmod(filepath.Join(webRoot, w2), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.install("web-deps", mkStaging(true, "second"), w2); err != nil {
+		t.Fatalf("re-install existing: %v", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(webRoot, w2)); err != nil || fi.Mode().Perm() != 0o555 {
+		t.Fatalf("existing version mode = %v (%v), want 0555", fi.Mode().Perm(), err)
+	}
+	if b, err := os.ReadFile(filepath.Join(webRoot, w2, "node_modules", "marker")); err != nil || string(b) != "fresh" {
+		t.Fatalf("existing complete version replaced: %q %v", b, err)
+	}
+
+	// An existing incomplete version is replaced by complete staging.
+	w3 := strings.Repeat("3", 64)
+	if err := os.MkdirAll(filepath.Join(webRoot, w3), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.install("web-deps", mkStaging(true, "repaired"), w3); err != nil {
+		t.Fatalf("replace incomplete: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(webRoot, w3, "node_modules", "marker")); err != nil || string(b) != "repaired" {
+		t.Fatalf("incomplete version not replaced: %q %v", b, err)
+	}
+
+	// A symlink destination is refused, never followed or replaced.
+	w4 := strings.Repeat("4", 64)
+	if err := os.Symlink(t.TempDir(), filepath.Join(webRoot, w4)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.install("web-deps", mkStaging(true, "x"), w4); err == nil || !strings.Contains(err.Error(), "not a plain directory") {
+		t.Fatalf("symlink dst accepted: %v", err)
+	}
+	if found, err := s.promoteExisting("web-deps", w4, filepath.Join(s.WebDir(w4), "node_modules")); err == nil || found {
+		t.Fatalf("promoteExisting symlink = (%v, %v), want error", found, err)
+	}
+
+	// promoteExisting re-applies read-only on a real complete version.
+	if err := os.Chmod(filepath.Join(webRoot, w2, "node_modules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := s.promoteExisting("web-deps", w2, filepath.Join(s.WebDir(w2), "node_modules")); err != nil || !found {
+		t.Fatalf("promoteExisting = (%v, %v), want (true, nil)", found, err)
+	}
+	if fi, err := os.Lstat(filepath.Join(webRoot, w2, "node_modules")); err != nil || fi.Mode().Perm() != 0o555 {
+		t.Fatalf("promoteExisting left version writable: %v %v", fi.Mode().Perm(), err)
+	}
+}

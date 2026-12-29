@@ -163,9 +163,13 @@ func engineHomeConflict(homes map[string]string, node, forbidden, credentials []
 			return fmt.Errorf("agent_engine_homes[%s] is /", h.name)
 		}
 		for _, p := range node {
-			if p != "" && overlap(h.path, p) {
-				return fmt.Errorf("agent_engine_homes[%s] overlaps node data", h.name)
+			if p == "" || !overlap(h.path, p) {
+				continue
 			}
+			if agyHomeDescendant(h.path, p) {
+				continue
+			}
+			return fmt.Errorf("agent_engine_homes[%s] overlaps node data", h.name)
 		}
 		for _, p := range forbidden {
 			if p != "" && overlap(h.path, p) {
@@ -184,6 +188,21 @@ func engineHomeConflict(homes map[string]string, node, forbidden, credentials []
 		}
 	}
 	return nil
+}
+
+// agyHomeDescendant reports a home strictly below a node <root>/agy-homes
+// path (per-profile engine homes live there; the directory itself and all
+// its ancestors stay protected).
+func agyHomeDescendant(home, protected string) bool {
+	if home == "" || protected == "" {
+		return false
+	}
+	for _, f := range []string{filepath.Clean(protected), resolvePath(protected)} {
+		if filepath.Base(f) == "agy-homes" && withinPath(f, home) && filepath.Clean(home) != f {
+			return true
+		}
+	}
+	return false
 }
 
 // retiredHomeConflict refuses engine homes over or under a home retired
@@ -411,6 +430,10 @@ func (n *Node) jailMaskSet(base agentexec.MaskSet, c *Config) (agentexec.MaskSet
 	g2, a2 := tiers.JobDirPaths(former)
 	masks.L1JobDirs = append(append(gate, agent...), append(g2, a2...)...)
 	masks.FormerRoots = former
+	masks.GuardianWorkdir = ""
+	if c != nil && c.Guardian != nil {
+		masks.GuardianWorkdir = c.Guardian.Workdir
+	}
 	return masks, nil
 }
 

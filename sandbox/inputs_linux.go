@@ -80,13 +80,13 @@ func openStagedInputs(plan *Plan) (*stagedInputs, error) {
 	}
 	for _, m := range plan.Materialize {
 		if err := add(m.CASRoot, true); err != nil {
-			s.release()
+			s.releaseBestEffort()
 			return nil, err
 		}
 	}
 	for _, u := range plan.Untar {
 		if err := add(u.Src, false); err != nil {
-			s.release()
+			s.releaseBestEffort()
 			return nil, err
 		}
 	}
@@ -220,18 +220,18 @@ func (s *stagedInputs) lockStagedReadOnly(dst string) error {
 // unmount fails (other than an already absent mount) the directory is left
 // in place: os.RemoveAll must never traverse a still-mounted bind into the
 // host CAS/source tree.
-func (s *stagedInputs) release() {
+func (s *stagedInputs) release() error {
 	unmount := s.unmount
 	if unmount == nil {
 		unmount = func(target string, flags int) error {
 			return syscall.Unmount(target, flags)
 		}
 	}
-	unmountFailed := false
+	var errs []error
 	for _, d := range s.bound {
 		if err := unmount(d, syscall.MNT_DETACH); err != nil &&
 			!errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.ENOENT) {
-			unmountFailed = true
+			errs = append(errs, fmt.Errorf("unmount staged input %s: %w", d, err))
 		}
 	}
 	s.bound = nil
@@ -244,8 +244,13 @@ func (s *stagedInputs) release() {
 	if s.dir != "" {
 		dir := s.dir
 		s.dir = ""
-		if !unmountFailed {
+		if len(errs) == 0 {
 			_ = os.RemoveAll(dir)
 		}
 	}
+	return errors.Join(errs...)
 }
+
+// releaseBestEffort is release for deferred cleanup: an unmount failure is
+// reported by the explicit release caller, while a defer cannot return it.
+func (s *stagedInputs) releaseBestEffort() { _ = s.release() }

@@ -49,7 +49,6 @@ func CredentialMaskPaths(home string, environ []string) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(p string) {
-		p = strings.TrimSpace(p)
 		if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) == "/" {
 			return
 		}
@@ -65,8 +64,10 @@ func CredentialMaskPaths(home string, environ []string) []string {
 		}
 	}
 	validDir := func(p string) bool {
-		p = strings.TrimSpace(p)
 		return p != "" && filepath.IsAbs(p) && filepath.Clean(p) != "/"
+	}
+	validFileEnv := func(p string) bool {
+		return p != "" && filepath.IsAbs(p) && filepath.Clean(p) == p && p != "/" && p != os.DevNull
 	}
 	if validDir(home) {
 		h := filepath.Clean(home)
@@ -95,11 +96,19 @@ func CredentialMaskPaths(home string, environ []string) []string {
 		"CLOUDSDK_CONFIG", "GNUPGHOME", "DOCKER_CONFIG",
 		"AWS_SHARED_CREDENTIALS_FILE", "AWS_CONFIG_FILE", "GIT_CONFIG_GLOBAL",
 	} {
-		if p := strings.TrimSpace(env[key]); validDir(p) && filepath.Clean(p) != os.DevNull {
+		if p := env[key]; validDir(p) && filepath.Clean(p) != os.DevNull {
 			add(p)
 		}
 	}
-	if kc := strings.TrimSpace(env["KUBECONFIG"]); kc != "" {
+	for _, key := range []string{
+		"GOOGLE_APPLICATION_CREDENTIALS", "AWS_WEB_IDENTITY_TOKEN_FILE",
+		"NPM_CONFIG_USERCONFIG", "PIP_CONFIG_FILE",
+	} {
+		if p := env[key]; validFileEnv(p) {
+			add(p)
+		}
+	}
+	if kc := env["KUBECONFIG"]; kc != "" {
 		for _, p := range filepath.SplitList(kc) {
 			if validDir(p) {
 				add(p)

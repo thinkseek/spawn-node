@@ -60,7 +60,7 @@ func WriteTelemetry(dir string, t Telemetry) error {
 		return err
 	}
 	cleanup = false
-	return nil
+	return syncParentDir(dir)
 }
 
 // ReadTelemetry reads and parses dir/telemetry.json.

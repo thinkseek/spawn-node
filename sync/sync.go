@@ -243,9 +243,9 @@ func (s *Syncer) current(kind string) string {
 func (s *Syncer) Has(key, value string) bool {
 	switch key {
 	case "registry":
-		return proto.IsLowerHex(value, 64) && isDir(s.RegistryDir(value))
+		return proto.IsLowerHex(value, 64) && isPlainDir(s.RegistryDir(value))
 	case "web_lock":
-		return proto.IsLowerHex(value, 64) && isDir(filepath.Join(s.WebDir(value), "node_modules"))
+		return proto.IsLowerHex(value, 64) && isPlainDir(filepath.Join(s.WebDir(value), "node_modules"))
 	}
 	if value == "" {
 		return false
@@ -264,6 +264,24 @@ func (s *Syncer) Has(key, value string) bool {
 func isDir(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && fi.IsDir()
+}
+
+// isPlainDir reports p as a real directory, never a symlink.
+func isPlainDir(p string) bool {
+	fi, err := os.Lstat(p)
+	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir()
+}
+
+// versionComplete reports a promoted version directory of kind is a plain
+// directory carrying what that kind must hold.
+func versionComplete(kind, versionDir string) bool {
+	if !isPlainDir(versionDir) {
+		return false
+	}
+	if kind == "web-deps" {
+		return isPlainDir(filepath.Join(versionDir, "node_modules"))
+	}
+	return true
 }
 
 // Holds is what the spec's `holds` says now.
@@ -463,30 +481,66 @@ func (s *Syncer) withKindLock(kind string, createDir bool, fn func(dir string) e
 func (s *Syncer) promoteExisting(kind, v, path string) (bool, error) {
 	found := false
 	err := s.withKindLock(kind, true, func(dir string) error {
-		found = isDir(path)
-		if !found {
+		vd := filepath.Join(dir, v)
+		fi, err := os.Lstat(vd)
+		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Errorf("sync %s: %s is not a plain directory", kind, vd)
+		}
+		if !versionComplete(kind, vd) {
+			return nil
+		}
+		if err := cas.MakeReadOnly(vd); err != nil {
+			_ = cas.RemoveTree(vd)
+			return err
+		}
+		found = true
 		return cas.PushVersion(dir, v)
 	})
 	return found, err
 }
 
 // install renames staging to kind/<v> under kind/.lock and makes v current.
+// Staging must be complete; an existing dst is only kept when it is a
+// complete plain directory (re-made read-only); any MakeReadOnly failure
+// removes dst rather than leaving a writable promoted version behind.
 func (s *Syncer) install(kind, staging, v string) error {
 	return s.withKindLock(kind, true, func(dir string) error {
+		if !versionComplete(kind, staging) {
+			return fmt.Errorf("sync %s: staging %s is incomplete", kind, staging)
+		}
 		dst := filepath.Join(dir, v)
-		if isDir(dst) {
-			cas.RemoveTree(staging) // already there (made by an earlier attempt): never replaced
-		} else {
-			// Rename, then make read-only (a read-only directory cannot be
-			// moved). A crash in between leaves a complete, writable copy.
-			if err := os.Rename(staging, dst); err != nil {
+		if fi, err := os.Lstat(dst); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return fmt.Errorf("sync %s: %s is not a plain directory", kind, dst)
+			}
+			if versionComplete(kind, dst) {
+				if err := cas.MakeReadOnly(dst); err != nil {
+					_ = cas.RemoveTree(dst)
+					return err
+				}
+				cas.RemoveTree(staging) // already there (made by an earlier attempt): never replaced
+				return cas.PushVersion(dir, v)
+			}
+			if err := cas.RemoveTree(dst); err != nil {
 				return err
 			}
-			if err := cas.MakeReadOnly(dst); err != nil {
-				return err
-			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		// Rename, then make read-only (a read-only directory cannot be
+		// moved). A crash in between leaves a complete, writable copy.
+		if err := os.Rename(staging, dst); err != nil {
+			return err
+		}
+		if err := cas.MakeReadOnly(dst); err != nil {
+			_ = cas.RemoveTree(dst)
+			return err
 		}
 		return cas.PushVersion(dir, v)
 	})

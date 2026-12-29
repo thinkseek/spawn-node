@@ -1301,6 +1301,13 @@ func TestSourceAddressesNormalizationAndFailClosed(t *testing.T) {
 	if _, source = sourceAddresses(req); source.String() != "2001:db8::1" {
 		t.Fatalf("bracketed v6:port XFF = %s, want 2001:db8::1", source)
 	}
+	req.Header.Set("X-Forwarded-For", "[2001:db8::1]")
+	if _, source = sourceAddresses(req); source.String() != "2001:db8::1" {
+		t.Fatalf("bracketed bare v6 XFF = %s, want 2001:db8::1", source)
+	}
+	if addr, ok := parseSourceAddr("[::ffff:203.0.113.8]"); !ok || addr.String() != "203.0.113.8" {
+		t.Fatalf("bracketed mapped v6 = %v (%v), want 203.0.113.8", addr, ok)
+	}
 	req.Header.Set("X-Forwarded-For", "203.0.113.7:54321")
 	if _, source = sourceAddresses(req); source.String() != "203.0.113.7" {
 		t.Fatalf("v4:port XFF = %s, want 203.0.113.7", source)
@@ -1406,5 +1413,73 @@ func TestLoadOrCreatePrimaryKeyRejectsUnsafePaths(t *testing.T) {
 	nested := filepath.Join(dir, "nested", "sub", "gw.pk8")
 	if _, err := LoadOrCreatePrimaryKey(nested); err != nil {
 		t.Fatalf("valid nested key path refused: %v", err)
+	}
+}
+
+// Audit 84 P1-2: the primary key's direct parent must be private (owned by
+// this user, not group/other writable); higher ancestors reject
+// group/other-writable directories except root/self-owned sticky /tmp-style
+// ones; the key itself must be a regular file.
+func TestLoadOrCreatePrimaryKeyParentSecurity(t *testing.T) {
+	// World-writable direct parent is refused.
+	base := t.TempDir()
+	ww := filepath.Join(base, "ww")
+	if err := os.MkdirAll(ww, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ww, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(ww, "gw.pk8")
+	if _, err := LoadOrCreatePrimaryKey(p); err == nil || !strings.Contains(err.Error(), "group/other writable") {
+		t.Fatalf("world-writable direct parent: err=%v", err)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("key created in world-writable parent: %v", err)
+	}
+
+	// Non-sticky world-writable higher ancestor is refused.
+	anc := filepath.Join(base, "anc")
+	par := filepath.Join(anc, "par")
+	if err := os.MkdirAll(par, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(anc, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreatePrimaryKey(filepath.Join(par, "gw.pk8")); err == nil || !strings.Contains(err.Error(), "group/other writable ancestor") {
+		t.Fatalf("world-writable ancestor: err=%v", err)
+	}
+
+	// A self-owned sticky ancestor (like /tmp) is allowed when the direct
+	// parent itself is private.
+	sticky := filepath.Join(base, "sticky")
+	stickyPar := filepath.Join(sticky, "par")
+	if err := os.MkdirAll(stickyPar, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sticky, os.ModeSticky|0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreatePrimaryKey(filepath.Join(stickyPar, "gw.pk8")); err != nil {
+		t.Fatalf("valid path under sticky ancestor refused: %v", err)
+	}
+
+	// A world-writable /tmp-style direct parent (/tmp/gw.pk8) is refused.
+	tmpKey := filepath.Join("/tmp", fmt.Sprintf("spawn-node-gw-reject-%d.pk8", os.Getpid()))
+	if _, err := LoadOrCreatePrimaryKey(tmpKey); err == nil {
+		t.Fatalf("direct parent /tmp accepted")
+	}
+	if _, err := os.Stat(tmpKey); !os.IsNotExist(err) {
+		t.Fatalf("key created directly in /tmp: %v", err)
+	}
+
+	// A directory at the key path is not a regular file.
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "gw.pk8"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreatePrimaryKey(filepath.Join(dir, "gw.pk8")); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("directory key path: err=%v", err)
 	}
 }

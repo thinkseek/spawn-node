@@ -31,6 +31,7 @@ type fakeKeepReport struct {
 }
 type fakeKeepServer struct {
 	sock, dir, mode, leaseErr, nextKey string
+	leaseJSON, respDir                 string
 	nextLease                          KeepLease
 	// leases and leaseErrs answer the next lease requests in order.
 	leases                             []KeepLease
@@ -108,10 +109,14 @@ func startFakeKeepServer(t *testing.T) *fakeKeepServer {
 				_ = os.WriteFile(kp, []byte(f.nextKey+"\n"), 0o600)
 			}
 			raw, _ := json.Marshal(lf)
+			if f.leaseJSON != "" {
+				raw = []byte(f.leaseJSON)
+			}
 			leaseFile := filepath.Join(dir, "lease.json")
 			_ = os.WriteFile(leaseFile, raw, 0o600)
 			f.active[lf.LeaseID] = dir
-			_ = json.NewEncoder(w).Encode(map[string]any{"lease": map[string]any{"lease_id": lf.LeaseID, "kind": lf.Kind, "expires_at": lf.ExpiresAt}, "dir": dir, "lease_file": leaseFile})
+			respDir := cmp.Or(f.respDir, dir)
+			_ = json.NewEncoder(w).Encode(map[string]any{"lease": map[string]any{"lease_id": lf.LeaseID, "kind": lf.Kind, "expires_at": lf.ExpiresAt}, "dir": respDir, "lease_file": leaseFile})
 		case "/v1/renew":
 			var b struct {
 				LeaseID    string `json:"lease_id"`

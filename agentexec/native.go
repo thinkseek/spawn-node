@@ -257,7 +257,7 @@ func writeAtomic0600(path string, data []byte) error {
 		return err
 	}
 	cleanup = false
-	return nil
+	return syncParentDir(filepath.Dir(path))
 }
 
 func readRegularAt(dir *os.File, name string, maxBytes int64) ([]byte, error) {

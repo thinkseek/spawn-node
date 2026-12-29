@@ -317,17 +317,39 @@ func validateAdoptedSnapshotDir(jobDir, snapshotDir string) error {
 	if snapshotDir == "" {
 		return nil
 	}
+	if !filepath.IsAbs(jobDir) || filepath.Clean(jobDir) != jobDir || jobDir == "/" {
+		return fmt.Errorf("adopt: job dir %q must be a clean absolute path below /", jobDir)
+	}
+	jd := jobDir
 	if !filepath.IsAbs(snapshotDir) || filepath.Clean(snapshotDir) != snapshotDir || snapshotDir == "/" {
 		return fmt.Errorf("adopt: snapshot dir %q must be a clean absolute path below /", snapshotDir)
 	}
-	if jobDir == "" || !filepath.IsAbs(jobDir) {
-		return fmt.Errorf("adopt: snapshot dir %q has no absolute job dir", snapshotDir)
-	}
-	jd := filepath.Clean(jobDir)
 	if snapshotDir == jd || !withinDir(jd, snapshotDir) {
 		return fmt.Errorf("adopt: snapshot dir %q must be strictly beneath job dir %q", snapshotDir, jobDir)
 	}
+	realJob, realSnap := resolveAdoptPath(jd), resolveAdoptPath(snapshotDir)
+	if realSnap == realJob || !withinDir(realJob, realSnap) {
+		return fmt.Errorf("adopt: snapshot dir %q escapes job dir %q through a symlink", snapshotDir, jobDir)
+	}
 	return nil
+}
+
+// resolveAdoptPath resolves symlinks for p, resolving its nearest existing
+// ancestor when p (or part of it) does not exist yet.
+func resolveAdoptPath(p string) string {
+	p = filepath.Clean(p)
+	rest := ""
+	for {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(r, rest)
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return filepath.Join(p, rest)
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+		p = parent
+	}
 }
 
 // attachAdoptedJob constructs the real supervised Job for one planned

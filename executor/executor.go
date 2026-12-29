@@ -98,6 +98,9 @@ type Config struct {
 	// KeepAgentSocket is the configured keep-agent socket: its directory
 	// and the host Keep dirs are masked in each gate and prewarm.
 	KeepAgentSocket string
+	// GuardianWorkdir is a custom Guardian workdir outside <root>/guardian:
+	// masked in each gate and prewarm.
+	GuardianWorkdir string
 
 	// The gate's environment (the node sets these itself; a grant may not).
 	Path          string

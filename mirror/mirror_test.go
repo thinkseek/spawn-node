@@ -375,3 +375,45 @@ func TestGitEnvExcludesDatabaseVars(t *testing.T) {
 		}
 	}
 }
+
+// Audit 84 P2-12: controller promotion rejects a symlinked cache directory
+// and re-applies read-only on an existing real one.
+func TestPrepareControllerCacheDirSecurity(t *testing.T) {
+	files, err := testrepo.FixtureTree("../testdata/node-protocol-v1", "rsi/scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files["web/package-lock.json"] = testrepo.File{Body: `{"lockfileVersion":3}`}
+	pack := testrepo.Pack(files)
+	store, _ := cas.Open(t.TempDir())
+	d, err := store.PutBytes(cas.NSArtifacts, pack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const golden = "191e8f57890fd35474a61e33b8876130b98c63388e00d05e7b4a36f4eb4e4707"
+
+	cache := t.TempDir()
+	t.Cleanup(func() { cas.RemoveTree(cache) })
+	if err := os.Symlink(t.TempDir(), filepath.Join(cache, d.Hex)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mirror.PrepareController(store.Path(d), d, cache, "rsi/scenarios", golden); err == nil || !strings.Contains(err.Error(), "not a plain directory") {
+		t.Fatalf("symlinked controller cache dir: %v", err)
+	}
+
+	cache2 := t.TempDir()
+	t.Cleanup(func() { cas.RemoveTree(cache2) })
+	c, err := mirror.PrepareController(store.Path(d), d, cache2, "rsi/scenarios", golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(c.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mirror.PrepareController(store.Path(d), d, cache2, "rsi/scenarios", golden); err != nil {
+		t.Fatalf("reuse existing controller dir: %v", err)
+	}
+	if fi, err := os.Lstat(c.Dir); err != nil || fi.Mode().Perm() != 0o555 {
+		t.Fatalf("existing controller dir left writable: %v %v", fi.Mode().Perm(), err)
+	}
+}

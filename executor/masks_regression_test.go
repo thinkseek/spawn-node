@@ -402,3 +402,19 @@ func TestGateSensitiveMasksSharedCredentialsAndTranscriptRoots(t *testing.T) {
 		}
 	}
 }
+
+// Audit 84 P2-10: a custom Guardian.Workdir outside <root>/guardian is
+// masked in gates and prewarm; the default <root>/guardian stays masked.
+func TestGateSensitiveMasksCustomGuardianWorkdir(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	custom := filepath.Join(t.TempDir(), "guardian-work")
+	masks := gateSensitiveMasksFor(Config{Home: home, Root: root, GuardianWorkdir: custom}, "", "", "", "", "", "", nil)
+	if !slices.Contains(masks, custom) {
+		t.Fatalf("gateSensitiveMasksFor lacks custom guardian workdir %s: %v", custom, masks)
+	}
+	inside := filepath.Join(root, "guardian", "sub")
+	masks = gateSensitiveMasksFor(Config{Home: home, Root: root, GuardianWorkdir: inside}, "", "", "", "", "", "", nil)
+	if !slices.Contains(masks, filepath.Join(root, "guardian")) || slices.Contains(masks, inside) {
+		t.Fatalf("guardian workdir inside <root>/guardian not folded into its parent mask: %v", masks)
+	}
+}

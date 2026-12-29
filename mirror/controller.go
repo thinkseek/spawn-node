@@ -73,7 +73,14 @@ func prepareControllerDir(cacheRoot, cacheKey, label string, populate func(stagi
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 
 	dir := filepath.Join(cacheRoot, cacheKey)
-	if _, err := os.Stat(dir); err == nil {
+	if fi, err := os.Lstat(dir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return "", fmt.Errorf("%s: %s is not a plain directory", label, dir)
+		}
+		if err := cas.MakeReadOnly(dir); err != nil {
+			_ = cas.RemoveTree(dir)
+			return "", fmt.Errorf("%s: %w", label, err)
+		}
 		return dir, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
@@ -87,7 +94,9 @@ func prepareControllerDir(cacheRoot, cacheKey, label string, populate func(stagi
 		// Rename first: a read-only directory cannot be moved.
 		err = os.Rename(staging, dir)
 		if err == nil {
-			err = cas.MakeReadOnly(dir)
+			if err = cas.MakeReadOnly(dir); err != nil {
+				_ = cas.RemoveTree(dir)
+			}
 		}
 	}
 	if err != nil {

@@ -900,5 +900,8 @@ func writeGuardianHandoff(workdir, nodeName, prevModel, nextModel, reason, fault
 		return "", err
 	}
 	cleanup = false
+	if err := syncParentDir(workdir); err != nil {
+		return "", err
+	}
 	return target, nil
 }

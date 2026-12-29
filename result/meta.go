@@ -483,5 +483,5 @@ func WriteMeta(dir string, line []byte) error {
 		return err
 	}
 	cleanup = false
-	return nil
+	return syncParentDir(dir)
 }

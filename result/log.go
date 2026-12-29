@@ -131,6 +131,9 @@ func BuildLog(dir string, stdout, stderr *Capture, lim Limits) (LogInfo, error) 
 		return LogInfo{}, err
 	}
 	cleanup = false
+	if err := syncParentDir(dir); err != nil {
+		return LogInfo{}, err
+	}
 	stdout.Close()
 	stderr.Close()
 	stdout.Remove()

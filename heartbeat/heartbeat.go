@@ -699,9 +699,30 @@ func (l *Loop) Run(ctx context.Context) error {
 		running, pending := l.cfg.Leases.Snapshot()
 		if len(running) == 0 && len(pending) == 0 {
 			if !l.hasSentDrainBeat() && stepCtx.Err() == nil {
-				bestCtx, cancelBeat := context.WithTimeout(stepCtx, min(2*time.Second, l.cfg.Timeout))
-				_ = l.cycle(bestCtx, edge)
-				cancelBeat()
+				// Retry the final draining beat on transient failures until the
+				// drain deadline: a revoked/stale answer must still exit with
+				// its code, and a failed beat is not a clean deregistration.
+				for attempt := 0; stepCtx.Err() == nil; attempt++ {
+					bestCtx, cancelBeat := context.WithTimeout(stepCtx, min(2*time.Second, l.cfg.Timeout))
+					out := l.cycle(bestCtx, edge)
+					cancelBeat()
+					switch out.kind {
+					case beatOK:
+						return true, nil
+					case exitNow:
+						if out.code == ExitRevoked {
+							l.cfg.Leases.StopAll()
+						}
+						return true, &ExitError{out.code, out.err.Error()}
+					}
+					delay := min(l.cfg.TransientBackoff.Delay(attempt, l.cfg.Rand), 2*time.Second)
+					if woke, _ := sleep(stepCtx, delay, nil, nil); !woke {
+						break
+					}
+				}
+			}
+			if stepCtx.Err() != nil {
+				return true, handleStepDone()
 			}
 			return true, nil
 		}

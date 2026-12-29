@@ -170,6 +170,9 @@ func (n *Node) PersistTelemetry() error {
 		return err
 	}
 	cleanup = false
+	if err := syncParentDir(n.stateDir); err != nil {
+		return err
+	}
 	n.telemetryWrites.Add(1)
 	return nil
 }

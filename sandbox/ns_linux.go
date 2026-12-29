@@ -328,7 +328,7 @@ func RunInit() int {
 	if err != nil {
 		return fail(ErrPopulate, "%v", err)
 	}
-	defer staged.release()
+	defer staged.releaseBestEffort()
 	for _, d := range shields {
 		if err := mountShield(d, pre.set.within(d), pre.held); err != nil {
 			return fail(ErrMount, "shield %s: %v", d, err)
@@ -383,7 +383,9 @@ func RunInit() int {
 	if err := populate(context.Background(), popPlan); err != nil {
 		return fail(ErrPopulate, "%v", err)
 	}
-	staged.release()
+	if err := staged.release(); err != nil {
+		return fail(ErrPopulate, "release staged inputs: %v", err)
+	}
 	// 3. ro000 masks, deepest first (a mask below another is mounted
 	// before that one's mode-000 tmpfs hides it), each at its directory as
 	// resolved before the shields (one a shield hid, or a mask above
