@@ -1008,7 +1008,11 @@ func headers(text string) string {
 			}
 			if sep == '=' || sep == ':' {
 				start++
+				var genericQuote byte
 				for start < n && strings.IndexByte(" \t\"'", text[start]) >= 0 {
+					if text[start] == '"' || text[start] == '\'' {
+						genericQuote = text[start]
+					}
 					start++
 				}
 				lowerName := strings.ToLower(text[at : at+nameLen])
@@ -1056,21 +1060,33 @@ func headers(text string) string {
 							}
 						}
 					}
+					if !quoted && genericQuote != 0 {
+						quoted, quote = true, genericQuote
+					}
 					end := start
 					if quoted {
 						for end < n && text[end] != quote && text[end] != '\r' && text[end] != '\n' {
+							if text[end] == '\\' {
+								if end += 2; end > n {
+									end = n
+								}
+								continue
+							}
 							end++
 						}
 					} else {
-						end = valueEnd(text, start, "\"',;}&")
-						probe := end
-						for probe < n && (text[probe] == ' ' || text[probe] == '\t') {
-							probe++
-						}
-						if probe > start && probe < n && (text[probe] == '\r' || text[probe] == '\n') {
-							if folded := obsFoldEnd(text, probe); folded > end {
-								end = folded
-							}
+						end = valueEndEscaped(text, start, "\"',;}&")
+					}
+					probe := end
+					if quoted && end < n && text[end] == quote {
+						probe = end + 1
+					}
+					for probe < n && (text[probe] == ' ' || text[probe] == '\t') {
+						probe++
+					}
+					if probe > start && probe < n && (text[probe] == '\r' || text[probe] == '\n') {
+						if folded := obsFoldEnd(text, probe); folded > end && (!quoted || folded > probe) {
+							end = folded
 						}
 					}
 					if end > start && text[start:end] != Redacted {
@@ -1111,22 +1127,33 @@ func userinfo(text string) string {
 				end++
 			}
 			token := text[start:end]
-			if lastAt := strings.LastIndexByte(token, '@'); lastAt > 0 {
-				if colon := strings.IndexByte(token[:lastAt], ':'); colon >= 0 &&
-					!strings.ContainsRune(token[:colon], '/') &&
-					colon+1 < lastAt &&
-					!isPort(token[colon+1:lastAt]) &&
-					token[colon+1:lastAt] != Redacted {
-					out = append(out, text[at:start+colon+1]...)
-					out = append(out, Redacted...)
-					out = append(out, '@')
-					at = start + lastAt + 1
+			lastAt := strings.LastIndexByte(token, '@')
+			if lastAt < 0 {
+				// Copy the whole token once when it holds no userinfo.
+				out = append(out, text[at:end]...)
+				at = end
+				continue
+			}
+			out = append(out, text[at:start]...)
+			segStart := 0
+			for i := 0; i < lastAt; {
+				sep := 0
+				switch {
+				case token[i] == ':' && i+2 < len(token) && token[i+1] == '/' && token[i+2] == '/':
+					sep = 3
+				case token[i] == '/' && i+1 < len(token) && token[i+1] == '/' && (i == 0 || !wordByte(token[i-1])):
+					sep = 2
+				}
+				if sep == 0 {
+					i++
 					continue
 				}
+				out = redactUserinfoSegment(out, token[segStart:i])
+				out = append(out, token[i:i+sep]...)
+				i += sep
+				segStart = i
 			}
-			// Copy the whole token unchanged so each whitespace-delimited
-			// token is scanned once instead of per `//`/`://` separator.
-			out = append(out, text[at:end]...)
+			out = redactUserinfoSegment(out, token[segStart:])
 			at = end
 			continue
 		}

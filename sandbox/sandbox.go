@@ -378,7 +378,8 @@ func CheckZeroDatabaseEnv(env []string) error {
 }
 
 // readVerdict reads at most MaxVerdict+1 bytes from a plain regular verdict file
-// without following symlinks or blocking on special files.
+// without following symlinks or blocking on special files; one byte over the
+// cap marks the verdict as over the cap and is rejected.
 func readVerdict(path string) ([]byte, bool) {
 	f, err := openVerdictRegular(path)
 	if err != nil {
@@ -386,7 +387,7 @@ func readVerdict(path string) ([]byte, bool) {
 	}
 	defer f.Close()
 	b, err := io.ReadAll(io.LimitReader(f, MaxVerdict+1))
-	if err != nil {
+	if err != nil || len(b) > MaxVerdict {
 		return nil, false
 	}
 	return b, true
