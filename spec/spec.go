@@ -364,15 +364,6 @@ func (s *Spec) Marshal() ([]byte, error) {
 	return b, nil
 }
 
-// SHA256 is the hex SHA-256 of the spec's bytes (spec_sha256).
-func (s *Spec) SHA256() (string, error) {
-	b, err := s.Marshal()
-	if err != nil {
-		return "", err
-	}
-	return proto.SHA256Hex(b), nil
-}
-
 // Pools is capacities_total as the beat's pools (free = total; the beat
 // subtracts what leases hold).
 func (s *Spec) Pools() proto.Pools {

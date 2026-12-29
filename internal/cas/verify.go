@@ -60,15 +60,19 @@ func (s *Store) PutChunkIndex(fileID Digest, encoded []byte) error {
 }
 
 func (s *Store) verifyIndexedChunks(idx *ChunkIndex) error {
+	bp := streamBufPool.Get().(*[64 << 10]byte)
+	defer streamBufPool.Put(bp)
 	wholeHasher := sha256.New()
+	chunkHasher := sha256.New()
+	mw := io.MultiWriter(chunkHasher, wholeHasher)
 	var total uint64
 	for _, c := range idx.Chunks {
 		f, err := s.OpenObject(c.ID)
 		if err != nil {
 			return fmt.Errorf("chunk %s: %w", c.ID, err)
 		}
-		chunkHasher := sha256.New()
-		n, cerr := io.Copy(io.MultiWriter(chunkHasher, wholeHasher), f)
+		chunkHasher.Reset()
+		n, cerr := io.CopyBuffer(mw, f, bp[:])
 		_ = f.Close()
 		if cerr != nil {
 			return fmt.Errorf("chunk %s: %w", c.ID, cerr)

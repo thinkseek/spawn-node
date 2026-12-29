@@ -1,7 +1,6 @@
 package cas
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -346,14 +345,6 @@ func (s *Store) ChunkIndexPath(d Digest) string {
 	return filepath.Join(s.root, "chunk-index", d.Algo(), d.Shard(), d.Hex())
 }
 
-// PinPath returns <root>/pins/<name> after validating name.
-func (s *Store) PinPath(name string) (string, error) {
-	if err := checkName("pin", name); err != nil {
-		return "", err
-	}
-	return filepath.Join(s.root, "pins", name), nil
-}
-
 // AccessPath returns <root>/access/<namespace>/sha256/<64 hex>.
 func (s *Store) AccessPath(namespace string, d Digest) (string, error) {
 	if err := checkName("namespace", namespace); err != nil {
@@ -426,11 +417,6 @@ func (s *Store) HasChunkIndex(d Digest) bool {
 	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular()
 }
 
-// HasBlob reports whether d is present either as a single object or via chunk-index/.
-func (s *Store) HasBlob(d Digest) bool {
-	return s.Has(d) || s.HasChunkIndex(d)
-}
-
 // openPlainDir opens the directory named by parts under s.root through
 // os.Root, rejecting a symlink or non-directory at every component and
 // checking each opened directory is the inode lstat saw.
@@ -470,41 +456,73 @@ func (s *Store) openPlainDir(parts ...string) (*os.Root, error) {
 	return cur, nil
 }
 
-func (s *Store) openRootRegular(parts ...string) (*os.File, error) {
+func (s *Store) openRootRegularSized(parts ...string) (*os.File, int64, error) {
 	if len(parts) == 0 {
-		return nil, fmt.Errorf("%w: empty object path", ErrNotPlain)
+		return nil, 0, fmt.Errorf("%w: empty object path", ErrNotPlain)
 	}
 	dir, err := s.openPlainDir(parts[:len(parts)-1]...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer dir.Close()
 	name := parts[len(parts)-1]
 	display := filepath.Join(append([]string{s.root}, parts...)...)
 	fi, err := dir.Lstat(name)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+		return nil, 0, fmt.Errorf("%w: %s", ErrNotPlain, display)
 	}
 	f, err := openRootRegularFile(dir, name)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, err
+			return nil, 0, err
 		}
-		return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+		return nil, 0, fmt.Errorf("%w: %s", ErrNotPlain, display)
 	}
 	ffi, err := f.Stat()
 	if err != nil {
 		f.Close()
-		return nil, err
+		return nil, 0, err
 	}
 	if !ffi.Mode().IsRegular() || !os.SameFile(fi, ffi) {
 		f.Close()
-		return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+		return nil, 0, fmt.Errorf("%w: %s", ErrNotPlain, display)
 	}
-	return f, nil
+	return f, ffi.Size(), nil
+}
+
+func (s *Store) openRootRegular(parts ...string) (*os.File, error) {
+	f, _, err := s.openRootRegularSized(parts...)
+	return f, err
+}
+
+func readAllSized(r io.Reader, size int64) ([]byte, error) {
+	if size < 0 {
+		return io.ReadAll(r)
+	}
+	const maxPrealloc = 16 << 20
+	pre := size
+	if pre > maxPrealloc {
+		pre = maxPrealloc
+	}
+	buf := make([]byte, 0, pre+1)
+	for {
+		if len(buf) == cap(buf) {
+			next := make([]byte, len(buf), max(cap(buf)*2, 512))
+			copy(next, buf)
+			buf = next
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return nil, err
+		}
+	}
 }
 
 func (s *Store) removeRootFile(parts ...string) {
@@ -556,12 +574,12 @@ func (s *Store) Verify(d Digest) error {
 // SHA-256 verification and the Store is writable, the corrupt file is removed
 // and ErrMismatch is returned; read-only Stores never delete objects.
 func (s *Store) Read(d Digest) ([]byte, error) {
-	f, err := s.OpenObject(d)
+	f, size, err := s.openRootRegularSized("objects", d.Algo(), d.Shard(), d.Hex())
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(f)
+	data, err := readAllSized(f, size)
 	if err != nil {
 		return nil, err
 	}
@@ -631,66 +649,6 @@ func (s *Store) existingObjectValid(d Digest) bool {
 	defer f.Close()
 	got, _, err := SHA256Reader(f)
 	return err == nil && got == d
-}
-
-// Put streams r, verifies that its SHA-256 equals want, stores it in objects/
-// mode 0444, and records access in namespace.
-func (s *Store) Put(namespace string, r io.Reader, want Digest) (string, error) {
-	if s.readOnly {
-		return "", ErrReadOnly
-	}
-	if err := checkName("namespace", namespace); err != nil {
-		return "", err
-	}
-	target := s.ObjectPath(want)
-	if s.Has(want) && s.existingObjectValid(want) {
-		if err := s.Touch(namespace, want); err != nil {
-			return "", err
-		}
-		return target, nil
-	}
-
-	f, staged, err := s.tempFile("put")
-	if err != nil {
-		return "", err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = removeMissingOK(staged)
-		}
-	}()
-
-	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(f, h), r); err != nil {
-		_ = f.Close()
-		return "", err
-	}
-	var got Digest
-	h.Sum(got.raw[:0])
-	if got != want {
-		_ = f.Close()
-		return "", fmt.Errorf("%w: want %s, got %s", ErrMismatch, want, got)
-	}
-	if err := f.Chmod(0o444); err != nil {
-		_ = f.Close()
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		return "", err
-	}
-	if _, err := s.objectShardDir(want); err != nil {
-		return "", err
-	}
-	if err := publishFile(staged, target, &want); err != nil {
-		return "", err
-	}
-	cleanup = false
-	_ = removeMissingOK(staged)
-	if err := s.Touch(namespace, want); err != nil {
-		return "", err
-	}
-	return target, nil
 }
 
 func (s *Store) putHashedBytes(namespace string, data []byte, d Digest) (string, error) {
@@ -819,100 +777,6 @@ func ensureExistingRegular(path string) error {
 		return fmt.Errorf("%w: %s", ErrNotPlain, path)
 	}
 	return nil
-}
-
-// Pin binds name in pins/<name> to digest d under pins/.lock.
-func (s *Store) Pin(name string, d Digest) error {
-	if s.readOnly {
-		return ErrReadOnly
-	}
-	pinPath, err := s.PinPath(name)
-	if err != nil {
-		return err
-	}
-	if err := ensurePlainDir(s.PinsDir(), 0o700); err != nil {
-		return err
-	}
-	lockPath := filepath.Join(s.PinsDir(), lockFileName)
-	lf, err := openOrCreateLockNoFollow(lockPath)
-	if err != nil {
-		return err
-	}
-	defer lf.Close()
-	if err := flockExclusive(lf); err != nil {
-		return err
-	}
-	defer funlock(lf)
-
-	f, staged, err := s.tempFile("pin")
-	if err != nil {
-		return err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = removeMissingOK(staged)
-		}
-	}()
-	if _, err := io.WriteString(f, d.String()+"\n"); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Chmod(0o444); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(staged, pinPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
-// ReadPin reads the digest bound to pins/<name>.
-func (s *Store) ReadPin(name string) (Digest, error) {
-	pinPath, err := s.PinPath(name)
-	if err != nil {
-		return Digest{}, err
-	}
-	f, err := openRegularNoFollowReadOnly(pinPath)
-	if err != nil {
-		return Digest{}, err
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 256))
-	if err != nil {
-		return Digest{}, err
-	}
-	return ParseDigest(strings.TrimSpace(string(raw)))
-}
-
-// Unpin removes pins/<name> under pins/.lock, ignoring a missing pin.
-func (s *Store) Unpin(name string) error {
-	if s.readOnly {
-		return ErrReadOnly
-	}
-	pinPath, err := s.PinPath(name)
-	if err != nil {
-		return err
-	}
-	if err := ensurePlainDir(s.PinsDir(), 0o700); err != nil {
-		return err
-	}
-	lockPath := filepath.Join(s.PinsDir(), lockFileName)
-	lf, err := openOrCreateLockNoFollow(lockPath)
-	if err != nil {
-		return err
-	}
-	defer lf.Close()
-	if err := flockExclusive(lf); err != nil {
-		return err
-	}
-	defer funlock(lf)
-	return removeMissingOK(pinPath)
 }
 
 func removeMissingOK(path string) error {

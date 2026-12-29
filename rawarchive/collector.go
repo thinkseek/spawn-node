@@ -51,20 +51,42 @@ func (a *Archiver) ScanOnce(ctx context.Context) int {
 	roots := a.discoverRoots()
 	enqueued := 0
 	dirty := false
+	seen := make(map[string]struct{})
+	complete := true
 	for _, root := range roots {
 		if ctx.Err() != nil || enqueued >= DefaultMaxSegmentsPerScan {
+			complete = false
 			break
 		}
-		n, ch := a.scanRoot(ctx, root, DefaultMaxSegmentsPerScan-enqueued)
+		n, ch, full := a.scanRoot(ctx, root, DefaultMaxSegmentsPerScan-enqueued, seen)
 		enqueued += n
 		if ch {
 			dirty = true
 		}
+		if !full {
+			complete = false
+		}
+	}
+	if complete && ctx.Err() == nil && a.pruneCursors(seen) {
+		dirty = true
 	}
 	if dirty {
 		a.saveCursors()
 	}
 	return enqueued
+}
+
+func (a *Archiver) pruneCursors(seen map[string]struct{}) bool {
+	a.cursorMu.Lock()
+	defer a.cursorMu.Unlock()
+	pruned := false
+	for k := range a.cursors {
+		if _, ok := seen[k]; !ok {
+			delete(a.cursors, k)
+			pruned = true
+		}
+	}
+	return pruned
 }
 
 func (a *Archiver) discoverRoots() []scanRoot {
@@ -251,19 +273,22 @@ func (a *Archiver) discoverRoots() []scanRoot {
 	return roots
 }
 
-func (a *Archiver) scanRoot(ctx context.Context, root scanRoot, budget int) (int, bool) {
+func (a *Archiver) scanRoot(ctx context.Context, root scanRoot, budget int, seen map[string]struct{}) (int, bool, bool) {
 	rh, err := os.OpenRoot(root.path)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	defer rh.Close()
 	enqueued := 0
 	dirty := false
+	complete := true
 	_ = filepath.WalkDir(root.path, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || ctx.Err() != nil || enqueued >= budget {
 			if ctx.Err() != nil || enqueued >= budget {
+				complete = false
 				return fs.SkipAll
 			}
+			complete = false
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
@@ -293,20 +318,25 @@ func (a *Archiver) scanRoot(ctx context.Context, root scanRoot, budget int) (int
 				return nil
 			}
 		}
-		n, changed := a.syncFile(rh, root, p, relSlash, budget-enqueued)
+		n, changed := a.syncFile(rh, root, p, relSlash, budget-enqueued, seen)
 		enqueued += n
 		if changed {
 			dirty = true
 		}
 		return nil
 	})
-	return enqueued, dirty
+	return enqueued, dirty, complete
 }
 
-func (a *Archiver) syncFile(rh *os.Root, root scanRoot, fullPath, relSlash string, budget int) (int, bool) {
+func (a *Archiver) syncFile(rh *os.Root, root scanRoot, fullPath, relSlash string, budget int, seen map[string]struct{}) (int, bool) {
 	fi, err := os.Lstat(fullPath)
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return 0, false
+	}
+	keyHash := sha256.Sum256([]byte(root.sourceKind + "\x00" + fullPath))
+	sessionKey := root.sourceKind + ":" + hex.EncodeToString(keyHash[:16])
+	if seen != nil {
+		seen[sessionKey] = struct{}{}
 	}
 	size := fi.Size()
 	if size <= 0 || size > maxTrackedFile {
@@ -314,8 +344,6 @@ func (a *Archiver) syncFile(rh *os.Root, root scanRoot, fullPath, relSlash strin
 	}
 	mtimeNs := fi.ModTime().UnixNano()
 	dev, ino := statDevIno(fi)
-	keyHash := sha256.Sum256([]byte(root.sourceKind + "\x00" + fullPath))
-	sessionKey := root.sourceKind + ":" + hex.EncodeToString(keyHash[:16])
 
 	a.cursorMu.Lock()
 	cur, had := a.cursors[sessionKey]
@@ -390,20 +418,24 @@ func (a *Archiver) syncFile(rh *os.Root, root scanRoot, fullPath, relSlash strin
 	}
 
 	nativeID := inferNativeSessionID(relSlash)
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return 0, false
+	}
+	chunkBuf := make([]byte, min(endLimit-offset, int64(DefaultSegmentPlainBytes)))
 	enqueued := 0
 	for offset < endLimit && enqueued < budget {
-		want := min(endLimit-offset, int64(DefaultSegmentPlainBytes))
-		chunk := make([]byte, want)
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
-			break
-		}
-		n, rerr := io.ReadFull(f, chunk)
+		want := min(endLimit-offset, int64(len(chunkBuf)))
+		n, rerr := io.ReadFull(f, chunkBuf[:want])
 		if n == 0 || (rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF) {
 			break
 		}
-		chunk = chunk[:n]
+		chunk := chunkBuf[:n]
+		partialTail := false
 		if isJSONLFile && !idle && offset+int64(n) == endLimit {
 			if nl := bytes.LastIndexByte(chunk, '\n'); nl >= 0 {
+				if nl+1 < n {
+					partialTail = true
+				}
 				chunk = chunk[:nl+1]
 			} else {
 				// Partial active line with no newline yet; wait until newline or idle.
@@ -430,6 +462,9 @@ func (a *Archiver) syncFile(rh *os.Root, root scanRoot, fullPath, relSlash strin
 		}
 		offset += int64(len(chunk))
 		enqueued++
+		if partialTail {
+			break
+		}
 	}
 	if enqueued == 0 {
 		return 0, false

@@ -212,7 +212,7 @@ func TestSelfFenceKillInsideMargin(t *testing.T) {
 	})
 	ttl := 3 * time.Second // adaptive margin = 1s, deadline at +2s, adaptive grace = 500ms
 	margin := leases.EffectiveSelfFenceMargin(ttl)
-	grace := leases.EffectiveSelfFenceGrace(ttl)
+	grace := time.Duration(leases.SpawnLeaseFenceEffectiveSelfFenceGraceNs(int64(ttl)))
 	sent := time.Now()
 	m.Add(grant("gate-selfkill1", 1), proto.SignedGrant{}, "b", p, sent, ttl)
 	select {
@@ -244,7 +244,7 @@ func TestAdaptiveSelfFenceMarginAndLongTurnRenewal(t *testing.T) {
 		if got := leases.EffectiveSelfFenceMargin(tc.ttl); got != tc.margin {
 			t.Errorf("EffectiveSelfFenceMargin(%v) = %v, want %v", tc.ttl, got, tc.margin)
 		}
-		if got := leases.EffectiveSelfFenceGrace(tc.ttl); got != tc.grace {
+		if got := time.Duration(leases.SpawnLeaseFenceEffectiveSelfFenceGraceNs(int64(tc.ttl))); got != tc.grace {
 			t.Errorf("EffectiveSelfFenceGrace(%v) = %v, want %v", tc.ttl, got, tc.grace)
 		}
 	}

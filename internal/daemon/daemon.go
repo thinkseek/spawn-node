@@ -957,7 +957,8 @@ func Run(ctx context.Context, o Options) error {
 				URL:    "/node/v1/artifacts/" + digest,
 			})
 		})
-		go o.Upgrade.Run(bg)
+		wg.Add(1)
+		go func() { defer wg.Done(); o.Upgrade.Run(bg) }()
 	}
 	// Rebind Pusher Signer safely before starting AgentPusher goroutine.
 	n.AgentPusher, err = agentobs.NewPusher(agentobs.PusherConfig{

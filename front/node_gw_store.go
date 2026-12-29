@@ -75,9 +75,10 @@ type tokenBucket struct {
 // NodeLimiter enforces per-source-IP and per-node_id token-bucket rate limits
 // mirroring Rust `spawn-node-gateway/src/limits.rs`.
 type NodeLimiter struct {
-	mu      sync.Mutex
-	buckets map[bucketKey]tokenBucket
-	now     func() time.Time
+	mu        sync.Mutex
+	buckets   map[bucketKey]tokenBucket
+	lastPrune time.Time
+	now       func() time.Time
 	// peerAPI and peerArtifact override PeerAPIPerWindow/PeerArtifactPerWindow
 	// when positive (tests may lower them).
 	peerAPI      int
@@ -161,7 +162,8 @@ func (l *NodeLimiter) allow(keys []bucketKey) bool {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.buckets) >= ratePruneAt {
+	if len(l.buckets) >= ratePruneAt && (l.lastPrune.IsZero() || now.Sub(l.lastPrune) >= RateWindow) {
+		l.lastPrune = now
 		for k, b := range l.buckets {
 			capVal := l.capacity(k)
 			if refillBucket(capVal, b, now) >= capVal {
@@ -408,15 +410,20 @@ func ServeArtifactFile(w http.ResponseWriter, r *http.Request, path string) bool
 		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 		w.WriteHeader(http.StatusOK)
 		if r.Method != http.MethodHead && size > 0 {
-			_, _ = io.CopyBuffer(w, io.NewSectionReader(f, 0, size), make([]byte, 64*1024))
+			_, _ = io.Copy(w, f)
 		}
 	case rangePart:
 		length := end - start + 1
+		if r.Method != http.MethodHead && start > 0 {
+			if _, err := f.Seek(start, io.SeekStart); err != nil {
+				return false
+			}
+		}
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
 		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
 		w.WriteHeader(http.StatusPartialContent)
 		if r.Method != http.MethodHead {
-			_, _ = io.CopyBuffer(w, io.NewSectionReader(f, start, length), make([]byte, 64*1024))
+			_, _ = io.CopyN(w, f, length)
 		}
 	case rangeUnsatisfiable:
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
@@ -577,6 +584,17 @@ func WriteCASObject(casDir, hexStr string, expectedLen, maxBytes uint64, body io
 	if casDir == "" {
 		return 0, errors.New("cas directory not configured")
 	}
+	store, err := cas.Open(casDir)
+	if err != nil {
+		return 0, err
+	}
+	return writeCASObject(store.Root, hexStr, expectedLen, maxBytes, body)
+}
+
+func writeCASObject(casRoot, hexStr string, expectedLen, maxBytes uint64, body io.Reader) (int64, error) {
+	if casRoot == "" {
+		return 0, errors.New("cas directory not configured")
+	}
 	if !proto.IsLowerHex(hexStr, 64) {
 		return 0, errors.New("invalid sha256 digest hex")
 	}
@@ -584,11 +602,7 @@ func WriteCASObject(casDir, hexStr string, expectedLen, maxBytes uint64, body io
 		return 0, errCASUploadTooLarge
 	}
 
-	// Ensure canonical spawn-cas directory layout (matching cas.Open and Rust spawn-cas).
-	if _, err := cas.Open(casDir); err != nil {
-		return 0, err
-	}
-	tmpDir := filepath.Join(casDir, "tmp")
+	tmpDir := filepath.Join(casRoot, "tmp")
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	tmpPath := filepath.Join(tmpDir, fmt.Sprintf("gw-%s-%d-%x.part", hexStr[:12], os.Getpid(), rnd))
@@ -636,7 +650,7 @@ func WriteCASObject(casDir, hexStr string, expectedLen, maxBytes uint64, body io
 		return 0, err
 	}
 
-	dstDir := filepath.Join(casDir, "objects", "sha256", hexStr[:2])
+	dstDir := filepath.Join(casRoot, "objects", "sha256", hexStr[:2])
 	if err := os.MkdirAll(dstDir, 0o700); err != nil {
 		_ = os.Remove(tmpPath)
 		return 0, err

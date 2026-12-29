@@ -362,6 +362,21 @@ func (s *Store) Verify(d Digest) error {
 	return err
 }
 
+func checkSumMatch(sum []byte, d Digest) error {
+	if len(sum)*2 <= 128 {
+		var hexBuf [128]byte
+		hexN := hex.Encode(hexBuf[:], sum)
+		if string(hexBuf[:hexN]) != d.Hex {
+			return &MismatchError{Want: d, Got: string(hexBuf[:hexN])}
+		}
+		return nil
+	}
+	if got := hex.EncodeToString(sum); got != d.Hex {
+		return &MismatchError{Want: d, Got: got}
+	}
+	return nil
+}
+
 func verifyReader(r io.Reader, d Digest) (int64, error) {
 	h, err := d.NewHash()
 	if err != nil {
@@ -374,19 +389,7 @@ func verifyReader(r io.Reader, d Digest) (int64, error) {
 		return n, err
 	}
 	var sumBuf [64]byte
-	sum := h.Sum(sumBuf[:0])
-	if len(sum)*2 <= 128 {
-		var hexBuf [128]byte
-		hexN := hex.Encode(hexBuf[:], sum)
-		if string(hexBuf[:hexN]) != d.Hex {
-			return n, &MismatchError{Want: d, Got: string(hexBuf[:hexN])}
-		}
-		return n, nil
-	}
-	if got := hex.EncodeToString(sum); got != d.Hex {
-		return n, &MismatchError{Want: d, Got: got}
-	}
-	return n, nil
+	return n, checkSumMatch(h.Sum(sumBuf[:0]), d)
 }
 
 // Touch records a use of d in namespace ns (the LRU clock is the store's,
@@ -460,16 +463,22 @@ func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, err
 	if err := s.verifyTmpPath(tmpPath); err != nil {
 		return PutResult{}, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.Remove(tmpPath)
-		}
-	}()
 	f, err := openRegularNoFollow(tmpPath)
 	if err != nil {
+		_ = os.Remove(tmpPath)
 		return PutResult{}, err
 	}
+	n, verr := verifyReader(f, want)
+	if verr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return PutResult{}, verr
+	}
+	return s.commitVerifiedFile(ns, f, tmpPath, want, n)
+}
+
+func (s *Store) commitVerifiedFile(ns string, f *os.File, tmpPath string, want Digest, n int64) (PutResult, error) {
+	committed := false
 	fClosed := false
 	closeF := func() {
 		if !fClosed {
@@ -477,14 +486,13 @@ func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, err
 			_ = f.Close()
 		}
 	}
-	defer closeF()
-
-	n, verr := verifyReader(f, want)
-	if verr != nil {
+	defer func() {
 		closeF()
-		_ = os.Remove(tmpPath)
-		return PutResult{}, verr
-	}
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
 	dst := s.Path(want)
 	if err := verifyNoSymlinkUnderRoot(s.Root, dst); err != nil {
 		return PutResult{}, err
@@ -545,12 +553,6 @@ func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, err
 	return PutResult{Path: dst, Digest: want, Size: n, Deduped: false}, nil
 }
 
-// Put stores the bytes of r under want, verifying them on the way in.
-func (s *Store) Put(ns string, r io.Reader, want Digest) (string, error) {
-	res, err := s.PutWithStats(ns, r, want)
-	return res.Path, err
-}
-
 // PutWithStats stores r under want and reports byte count and deduplication hit.
 func (s *Store) PutWithStats(ns string, r io.Reader, want Digest) (PutResult, error) {
 	if err := checkDigestAlgo(want); err != nil {
@@ -577,29 +579,30 @@ func (s *Store) PutWithStats(ns string, r io.Reader, want Digest) (PutResult, er
 			// temp-file + atomic rename path that replaces it.
 		}
 	}
+	h, err := want.NewHash()
+	if err != nil {
+		return PutResult{}, err
+	}
 	f, err := s.TempFile("put-*")
 	if err != nil {
 		return PutResult{}, err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = os.Remove(f.Name())
-		}
-	}()
+	tmpPath := f.Name()
 	bp := ioBufPool.Get().(*[64 << 10]byte)
-	_, werr := io.CopyBuffer(f, r, bp[:])
+	n, werr := io.CopyBuffer(io.MultiWriter(f, h), r, bp[:])
 	ioBufPool.Put(bp)
-	cerr := f.Close()
-	if werr != nil || cerr != nil {
-		_ = os.Remove(f.Name())
-		return PutResult{}, errors.Join(werr, cerr)
+	if werr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return PutResult{}, werr
 	}
-	res, cerr2 := s.CommitWithStats(ns, f.Name(), want)
-	if cerr2 == nil {
-		committed = true
+	var sumBuf [64]byte
+	if merr := checkSumMatch(h.Sum(sumBuf[:0]), want); merr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return PutResult{}, merr
 	}
-	return res, cerr2
+	return s.commitVerifiedFile(ns, f, tmpPath, want, n)
 }
 
 // PutBytes stores b under its sha256 digest.

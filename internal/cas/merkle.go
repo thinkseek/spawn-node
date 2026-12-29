@@ -83,22 +83,6 @@ func NewDirEntry(name []byte, treeDigest Digest) TreeEntry {
 	return TreeEntry{Kind: TreeEntryDir, Name: slices.Clone(name), ID: treeDigest.raw, Size: 0}
 }
 
-// NewGitlinkEntry constructs a gitlink submodule entry ('g', 160000),
-// accepting a 20-byte (SHA-1) or 32-byte (SHA-256) commit OID.
-func NewGitlinkEntry(name []byte, oid []byte) (TreeEntry, error) {
-	if len(oid) != 20 && len(oid) != 32 {
-		return TreeEntry{}, fmt.Errorf("%w: gitlink oid must be 20 or 32 bytes", ErrBadFormat)
-	}
-	var id [sha256.Size]byte
-	copy(id[:], oid)
-	return TreeEntry{
-		Kind: TreeEntryGitlink,
-		Name: slices.Clone(name),
-		ID:   id,
-		Size: uint64(len(oid)),
-	}, nil
-}
-
 // Digest returns the SHA-256 content digest for File/Executable/Symlink/Dir entries.
 func (e TreeEntry) Digest() (Digest, bool) {
 	if e.Kind == TreeEntryGitlink {

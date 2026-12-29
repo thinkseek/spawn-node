@@ -16,23 +16,6 @@ const (
 	RefusalBuildError         RefusalClass = "build_error"
 )
 
-// Valid reports whether c belongs to the closed RefusalClass enumeration.
-func (c RefusalClass) Valid() bool {
-	switch c {
-	case RefusalNone,
-		RefusalGatewayBadGateway,
-		RefusalGatewayUnavailable,
-		RefusalTransport,
-		RefusalUnsignedAnswer,
-		RefusalSignedBackoff,
-		RefusalLocalSkip,
-		RefusalBuildError:
-		return true
-	default:
-		return false
-	}
-}
-
 // IsGatewayTransientHTTP reports whether c is HTTP 502 or 503.
 func (c RefusalClass) IsGatewayTransientHTTP() bool {
 	return c == RefusalGatewayBadGateway || c == RefusalGatewayUnavailable

@@ -57,7 +57,7 @@ func TestPutLayoutAndVerify(t *testing.T) {
 	}
 	// Bytes that do not hash to the address are refused and removed.
 	other := cas.SHA256Of([]byte("other"))
-	if _, err := s.Put(cas.NSArtifacts, strings.NewReader("not other"), other); !cas.IsMismatch(err) {
+	if _, err := s.PutWithStats(cas.NSArtifacts, strings.NewReader("not other"), other); !cas.IsMismatch(err) {
 		t.Fatalf("mismatch: %v", err)
 	}
 	if s.Has(other) {

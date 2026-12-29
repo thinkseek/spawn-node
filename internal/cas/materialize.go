@@ -59,21 +59,14 @@ type SymlinkTarget struct {
 // corruption, invalid name, or symlink escape error cleans up all partially
 // created entries before returning the error.
 func (s *Store) MaterializeTree(treeDigest Digest, dest string) (MaterializeReport, error) {
-	return s.MaterializeTreeWithFiles(treeDigest, dest, s.copyMaterializeFile)
+	return s.materializeTreeWithFiles(treeDigest, dest, s.copyMaterializeFile, 0o755)
 }
 
-// MaterializeTreeWithFiles shares the verified tree walk and symlink checks
-// with callers that install regular files differently. install must verify
-// the file's digest and size and set its final permissions. Directories are
-// created with the historical 0o755 mode (explicit Chmod, umask-independent).
-func (s *Store) MaterializeTreeWithFiles(treeDigest Digest, dest string, install func(string, Digest, uint64, os.FileMode) error) (MaterializeReport, error) {
-	return s.materializeTreeWithFiles(treeDigest, dest, install, 0o755)
-}
-
-// MaterializeTreeWithFilesAndDirMode is MaterializeTreeWithFiles but creates
-// the destination root and every directory (including gitlink placeholders)
-// with dirMode, applied via Chmod so the process umask cannot widen it.
-// Callers restoring a private workspace pass 0o700.
+// MaterializeTreeWithFilesAndDirMode shares the verified tree walk and symlink
+// checks with callers that install regular files differently, creating the
+// destination root and every directory (including gitlink placeholders) with
+// dirMode, applied via Chmod so the process umask cannot widen it. Callers
+// restoring a private workspace pass 0o700.
 func (s *Store) MaterializeTreeWithFilesAndDirMode(treeDigest Digest, dest string, install func(string, Digest, uint64, os.FileMode) error, dirMode os.FileMode) (MaterializeReport, error) {
 	if dirMode == 0 {
 		dirMode = 0o755

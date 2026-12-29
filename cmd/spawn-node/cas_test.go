@@ -43,7 +43,7 @@ func TestCASInspectReadOnlyAndJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Pin("snap_head", large.Digest); err != nil {
+	if err := os.WriteFile(filepath.Join(store.PinsDir(), "snap_head"), []byte(large.Digest.String()+"\n"), 0o444); err != nil {
 		t.Fatal(err)
 	}
 
@@ -284,8 +284,8 @@ func TestCASProjectOIDMatchesGoldenVectorsAndStaysReadOnly(t *testing.T) {
 	if _, err := ro.PutBytes(d6cas.NSBlob, []byte("x")); !errors.Is(err, d6cas.ErrReadOnly) {
 		t.Fatalf("ro.PutBytes = %v, want ErrReadOnly", err)
 	}
-	if err := ro.Pin("x", treeDigest); !errors.Is(err, d6cas.ErrReadOnly) {
-		t.Fatalf("ro.Pin = %v, want ErrReadOnly", err)
+	if err := ro.Touch(d6cas.NSBlob, treeDigest); !errors.Is(err, d6cas.ErrReadOnly) {
+		t.Fatalf("ro.Touch = %v, want ErrReadOnly", err)
 	}
 }
 

@@ -215,10 +215,9 @@ func TestGoldenD6CasV1Parity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gitlinkEntry, err := NewGitlinkEntry([]byte("sub"), gitlinkRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var gitlinkID [sha256.Size]byte
+	copy(gitlinkID[:], gitlinkRaw)
+	gitlinkEntry := TreeEntry{Kind: TreeEntryGitlink, Name: []byte("sub"), ID: gitlinkID, Size: uint64(len(gitlinkRaw))}
 	rootTree, err := NewTree([]TreeEntry{
 		NewExecutableEntry([]byte("run.sh"), runSh.Digest, 18),
 		NewSymlinkEntry([]byte("a_file"), sym.Digest, 7),
@@ -337,8 +336,8 @@ func TestFastCDCBoundariesAndCorruptionRecovery(t *testing.T) {
 	if err != nil || emptyRes.Chunked || emptyRes.Size != 0 {
 		t.Fatalf("empty blob: %+v err=%v", emptyRes, err)
 	}
-	if !store.HasBlob(emptyRes.Digest) {
-		t.Fatal("HasBlob(empty) = false")
+	if !store.Has(emptyRes.Digest) {
+		t.Fatal("Has(empty) = false")
 	}
 
 	// Exact 4 MiB stored as single unchunked object.
@@ -357,7 +356,7 @@ func TestFastCDCBoundariesAndCorruptionRecovery(t *testing.T) {
 	if err != nil || !resOver.Chunked || resOver.ChunkCount < 2 {
 		t.Fatalf("4M+1 blob: %+v err=%v", resOver, err)
 	}
-	if store.Has(resOver.Digest) || !store.HasChunkIndex(resOver.Digest) || !store.HasBlob(resOver.Digest) {
+	if store.Has(resOver.Digest) || !store.HasChunkIndex(resOver.Digest) {
 		t.Fatal("chunked blob placement mismatch")
 	}
 	gotOver, err := store.ReadBlob(resOver.Digest)
@@ -517,12 +516,8 @@ func TestStoreLayoutSymlinkAndValidationEdgeCases(t *testing.T) {
 	if err != nil || objInfo.Mode().Perm() != 0o444 {
 		t.Fatalf("object mode = %v err=%v, want 0444", objInfo.Mode().Perm(), err)
 	}
-	if err := store.Pin("release_v1", d); err != nil {
-		t.Fatalf("Pin: %v", err)
-	}
-	pinned, err := store.ReadPin("release_v1")
-	if err != nil || pinned != d {
-		t.Fatalf("ReadPin: %v %s", err, pinned)
+	if err := os.WriteFile(filepath.Join(store.PinsDir(), "release_v1"), []byte(d.String()+"\n"), 0o444); err != nil {
+		t.Fatalf("write pin: %v", err)
 	}
 
 	// Inspect healthy initialized store accurately without mutating state.
@@ -531,12 +526,8 @@ func TestStoreLayoutSymlinkAndValidationEdgeCases(t *testing.T) {
 		t.Fatalf("healthy Inspect = %+v", healthyInsp)
 	}
 
-	// Unpin removes pin cleanly.
-	if err := store.Unpin("release_v1"); err != nil {
+	if err := os.Remove(filepath.Join(store.PinsDir(), "release_v1")); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := store.ReadPin("release_v1"); !os.IsNotExist(err) {
-		t.Fatalf("ReadPin after Unpin = %v, want NotExist", err)
 	}
 
 	// Symlink at object path is refused.
@@ -581,10 +572,10 @@ func TestStoreLayoutSymlinkAndValidationEdgeCases(t *testing.T) {
 		}
 	}
 
-	// Bad pin/namespace names.
+	// Bad namespace names.
 	for _, badName := range []string{"", ".lock", ".", "..", "a/b", "a b"} {
-		if _, err := store.PinPath(badName); !errors.Is(err, ErrBadName) {
-			t.Errorf("PinPath(%q) = %v, want ErrBadName", badName, err)
+		if _, err := store.AccessPath(badName, d); !errors.Is(err, ErrBadName) {
+			t.Errorf("AccessPath(%q) = %v, want ErrBadName", badName, err)
 		}
 	}
 }
@@ -621,12 +612,12 @@ func TestMerkleAndSnapshotValidationRejections(t *testing.T) {
 	if _, err := (&Tree{Entries: []TreeEntry{NewDirEntry([]byte("d"), EmptyTreeDigest())}}).Encode(); !errors.Is(err, ErrBadFormat) {
 		t.Fatalf("empty dir entry allowed: %v", err)
 	}
-	if _, err := (&Tree{Entries: []TreeEntry{{Kind: TreeEntryDir, Name: []byte("d"), ID: sample.Bytes(), Size: 1}}}).Encode(); !errors.Is(err, ErrBadFormat) {
+	if _, err := (&Tree{Entries: []TreeEntry{{Kind: TreeEntryDir, Name: []byte("d"), ID: sample.raw, Size: 1}}}).Encode(); !errors.Is(err, ErrBadFormat) {
 		t.Fatalf("non-zero dir size allowed: %v", err)
 	}
 
 	// Gitlink validation.
-	if _, err := NewGitlinkEntry([]byte("sub"), make([]byte, 19)); !errors.Is(err, ErrBadFormat) {
+	if _, err := (&Tree{Entries: []TreeEntry{{Kind: TreeEntryGitlink, Name: []byte("sub"), Size: 19}}}).Encode(); !errors.Is(err, ErrBadFormat) {
 		t.Fatalf("19-byte gitlink allowed: %v", err)
 	}
 	var badPad [sha256.Size]byte
@@ -671,15 +662,6 @@ func TestStoreConcurrentAccessRaceFree(t *testing.T) {
 			}
 			if !bytes.Equal(got, payload) {
 				errs <- fmt.Errorf("goroutine %d payload mismatch", id)
-				return
-			}
-			pinName := fmt.Sprintf("pin_%d", id)
-			if err := store.Pin(pinName, res.Digest); err != nil {
-				errs <- err
-				return
-			}
-			if _, err := store.ReadPin(pinName); err != nil {
-				errs <- err
 				return
 			}
 			tree, err := NewTree([]TreeEntry{NewFileEntry([]byte("blob.bin"), res.Digest, res.Size)})
@@ -921,32 +903,6 @@ func TestPutAndPutBytesRejectNonPlainTarget(t *testing.T) {
 	}
 	if _, err := store.PutBytes(NSBlob, p2); !errors.Is(err, ErrNotPlain) {
 		t.Fatalf("PutBytes(dir target) = %v, want ErrNotPlain", err)
-	}
-
-	// Put against symlink target.
-	p3 := []byte("put-symlink")
-	d3 := SHA256Of(p3)
-	if _, err := store.objectShardDir(d3); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, store.ObjectPath(d3)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Put(NSBlob, bytes.NewReader(p3), d3); !errors.Is(err, ErrNotPlain) {
-		t.Fatalf("Put(symlink target) = %v, want ErrNotPlain", err)
-	}
-
-	// Put against directory target.
-	p4 := []byte("put-dir")
-	d4 := SHA256Of(p4)
-	if _, err := store.objectShardDir(d4); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(store.ObjectPath(d4), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := store.Put(NSBlob, bytes.NewReader(p4), d4); !errors.Is(err, ErrNotPlain) {
-		t.Fatalf("Put(dir target) = %v, want ErrNotPlain", err)
 	}
 
 	// No staged temp files should remain in tmp/.
@@ -1208,7 +1164,7 @@ func TestMaterializeTreeGoldenParity(t *testing.T) {
 	badWire.WriteByte(byte(TreeEntryFile))
 	_ = binary.Write(&badWire, binary.BigEndian, uint16(4))
 	badWire.WriteString(".git")
-	badID := sample.Bytes()
+	badID := sample.raw
 	badWire.Write(badID[:])
 	_ = binary.Write(&badWire, binary.BigEndian, uint64(1))
 	badTreeDigest, err := store.PutBytes(NSTree, badWire.Bytes())

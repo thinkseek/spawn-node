@@ -213,7 +213,7 @@ func (h *testHub) handle(w http.ResponseWriter, r *http.Request, env proto.Envel
 			if err != nil {
 				return err
 			}
-			if h.store.HasBlob(id) {
+			if h.store.Has(id) || h.store.HasChunkIndex(id) {
 				res.Have = append(res.Have, text)
 			} else {
 				res.Missing = append(res.Missing, text)
@@ -349,7 +349,7 @@ func (h *testHub) put(id cas.Digest, kind proto.CASObjectKind, raw []byte) error
 			return err
 		}
 		for _, entry := range tree.Entries {
-			if child, ok := entry.Digest(); ok && !h.store.HasBlob(child) {
+			if child, ok := entry.Digest(); ok && !h.store.Has(child) && !h.store.HasChunkIndex(child) {
 				return fmt.Errorf("tree uploaded before child %s", child)
 			}
 		}
@@ -369,7 +369,10 @@ func (h *testHub) put(id cas.Digest, kind proto.CASObjectKind, raw []byte) error
 	default:
 		return fmt.Errorf("unknown kind %q", kind)
 	}
-	_, err := h.store.Put(namespace, bytes.NewReader(raw), id)
+	if got := cas.SHA256Of(raw); got != id {
+		return fmt.Errorf("%w: want %s, got %s", cas.ErrMismatch, id, got)
+	}
+	_, err := h.store.PutBytes(namespace, raw)
 	return err
 }
 

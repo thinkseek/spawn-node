@@ -192,7 +192,8 @@ func New(cfg Config) (*Syncer, error) {
 }
 
 // canonicalSyncRoot resolves root's existing symlink ancestors (and root
-// itself when it exists) once, keeping any missing trailing components.
+// itself when it exists or is a dangling symlink) once, keeping any missing
+// trailing components.
 func canonicalSyncRoot(root string) (string, error) {
 	if root == "" || !filepath.IsAbs(root) {
 		return "", fmt.Errorf("nodesync: root %q must be an absolute path", root)
@@ -201,15 +202,45 @@ func canonicalSyncRoot(root string) (string, error) {
 	if root == "/" {
 		return "", errors.New("nodesync: root must not be /")
 	}
+	const maxSymlinkHops = 40
+	hops := 0
 	dir, tail := root, ""
 	for {
 		if real, err := filepath.EvalSymlinks(dir); err == nil {
-			if tail == "" {
-				return real, nil
+			res := real
+			if tail != "" {
+				res = filepath.Join(real, tail)
 			}
-			return filepath.Join(real, tail), nil
+			res = filepath.Clean(res)
+			if res == "/" {
+				return "", errors.New("nodesync: root must not be /")
+			}
+			return res, nil
 		} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return "", err
+		}
+		if fi, lerr := os.Lstat(dir); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", fmt.Errorf("nodesync: resolve %s: %w", root, syscall.ELOOP)
+			}
+			target, rerr := os.Readlink(dir)
+			if rerr != nil {
+				return "", rerr
+			}
+			var resolved string
+			if filepath.IsAbs(target) {
+				resolved = filepath.Clean(target)
+			} else {
+				resolved = filepath.Join(filepath.Dir(dir), target)
+			}
+			if tail != "" {
+				dir = filepath.Join(resolved, tail)
+				tail = ""
+			} else {
+				dir = resolved
+			}
+			continue
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

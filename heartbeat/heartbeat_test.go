@@ -606,8 +606,8 @@ func TestSetSpecPostsBeforeSyncBeat(t *testing.T) {
 	eventually(t, 5*time.Second, "boot beat", func() bool { mu.Lock(); defer mu.Unlock(); return len(order) == 1 })
 	spec := []byte(`{"v":1,"name":"t","cell_id":"c0","holds":{"registry":"r"}}`)
 	sum := proto.SHA256Hex(spec)[:8]
-	h.loop.SetSpec(spec)
-	h.loop.SetSpec(spec) // unchanged: nothing more
+	h.loop.SetSpecPools(spec, h.loop.getPools())
+	h.loop.SetSpecPools(spec, h.loop.getPools()) // unchanged: nothing more
 	eventually(t, 5*time.Second, "spec then sync beat", func() bool { mu.Lock(); defer mu.Unlock(); return len(order) >= 3 })
 	mu.Lock()
 	defer mu.Unlock()

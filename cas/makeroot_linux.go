@@ -161,7 +161,7 @@ func scanDir(dfd int, rel string) ([]string, bool, error) {
 			}
 			var cerr error
 			if st.Mode&0o7777 != mode {
-				cerr = chmodRegularAt(dfd, name, efd, mode)
+				cerr = chmodRegularAt(dfd, name, efd, &st, mode)
 			}
 			syscall.Close(efd)
 			if cerr != nil {
@@ -234,8 +234,9 @@ func chmodDirRel(rootFD int, rel string, mode uint32) error {
 // O_RDONLY plus fchmod is the direct path, and a file whose mode lacks the
 // read bit (0200, 0000) is still chmod'ed through the same pinned link
 // without needing read permission. When /proc is absent, a fresh descriptor
-// is opened relative to the pinned parent directory instead.
-func chmodRegularAt(dfd int, name string, efd int, mode uint32) error {
+// is opened relative to the pinned parent directory and verified against the
+// original O_PATH (Dev, Ino) regular file before fchmod.
+func chmodRegularAt(dfd int, name string, efd int, want *syscall.Stat_t, mode uint32) error {
 	proc := "/proc/self/fd/" + strconv.Itoa(efd)
 	if f, err := os.OpenFile(proc, os.O_RDONLY|syscall.O_CLOEXEC, 0); err == nil {
 		return errors.Join(syscall.Fchmod(int(f.Fd()), mode), f.Close())
@@ -245,6 +246,10 @@ func chmodRegularAt(dfd int, name string, efd int, mode uint32) error {
 	} else if !errors.Is(err, syscall.ENOENT) {
 		return err
 	}
+	return chmodRegularAtFallback(dfd, name, want, mode)
+}
+
+func chmodRegularAtFallback(dfd int, name string, want *syscall.Stat_t, mode uint32) error {
 	fd, err := syscall.Openat(dfd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if errors.Is(err, syscall.EACCES) {
 		fd, err = syscall.Openat(dfd, name, syscall.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
@@ -254,6 +259,14 @@ func chmodRegularAt(dfd int, name string, efd int, mode uint32) error {
 	}
 	if err != nil {
 		return err
+	}
+	var got syscall.Stat_t
+	if err := syscall.Fstat(fd, &got); err != nil {
+		_ = syscall.Close(fd)
+		return err
+	}
+	if got.Mode&syscall.S_IFMT != syscall.S_IFREG || got.Dev != want.Dev || got.Ino != want.Ino {
+		return syscall.Close(fd) // swapped to dir/FIFO/another inode: never chmod it
 	}
 	return errors.Join(syscall.Fchmod(fd, mode), syscall.Close(fd))
 }
