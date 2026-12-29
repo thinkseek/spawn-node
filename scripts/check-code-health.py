@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Code-health watch, script risk hygiene, Go ratchets, and go.mod dep gate (stdlib only)."""
+"""Code-health watch, script risk hygiene, Go ratchets, go.mod dep gate, and optional cairnc lint (stdlib only)."""
 from __future__ import annotations
-import argparse, ast, json, os, re, subprocess, sys
+import argparse, ast, json, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 STALE_SHRINK = 200
@@ -81,6 +81,31 @@ def diff_bloat(root: Path, ref: str) -> tuple[int, int, int]:
         if len(parts) == 3 and parts[0] != "-" and parts[1] != "-" and not DIFF_SKIP.search(parts[2].rstrip("}")):
             add += int(parts[0]); rem += int(parts[1])
     return add, rem, add - rem
+def cairn_lint(root: Path, ca_files: list[str]) -> tuple[dict, list[tuple[str, str]]]:
+    if not ca_files: return {"status": "none", "files": 0, "warnings": 0}, []
+    cairnc = shutil.which("cairnc")
+    if cairnc is None: return {"status": "skipped", "files": len(ca_files), "warnings": 0, "reason": "cairnc not in PATH"}, []
+    issues: list[tuple[str, str]] = []
+    for p in ca_files:
+        cp = subprocess.run([cairnc, "lint", str(root / p), "--json"], capture_output=True, text=True, check=False)
+        try: data = json.loads(cp.stdout) if cp.stdout.strip() else None
+        except json.JSONDecodeError: data = None
+        if isinstance(data, dict):
+            ws = data.get("warnings")
+            if isinstance(ws, list) and ws:
+                for w in ws:
+                    if isinstance(w, dict):
+                        op, code, msg = w.get("op", ""), w.get("code", "warning"), w.get("message", "")
+                        issues.append((p, f"{op}: {code}: {msg}" if op else f"{code}: {msg}"))
+                    else: issues.append((p, str(w)))
+            elif cp.returncode != 0 or not data.get("ok", False):
+                msg = data.get("message") or data.get("error") or cp.stderr.strip() or f"exit {cp.returncode}"
+                issues.append((p, str(msg)[:160]))
+        elif cp.returncode != 0:
+            issues.append((p, (cp.stderr or cp.stdout or f"exit {cp.returncode}").strip()[:160]))
+        else:
+            issues.append((p, "unexpected non-JSON output from cairnc lint"))
+    return {"status": "failed" if issues else "ok", "files": len(ca_files), "warnings": len(issues)}, issues
 def analyze(root: Path, diff_base: str | None = None, max_net_loc: int = 1500) -> dict:
     if max_net_loc < 0: raise ValueError("max-net-loc must be >= 0")
     cfg, ok_int = json.loads((root / "scripts" / "code-health-watch.json").read_text("utf-8")), lambda x: type(x) is int and x >= 0
@@ -140,6 +165,9 @@ def analyze(root: Path, diff_base: str | None = None, max_net_loc: int = 1500) -
     for p in sorted(shell_libs - tset): flag(p, 0, "config-stale", "missing shell_lib", False)
     for sig, cap in sorted(caps.items()):
         if go_totals[sig] > cap: flag(".", 0, "go-ratchet-exceeded", f"{sig}: {go_totals[sig]} > cap {cap}", False)
+    ca_files = sorted(p for p in tracked if p.startswith("spec/cairn/") and p.endswith(".ca") and (root / p).is_file())
+    cl, ca_issues = cairn_lint(root, ca_files)
+    for p, detail in ca_issues: flag(p, 0, "cairn-lint", detail, False)
     db = None
     if diff_base is not None:
         add, rem, net = diff_bloat(root, diff_base)
@@ -147,7 +175,7 @@ def analyze(root: Path, diff_base: str | None = None, max_net_loc: int = 1500) -
         if net > max_net_loc: flag(".", 0, "diff-net-bloat", f"{diff_base}..HEAD net={net} > {max_net_loc}", False)
     rows.sort(key=lambda r: (-r["lines"], r["path"]))
     res = {"ok": not blocking, "headroom_lines": hr, "large_files_watched": len(watch), "large_files": rows, "scripts_scanned": {"sh": sh_n, "py": py_n},
-           "acknowledged": ack, "go_ratchets": {s: {"actual": go_totals[s], "cap": caps.get(s)} for s in GO_SIGNALS}, "findings": blocking}
+           "acknowledged": ack, "go_ratchets": {s: {"actual": go_totals[s], "cap": caps.get(s)} for s in GO_SIGNALS}, "cairn_lint": cl, "findings": blocking}
     if db is not None: res["diff_bloat"] = db
     return res
 
@@ -179,6 +207,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"code-health: watched={res['large_files_watched']} headroom=+{res['headroom_lines']} sh={res['scripts_scanned']['sh']} py={res['scripts_scanned']['py']} ack={res['acknowledged']} blocking={len(res['findings'])}")
         for r in res["large_files"][:5]: print(f"  top  {r['path']}: {r['lines']} ({r['delta']:+d}, rem {r['remaining']})")
         print("  go " + " ".join(f"{s}={v['actual']}/{v['cap']}" for s, v in res["go_ratchets"].items()))
+        if (cl := res.get("cairn_lint")) and cl["status"] != "none":
+            extra = f" ({cl['reason']}; {cl['files']} spec(s))" if cl["status"] == "skipped" else f" ({cl['files']} spec(s))"
+            print(f"  cairn-lint: {cl['status']}{extra}")
         if db := res.get("diff_bloat"):
             print(f"  diff-bloat({db['base']}..HEAD): +{db['added']}/-{db['deleted']} net={db['net']}")
             if db["warn"]: print(f"  WARN .:0 [diff-net-warn] {db['base']}..HEAD net={db['net']} > 500")

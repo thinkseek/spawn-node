@@ -96,4 +96,36 @@ case "$OUT" in *"diff-net-warn"*) pass=$((pass + 1)) ;; *) fail "missing diff-ne
 OUT=$(python3 -I "$CHK" --root "$D" --enforce --diff-base HEAD~1 --max-net-loc 100 2>&1) && RC=0 || RC=$?
 [ "$RC" = 1 ] || fail "diff bloat rc=$RC want=1 ($OUT)"
 case "$OUT" in *"diff-net-bloat"*) pass=$((pass + 1)) ;; *) fail "missing diff-net-bloat: $OUT" ;; esac
+# 10. Optional cairnc lint check for spec/cairn/*.ca (skip if missing, pass if clean, fail on warnings)
+D="$WORK/cairn"; cp -a "$FX" "$D"
+mkdir -p "$D/spec/cairn"
+printf 'unit demo v1\n' > "$D/spec/cairn/sample.ca"
+git -C "$D" add spec/cairn/sample.ca
+NOCAIRN_PATH=$(python3 - "$WORK/nocairn-bin" <<'PY'
+import os, sys
+dst, out, idx = sys.argv[1], [], 0
+for d in os.environ.get("PATH", "").split(os.pathsep):
+    if not d: continue
+    if os.path.exists(os.path.join(d, "cairnc")):
+        sub = os.path.join(dst, str(idx)); idx += 1; os.makedirs(sub, exist_ok=True)
+        for name in os.listdir(d):
+            if name != "cairnc": os.symlink(os.path.join(d, name), os.path.join(sub, name))
+        out.append(sub)
+    else: out.append(d)
+print(os.pathsep.join(out))
+PY
+)
+OUT=$(PATH="$NOCAIRN_PATH" python3 -I "$CHK" --root "$D" --enforce 2>&1) || fail "cairn skip failed: $OUT"
+case "$OUT" in *"cairn-lint: skipped (cairnc not in PATH; 1 spec(s))"*) pass=$((pass + 1)) ;; *) fail "missing cairn skip note: $OUT" ;; esac
+FAKEOK="$WORK/bin-cairnok"; mkdir -p "$FAKEOK"
+printf '#!/bin/sh\nprintf '\''{"command":"lint","ok":true,"schema":"cairn.cli.v1","warnings":[]}\n'\''\n' > "$FAKEOK/cairnc"
+chmod +x "$FAKEOK/cairnc"
+OUT=$(PATH="$FAKEOK:$NOCAIRN_PATH" python3 -I "$CHK" --root "$D" --enforce 2>&1) || fail "cairn ok failed: $OUT"
+case "$OUT" in *"cairn-lint: ok (1 spec(s))"*) pass=$((pass + 1)) ;; *) fail "missing cairn ok note: $OUT" ;; esac
+FAKEBAD="$WORK/bin-cairnbad"; mkdir -p "$FAKEBAD"
+printf '#!/bin/sh\nprintf '\''{"command":"lint","ok":false,"schema":"cairn.cli.v1","warnings":[{"code":"struct_copy_bloat","message":"Use ..base for unchanged fields","op":"demo.f"}]}\n'\''\nexit 3\n' > "$FAKEBAD/cairnc"
+chmod +x "$FAKEBAD/cairnc"
+OUT=$(PATH="$FAKEBAD:$NOCAIRN_PATH" python3 -I "$CHK" --root "$D" --enforce 2>&1) && RC=0 || RC=$?
+[ "$RC" = 1 ] || fail "cairn warn rc=$RC want=1 ($OUT)"
+case "$OUT" in *"[cairn-lint]"*"struct_copy_bloat"*) pass=$((pass + 1)) ;; *) fail "missing cairn-lint finding: $OUT" ;; esac
 echo "test-check-code-health: $pass assertions passed"
