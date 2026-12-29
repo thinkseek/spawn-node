@@ -807,6 +807,7 @@
         "internal/safedir/safedir_test.go",
         "internal/targetcache/open_dir_linux.go",
         "internal/targetcache/open_dir_unix_other.go",
+        "internal/targetcache/os_fifo_test.go",
         "internal/targetcache/os_other.go",
         "internal/targetcache/os_unix.go",
         "internal/targetcache/os_unix_test.go",
