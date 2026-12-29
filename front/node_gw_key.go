@@ -219,6 +219,13 @@ func checkPrimaryKeyParents(path string, requireParent bool) error {
 }
 
 func createPrimaryKeyFile(path string) error {
+	return createPrimaryKeyFileWith(path, syncParentDir)
+}
+
+// createPrimaryKeyFileWith is createPrimaryKeyFile with the parent-directory
+// sync injectable for tests. A failed directory sync removes the newly
+// created key so no un-synced key stays on disk.
+func createPrimaryKeyFileWith(path string, syncDir func(string) error) error {
 	parent := filepath.Dir(path)
 	if parent != "" && parent != "." {
 		if err := os.MkdirAll(parent, 0o700); err != nil {
@@ -255,7 +262,8 @@ func createPrimaryKeyFile(path string) error {
 		return fmt.Errorf("node-gw: write %s: %w", path, err)
 	}
 	if parent != "" && parent != "." {
-		if err := syncParentDir(parent); err != nil {
+		if err := syncDir(parent); err != nil {
+			_ = os.Remove(path)
 			return fmt.Errorf("node-gw: sync %s: %w", parent, err)
 		}
 	}

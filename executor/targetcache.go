@@ -276,8 +276,8 @@ func (p *gatePrewarm) prewarmMasks(work, rustup, cargoHome string) []string {
 			sensitive = append(sensitive, agent...)
 		}
 	}
-	if len(cfg.FormerRoots) > 0 {
-		gate, agent := tiers.JobDirPaths(cfg.FormerRoots)
+	if former := p.e.FormerRoots(); len(former) > 0 {
+		gate, agent := tiers.JobDirPaths(former)
 		sensitive = append(sensitive, gate...)
 		sensitive = append(sensitive, agent...)
 	}

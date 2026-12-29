@@ -330,6 +330,7 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	if st.swapJail {
 		n.AgentExecutor.UpdateRuntime(st.homes, st.pins, st.jail)
 		n.jailVersion = st.jailVersion
+		n.syncExecutorFormerRoots(next)
 	} else {
 		n.AgentExecutor.UpdateEngineHomes(st.homes, st.pins)
 	}
