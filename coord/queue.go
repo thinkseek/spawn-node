@@ -20,6 +20,18 @@ func (h *Handler) releaseOfflineLocked(n int64) {
 	}
 }
 
+// releaseOfflineAfterWrite releases a dequeued offline byte charge after the
+// response write completes so a stalled client cannot free the hub budget and
+// refill it while its response is still in flight.
+func (h *Handler) releaseOfflineAfterWrite(n int64) {
+	if n <= 0 {
+		return
+	}
+	h.mu.Lock()
+	h.releaseOfflineLocked(n)
+	h.mu.Unlock()
+}
+
 func (h *Handler) expireQueueLocked(ch *channelState, peer string, now time.Time) []queuedEnvelope {
 	before := queuedEnvelopesBytes(ch.queues[peer])
 	kept := expireQueueLocked(ch, peer, now)

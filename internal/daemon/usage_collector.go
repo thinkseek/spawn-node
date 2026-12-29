@@ -407,11 +407,12 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 			}
 		}
 	}
-	reset := mark.Dev != dev || mark.Ino != ino || fi.Size() < mark.Offset || mark.Source != c.source
+	reset := mark.Dev != dev || mark.Ino != ino || fi.Size() < mark.Offset || mark.Source != c.source ||
+		(mark.Size > 0 && fi.Size() < mark.Size)
 	if !reset && !mark.Skipping && mark.Offset == fi.Size() && mark.ModTime == fi.ModTime().UnixNano() {
 		return 0, changed
 	}
-	if reset {
+	resetMark := func() {
 		for k, prev := range mark.Contrib {
 			cur := u.state.Buckets[k]
 			cur.Messages = max(0, cur.Messages-prev.Messages)
@@ -430,6 +431,9 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 		// subtracts this file's old contribution a second time.
 		u.state.Files[c.path] = mark
 		changed = true
+	}
+	if reset {
+		resetMark()
 	} else if mark.Contrib == nil {
 		mark.Contrib = map[string]usageBucketVal{}
 	}
@@ -466,6 +470,7 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 			break
 		}
 		if _, err := f.Seek(mark.Offset, io.SeekStart); err != nil {
+			resetMark()
 			break
 		}
 		if mark.Skipping {
@@ -545,32 +550,39 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 		}
 		end := bytes.LastIndexByte(chunk, '\n')
 		if end < 0 {
-			oversized := false
-			exactMaxLine := false
-			if int64(len(chunk)) > int64(agentobs.MaxUsageLineBytes) {
-				oversized = true
-			} else if int64(len(chunk)) == int64(agentobs.MaxUsageLineBytes) && remaining > int64(len(chunk)) {
-				// Peek the boundary byte: a newline here means a valid line of
-				// exactly MaxUsageLineBytes, while any other byte means the
-				// line is oversized and must be skipped.
-				var one [1]byte
-				if _, perr := f.ReadAt(one[:], mark.Offset+int64(len(chunk))); perr == nil {
-					if one[0] == '\n' {
-						exactMaxLine = true
-					} else {
-						oversized = true
-					}
-				} else if !errors.Is(perr, io.EOF) {
-					break
+			// Decide oversized/exact-boundary against MaxUsageLineBytes
+			// independently of the remaining pass budget by peeking up to
+			// Max+1 bytes past the newline-free chunk already read.
+			probeLimit := min(remaining, int64(agentobs.MaxUsageLineBytes)+1)
+			need := probeLimit - int64(len(chunk))
+			var extra []byte
+			if need > 0 {
+				extra = make([]byte, need)
+				got, perr := f.ReadAt(extra, mark.Offset+int64(len(chunk)))
+				if perr != nil && !errors.Is(perr, io.EOF) {
+					return total, changed
 				}
+				extra = extra[:got]
 			}
-			if exactMaxLine {
+			lineLen := int64(len(chunk)) + int64(len(extra))
+			if nl := bytes.IndexByte(extra, '\n'); nl >= 0 {
+				lineLen = int64(len(chunk)) + int64(nl)
+				lineBytes := chunk
+				if nl > 0 {
+					lineBytes = append(append([]byte(nil), chunk...), extra[:nl]...)
+				}
+				// A valid line of exactly MaxUsageLineBytes fits when the pass
+				// budget covers the line bytes (its newline may be one byte over
+				// the pass budget, preserving the exact-boundary behavior).
+				if lineLen+1 > budget && !(lineLen == int64(agentobs.MaxUsageLineBytes) && budget >= lineLen) {
+					return total, changed
+				}
 				claudeMax := map[string]agentobs.UsageLine{}
 				model := mark.Model
 				lineIdx := mark.LineIdx + 1
-				u.consumeUsageLine(c.source, &mark, chunk, &model, claudeMax)
+				u.consumeUsageLine(c.source, &mark, lineBytes, &model, claudeMax)
 				flushClaude(claudeMax)
-				consumed := int64(len(chunk)) + 1
+				consumed := lineLen + 1
 				mark.Offset += consumed
 				mark.Model = model
 				mark.LineIdx = lineIdx
@@ -580,7 +592,7 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 				changed = true
 				return total, changed
 			}
-			if oversized {
+			if lineLen > int64(agentobs.MaxUsageLineBytes) {
 				mark.Offset += int64(len(chunk))
 				mark.Skipping = true
 				touch()
@@ -589,8 +601,8 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 				changed = true
 				continue
 			}
-			// Partial line (waiting for its '\n') or a budget-truncated read:
-			// leave the offset untouched and spend no pass budget.
+			// Unterminated partial line (including an exact-Max line at EOF):
+			// wait for its newline without advancing or spinning.
 			return total, changed
 		}
 		lineEnd := end + 1
@@ -863,8 +875,43 @@ func (u *usageCollector) loadState() {
 	if json.Unmarshal(raw, &st) != nil {
 		return
 	}
+	if st.Buckets != nil {
+		cleaned := make(map[string]usageBucketVal, len(st.Buckets))
+		for rawKey, bucket := range st.Buckets {
+			if norm, ok := validLoadedUsageBucket(rawKey, bucket); ok {
+				cleaned[rawKey] = norm
+			}
+		}
+		u.state.Buckets = cleaned
+	}
 	if st.Files != nil {
 		for path, mark := range st.Files {
+			if mark.Offset < 0 || mark.Size < 0 || mark.LineIdx < 0 {
+				// Corrupt/unsafe persisted mark: drop it and unwind its
+				// attributed contribution so a fresh scan cannot double-count.
+				for rawKey, contrib := range mark.Contrib {
+					norm, ok := validLoadedUsageBucket(rawKey, contrib)
+					if !ok {
+						continue
+					}
+					cur, exists := u.state.Buckets[rawKey]
+					if !exists {
+						continue
+					}
+					cur.Messages = max(0, cur.Messages-norm.Messages)
+					cur.InputTokens = max(0, cur.InputTokens-norm.InputTokens)
+					cur.OutputTokens = max(0, cur.OutputTokens-norm.OutputTokens)
+					cur.CacheWriteTokens = max(0, cur.CacheWriteTokens-norm.CacheWriteTokens)
+					cur.CacheReadTokens = max(0, cur.CacheReadTokens-norm.CacheReadTokens)
+					if cur.Messages == 0 {
+						delete(u.state.Buckets, rawKey)
+					} else {
+						u.state.Buckets[rawKey] = cur
+					}
+				}
+				delete(st.Files, path)
+				continue
+			}
 			if mark.Contrib != nil {
 				cleaned := make(map[string]usageBucketVal, len(mark.Contrib))
 				for rawKey, contrib := range mark.Contrib {
@@ -877,15 +924,6 @@ func (u *usageCollector) loadState() {
 			st.Files[path] = mark
 		}
 		u.state.Files = st.Files
-	}
-	if st.Buckets != nil {
-		cleaned := make(map[string]usageBucketVal, len(st.Buckets))
-		for rawKey, bucket := range st.Buckets {
-			if norm, ok := validLoadedUsageBucket(rawKey, bucket); ok {
-				cleaned[rawKey] = norm
-			}
-		}
-		u.state.Buckets = cleaned
 	}
 }
 

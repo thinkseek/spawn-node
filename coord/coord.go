@@ -666,13 +666,14 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 		ch.lastActive = now
 		q := h.expireQueueLocked(ch, peer, now)
 		if len(q) > 0 {
+			charge := queuedEnvelopesBytes(q)
 			out := make([]json.RawMessage, 0, len(q))
 			for _, item := range q {
 				out = append(out, item.raw)
 			}
-			h.releaseOfflineLocked(queuedEnvelopesBytes(q))
 			delete(ch.queues, peer)
 			h.mu.Unlock()
+			defer h.releaseOfflineAfterWrite(charge)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"channel_id": channelID,
 				"peer":       peer,
@@ -783,7 +784,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 	for _, item := range q {
 		backlog = append(backlog, item.raw)
 	}
-	h.releaseOfflineLocked(queuedEnvelopesBytes(q))
+	backlogCharge := queuedEnvelopesBytes(q)
 	delete(ch.queues, peer)
 
 	sub := &sseSubscriber{ch: make(chan []byte, h.cfg.MaxQueuePerPeer)}
@@ -799,6 +800,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 		h.dropSSESubLocked(ch, peer, sub)
 		h.mu.Unlock()
 	}()
+	defer func() { h.releaseOfflineAfterWrite(backlogCharge) }()
 
 	rc := http.NewResponseController(w)
 	flusher, _ := w.(http.Flusher)
@@ -826,6 +828,8 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 	if err := flushSSE(rc, flusher); err != nil {
 		return
 	}
+	h.releaseOfflineAfterWrite(backlogCharge)
+	backlogCharge = 0
 
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -1100,6 +1104,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	b, _ := json.Marshal(payload)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store, no-transform")
+	setUnaryWriteDeadline(w)
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
 }
