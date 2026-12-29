@@ -487,16 +487,16 @@ func (b *ObserveBackend) listT3ThreadsCached(ctx context.Context, bin, home stri
 	seen := map[string]bool{}
 	var combined []t3ThreadEntry
 	anyOK := false
-	for _, dir := range dirs {
+	collect := func(args []string) bool {
 		runCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		out, err := b.runT3(runCtx, bin, []string{"thread", "list", "--base-dir", home, "--project", dir, "--json"}, "")
+		out, err := b.runT3(runCtx, bin, args, "")
 		cancel()
 		if err != nil {
-			continue
+			return false
 		}
 		var rows []t3ThreadEntry
 		if json.Unmarshal(bytes.TrimSpace(out), &rows) != nil {
-			continue
+			return false
 		}
 		anyOK = true
 		for _, r := range rows {
@@ -504,6 +504,12 @@ func (b *ObserveBackend) listT3ThreadsCached(ctx context.Context, bin, home stri
 				seen[r.ThreadID] = true
 				combined = append(combined, r)
 			}
+		}
+		return true
+	}
+	if !collect([]string{"thread", "list", "--base-dir", home, "--json"}) {
+		for _, dir := range dirs {
+			collect([]string{"thread", "list", "--base-dir", home, "--project", dir, "--json"})
 		}
 	}
 	if !anyOK {
