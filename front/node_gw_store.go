@@ -116,24 +116,6 @@ func (l *NodeLimiter) capacity(key bucketKey) float64 {
 	return PeerAPIPerWindow
 }
 
-// AllowPeer checks and consumes one token from the actual TCP peer bucket
-// (dedicated aggregate budget) when the peer differs from the source, the
-// per-source bucket, and the node_id bucket. Every required bucket is checked
-// before any is mutated: a refused request consumes no token from any bucket.
-func (l *NodeLimiter) AllowPeer(class limitClass, source, peer netip.Addr, nodeID string) bool {
-	var keys [3]bucketKey
-	n := 0
-	if peer.IsValid() && peer != source {
-		keys[n] = bucketKey{class: class, peer: true, subject: peer.String()}
-		n++
-	}
-	keys[n] = bucketKey{class: class, subject: source.String()}
-	n++
-	keys[n] = bucketKey{class: class, isNode: true, subject: nodeID}
-	n++
-	return l.allow(keys[:n])
-}
-
 // AllowSource checks and consumes one token from the actual TCP peer bucket
 // (dedicated aggregate budget) when the peer differs from the source, and the
 // per-source bucket, never the node_id bucket: the node bucket is charged
@@ -364,21 +346,126 @@ func ParseArtifactDigest(s string) (string, bool) {
 	return hexPart, true
 }
 
+// openPlainDirNoFollow opens rootDir and walks parts through os.Root,
+// refusing symlinks or non-directories at every component and checking each
+// opened directory is the inode lstat observed. Missing components are created
+// when create is true.
+func openPlainDirNoFollow(rootDir string, create bool, parts ...string) (*os.Root, error) {
+	fi, err := os.Lstat(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return nil, fmt.Errorf("%w: %s", cas.ErrNotPlain, rootDir)
+	}
+	cur, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	for i, part := range parts {
+		display := filepath.Join(append([]string{rootDir}, parts[:i+1]...)...)
+		fi, err := cur.Lstat(part)
+		if errors.Is(err, os.ErrNotExist) && create {
+			if merr := cur.Mkdir(part, 0o700); merr != nil && !errors.Is(merr, os.ErrExist) {
+				cur.Close()
+				return nil, merr
+			}
+			fi, err = cur.Lstat(part)
+		}
+		if err != nil {
+			cur.Close()
+			return nil, err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			cur.Close()
+			return nil, fmt.Errorf("%w: %s", cas.ErrNotPlain, display)
+		}
+		next, err := cur.OpenRoot(part)
+		if err != nil {
+			cur.Close()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %s", cas.ErrNotPlain, display)
+		}
+		nfi, serr := next.Stat(".")
+		if serr != nil || !os.SameFile(fi, nfi) {
+			next.Close()
+			cur.Close()
+			return nil, fmt.Errorf("%w: %s", cas.ErrNotPlain, display)
+		}
+		cur.Close()
+		cur = next
+	}
+	return cur, nil
+}
+
+func openRootRegularNoFollow(root *os.Root, name string) (*os.File, error) {
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, cas.ErrNotPlain
+		}
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, cas.ErrNotPlain
+	}
+	return f, nil
+}
+
+func plainArtifactCandidateExists(rootDir string, parts ...string) bool {
+	if len(parts) < 2 {
+		return false
+	}
+	dir, err := openPlainDirNoFollow(rootDir, false, parts[:len(parts)-1]...)
+	if err != nil {
+		return false
+	}
+	defer dir.Close()
+	name := parts[len(parts)-1]
+	fi, err := dir.Lstat(name)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return false
+	}
+	f, err := openRootRegularNoFollow(dir, name)
+	if err != nil {
+		return false
+	}
+	ffi, serr := f.Stat()
+	_ = f.Close()
+	return serr == nil && ffi.Mode().IsRegular() && os.SameFile(fi, ffi)
+}
+
 // ResolveArtifactPath resolves `<cas>/objects/sha256/<2>/<hex>` or `<artifacts>/sha256/<2>/<hex>`
-// without following symlinks.
+// without following symlinks at any path component.
 func ResolveArtifactPath(casDir, artifactsDir, hexStr string) (string, bool) {
-	candidates := make([]string, 0, 2)
+	if !proto.IsLowerHex(hexStr, 64) {
+		return "", false
+	}
+	shard := hexStr[:2]
+	type candidate struct {
+		dir   string
+		parts []string
+	}
+	candidates := make([]candidate, 0, 2)
 	if casDir != "" {
-		candidates = append(candidates, filepath.Join(casDir, "objects", "sha256", hexStr[:2], hexStr))
+		candidates = append(candidates, candidate{casDir, []string{"objects", "sha256", shard, hexStr}})
 	}
 	if artifactsDir != "" {
-		candidates = append(candidates, filepath.Join(artifactsDir, "sha256", hexStr[:2], hexStr))
+		candidates = append(candidates, candidate{artifactsDir, []string{"sha256", shard, hexStr}})
 	}
-	for _, p := range candidates {
-		fi, err := os.Lstat(p)
-		if err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() {
-			return p, true
+	for _, c := range candidates {
+		if !plainArtifactCandidateExists(c.dir, c.parts...) {
+			continue
 		}
+		return filepath.Join(append([]string{c.dir}, c.parts...)...), true
 	}
 	return "", false
 }
@@ -602,12 +689,16 @@ func writeCASObject(casRoot, hexStr string, expectedLen, maxBytes uint64, body i
 		return 0, errCASUploadTooLarge
 	}
 
-	tmpDir := filepath.Join(casRoot, "tmp")
+	tmpRoot, err := openPlainDirNoFollow(casRoot, true, "tmp")
+	if err != nil {
+		return 0, err
+	}
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
-	tmpPath := filepath.Join(tmpDir, fmt.Sprintf("gw-%s-%d-%x.part", hexStr[:12], os.Getpid(), rnd))
-
-	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	tmpName := fmt.Sprintf("gw-%s-%d-%x.part", hexStr[:12], os.Getpid(), rnd)
+	tmpPath := filepath.Join(casRoot, "tmp", tmpName)
+	f, err := tmpRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	_ = tmpRoot.Close()
 	if err != nil {
 		return 0, err
 	}
@@ -650,28 +741,44 @@ func writeCASObject(casRoot, hexStr string, expectedLen, maxBytes uint64, body i
 		return 0, err
 	}
 
-	dstDir := filepath.Join(casRoot, "objects", "sha256", hexStr[:2])
-	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+	shard := hexStr[:2]
+	shardRoot, err := openPlainDirNoFollow(casRoot, true, "objects", "sha256", shard)
+	if err != nil {
 		_ = os.Remove(tmpPath)
 		return 0, err
 	}
+	dstDir := filepath.Join(casRoot, "objects", "sha256", shard)
 	dst := filepath.Join(dstDir, hexStr)
-	if _, serr := os.Lstat(dst); serr == nil {
+	if lfi, lerr := shardRoot.Lstat(hexStr); lerr == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+			_ = shardRoot.Close()
+			_ = os.Remove(tmpPath)
+			return 0, fmt.Errorf("%w: %s", cas.ErrNotPlain, dst)
+		}
 		// Verify the stored bytes match the expected digest before reporting
 		// dedupe success; a same-size corrupt object falls through to the
 		// atomic rename below, replacing it.
-		if casObjectMatches(dst, hexStr, written) {
+		if casObjectMatches(shardRoot, hexStr, hexStr, written) {
+			_ = shardRoot.Close()
 			_ = os.Remove(tmpPath)
 			return int64(written), nil
 		}
-	} else if !errors.Is(serr, os.ErrNotExist) {
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		_ = shardRoot.Close()
 		_ = os.Remove(tmpPath)
-		return 0, serr
+		return 0, lerr
 	}
+	_ = shardRoot.Close()
 	if err := os.Chmod(tmpPath, 0o444); err != nil {
 		_ = os.Remove(tmpPath)
 		return 0, err
 	}
+	check, err := openPlainDirNoFollow(casRoot, false, "objects", "sha256", shard)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, err
+	}
+	_ = check.Close()
 	if err := os.Rename(tmpPath, dst); err != nil {
 		_ = os.Remove(tmpPath)
 		return 0, err
@@ -683,11 +790,11 @@ func writeCASObject(casRoot, hexStr string, expectedLen, maxBytes uint64, body i
 	return int64(written), nil
 }
 
-// casObjectMatches reports whether the regular file at path has size bytes
-// whose SHA-256 equals hexStr, opened without following symlinks and without
-// blocking on a swapped-in FIFO.
-func casObjectMatches(path, hexStr string, size uint64) bool {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+// casObjectMatches reports whether the regular file at name in root has size
+// bytes whose SHA-256 equals hexStr, opened without following symlinks and
+// without blocking on a swapped-in FIFO.
+func casObjectMatches(root *os.Root, name, hexStr string, size uint64) bool {
+	f, err := openRootRegularNoFollow(root, name)
 	if err != nil {
 		return false
 	}

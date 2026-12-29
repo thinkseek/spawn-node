@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 const (
@@ -353,6 +355,9 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 		// have actually been consumed (event, resync, or empty-replay ready).
 
 	case "event":
+		if !proto.ValidEventName(msg.EventName) {
+			return
+		}
 		if h.cache != nil {
 			h.cache.Invalidate()
 		}
@@ -912,6 +917,10 @@ func formatSSEEvent(msg upstreamMsg) []byte {
 	if len(detail) == 0 {
 		detail = json.RawMessage("null")
 	}
+	eventName := msg.EventName
+	if !proto.ValidEventName(eventName) {
+		eventName = "message"
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"id":             msg.ID,
 		"agent_id":       msg.AgentID,
@@ -922,7 +931,7 @@ func formatSSEEvent(msg upstreamMsg) []byte {
 		"detail":         detail,
 		"recorded_at_ms": msg.RecordedAtMs,
 	})
-	return []byte(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", msg.ID, msg.EventName, payload))
+	return []byte(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", msg.ID, eventName, payload))
 }
 
 // sseFrameEventID returns the event id of a formatted SSE event frame.

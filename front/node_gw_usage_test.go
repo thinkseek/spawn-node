@@ -127,4 +127,53 @@ func TestNodeGWUsageBucketsForwardingAndValidation(t *testing.T) {
 	if bresp.StatusCode != http.StatusBadRequest || ipcUsageCalls.Load() != 1 {
 		t.Fatalf("bad push status=%d ipc=%d", bresp.StatusCode, ipcUsageCalls.Load())
 	}
+
+	// Audit 146 P2-5: strict JSON validation rejects duplicate keys, invalid
+	// UTF-8, and integers >= 2^53 before IPC; Envelope.Sign signs raw bytes
+	// without the client-side ValidateJSON gate.
+	sendRaw := func(seq uint64, body []byte) int {
+		env := proto.Envelope{
+			Method:        http.MethodPost,
+			Path:          proto.NodeUsagePath,
+			NodeID:        nodeID,
+			BootID:        bootID,
+			Seq:           seq,
+			TsMs:          nowMs,
+			BodySHA256Hex: proto.SHA256Hex(body),
+		}
+		sig, err := env.Sign(nodePriv)
+		if err != nil {
+			t.Fatalf("Envelope.Sign: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodPost, srv.URL+proto.NodeUsagePath, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(proto.HeaderNodeID, nodeID)
+		req.Header.Set(proto.HeaderNodeBoot, bootID)
+		req.Header.Set(proto.HeaderNodeSeq, fmt.Sprintf("%d", seq))
+		req.Header.Set(proto.HeaderNodeTs, fmt.Sprintf("%d", nowMs))
+		req.Header.Set(proto.HeaderNodeSig, sig)
+		req.ContentLength = int64(len(body))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	strictBad := [][]byte{
+		[]byte(`{"v":1,"cell_id":"c0","cell_id":"c0","buckets":[]}`),
+		[]byte("{\"v\":1,\"cell_id\":\"c\xff0\",\"buckets\":[]}"),
+		[]byte(`{"v":1,"cell_id":"c0","buckets":[{"source":"agy","model":"m","bucket_ms":3600000,"messages":9007199254740992,"observed_at_ms":1}]}`),
+	}
+	for i, raw := range strictBad {
+		if code := sendRaw(uint64(3+i), raw); code != http.StatusBadRequest {
+			t.Fatalf("strict-JSON violation %d status=%d, want 400", i, code)
+		}
+	}
+	if ipcUsageCalls.Load() != 1 {
+		t.Fatalf("strict-JSON invalid pushes reached IPC: calls=%d want 1", ipcUsageCalls.Load())
+	}
 }

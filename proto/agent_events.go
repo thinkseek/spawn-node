@@ -137,7 +137,13 @@ var (
 	nativeScopeRE   = regexp.MustCompile(`^[A-Za-z0-9._:/-]{1,128}$`)
 	nativeSessionRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	nativeJobIDRE   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+	eventNameRE     = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 )
+
+// ValidEventName reports whether s is a safe SSE event name / event kind
+// token: 1..64 ASCII bytes from [A-Za-z0-9._:-], never CR/LF/NUL, whitespace,
+// or other control characters.
+func ValidEventName(s string) bool { return eventNameRE.MatchString(s) }
 
 // Validate checks a NativeResumeSpec's fields and pairing invariants.
 func (n NativeResumeSpec) Validate() error {
@@ -255,6 +261,9 @@ func (p AgentEventsPush) Validate() error {
 		}
 		if d.EventKind == "" {
 			return fmt.Errorf("agent_events: events[%d].kind.detail.event_kind required", i)
+		}
+		if !ValidEventName(d.EventKind) {
+			return fmt.Errorf("agent_events: events[%d].kind.detail.event_kind %q invalid", i, d.EventKind)
 		}
 		if len(bytes.TrimSpace(d.Metadata)) > 0 {
 			if err := ValidateJSON(d.Metadata); err != nil {

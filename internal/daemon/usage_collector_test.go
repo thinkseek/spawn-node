@@ -268,7 +268,7 @@ func TestUsageCollectorClampsCountsAndSanitizesModel(t *testing.T) {
 	if !ok || len(uc.state.Buckets) != 1 {
 		t.Fatalf("bucket key not sanitized to unknown: %+v", uc.state.Buckets)
 	}
-	if v.Messages != 2 || v.InputTokens != math.MaxInt64 || v.OutputTokens != math.MaxInt64 || v.CacheWriteTokens != math.MaxInt64 || v.CacheReadTokens != 10 {
+	if v.Messages != 2 || v.InputTokens != maxUsageCount || v.OutputTokens != maxUsageCount || v.CacheWriteTokens != maxUsageCount || v.CacheReadTokens != 10 {
 		t.Fatalf("counts not clamped: %+v", v)
 	}
 	push := proto.NodeUsagePush{V: 1, CellID: "c0", Buckets: []proto.NodeUsageBucket{{

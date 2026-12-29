@@ -1166,8 +1166,7 @@ func TestSourceAddressesPeerLimitBlocksXFFSpoofing(t *testing.T) {
 		if !peer.IsLoopback() || source.String() != spoof {
 			t.Fatalf("sourceAddresses = peer %s source %s, want loopback/%s", peer, source, spoof)
 		}
-		nodeID := fmt.Sprintf("%064x", i+1)
-		if !lim.AllowPeer(limitClassAPI, source, peer, nodeID) {
+		if !lim.AllowSource(limitClassAPI, source, peer) {
 			t.Fatalf("request %d with fresh source unexpectedly limited", i)
 		}
 	}
@@ -1175,7 +1174,7 @@ func TestSourceAddressesPeerLimitBlocksXFFSpoofing(t *testing.T) {
 	req.RemoteAddr = "127.0.0.1:5000"
 	req.Header.Set("X-Forwarded-For", "198.51.100.99")
 	peer, source := sourceAddresses(req)
-	if lim.AllowPeer(limitClassAPI, source, peer, fmt.Sprintf("%064x", 9999)) {
+	if lim.AllowSource(limitClassAPI, source, peer) {
 		t.Fatal("loopback request with fresh X-Forwarded-For bypassed dedicated peer rate limit")
 	}
 
@@ -1203,8 +1202,7 @@ func TestLoopbackPeerFleetBehindProxySucceeds(t *testing.T) {
 			spoof := fmt.Sprintf("198.51.%d.%d", round, i+1)
 			req.Header.Set("X-Forwarded-For", spoof)
 			peer, source := sourceAddresses(req)
-			nodeID := fmt.Sprintf("%064x", round*sources+i+1)
-			if !lim.AllowPeer(limitClassAPI, source, peer, nodeID) {
+			if !lim.AllowSource(limitClassAPI, source, peer) {
 				t.Fatalf("round %d source %s unexpectedly limited behind loopback proxy", round, spoof)
 			}
 		}
@@ -1216,11 +1214,11 @@ func TestLoopbackPeerFleetBehindProxySucceeds(t *testing.T) {
 	req.Header.Set("X-Forwarded-For", "203.0.113.50")
 	peer, source := sourceAddresses(req)
 	for i := 0; i < APIPerWindow; i++ {
-		if !single.AllowPeer(limitClassAPI, source, peer, fmt.Sprintf("%064x", i+1)) {
+		if !single.AllowSource(limitClassAPI, source, peer) {
 			t.Fatalf("single source request %d unexpectedly limited", i)
 		}
 	}
-	if single.AllowPeer(limitClassAPI, source, peer, fmt.Sprintf("%064x", APIPerWindow+1)) {
+	if single.AllowSource(limitClassAPI, source, peer) {
 		t.Fatal("single XFF source exceeded APIPerWindow behind loopback proxy")
 	}
 }
@@ -1237,8 +1235,11 @@ func TestRejectedRequestDoesNotConsumeOtherBuckets(t *testing.T) {
 	peer.Header.Set("X-Forwarded-For", "203.0.113.10")
 	loopPeer, sourceA := sourceAddresses(peer)
 	for i := 0; i < APIPerWindow; i++ {
-		if !lim.AllowPeer(limitClassAPI, sourceA, loopPeer, fmt.Sprintf("%064x", i+1)) {
+		if !lim.AllowSource(limitClassAPI, sourceA, loopPeer) {
 			t.Fatalf("source A request %d unexpectedly limited", i)
+		}
+		if !lim.AllowNode(limitClassAPI, fmt.Sprintf("%064x", i+1)) {
+			t.Fatalf("source A request %d node token unexpectedly refused", i)
 		}
 	}
 	peerKey := bucketKey{class: limitClassAPI, peer: true, subject: loopPeer.String()}
@@ -1254,7 +1255,7 @@ func TestRejectedRequestDoesNotConsumeOtherBuckets(t *testing.T) {
 
 	rejectedNode := fmt.Sprintf("%064x", 999)
 	for i := 0; i < 10; i++ {
-		if lim.AllowPeer(limitClassAPI, sourceA, loopPeer, rejectedNode) {
+		if lim.AllowSource(limitClassAPI, sourceA, loopPeer) {
 			t.Fatalf("exhausted source A request %d succeeded", i)
 		}
 	}
@@ -1281,8 +1282,11 @@ func TestRejectedRequestDoesNotConsumeOtherBuckets(t *testing.T) {
 	reqB.RemoteAddr = "127.0.0.1:5000"
 	reqB.Header.Set("X-Forwarded-For", "203.0.113.11")
 	peerB, sourceB := sourceAddresses(reqB)
-	if !lim.AllowPeer(limitClassAPI, sourceB, peerB, rejectedNode) {
+	if !lim.AllowSource(limitClassAPI, sourceB, peerB) {
 		t.Fatal("source B was throttled by rejected requests from source A")
+	}
+	if !lim.AllowNode(limitClassAPI, rejectedNode) {
+		t.Fatal("rejected requests from source A drained a fresh node bucket")
 	}
 }
 
@@ -1324,11 +1328,11 @@ func TestSourceAddressesNormalizationAndFailClosed(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	lim := NewNodeLimiter(func() time.Time { return now })
 	for i := 0; i < APIPerWindow; i++ {
-		if !lim.AllowPeer(limitClassAPI, source1, peer, fmt.Sprintf("%064x", i+1)) {
+		if !lim.AllowSource(limitClassAPI, source1, peer) {
 			t.Fatalf("zone source request %d unexpectedly limited", i)
 		}
 	}
-	if lim.AllowPeer(limitClassAPI, source2, peer, fmt.Sprintf("%064x", APIPerWindow+1)) {
+	if lim.AllowSource(limitClassAPI, source2, peer) {
 		t.Fatal("rotating %zone bypassed the shared source bucket")
 	}
 
@@ -1362,13 +1366,13 @@ func TestSourceAddressesNormalizationAndFailClosed(t *testing.T) {
 		bad.RemoteAddr = fmt.Sprintf("garbage-%d", i)
 		bad.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
 		p, s := sourceAddresses(bad)
-		if !badLim.AllowPeer(limitClassAPI, s, p, fmt.Sprintf("%064x", i+1)) {
+		if !badLim.AllowSource(limitClassAPI, s, p) {
 			t.Fatalf("invalid peer request %d unexpectedly limited", i)
 		}
 	}
 	bad.Header.Set("X-Forwarded-For", "198.51.100.1")
 	p, s := sourceAddresses(bad)
-	if badLim.AllowPeer(limitClassAPI, s, p, fmt.Sprintf("%064x", APIPerWindow+1)) {
+	if badLim.AllowSource(limitClassAPI, s, p) {
 		t.Fatal("unparseable RemoteAddr bypassed its fail-closed shared bucket")
 	}
 }

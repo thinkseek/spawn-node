@@ -994,6 +994,9 @@ func (h *NodeGWHandler) handleUsageBuckets(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return refBadRequest
 	}
+	if err := proto.ValidateJSON(body); err != nil {
+		return refBadRequest
+	}
 	push, err := proto.ParseNodeUsagePush(body)
 	if err != nil {
 		if errors.Is(err, proto.ErrBodyTooLarge) {

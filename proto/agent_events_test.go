@@ -272,3 +272,40 @@ func TestHeartbeatLeasePhaseClosedWireEnum(t *testing.T) {
 		}
 	}
 }
+
+// Audit 146 P1-2: detail.event_kind must follow the strict SSE event token
+// grammar [A-Za-z0-9._:-]{1,64}; CR/LF/NUL/whitespace/control chars could
+// otherwise inject arbitrary SSE framing lines downstream.
+func TestAgentEventsRejectsSSEInjectionEventKind(t *testing.T) {
+	push := sampleAgentPush()
+	for _, badKind := range []string{
+		"",
+		"ok\r\nevent: injected",
+		"ok\nevent: injected",
+		"ok\r",
+		"ok\x00",
+		"has space",
+		"tab\there",
+		strings.Repeat("a", 65),
+		"slash/notallowed",
+	} {
+		bad := push
+		bad.Events = append([]proto.AgentEventEntry(nil), push.Events...)
+		bad.Events[0].Kind.Detail.EventKind = badKind
+		b, err := json.Marshal(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := proto.ParseAgentEventsPush(b); err == nil {
+			t.Errorf("event_kind %q accepted, want rejected", badKind)
+		}
+	}
+	for _, goodKind := range []string{"tool_started", "a.b:c-d", "A0", "agent.observed"} {
+		ok := push
+		ok.Events = append([]proto.AgentEventEntry(nil), push.Events...)
+		ok.Events[0].Kind.Detail.EventKind = goodKind
+		if _, err := ok.Marshal(); err != nil {
+			t.Errorf("event_kind %q rejected: %v", goodKind, err)
+		}
+	}
+}

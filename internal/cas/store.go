@@ -1,6 +1,7 @@
 package cas
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -685,8 +686,28 @@ func (s *Store) putChunkIndex(fileID Digest, encoded []byte) (string, error) {
 		return "", fmt.Errorf("%w: chunk index %d exceeds %d", ErrTooLarge, len(encoded), ChunkMax)
 	}
 	target := s.ChunkIndexPath(fileID)
-	if s.HasChunkIndex(fileID) {
+	f, size, err := s.openRootRegularSized("chunk-index", fileID.Algo(), fileID.Shard(), fileID.Hex())
+	switch {
+	case err == nil:
+		if size <= ChunkMax {
+			existing, rerr := readAllSized(f, size)
+			_ = f.Close()
+			if rerr != nil {
+				return "", rerr
+			}
+			if bytes.Equal(existing, encoded) {
+				return target, nil
+			}
+		} else {
+			_ = f.Close()
+		}
+		// Corrupted or truncated existing index: atomically replace it.
+		if err := s.stageAndReplace("idx", encoded, fileID, target); err != nil {
+			return "", err
+		}
 		return target, nil
+	case !errors.Is(err, os.ErrNotExist):
+		return "", err
 	}
 	if err := s.stageAndPublish("idx", encoded, target, nil, func() error {
 		_, err := s.chunkIndexShardDir(fileID)
@@ -695,6 +716,31 @@ func (s *Store) putChunkIndex(fileID Digest, encoded []byte) (string, error) {
 		return "", err
 	}
 	return target, nil
+}
+
+func (s *Store) stageAndReplace(prefix string, data []byte, fileID Digest, target string) error {
+	f, staged, err := s.tempFile(prefix)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = removeMissingOK(staged)
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0o444); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if _, err := s.chunkIndexShardDir(fileID); err != nil {
+		return err
+	}
+	return os.Rename(staged, target)
 }
 
 func (s *Store) stageAndPublish(prefix string, data []byte, target string, want *Digest, ensureDir func() error) error {

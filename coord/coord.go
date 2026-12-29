@@ -38,6 +38,10 @@ const (
 	DefaultMaxSSESubsPerPeer = 4
 	// DefaultMaxSSESubsTotal caps concurrent SSE streams across all channels.
 	DefaultMaxSSESubsTotal = 1024
+	// MaxSubscriberQueueBytes caps queued SSE frame bytes per subscriber (4 MiB).
+	MaxSubscriberQueueBytes int64 = 4 * 1024 * 1024
+	// MaxHubQueuedBytes caps aggregate queued SSE frame bytes across all subscribers (32 MiB).
+	MaxHubQueuedBytes int64 = 32 * 1024 * 1024
 	// sseWriteTimeout bounds each SSE write and flush so a stalled client
 	// cannot pin a handler goroutine indefinitely.
 	sseWriteTimeout = 15 * time.Second
@@ -78,19 +82,21 @@ func CheckZeroDatabaseEnv(environ []string) error {
 
 // Config configures `spawn-node coord`.
 type Config struct {
-	ListenAddr        string
-	CoordToken        string
-	MaxEnvelopeBytes  int64
-	EnvelopeTTL       time.Duration
-	ChannelTTL        time.Duration
-	MaxChannels       int
-	MaxQueuePerPeer   int
-	MaxSSESubsPerPeer int
-	MaxSSESubsTotal   int
-	RatePerSec        float64
-	RateBurst         float64
-	ShutdownTimeout   time.Duration
-	Clock             func() time.Time
+	ListenAddr              string
+	CoordToken              string
+	MaxEnvelopeBytes        int64
+	EnvelopeTTL             time.Duration
+	ChannelTTL              time.Duration
+	MaxChannels             int
+	MaxQueuePerPeer         int
+	MaxSSESubsPerPeer       int
+	MaxSSESubsTotal         int
+	MaxSubscriberQueueBytes int64
+	MaxHubQueuedBytes       int64
+	RatePerSec              float64
+	RateBurst               float64
+	ShutdownTimeout         time.Duration
+	Clock                   func() time.Time
 }
 
 type queuedEnvelope struct {
@@ -103,8 +109,14 @@ type channelState struct {
 	peers      map[string]struct{}
 	queues     map[string][]queuedEnvelope
 	waiters    map[string][]chan struct{}
-	sseSubs    map[string]map[chan []byte]struct{}
+	sseSubs    map[string]map[*sseSubscriber]struct{}
 	lastActive time.Time
+}
+
+type sseSubscriber struct {
+	ch          chan []byte
+	queuedBytes int64
+	closed      bool
 }
 
 type rateBucket struct {
@@ -119,12 +131,15 @@ type Handler struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
-	mu        sync.Mutex
-	closed    bool
-	channels  map[string]*channelState
-	buckets   map[string]rateBucket
-	lastPrune time.Time
-	sseTotal  int
+	mu                sync.Mutex
+	closed            bool
+	channels          map[string]*channelState
+	buckets           map[string]rateBucket
+	lastPrune         time.Time
+	sseTotal          int
+	sseQueuedBytes    int64
+	maxSubQueueBytes  int64
+	maxHubQueuedBytes int64
 }
 
 // NewHandler validates the zero-DB boundary and token rules and returns a blind relay Handler.
@@ -156,6 +171,12 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.MaxSSESubsTotal <= 0 {
 		cfg.MaxSSESubsTotal = DefaultMaxSSESubsTotal
 	}
+	if cfg.MaxSubscriberQueueBytes <= 0 {
+		cfg.MaxSubscriberQueueBytes = MaxSubscriberQueueBytes
+	}
+	if cfg.MaxHubQueuedBytes <= 0 {
+		cfg.MaxHubQueuedBytes = MaxHubQueuedBytes
+	}
 	if cfg.RatePerSec <= 0 {
 		cfg.RatePerSec = DefaultRatePerSec
 	}
@@ -167,11 +188,13 @@ func NewHandler(cfg Config) (*Handler, error) {
 		clk = time.Now
 	}
 	h := &Handler{
-		cfg:      cfg,
-		clock:    clk,
-		stopCh:   make(chan struct{}),
-		channels: make(map[string]*channelState),
-		buckets:  make(map[string]rateBucket),
+		cfg:               cfg,
+		clock:             clk,
+		stopCh:            make(chan struct{}),
+		channels:          make(map[string]*channelState),
+		buckets:           make(map[string]rateBucket),
+		maxSubQueueBytes:  cfg.MaxSubscriberQueueBytes,
+		maxHubQueuedBytes: cfg.MaxHubQueuedBytes,
 	}
 	go h.sweepLoop()
 	return h, nil
@@ -184,9 +207,9 @@ func (h *Handler) Close() {
 		h.mu.Lock()
 		h.closed = true
 		for _, ch := range h.channels {
-			for _, subs := range ch.sseSubs {
+			for peer, subs := range ch.sseSubs {
 				for sub := range subs {
-					close(sub)
+					h.dropSSESubLocked(ch, peer, sub)
 				}
 			}
 			ch.sseSubs = nil
@@ -411,7 +434,7 @@ func (h *Handler) handlePair(w http.ResponseWriter, r *http.Request, channelID s
 			peers:   make(map[string]struct{}),
 			queues:  make(map[string][]queuedEnvelope),
 			waiters: make(map[string][]chan struct{}),
-			sseSubs: make(map[string]map[chan []byte]struct{}),
+			sseSubs: make(map[string]map[*sseSubscriber]struct{}),
 		}
 		h.channels[channelID] = ch
 	}
@@ -491,7 +514,12 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID s
 		}
 	}
 
-	rawCopy := append([]byte(nil), bytes.TrimSpace(raw)...)
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, raw); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "malformed envelope JSON")
+		return
+	}
+	rawCopy := append([]byte(nil), compacted.Bytes()...)
 	expiresAt := now.Add(h.cfg.EnvelopeTTL)
 	srcIP := clientIP(r.RemoteAddr)
 
@@ -523,10 +551,8 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID s
 	deliveredSSE := false
 	if subs := ch.sseSubs[meta.To]; len(subs) > 0 {
 		for sub := range subs {
-			select {
-			case sub <- rawCopy:
+			if h.enqueueSSELocked(ch, meta.To, sub, rawCopy) {
 				deliveredSSE = true
-			default:
 			}
 		}
 	}
@@ -739,9 +765,9 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 	}
 	delete(ch.queues, peer)
 
-	sub := make(chan []byte, h.cfg.MaxQueuePerPeer)
+	sub := &sseSubscriber{ch: make(chan []byte, h.cfg.MaxQueuePerPeer)}
 	if ch.sseSubs[peer] == nil {
-		ch.sseSubs[peer] = make(map[chan []byte]struct{})
+		ch.sseSubs[peer] = make(map[*sseSubscriber]struct{})
 	}
 	ch.sseSubs[peer][sub] = struct{}{}
 	h.sseTotal++
@@ -749,12 +775,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 
 	defer func() {
 		h.mu.Lock()
-		h.sseTotal--
-		if chCur := h.channels[channelID]; chCur != nil && chCur.sseSubs != nil {
-			if subs := chCur.sseSubs[peer]; subs != nil {
-				delete(subs, sub)
-			}
-		}
+		h.dropSSESubLocked(ch, peer, sub)
 		h.mu.Unlock()
 	}()
 
@@ -793,10 +814,11 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 			return
 		case <-r.Context().Done():
 			return
-		case raw, ok := <-sub:
+		case raw, ok := <-sub.ch:
 			if !ok {
 				return
 			}
+			h.releaseSSEQueued(sub, int64(len(raw)))
 			if err := setSSEWriteDeadline(rc); err != nil {
 				return
 			}
@@ -816,6 +838,110 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 			if err := flushSSE(rc, flusher); err != nil {
 				return
 			}
+		}
+	}
+}
+
+// enqueueSSELocked delivers one compact envelope to sub without blocking while
+// enforcing the per-subscriber and hub-wide queued byte budgets. A slow
+// subscriber over budget is dropped (channel closed) so it cannot pin memory.
+// Caller holds h.mu.
+func (h *Handler) enqueueSSELocked(ch *channelState, peer string, sub *sseSubscriber, data []byte) bool {
+	if sub.closed {
+		return false
+	}
+	n := int64(len(data))
+	if sub.queuedBytes+n > h.maxSubQueueBytes {
+		h.dropSSESubLocked(ch, peer, sub)
+		return false
+	}
+	if h.sseQueuedBytes+n > h.maxHubQueuedBytes {
+		h.evictSSEForHubBudgetLocked(sub, n)
+		if sub.closed {
+			return false
+		}
+		if h.sseQueuedBytes+n > h.maxHubQueuedBytes {
+			return false
+		}
+	}
+	select {
+	case sub.ch <- data:
+		sub.queuedBytes += n
+		h.sseQueuedBytes += n
+		return true
+	default:
+		h.dropSSESubLocked(ch, peer, sub)
+		return false
+	}
+}
+
+// evictSSEForHubBudgetLocked drops subscribed consumers holding queued bytes,
+// largest first, until need more bytes fit under the hub-wide budget. Caller
+// holds h.mu.
+func (h *Handler) evictSSEForHubBudgetLocked(current *sseSubscriber, need int64) {
+	for h.sseQueuedBytes+need > h.maxHubQueuedBytes {
+		var victim *sseSubscriber
+		var victimCh *channelState
+		var victimPeer string
+		var most int64
+		for _, ch := range h.channels {
+			for peer, subs := range ch.sseSubs {
+				for s := range subs {
+					if s.closed || s.queuedBytes <= 0 {
+						continue
+					}
+					q := s.queuedBytes
+					if victim == nil || q > most || (q == most && s != current) {
+						victim, victimCh, victimPeer, most = s, ch, peer, q
+					}
+				}
+			}
+		}
+		if victim == nil {
+			return
+		}
+		h.dropSSESubLocked(victimCh, victimPeer, victim)
+	}
+}
+
+// dropSSESubLocked closes and removes sub, releasing any queued byte
+// accounting and decrementing the total subscriber count. Caller holds h.mu.
+func (h *Handler) dropSSESubLocked(ch *channelState, peer string, sub *sseSubscriber) {
+	if sub == nil || sub.closed {
+		return
+	}
+	sub.closed = true
+	close(sub.ch)
+	if sub.queuedBytes > 0 {
+		h.sseQueuedBytes -= sub.queuedBytes
+		if h.sseQueuedBytes < 0 {
+			h.sseQueuedBytes = 0
+		}
+		sub.queuedBytes = 0
+	}
+	if ch != nil && ch.sseSubs != nil {
+		if subs := ch.sseSubs[peer]; subs != nil {
+			delete(subs, sub)
+		}
+	}
+	if h.sseTotal > 0 {
+		h.sseTotal--
+	}
+}
+
+// releaseSSEQueued decrements queued byte accounting when a subscriber
+// dequeues one frame; a no-op for a subscriber already dropped.
+func (h *Handler) releaseSSEQueued(sub *sseSubscriber, n int64) {
+	if n <= 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !sub.closed && sub.queuedBytes >= n {
+		sub.queuedBytes -= n
+		h.sseQueuedBytes -= n
+		if h.sseQueuedBytes < 0 {
+			h.sseQueuedBytes = 0
 		}
 	}
 }
