@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/thinkseek/spawn-node/agentbackend"
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
 	"os"
@@ -53,6 +54,7 @@ type t3ThreadEntry struct {
 	ActiveRunStartedAt     string `json:"activeRunStartedAt,omitempty"`
 	LastError              string `json:"lastError,omitempty"`
 	WaitingForInput        bool   `json:"waitingForInput"`
+	PendingRequestKind     string `json:"pendingRequestKind,omitempty"`
 	Settled                bool   `json:"settled"`
 	Archived               bool   `json:"archived"`
 	ItemCount              int    `json:"itemCount"`
@@ -210,33 +212,51 @@ func isT3EntryActive(th t3ThreadEntry) bool {
 		th.AwaitedBackgroundTasks > 0 ||
 		th.BlockedOnThreadWait
 }
-func t3EntryToAgentStatus(th t3ThreadEntry) (string, string) {
+func classifyT3PendingPhase(kind string) agentbackend.AgentPhase {
+	lo := strings.ToLower(strings.TrimSpace(kind))
+	switch {
+	case strings.Contains(lo, "approval"), strings.Contains(lo, "permission"), strings.Contains(lo, "command"), strings.Contains(lo, "exec"), strings.Contains(lo, "file"):
+		return agentbackend.PhaseWaitingApproval
+	default:
+		return agentbackend.PhaseWaitingInput
+	}
+}
+func t3EntryToAgentPhase(th t3ThreadEntry) (agentbackend.AgentPhase, string, string) {
 	if th.WaitingForInput {
-		return "blocked", "等待确认"
+		ph := classifyT3PendingPhase(th.PendingRequestKind)
+		return ph, ph.CompatLegacyStatus(), "等待确认"
 	}
 	st := strings.ToLower(strings.TrimSpace(th.Status))
 	if th.ActiveRunID != "" || isActiveT3RunStatus(th.ActivityRunStatus) {
-		return "working", cmp.Or(t3Scrub(th.BackgroundTaskSummary, 96), "工作中")
+		return agentbackend.PhaseWorking, "working", cmp.Or(t3Scrub(th.BackgroundTaskSummary, 96), "工作中")
 	}
 	if th.RunningSubagentCount > 0 {
-		return "working", fmt.Sprintf("%d 个子代理运行中", th.RunningSubagentCount)
+		return agentbackend.PhaseWorking, "working", fmt.Sprintf("%d 个子代理运行中", th.RunningSubagentCount)
 	}
 	if th.AwaitedBackgroundTasks > 0 || th.BlockedOnThreadWait {
 		if sum := t3Scrub(th.BackgroundTaskSummary, 84); sum != "" {
-			return "working", "等待后台任务: " + sum
+			return agentbackend.PhaseWorking, "working", "等待后台任务: " + sum
 		}
-		return "working", "等待后台任务"
+		return agentbackend.PhaseWorking, "working", "等待后台任务"
 	}
 	if isActiveT3RunStatus(st) && st != "waiting" {
-		return "working", cmp.Or(t3Scrub(th.BackgroundTaskSummary, 96), "工作中")
+		return agentbackend.PhaseWorking, "working", cmp.Or(t3Scrub(th.BackgroundTaskSummary, 96), "工作中")
 	}
 	if st == "waiting" {
-		return "working", "等待后台任务"
+		return agentbackend.PhaseWorking, "working", "等待后台任务"
 	}
 	if st == "failed" {
-		return "blocked", cmp.Or(t3Scrub(th.LastError, 96), "执行失败")
+		ph := agentbackend.PhaseError
+		if isRateLimitText(th.LastError) {
+			ph = agentbackend.PhaseRateLimited
+		}
+		return ph, ph.CompatLegacyStatus(), cmp.Or(t3Scrub(th.LastError, 96), "执行失败")
 	}
-	return "idle", cmp.Or(t3Scrub(th.LatestVisiblePreview, 96), "待命")
+	return agentbackend.PhaseIdle, "idle", cmp.Or(t3Scrub(th.LatestVisiblePreview, 96), "待命")
+}
+func t3EntryToAgentStatus(th t3ThreadEntry) (string, string) {
+	_, st, act := t3EntryToAgentPhase(th)
+	return st, act
 }
 func t3LocalAddress(agent, threadID string) string {
 	key := "t3_code/" + agent + "/" + threadID
@@ -406,7 +426,7 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 			if qualified {
 				local = t3LocalAddressQualified(agent, hc.homeID, th.ThreadID)
 			}
-			agentStatus, activity := t3EntryToAgentStatus(th)
+			agentPhase, agentStatus, activity := t3EntryToAgentPhase(th)
 			title := strings.TrimSpace(th.Title)
 			if title == "" {
 				title = agent + " · " + proto.SHA256Hex([]byte(th.ThreadID))[:8]
@@ -437,7 +457,7 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 				Local: local, Origin: proto.TerminalOrigin{Kind: "external"},
 				State: liveStateFromFields(true, int(hc.hi.pid), nil, nil, ""),
 				Cwd:   th.WorktreePath, Title: fullTitle, Argv: []string{}, Labels: labels,
-				Cols: 120, Rows: 40, Agent: &agentCopy, AgentStatus: agentStatus,
+				Cols: 120, Rows: 40, Agent: &agentCopy, AgentStatus: agentStatus, AgentPhase: string(agentPhase),
 				CurrentActivity: activityPtr(activity), ScreenPreview: preview,
 			})
 			added++
@@ -617,10 +637,22 @@ func (b *ObserveBackend) snapshotT3Thread(ctx context.Context, s proto.NodeTermi
 	} else {
 		rawVT = &vt
 	}
+	snapPhase := s.AgentPhase
+	if resp != nil {
+		th := resp.Thread
+		if th.PendingRequestKind == "" && len(resp.PendingRequests) > 0 {
+			th.PendingRequestKind = resp.PendingRequests[0].Kind
+		}
+		if len(resp.PendingRequests) > 0 {
+			th.WaitingForInput = true
+		}
+		ph, _, _ := t3EntryToAgentPhase(th)
+		snapPhase = string(ph)
+	}
 	snap := &proto.RemoteRawSnapshot{
 		Local: s.Local, Origin: s.Origin, State: s.State, Cols: s.Cols, Rows: s.Rows,
 		Title: &s.Title, RawVT: rawVT, RawText: &plain, How: ptrStr("t3_code"),
-		Complete: ok, Agent: s.Agent, AgentStatus: status, T3JSON: t3JSON,
+		Complete: ok, Agent: s.Agent, AgentStatus: status, AgentPhase: snapPhase, T3JSON: t3JSON,
 	}
 	fitT3SnapshotFrame(snap, resp)
 	return snap
@@ -778,6 +810,9 @@ func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3C
 		reqID := strings.TrimSpace(cmd.RequestID)
 		if reqID == "" || (strings.TrimSpace(cmd.Decision) == "" && len(cmd.Answers) == 0) {
 			return nil, rpcErr(400, "invalid_params", "terminal.respond requires request_id and decision or answers")
+		}
+		if err := proto.ValidateRespondAnswers(cmd.Answers); err != nil {
+			return nil, rpcErr(400, "invalid_params", err.Error())
 		}
 		outcome, err := b.t3WSClientFor(target.home, target.bin).RespondRuntimeRequest(ctx, target.threadID, reqID, cmd.Decision, cmd.Feedback, cmd.Answers)
 		if err != nil {

@@ -530,7 +530,7 @@ func herdrItemToSummaryWith(local string, it herdrListItem, pIdx *procIndex, rea
 	if labels == nil {
 		labels = map[string]string{}
 	}
-	agent, status, activity := deriveTerminalStatusAndActivity(statusInput{
+	agent, phase, status, activity := deriveTerminalPhaseAndActivity(statusInput{
 		Alive: alive, PID: pidU32, Cwd: it.Cwd, Title: it.Title, Argv: argv,
 		KnownAgent: labels["spawn_engine"],
 		OSC:        it.Status, Procs: pIdx, ReadAgentTail: readTail,
@@ -538,7 +538,7 @@ func herdrItemToSummaryWith(local string, it herdrListItem, pIdx *procIndex, rea
 	return proto.NodeTerminalSummary{
 		Local: local, Name: it.Name, Origin: deriveOrigin(labels), State: liveStateFromFields(alive, pid, exitCode, it.Signal, reason),
 		Cwd: it.Cwd, Title: it.Title, Argv: argv, Labels: labels, Cols: cols, Rows: rows,
-		Agent: agent, AgentStatus: status, CurrentActivity: activity, Turn: it.Turn, Keep: it.Keep,
+		Agent: agent, AgentStatus: status, AgentPhase: string(phase), CurrentActivity: activity, Turn: it.Turn, Keep: it.Keep,
 	}
 }
 
@@ -623,7 +623,7 @@ func (b *ObserveBackend) snapshotHerdr(ctx context.Context, c *HerdrClient, loca
 	if item.PID != nil {
 		pidU32 = *item.PID
 	}
-	agent, status, _ := deriveTerminalStatusAndActivity(statusInput{
+	agent, phase, status, _ := deriveTerminalPhaseAndActivity(statusInput{
 		Alive: sum.State.State == "live", PID: pidU32, Cwd: item.Cwd, Title: item.Title,
 		KnownAgent: item.Labels["spawn_engine"],
 		Argv:       item.Argv, OSC: item.Status, ScreenText: txtStr, Procs: b.procIdx(ctx), ReadAgentTail: b.opts.ReadAgentTail,
@@ -639,7 +639,7 @@ func (b *ObserveBackend) snapshotHerdr(ctx context.Context, c *HerdrClient, loca
 	return &proto.RemoteRawSnapshot{
 		Local: local, Origin: sum.Origin, State: sum.State, Cols: sum.Cols, Rows: sum.Rows,
 		Title: titlePtr, RawVT: rawVT, RawText: rawText, How: how, Complete: complete, Why: why,
-		OscStatus: osc, Agent: agent, AgentStatus: status, Turn: item.Turn,
+		OscStatus: osc, Agent: agent, AgentStatus: status, AgentPhase: string(phase), Turn: item.Turn,
 	}, nil
 }
 
@@ -1229,7 +1229,7 @@ func (b *ObserveBackend) execTmuxRPC(ctx context.Context, p TmuxPane, cmd proto.
 func (b *ObserveBackend) tmuxToSummary(p TmuxPane, pIdx *procIndex) proto.NodeTerminalSummary {
 	title := cmp.Or(p.Title, p.Session)
 	argv := slices.DeleteFunc([]string{p.Command}, func(s string) bool { return s == "" })
-	agent, status, activity := deriveTerminalStatusAndActivity(statusInput{
+	agent, phase, status, activity := deriveTerminalPhaseAndActivity(statusInput{
 		Alive: p.PID > 0, PID: p.PID, Cwd: p.Cwd, Title: title, Argv: argv,
 		FgCommand: p.Command, Procs: pIdx, ReadAgentTail: b.opts.ReadAgentTail,
 	})
@@ -1238,7 +1238,7 @@ func (b *ObserveBackend) tmuxToSummary(p TmuxPane, pIdx *procIndex) proto.NodeTe
 		State: liveStateFromFields(p.PID > 0, int(p.PID), nil, nil, ""), Cwd: p.Cwd, Title: title,
 		Argv:   argv,
 		Labels: map[string]string{carrierLabelKey: "tmux", tmuxSessionKey: p.Session},
-		Cols:   p.Cols, Rows: p.Rows, Agent: agent, AgentStatus: status, CurrentActivity: activity,
+		Cols:   p.Cols, Rows: p.Rows, Agent: agent, AgentStatus: status, AgentPhase: string(phase), CurrentActivity: activity,
 	}
 }
 
@@ -1251,7 +1251,7 @@ func (b *ObserveBackend) snapshotTmux(ctx context.Context, p TmuxPane) (*proto.R
 		vt = agentobs.TailUTF8(vt, proto.MaxSnapshotVTBytes)
 	}
 	plain, how, title := stripANSI(vt), "screen", cmp.Or(p.Title, p.Session)
-	agent, status, _ := deriveTerminalStatusAndActivity(statusInput{
+	agent, phase, status, _ := deriveTerminalPhaseAndActivity(statusInput{
 		Alive: p.PID > 0, PID: p.PID, Cwd: p.Cwd, Title: title,
 		FgCommand: p.Command, ScreenText: plain, Procs: b.procIdx(ctx), ReadAgentTail: b.opts.ReadAgentTail,
 	})
@@ -1259,7 +1259,7 @@ func (b *ObserveBackend) snapshotTmux(ctx context.Context, p TmuxPane) (*proto.R
 		Local: p.Local, Origin: proto.TerminalOrigin{Kind: "external"},
 		State: liveStateFromFields(p.PID > 0, int(p.PID), nil, nil, ""), Cols: p.Cols, Rows: p.Rows,
 		Title: &title, RawVT: &vt, RawText: &plain, How: &how, Complete: true,
-		Agent: agent, AgentStatus: status,
+		Agent: agent, AgentStatus: status, AgentPhase: string(phase),
 	}, nil
 }
 

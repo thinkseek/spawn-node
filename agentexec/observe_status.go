@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentbackend"
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -266,9 +267,29 @@ type statusInput struct {
 	ReadAgentTail                                 func(agent, cwd string) string
 }
 
-// deriveTerminalStatusAndActivity derives real agent name, closed agent_status
-// ("working"|"idle"|"blocked"|"unknown"), and redacted <=120-char activity.
+func isRateLimitText(text string) bool {
+	lo := strings.ToLower(text)
+	return hasQuotaAPIError(lo) || hasAnySubstr(lo, []string{
+		"429", "限流", "配额耗尽", "rate_limit", "rate limit", "too many requests",
+		"resource_exhausted", "quota_exhausted", "quota reached", "insufficient_quota", "usage limit",
+	})
+}
+
+func phaseFromAPIError(act string) agentbackend.AgentPhase {
+	if isRateLimitText(act) {
+		return agentbackend.PhaseRateLimited
+	}
+	return agentbackend.PhaseError
+}
+
 func deriveTerminalStatusAndActivity(in statusInput) (*string, string, *string) {
+	agentPtr, _, status, act := deriveTerminalPhaseAndActivity(in)
+	return agentPtr, status, act
+}
+
+// deriveTerminalPhaseAndActivity derives real agent name, closed 7-state
+// AgentPhase, legacy 4-state agent_status, and redacted <=120-char activity.
+func deriveTerminalPhaseAndActivity(in statusInput) (*string, agentbackend.AgentPhase, string, *string) {
 	oscApp, cmd0 := "", ""
 	if in.OSC != nil {
 		oscApp = in.OSC.App
@@ -283,34 +304,42 @@ func deriveTerminalStatusAndActivity(in statusInput) (*string, string, *string) 
 		agentPtr = &agentName
 	}
 	if !in.Alive {
-		return agentPtr, "unknown", nil
+		return agentPtr, agentbackend.PhaseUnknown, "unknown", nil
 	}
 	cwd := cmp.Or(in.Cwd, descCwd)
 	if in.OSC != nil {
 		detail := cmp.Or(strings.TrimSpace(in.OSC.Msg), strings.TrimSpace(in.OSC.Title))
 		switch strings.ToLower(strings.TrimSpace(in.OSC.State)) {
-		case "blocked", "waiting", "needs_approval", "input":
-			return agentPtr, "blocked", activityPtr(cmp.Or(detail, "等待确认"))
+		case "needs_approval":
+			return agentPtr, agentbackend.PhaseWaitingApproval, "blocked", activityPtr(cmp.Or(detail, "等待确认"))
+		case "input":
+			return agentPtr, agentbackend.PhaseWaitingInput, "blocked", activityPtr(cmp.Or(detail, "等待确认"))
+		case "blocked", "waiting":
+			ph := agentbackend.PhaseWaitingInput
+			if hasAnySubstr(strings.ToLower(detail), blockedCues) || strings.Contains(strings.ToLower(in.OSC.Kind), "approv") {
+				ph = agentbackend.PhaseWaitingApproval
+			}
+			return agentPtr, ph, "blocked", activityPtr(cmp.Or(detail, "等待确认"))
 		case "working", "running", "busy":
 			if detail == "" && activeCmd != "" {
 				detail = "运行: " + activeCmd
 			} else if detail == "" && agentName != "" && in.ReadAgentTail != nil {
 				_, detail = parseTranscriptActivity(agentName, in.ReadAgentTail(agentName, cwd))
 			}
-			return agentPtr, "working", activityPtr(detail)
+			return agentPtr, agentbackend.PhaseWorking, "working", activityPtr(detail)
 		case "idle", "ready", "done":
-			return agentPtr, "idle", activityPtr(cmp.Or(detail, "待命"))
+			return agentPtr, agentbackend.PhaseIdle, "idle", activityPtr(cmp.Or(detail, "待命"))
 		}
 	}
 	if activeCmd != "" {
-		return agentPtr, "working", activityPtr("运行: " + activeCmd)
+		return agentPtr, agentbackend.PhaseWorking, "working", activityPtr("运行: " + activeCmd)
 	}
 	if fg := strings.TrimSpace(in.FgCommand); fg != "" && !isDefunctOrStub(fg) && !isShellComm(fg) && matchAgentName(fg) == "" && !skipProcNames[strings.ToLower(filepath.Base(fg))] {
-		return agentPtr, "working", activityPtr("运行: " + fg)
+		return agentPtr, agentbackend.PhaseWorking, "working", activityPtr("运行: " + fg)
 	}
 	if agentName != "" && in.ReadAgentTail != nil {
-		if st, act := parseTranscriptActivity(agentName, in.ReadAgentTail(agentName, cwd)); st != "" {
-			return agentPtr, st, activityPtr(act)
+		if ph, st, act := parseTranscriptPhase(agentName, in.ReadAgentTail(agentName, cwd)); st != "" {
+			return agentPtr, ph, st, activityPtr(act)
 		}
 	}
 	hay := in.Title
@@ -329,19 +358,20 @@ func deriveTerminalStatusAndActivity(in statusInput) (*string, string, *string) 
 	}
 	switch {
 	case hasAnySubstr(strings.ToLower(hay), blockedCues):
-		return agentPtr, "blocked", activityPtr("等待确认")
+		return agentPtr, agentbackend.PhaseWaitingApproval, "blocked", activityPtr("等待确认")
 	case apiErrorActivity(screenTail) != "":
-		return agentPtr, "blocked", activityPtr(apiErrorActivity(screenTail))
+		act := apiErrorActivity(screenTail)
+		return agentPtr, phaseFromAPIError(act), "blocked", activityPtr(act)
 	case cliBlockerActivity(screenTail) != "":
-		return agentPtr, "blocked", activityPtr(cliBlockerActivity(screenTail))
+		return agentPtr, agentbackend.PhaseWaitingInput, "blocked", activityPtr(cliBlockerActivity(screenTail))
 	case strings.ContainsAny(in.Title, spinnerRunes):
-		return agentPtr, "working", activityPtr(strings.TrimSpace(strings.TrimLeft(in.Title, spinnerRunes+" ")))
+		return agentPtr, agentbackend.PhaseWorking, "working", activityPtr(strings.TrimSpace(strings.TrimLeft(in.Title, spinnerRunes+" ")))
 	case agentName != "" || (cmd0 != "" && isShellComm(cmd0)) || (in.FgCommand != "" && isShellComm(in.FgCommand)):
-		return agentPtr, "idle", activityPtr("待命")
+		return agentPtr, agentbackend.PhaseIdle, "idle", activityPtr("待命")
 	case formatArgvSummary(in.Argv) != "":
-		return agentPtr, "working", activityPtr("运行: " + formatArgvSummary(in.Argv))
+		return agentPtr, agentbackend.PhaseWorking, "working", activityPtr("运行: " + formatArgvSummary(in.Argv))
 	default:
-		return agentPtr, "unknown", nil
+		return agentPtr, agentbackend.PhaseUnknown, "unknown", nil
 	}
 }
 
@@ -360,6 +390,11 @@ type transcriptEntry struct {
 }
 
 func parseTranscriptActivity(agent, tail string) (string, string) {
+	_, st, act := parseTranscriptPhase(agent, tail)
+	return st, act
+}
+
+func parseTranscriptPhase(agent, tail string) (agentbackend.AgentPhase, string, string) {
 	lines := strings.Split(tail, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		raw := strings.TrimSpace(lines[i])
@@ -370,10 +405,10 @@ func parseTranscriptActivity(agent, tail string) (string, string) {
 		switch agent {
 		case "claude":
 			if e.Type == "user" || e.Type == "progress" {
-				return "working", "思考中"
+				return agentbackend.PhaseWorking, "working", "思考中"
 			}
 			if e.Type == "system" && e.Subtype == "turn_duration" {
-				return "idle", "待命"
+				return agentbackend.PhaseIdle, "idle", "待命"
 			}
 			if e.Type != "assistant" {
 				continue
@@ -388,11 +423,15 @@ func parseTranscriptActivity(agent, tail string) (string, string) {
 					switch blocks[j].Type {
 					case "tool_use":
 						if blocks[j].Name != "" {
-							return toolCallStatus(blocks[j].Name, blocks[j].Input)
+							st, act := toolCallStatus(blocks[j].Name, blocks[j].Input)
+							if st == "blocked" {
+								return agentbackend.PhaseWaitingInput, st, act
+							}
+							return agentbackend.PhaseWorking, st, act
 						}
 					case "text":
 						if errAct := apiErrorActivity(blocks[j].Text); errAct != "" {
-							return "blocked", errAct
+							return phaseFromAPIError(errAct), "blocked", errAct
 						}
 						hasText = true
 					case "thinking":
@@ -400,72 +439,84 @@ func parseTranscriptActivity(agent, tail string) (string, string) {
 					}
 				}
 				if e.IsApiErrorMessage {
-					return "blocked", "API 故障"
+					return agentbackend.PhaseError, "blocked", "API 故障"
 				}
 				if hasThinking && !hasText {
-					return "working", "思考中"
+					return agentbackend.PhaseWorking, "working", "思考中"
 				}
 			}
 			if e.IsApiErrorMessage {
-				return "blocked", "API 故障"
+				return agentbackend.PhaseError, "blocked", "API 故障"
 			}
-			return "idle", "待命"
+			return agentbackend.PhaseIdle, "idle", "待命"
 		case "agy", "antigravity":
 			st := strings.ToUpper(strings.TrimSpace(e.Status))
 			switch {
-			case hasAnySubstr(st, []string{"WAIT", "BLOCK", "APPROV"}):
-				return "blocked", "等待确认"
+			case strings.Contains(st, "APPROV"):
+				return agentbackend.PhaseWaitingApproval, "blocked", "等待确认"
+			case hasAnySubstr(st, []string{"WAIT", "BLOCK"}):
+				return agentbackend.PhaseWaitingInput, "blocked", "等待确认"
 			case st == "ERROR":
 				if errAct := apiErrorActivity(raw); errAct != "" {
-					return "blocked", errAct
+					return phaseFromAPIError(errAct), "blocked", errAct
 				}
-				return "blocked", "API 故障"
+				return agentbackend.PhaseError, "blocked", "API 故障"
 			case len(e.ToolCalls) > 0 && (st != "DONE" && st != "ERROR" || e.Type == "PLANNER_RESPONSE"):
 				tc := e.ToolCalls[len(e.ToolCalls)-1]
-				return toolCallStatus(tc.Name, tc.Args)
+				ts, act := toolCallStatus(tc.Name, tc.Args)
+				if ts == "blocked" {
+					return agentbackend.PhaseWaitingInput, ts, act
+				}
+				return agentbackend.PhaseWorking, ts, act
 			case (st != "" && st != "DONE" && st != "ERROR") || e.Type == "USER_INPUT":
-				return "working", "思考中"
+				return agentbackend.PhaseWorking, "working", "思考中"
 			case e.Type == "PLANNER_RESPONSE":
 				if errAct := apiErrorActivity(string(e.Message.Content)); errAct != "" {
-					return "blocked", errAct
+					return phaseFromAPIError(errAct), "blocked", errAct
 				}
-				return "idle", "待命"
+				return agentbackend.PhaseIdle, "idle", "待命"
 			}
 		case "codex":
 			pt := strings.ToLower(strings.TrimSpace(e.Payload.Type))
 			switch {
 			case e.Type == "event_msg" && (pt == "task_failed" || pt == "turn_failed"):
 				if errAct := apiErrorActivity(raw); errAct != "" {
-					return "blocked", errAct
+					return phaseFromAPIError(errAct), "blocked", errAct
 				}
-				return "idle", "待命"
+				return agentbackend.PhaseIdle, "idle", "待命"
 			case e.Type == "event_msg" && pt == "turn_aborted":
-				return "idle", "待命"
+				return agentbackend.PhaseIdle, "idle", "待命"
 			case e.Type == "response_item" && (pt == "reasoning" || pt == "message" && e.Payload.Role == "assistant" && e.Payload.Phase == "commentary"):
-				return "working", "思考中"
-			case e.Type == "event_msg" && (pt == "exec_approval_request" || pt == "apply_patch_approval_request" || pt == "request_user_input"):
-				return "blocked", "等待确认"
+				return agentbackend.PhaseWorking, "working", "思考中"
+			case e.Type == "event_msg" && (pt == "exec_approval_request" || pt == "apply_patch_approval_request"):
+				return agentbackend.PhaseWaitingApproval, "blocked", "等待确认"
+			case e.Type == "event_msg" && pt == "request_user_input":
+				return agentbackend.PhaseWaitingInput, "blocked", "等待确认"
 			case (e.Type == "event_msg" && (pt == "task_complete" || pt == "turn_complete")) || (e.Type == "response_item" && pt == "message" && e.Payload.Role == "assistant"):
-				return "idle", "待命"
+				return agentbackend.PhaseIdle, "idle", "待命"
 			case e.Type == "event_msg" && pt == "exec_command_begin":
 				if arr := []string(nil); json.Unmarshal(e.Payload.Command, &arr) == nil && len(arr) > 0 {
 					if cmd := formatArgvSummary(arr); cmd != "" {
-						return "working", "运行: " + cmd
+						return agentbackend.PhaseWorking, "working", "运行: " + cmd
 					}
 				} else if s := ""; json.Unmarshal(e.Payload.Command, &s) == nil && strings.TrimSpace(s) != "" {
-					return "working", "运行: " + strings.TrimSpace(s)
+					return agentbackend.PhaseWorking, "working", "运行: " + strings.TrimSpace(s)
 				}
-				return "working", "执行命令"
+				return agentbackend.PhaseWorking, "working", "执行命令"
 			case e.Type == "response_item" && (pt == "function_call" || pt == "custom_tool_call"):
-				return toolCallStatus(e.Payload.Name, e.Payload.Arguments)
+				ts, act := toolCallStatus(e.Payload.Name, e.Payload.Arguments)
+				if ts == "blocked" {
+					return agentbackend.PhaseWaitingInput, ts, act
+				}
+				return agentbackend.PhaseWorking, ts, act
 			case (e.Type == "event_msg" && (pt == "task_started" || pt == "agent_reasoning")) || (e.Type == "response_item" && (pt == "function_call_output" || pt == "custom_tool_call_output" || (pt == "message" && e.Payload.Role == "user"))):
-				return "working", "思考中"
+				return agentbackend.PhaseWorking, "working", "思考中"
 			}
 		default:
-			return "", ""
+			return "", "", ""
 		}
 	}
-	return "", ""
+	return "", "", ""
 }
 
 func toolCallStatus(name string, rawArgs json.RawMessage) (string, string) {
