@@ -267,6 +267,49 @@ func TestReadVerdictRejectsSymlinkAndFIFO(t *testing.T) {
 	}
 }
 
+// Audit 181 P2-3: a verdict of exactly MaxVerdict bytes is accepted; one byte
+// more is rejected and reported as no verdict.
+func TestReadVerdictMaxCap(t *testing.T) {
+	dir := t.TempDir()
+	exact := filepath.Join(dir, "exact.verdict")
+	if err := os.WriteFile(exact, bytes.Repeat([]byte("a"), MaxVerdict), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := readVerdict(exact); !ok || len(b) != MaxVerdict {
+		t.Fatalf("exact-cap verdict: len=%d ok=%v, want len=%d ok=true", len(b), ok, MaxVerdict)
+	}
+	over := filepath.Join(dir, "over.verdict")
+	if err := os.WriteFile(over, bytes.Repeat([]byte("a"), MaxVerdict+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := readVerdict(over); ok || len(b) != 0 {
+		t.Fatalf("over-cap verdict: len=%d ok=%v, want rejected", len(b), ok)
+	}
+
+	slot := filepath.Join(dir, "g00")
+	verdict := filepath.Join(slot, "o", "verdict")
+	if err := os.MkdirAll(filepath.Dir(verdict), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(verdict, bytes.Repeat([]byte("a"), MaxVerdict+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	p, err := Direct{}.Start(context.Background(), &Plan{
+		Slot: slot, Mkdirs: []string{"o"},
+		Argv:    []string{"sh", "-c", "exit 0"},
+		Env:     []string{"PATH=" + os.Getenv("PATH")},
+		Verdict: "o/verdict",
+	}, &out, &errb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-p.Done()
+	if o := p.Outcome(); o.HasVerdict || len(o.Verdict) != 0 {
+		t.Fatalf("over-cap verdict outcome: HasVerdict=%v len=%d, want false/0", o.HasVerdict, len(o.Verdict))
+	}
+}
+
 // Review rounds 12-13 (P1-3): optional masks and keeps are absolute and
 // clean; a shield is absolute, clean, not "/", and never the slot or a
 // keep or above one.

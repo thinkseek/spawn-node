@@ -262,12 +262,17 @@ func TestSetCheckTestsShards(t *testing.T) {
 func TestGateAccepted(t *testing.T) {
 	exit, bad, signal := 0, 1, 9
 	accepted := `{"v":1,"verdict":"accepted","base":"` + h0() + `","candidate":"` + h0() + `"}` + "\n"
+	atCap := accepted + strings.Repeat(" ", sandbox.MaxVerdict-len(accepted))
+	overCap := atCap + " "
 	for _, c := range []struct {
 		name string
 		o    sandbox.Outcome
 		want bool
 	}{
 		{"accepted", sandbox.Outcome{Started: true, ExitCode: &exit, HasVerdict: true, Verdict: []byte(accepted)}, true},
+		{"verdict at cap", sandbox.Outcome{Started: true, ExitCode: &exit, HasVerdict: true, Verdict: []byte(atCap)}, true},
+		{"verdict over cap", sandbox.Outcome{Started: true, ExitCode: &exit, HasVerdict: true, Verdict: []byte(overCap)}, false},
+		{"has verdict false", sandbox.Outcome{Started: true, ExitCode: &exit, Verdict: []byte(accepted)}, false},
 		{"rejected", sandbox.Outcome{Started: true, ExitCode: &exit, HasVerdict: true, Verdict: []byte(`{"v":1,"verdict":"rejected"}`)}, false},
 		{"no verdict field", sandbox.Outcome{Started: true, ExitCode: &exit, HasVerdict: true, Verdict: []byte(`{"v":1}`)}, false},
 		{"exit 1", sandbox.Outcome{Started: true, ExitCode: &bad, HasVerdict: true, Verdict: []byte(accepted)}, false},

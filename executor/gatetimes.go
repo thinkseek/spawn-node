@@ -58,7 +58,8 @@ func setCheckTestsShards(envm, grant map[string]string) {
 // gateAccepted reports a gate that ran to exit 0, was not killed by the node
 // and wrote the verdict accepted (v1).
 func gateAccepted(o *sandbox.Outcome) bool {
-	if !o.Started || o.Signal != nil || o.ExitCode == nil || *o.ExitCode != 0 {
+	if !o.Started || o.Signal != nil || o.ExitCode == nil || *o.ExitCode != 0 ||
+		!o.HasVerdict || len(o.Verdict) > sandbox.MaxVerdict {
 		return false
 	}
 	var v struct {
