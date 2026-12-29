@@ -519,17 +519,40 @@ func (a *Archiver) uploadSpoolItem(ctx context.Context, metaPath, ctPath string)
 		a.logf("rawarchive: corrupt spool metadata %s: %v; dropping", filepath.Base(metaPath), err)
 		return true, false
 	}
-	f, err := os.Open(ctPath)
+	var parsed proto.RawSessionSegmentMeta
+	if err := json.Unmarshal(meta, &parsed); err != nil {
+		a.logf("rawarchive: corrupt spool metadata %s: %v; dropping", filepath.Base(metaPath), err)
+		return true, false
+	}
+	f, fi, err := openRegularAt(ctPath, proto.MaxRawSessionCiphertextBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
+			return true, false
+		}
+		if errors.Is(err, errNotRegular) {
+			a.logf("rawarchive: unsafe spool ciphertext %s: %v; dropping", filepath.Base(ctPath), err)
 			return true, false
 		}
 		return false, true
 	}
 	defer f.Close()
-	fi, err := f.Stat()
+	if uint64(fi.Size()) != parsed.CiphertextBytes {
+		a.logf("rawarchive: spool ciphertext %s size %d != metadata %d; dropping", filepath.Base(ctPath), fi.Size(), parsed.CiphertextBytes)
+		return true, false
+	}
+	ct, err := io.ReadAll(io.LimitReader(f, int64(parsed.CiphertextBytes)+1))
 	if err != nil {
-		return false, true
+		a.logf("rawarchive: reading spool ciphertext %s: %v; dropping", filepath.Base(ctPath), err)
+		return true, false
+	}
+	if uint64(len(ct)) != parsed.CiphertextBytes {
+		a.logf("rawarchive: spool ciphertext %s changed size; dropping", filepath.Base(ctPath))
+		return true, false
+	}
+	sum := sha256.Sum256(ct)
+	if hex.EncodeToString(sum[:]) != parsed.CiphertextSHA256 {
+		a.logf("rawarchive: spool ciphertext %s digest mismatch; dropping", filepath.Base(ctPath))
+		return true, false
 	}
 	signBytes := append(append([]byte(nil), meta...), '\n')
 	req, err := a.opts.Signer.NewRequest("POST", proto.RawSessionSegmentsPath, signBytes)
@@ -537,8 +560,8 @@ func (a *Archiver) uploadSpoolItem(ctx context.Context, metaPath, ctPath string)
 		a.logf("rawarchive: sign request: %v", err)
 		return false, true
 	}
-	body := io.MultiReader(bytes.NewReader(signBytes), f)
-	totalLen := int64(len(signBytes)) + fi.Size()
+	body := io.MultiReader(bytes.NewReader(signBytes), bytes.NewReader(ct))
+	totalLen := int64(len(signBytes)) + int64(len(ct))
 	res, err := a.opts.Gateway.PostStream(ctx, req, body, totalLen, DefaultUploadTimeout, proto.MaxResponseBody)
 	if err != nil {
 		a.logf("rawarchive: upload transport error: %v", err)

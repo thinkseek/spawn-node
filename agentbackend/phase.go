@@ -29,12 +29,6 @@ var allPhases = []AgentPhase{
 
 func AllPhases() []AgentPhase    { return slices.Clone(allPhases) }
 func (p AgentPhase) Valid() bool { return slices.Contains(allPhases, p) }
-func ParseAgentPhase(s string) (AgentPhase, bool) {
-	if p := AgentPhase(s); p.Valid() {
-		return p, true
-	}
-	return PhaseUnknown, false
-}
 func (p AgentPhase) MarshalJSON() ([]byte, error) {
 	if !p.Valid() {
 		return nil, fmt.Errorf("agentbackend: invalid agent phase %q", string(p))
@@ -108,7 +102,6 @@ func (e Evidence) UnhealthyReason(now time.Time) string {
 		return ""
 	}
 }
-func (e Evidence) IsFresh(now time.Time) bool { return e.UnhealthyReason(now) == "" }
 
 type Observation struct {
 	Phase           AgentPhase `json:"phase"`

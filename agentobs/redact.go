@@ -1012,8 +1012,6 @@ func headers(text string) string {
 					start++
 				}
 				lowerName := strings.ToLower(text[at : at+nameLen])
-				foldable := lowerName == "authorization" || lowerName == "proxy-authorization" ||
-					lowerName == "cookie" || lowerName == "set-cookie"
 				if lowerName == "cookie" || lowerName == "set-cookie" {
 					end := start
 					for end < n && text[end] != '\n' && text[end] != '\r' && strings.IndexByte("\"'}", text[end]) < 0 {
@@ -1023,7 +1021,7 @@ func headers(text string) string {
 					for end > start && (text[end-1] == ' ' || text[end-1] == '\t') {
 						end--
 					}
-					if foldable && rawEnd > start && rawEnd < n && (text[rawEnd] == '\r' || text[rawEnd] == '\n') {
+					if rawEnd > start && rawEnd < n && (text[rawEnd] == '\r' || text[rawEnd] == '\n') {
 						if folded := obsFoldEnd(text, rawEnd); folded > rawEnd {
 							end = folded
 						}
@@ -1036,6 +1034,8 @@ func headers(text string) string {
 					}
 				} else {
 					// Preserve auth scheme word (e.g. `Basic ` or `token `) only on Authorization headers.
+					quoted := false
+					var quote byte
 					if sep == ':' && (lowerName == "authorization" || lowerName == "proxy-authorization") {
 						word := 0
 						for start+word < n && isASCIIAlpha(text[start+word]) {
@@ -1045,15 +1045,32 @@ func headers(text string) string {
 						for start+word+spaces < n && (text[start+word+spaces] == ' ' || text[start+word+spaces] == '\t') {
 							spaces++
 						}
-						if word > 0 && spaces > 0 && start+word+spaces < n &&
-							!isASCIISpace(text[start+word+spaces]) && strings.IndexByte("\"'", text[start+word+spaces]) < 0 {
-							start += word + spaces
+						next := start + word + spaces
+						if word > 0 && spaces > 0 && next < n {
+							switch {
+							case text[next] == '"' || text[next] == '\'':
+								quoted, quote = true, text[next]
+								start = next + 1
+							case !isASCIISpace(text[next]):
+								start = next
+							}
 						}
 					}
-					end := valueEnd(text, start, "\"',;}&")
-					if foldable && end > start && end < n && (text[end] == '\r' || text[end] == '\n') {
-						if folded := obsFoldEnd(text, end); folded > end {
-							end = folded
+					end := start
+					if quoted {
+						for end < n && text[end] != quote && text[end] != '\r' && text[end] != '\n' {
+							end++
+						}
+					} else {
+						end = valueEnd(text, start, "\"',;}&")
+						probe := end
+						for probe < n && (text[probe] == ' ' || text[probe] == '\t') {
+							probe++
+						}
+						if probe > start && probe < n && (text[probe] == '\r' || text[probe] == '\n') {
+							if folded := obsFoldEnd(text, probe); folded > end {
+								end = folded
+							}
 						}
 					}
 					if end > start && text[start:end] != Redacted {
@@ -1107,6 +1124,11 @@ func userinfo(text string) string {
 					continue
 				}
 			}
+			// Copy the whole token unchanged so each whitespace-delimited
+			// token is scanned once instead of per `//`/`://` separator.
+			out = append(out, text[at:end]...)
+			at = end
+			continue
 		}
 		out = append(out, text[at])
 		at++
@@ -1137,16 +1159,26 @@ func secretName(name string) bool {
 	return false
 }
 
+const (
+	maxJSONContainerDepth = 128
+	maxJSONContainerScan  = 1 << 20
+)
+
 // balancedJSONValueEnd returns the index just past the balanced JSON array or
 // object starting at start, skipping string literals and escapes. ok is false
-// when the delimiter is unbalanced or the string is unterminated.
+// when the delimiter is unbalanced or unterminated, or when the scan would
+// exceed the depth or byte cap.
 func balancedJSONValueEnd(text string, start int) (int, bool) {
 	stack := make([]byte, 0, 8)
-	for i := start; i < len(text); i++ {
+	limit := start + maxJSONContainerScan
+	if limit > len(text) {
+		limit = len(text)
+	}
+	for i := start; i < limit; i++ {
 		switch text[i] {
 		case '"':
 			j := i + 1
-			for j < len(text) {
+			for j < limit {
 				if text[j] == '\\' {
 					j += 2
 					continue
@@ -1156,11 +1188,14 @@ func balancedJSONValueEnd(text string, start int) (int, bool) {
 				}
 				j++
 			}
-			if j >= len(text) {
+			if j >= limit {
 				return 0, false
 			}
 			i = j
 		case '[', '{':
+			if len(stack) >= maxJSONContainerDepth {
+				return 0, false
+			}
 			stack = append(stack, text[i])
 		case ']', '}':
 			if len(stack) == 0 {
@@ -1180,13 +1215,13 @@ func balancedJSONValueEnd(text string, start int) (int, bool) {
 }
 
 // redactJSONContainerStrings replaces every string value inside a JSON array
-// or object with Redacted while preserving keys, structure, and validity.
+// or object with Redacted while preserving keys, structure, and validity. It
+// returns segment unchanged (without allocating) when there is nothing to cut.
 func redactJSONContainerStrings(segment string) string {
 	var b strings.Builder
-	b.Grow(len(segment))
+	copied, changed := 0, false
 	for i := 0; i < len(segment); {
 		if segment[i] != '"' {
-			b.WriteByte(segment[i])
 			i++
 			continue
 		}
@@ -1202,7 +1237,6 @@ func redactJSONContainerStrings(segment string) string {
 			j++
 		}
 		if j >= len(segment) {
-			b.WriteString(segment[i:])
 			break
 		}
 		content := segment[i+1 : j]
@@ -1211,15 +1245,23 @@ func redactJSONContainerStrings(segment string) string {
 			next++
 		}
 		isKey := next < len(segment) && segment[next] == ':'
-		if isKey || content == "" || content == Redacted {
-			b.WriteString(segment[i : j+1])
-		} else {
+		if !isKey && content != "" && content != Redacted {
+			if !changed {
+				b.Grow(len(segment))
+				changed = true
+			}
+			b.WriteString(segment[copied:i])
 			b.WriteByte('"')
 			b.WriteString(Redacted)
 			b.WriteByte('"')
+			copied = j + 1
 		}
 		i = j + 1
 	}
+	if !changed {
+		return segment
+	}
+	b.WriteString(segment[copied:])
 	return b.String()
 }
 
@@ -1264,15 +1306,18 @@ func jsonKeys(text string) string {
 							continue
 						}
 					} else if start < n && (text[start] == '[' || text[start] == '{') {
-						if end, ok := balancedJSONValueEnd(text, start); ok {
-							segment := text[start:end]
-							if clean := redactJSONContainerStrings(segment); clean != segment {
-								out = append(out, text[at:start]...)
-								out = append(out, clean...)
-								at = end
-								continue
-							}
+						end, ok := balancedJSONValueEnd(text, start)
+						if !ok {
+							// Unbalanced/truncated container: conservatively redact
+							// strings in the remaining suffix and advance past it
+							// so no suffix is ever rescanned per key (O(N)).
+							end = n
 						}
+						clean := redactJSONContainerStrings(text[start:end])
+						out = append(out, text[at:start]...)
+						out = append(out, clean...)
+						at = end
+						continue
 					}
 				}
 			}
@@ -1293,9 +1338,13 @@ func flags(text string) string {
 	out := make([]byte, 0, n)
 	at := 0
 	lineStart := 0
+	lineChecked := 0
+	lineMySQL := false
 	for at < n {
 		if text[at] == '\n' {
 			lineStart = at + 1
+			lineChecked = lineStart
+			lineMySQL = false
 		}
 		boundary := at == 0 || isASCIISpace(text[at-1])
 		if boundary && text[at] == '-' {
@@ -1346,9 +1395,19 @@ func flags(text string) string {
 				}
 			default:
 				switch {
-				case flagLen > 2 && strings.HasPrefix(flag, "-p") && !strings.HasPrefix(flag, "--") &&
-					(strings.Contains(line, "mysql") || strings.Contains(line, "mariadb")):
-					secStart, secEnd, hasSecret = at+2, at+flagLen, true
+				case flagLen > 2 && strings.HasPrefix(flag, "-p") && !strings.HasPrefix(flag, "--"):
+					// Cache mysql/mariadb presence per line (with overlap for
+					// pattern boundaries) so repeated -p flags stay O(N).
+					if !lineMySQL && lineChecked < at {
+						from := max(lineStart, lineChecked-6)
+						if seg := lower[from:at]; strings.Contains(seg, "mysql") || strings.Contains(seg, "mariadb") {
+							lineMySQL = true
+						}
+						lineChecked = at
+					}
+					if lineMySQL {
+						secStart, secEnd, hasSecret = at+2, at+flagLen, true
+					}
 				case flagLen > 2 && strings.HasPrefix(flag, "--"):
 					norm := strings.ReplaceAll(flag[2:], "-", "_")
 					if secretName(norm) {

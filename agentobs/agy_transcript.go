@@ -297,7 +297,9 @@ func (t *AgyTranscriptTailer) Poll(drain bool) ([]AgyEvent, bool, error) {
 
 	budget := int64(MaxPollBytes)
 	var out []AgyEvent
-	buf := make([]byte, min(int64(MaxUsageLineBytes), max(fi.Size()-t.offset, 0)))
+	// Read one byte past the line cap so a line of exactly MaxUsageLineBytes
+	// followed by '\n' is parsed rather than dropped whole.
+	buf := make([]byte, min(int64(MaxUsageLineBytes)+1, max(fi.Size()-t.offset, 0)))
 
 	for budget > 0 && t.now().Before(deadline) && fi.Size() > t.offset {
 		n := min(int64(len(buf)), budget, fi.Size()-t.offset)
@@ -323,7 +325,7 @@ func (t *AgyTranscriptTailer) Poll(drain bool) ([]AgyEvent, bool, error) {
 		}
 		lastNL := bytes.LastIndexByte(chunk, '\n')
 		if lastNL < 0 {
-			if int64(got) < MaxUsageLineBytes {
+			if int64(got) <= MaxUsageLineBytes {
 				if drain && t.offset+int64(got) == fi.Size() {
 					out = t.consumeLine(out, chunk, t.offset)
 					t.offset = fi.Size()
