@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentbackend"
+	"github.com/thinkseek/spawn-node/agentbackend/builtins"
 	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/enroll"
 	"github.com/thinkseek/spawn-node/executor"
@@ -145,6 +147,7 @@ type diagnosticReport struct {
 	KeepAgent      *keepAgentReport              `json:"keep_agent,omitempty"`
 	GateReadiness  *gateReadinessReport          `json:"gate_readiness,omitempty"`
 	AgentReadiness *agentReadinessReport         `json:"agent_readiness,omitempty"`
+	Backends       []agentbackend.Descriptor     `json:"backends,omitempty"`
 	GuardianPool   *agentexec.GuardianPoolReport `json:"guardian_pool,omitempty"`
 	// TmpfsBudgetIssue: the effective tmpfs_budget_mb (config over the
 	// enrolled spec) is out of range, so the daemon would refuse to start,
@@ -350,6 +353,7 @@ func runDiagnostic(mode string, allowStrict bool, args []string, stdout, stderr 
 		KeepAgent:        keepReport,
 		GateReadiness:    readiness,
 		AgentReadiness:   agentReadiness,
+		Backends:         certifiedBackendDescriptors(),
 		GuardianPool:     guardianPool,
 		LiveProbe:        liveReport,
 		Healthy:          healthy,
@@ -1014,4 +1018,10 @@ func writeLiveProbeText(w io.Writer, r *agentexec.LiveProbeResult) {
 	for _, h := range r.Hosts {
 		fmt.Fprintf(w, "  host: %s%s requests=%d\n", h.Host, h.Path, h.Requests)
 	}
+}
+
+func certifiedBackendDescriptors() []agentbackend.Descriptor {
+	descs := builtins.Descriptors()
+	sort.Slice(descs, func(i, j int) bool { return descs[i].ID < descs[j].ID })
+	return descs
 }

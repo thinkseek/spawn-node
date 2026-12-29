@@ -187,3 +187,59 @@ func TestRuntimeMultiplex(t *testing.T) {
 		expectTextFrame(t, rw.Reader, "legacy pong", `"kind":"pong"`)
 	}, func(b *TerminalBridge) { bridge = b })
 }
+
+func TestStructuredSessionLivePhaseAndRPCRouting(t *testing.T) {
+	var bridge *TerminalBridge
+	runBridgeSessionTest(t, &stubBackend{}, func(rw *bufio.ReadWriter) {
+		if !expectTextFrame(t, rw.Reader, "initial inventory", `"kind":"inventory"`) {
+			return
+		}
+		agent := "claude"
+		s, err := bridge.OpenTurnSession("sess-att", "launch-att", "claude_stream", proto.NodeTerminalSummary{
+			Local: "term-att", Origin: proto.TerminalOrigin{Kind: "spawn_managed", OwnerSession: "s1", TerminalName: "term-att"},
+			State: proto.TerminalLiveState{State: "live"}, Agent: &agent, AgentStatus: "working", AgentPhase: "working",
+		})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer s.Close()
+		if !expectTextFrame(t, rw.Reader, "open inventory", `"local":"term-att"`, `"agent_phase":"working"`) {
+			return
+		}
+		if err := s.WaitReady(context.Background()); err != nil {
+			t.Error(err)
+			return
+		}
+
+		// Transition live 7-state phase: working -> waiting_approval -> working.
+		s.SetPhase("waiting_approval", "approve bash sk-ant-secret1234567890")
+		if !expectTextFrame(t, rw.Reader, "waiting_approval inventory", `"local":"term-att"`, `"agent_phase":"waiting_approval"`, `"agent_status":"blocked"`) {
+			return
+		}
+		if snap := s.Snapshot(); snap.AgentPhase != "waiting_approval" || snap.AgentStatus != "blocked" {
+			t.Errorf("snapshot phase/status = (%q,%q), want waiting_approval/blocked", snap.AgentPhase, snap.AgentStatus)
+			return
+		}
+
+		// Handle incoming terminal.respond rpc_req directly on live TurnSession.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			cmd := <-s.Commands()
+			if cmd.Type != "turn.respond" || cmd.RequestID != "req-42" || cmd.Decision != "accept" || cmd.Feedback != "go ahead" {
+				t.Errorf("unexpected routed command: %+v", cmd)
+			}
+			_ = s.Ack(TurnAck{MsgID: cmd.MsgID, Disposition: "responded"})
+		}()
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"rpc_req","id":"r1","local":"term-att","scope":"all","command":{"method":"terminal.respond","request_id":"req-42","decision":"accept","feedback":"go ahead"}}`))
+		if !expectTextFrame(t, rw.Reader, "rpc_resp responded", `"kind":"rpc_resp"`, `"id":"r1"`, `"outcome":"responded"`, `"request_id":"req-42"`) {
+			return
+		}
+		<-done
+
+		// Invalid terminal.respond returns 400 without stalling.
+		writeServerFrame(rw, wsOpText, []byte(`{"kind":"rpc_req","id":"r2","local":"term-att","scope":"all","command":{"method":"terminal.respond","request_id":"req-42"}}`))
+		expectTextFrame(t, rw.Reader, "rpc_resp invalid", `"kind":"rpc_resp"`, `"id":"r2"`, `"status":400`)
+	}, func(b *TerminalBridge) { bridge = b })
+}

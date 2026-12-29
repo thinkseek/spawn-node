@@ -72,6 +72,7 @@ type TurnSession struct {
 	commands chan TurnCommand
 	ready    chan struct{}
 	once     sync.Once
+	rpcWait  sync.Map // msgID -> chan TurnAck
 
 	ringMu     sync.Mutex
 	ring       []string
@@ -185,15 +186,58 @@ func (s *TurnSession) ringText() string {
 	return strings.Join(s.ring, "\n")
 }
 
+// SummarySnapshot returns a race-free copy of the session's live inventory summary.
+func (s *TurnSession) SummarySnapshot() proto.NodeTerminalSummary {
+	s.ringMu.Lock()
+	sum := s.summary
+	s.ringMu.Unlock()
+	return sum
+}
+
+// SetPhase updates the live 7-state AgentPhase, compatible legacy agent_status,
+// and redacted activity on the session, triggering an inventory push on change.
+func (s *TurnSession) SetPhase(phase, activity string) {
+	if s == nil || !proto.ValidAgentPhase(phase) {
+		return
+	}
+	status := proto.AgentPhaseCompatStatus(phase)
+	var actPtr *string
+	if clean := proto.SanitizeActivity(RedactString(activity)); clean != "" {
+		actPtr = &clean
+	}
+	s.ringMu.Lock()
+	prevPhase, prevStatus := s.summary.AgentPhase, s.summary.AgentStatus
+	prevAct := ""
+	if s.summary.CurrentActivity != nil {
+		prevAct = *s.summary.CurrentActivity
+	}
+	nextAct := ""
+	if actPtr != nil {
+		nextAct = *actPtr
+	} else if phase == prevPhase {
+		actPtr = s.summary.CurrentActivity
+		nextAct = prevAct
+	}
+	s.summary.AgentPhase = phase
+	s.summary.AgentStatus = status
+	s.summary.CurrentActivity = actPtr
+	changed := phase != prevPhase || status != prevStatus || nextAct != prevAct
+	s.ringMu.Unlock()
+	if changed && s.bridge != nil {
+		s.bridge.RefreshInventory()
+	}
+}
+
 // Snapshot builds a clean raw snapshot from the ring buffer.
 func (s *TurnSession) Snapshot() *proto.RemoteRawSnapshot {
 	txt := s.ringText()
+	sum := s.SummarySnapshot()
 	how := "turn-ring"
-	status := s.summary.AgentStatus
+	status := sum.AgentStatus
 	if status == "" {
 		status = "working"
 	}
-	cols, rows := s.summary.Cols, s.summary.Rows
+	cols, rows := sum.Cols, sum.Rows
 	if cols == 0 {
 		cols = 80
 	}
@@ -201,17 +245,68 @@ func (s *TurnSession) Snapshot() *proto.RemoteRawSnapshot {
 		rows = 24
 	}
 	return &proto.RemoteRawSnapshot{
-		Local:       s.summary.Local,
-		Origin:      s.summary.Origin,
-		State:       proto.TerminalLiveState{State: "live", PID: s.summary.State.PID},
+		Local:       sum.Local,
+		Origin:      sum.Origin,
+		State:       proto.TerminalLiveState{State: "live", PID: sum.State.PID},
 		Cols:        cols,
 		Rows:        rows,
 		RawText:     &txt,
 		How:         &how,
 		Complete:    false,
-		Agent:       s.summary.Agent,
+		Agent:       sum.Agent,
 		AgentStatus: status,
-		Turn:        s.summary.Turn,
+		AgentPhase:  sum.AgentPhase,
+		Turn:        sum.Turn,
+	}
+}
+
+// DispatchRPC routes bridge terminal RPCs (terminal.respond, terminal.send,
+// terminal.interrupt) directly to a live structured TurnSession and waits for
+// its TurnAck.
+func (s *TurnSession) DispatchRPC(ctx context.Context, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	sum := s.SummarySnapshot()
+	msgID := "rpc-" + rand.Text()[:16]
+	tc := TurnCommand{SessionID: s.id, MsgID: msgID}
+	switch cmd.Method {
+	case "terminal.respond":
+		reqID := strings.TrimSpace(cmd.RequestID)
+		dec := strings.TrimSpace(cmd.Decision)
+		if reqID == "" || dec == "" || !proto.ValidRuntimeID(reqID) || strings.ContainsRune(dec+cmd.Feedback, 0) {
+			return nil, &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: "terminal.respond on structured session requires valid request_id and decision"}
+		}
+		tc.Type, tc.RequestID, tc.Decision, tc.Feedback = "turn.respond", reqID, dec, cmd.Feedback
+	case "terminal.send":
+		if strings.TrimSpace(cmd.Text) == "" || strings.ContainsRune(cmd.Text, 0) {
+			return nil, &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: "terminal.send requires non-empty text without NUL"}
+		}
+		tc.Type, tc.Text = "turn.steer", cmd.Text
+	case "terminal.interrupt":
+		tc.Type, tc.Reason = "turn.interrupt", "interrupted from bridge"
+	default:
+		return nil, &proto.BridgeRpcError{Status: 409, Kind: "unsupported_method", Message: "structured session supports terminal.send, terminal.interrupt, and terminal.respond"}
+	}
+	ch := make(chan TurnAck, 1)
+	s.rpcWait.Store(msgID, ch)
+	defer s.rpcWait.Delete(msgID)
+	select {
+	case s.commands <- tc:
+	default:
+		return nil, &proto.BridgeRpcError{Status: 503, Kind: "busy", Message: "structured session command queue full"}
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	select {
+	case ack := <-ch:
+		if ack.Disposition == "rejected" {
+			msg := "command rejected"
+			if ack.Reason != nil && strings.TrimSpace(*ack.Reason) != "" {
+				msg = *ack.Reason
+			}
+			return nil, &proto.BridgeRpcError{Status: 409, Kind: "rejected", Message: msg}
+		}
+		return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: sum.Local, RequestID: cmd.RequestID, Outcome: ack.Disposition}, nil
+	case <-waitCtx.Done():
+		return nil, &proto.BridgeRpcError{Status: 504, Kind: "timeout", Message: "timed out waiting for structured session ack"}
 	}
 }
 
@@ -260,7 +355,19 @@ func (s *TurnSession) Item(e TurnItemEvent) error {
 	return s.bridge.active.Load().sendJSON(map[string]any{"type": "turn.item", "session_id": s.id, "turn_id": e.TurnID, "seq": e.Seq, "ts_ms": e.TsMs, "item": e.Item})
 }
 
-func (s *TurnSession) Ack(a TurnAck) error { return s.bridge.active.Load().ack(s.id, a) }
+func (s *TurnSession) Ack(a TurnAck) error {
+	if ch, ok := s.rpcWait.LoadAndDelete(a.MsgID); ok {
+		select {
+		case ch.(chan TurnAck) <- a:
+		default:
+		}
+		return nil
+	}
+	if s.bridge == nil {
+		return nil
+	}
+	return s.bridge.active.Load().ack(s.id, a)
+}
 func (r *bridgeSession) ack(id string, a TurnAck) error {
 	return r.sendJSON(map[string]any{"type": "turn.ack", "session_id": id, "msg_id": a.MsgID, "disposition": a.Disposition, "reason": a.Reason})
 }

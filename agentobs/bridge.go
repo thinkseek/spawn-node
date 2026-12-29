@@ -353,7 +353,15 @@ func (s *bridgeSession) refreshInventory(ctx context.Context, force, init bool) 
 		if v, ok := s.b.sessions.Load(t.Labels["spawn_owner"]); ok && t.State.State == "live" {
 			job := v.(*TurnSession)
 			if job.launch == t.Labels["spawn_launch"] {
+				sum := job.SummarySnapshot()
 				list[i].StructuredDriver, list[i].DriverKind = true, job.driver
+				if sum.AgentPhase != "" {
+					list[i].AgentPhase = sum.AgentPhase
+					list[i].AgentStatus = sum.AgentStatus
+				}
+				if sum.CurrentActivity != nil {
+					list[i].CurrentActivity = sum.CurrentActivity
+				}
 				ready = append(ready, job)
 				matched[job] = true
 			}
@@ -365,10 +373,10 @@ func (s *bridgeSession) refreshInventory(ctx context.Context, force, init bool) 
 	// spawn-node-gateway runtime.rs binding(t).
 	s.b.sessions.Range(func(_, v any) bool {
 		job := v.(*TurnSession)
-		if matched[job] || job.summary.Local == "" {
+		sum := job.SummarySnapshot()
+		if matched[job] || sum.Local == "" {
 			return true
 		}
-		sum := job.summary
 		sum.StructuredDriver = true
 		sum.DriverKind = job.driver
 		sum.State = proto.TerminalLiveState{State: "live", PID: sum.State.PID}
@@ -460,7 +468,18 @@ func (s *bridgeSession) handleFrame(ctx context.Context, f proto.BridgeFrame) {
 				s.sendJSON(proto.BridgeFrame{Kind: "rpc_resp", ID: f.ID, Error: &proto.BridgeRpcError{Status: 400, Kind: "invalid_params", Message: "invalid rpc request"}})
 				return
 			}
-			res, rpcErr := s.b.cfg.Backend.Rpc(ctx, f.Local, f.Scope, *f.Command)
+			var (
+				res    *proto.BridgeRpcResult
+				rpcErr *proto.BridgeRpcError
+			)
+			if !isEnsure {
+				if sess := s.b.sessionByLocal(f.Local); sess != nil {
+					res, rpcErr = sess.DispatchRPC(ctx, *f.Command)
+					s.sendJSON(proto.BridgeFrame{Kind: "rpc_resp", ID: f.ID, Result: res, Error: rpcErr})
+					return
+				}
+			}
+			res, rpcErr = s.b.cfg.Backend.Rpc(ctx, f.Local, f.Scope, *f.Command)
 			if isEnsure && rpcErr == nil {
 				invCtx, cancel := context.WithTimeout(ctx, defaultBridgeInitInvTimeout)
 				_ = s.refreshInventory(invCtx, true, false)
