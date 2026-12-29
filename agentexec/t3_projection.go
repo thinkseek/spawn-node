@@ -120,6 +120,21 @@ func normalizeT3EntryStatus(e *t3ThreadEntry) {
 	e.Status = "idle"
 }
 
+func extractT3PendingRequestKind(raw json.RawMessage) string {
+	if jsonRawIsNull(raw) {
+		return ""
+	}
+	var obj struct {
+		Kind        string `json:"kind"`
+		RequestKind string `json:"requestKind"`
+		Type        string `json:"type"`
+	}
+	if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	return strings.TrimSpace(t3FirstNonEmpty(obj.Kind, obj.RequestKind, obj.Type))
+}
+
 func (w t3ShellThreadWire) toEntry() t3ThreadEntry {
 	prov := w.ProviderInstanceID
 	model := ""
@@ -130,6 +145,7 @@ func (w t3ShellThreadWire) toEntry() t3ThreadEntry {
 		model = w.ModelSelection.Model
 	}
 	waiting := !jsonRawIsNull(w.PendingRuntimeRequest)
+	pendingKind := extractT3PendingRequestKind(w.PendingRuntimeRequest)
 	activeRunID := derefStr(w.ActiveRunID)
 	activeStarted := derefStr(w.ActivityRunStartedAt)
 	if activeStarted == "" && activeRunID != "" {
@@ -160,6 +176,7 @@ func (w t3ShellThreadWire) toEntry() t3ThreadEntry {
 		ActiveRunStartedAt:     activeStarted,
 		LastError:              derefStr(w.LastError),
 		WaitingForInput:        waiting,
+		PendingRequestKind:     pendingKind,
 		Settled:                w.SettledAt != nil && *w.SettledAt != "",
 		Archived:               (w.ArchivedAt != nil && *w.ArchivedAt != "") || (w.DeletedAt != nil && *w.DeletedAt != ""),
 		ItemCount:              w.ItemCount,

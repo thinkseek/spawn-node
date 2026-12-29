@@ -436,6 +436,9 @@ func (c *t3WSClient) parseThreadProjectionSnapshotLocked(raw json.RawMessage, th
 	for _, rr := range proj.RuntimeRequests {
 		if (rr.Status == "pending" || rr.Status == "") && len(pending) < 16 {
 			entry.WaitingForInput = true
+			if entry.PendingRequestKind == "" && strings.TrimSpace(rr.Kind) != "" {
+				entry.PendingRequestKind = strings.TrimSpace(rr.Kind)
+			}
 			pending = append(pending, t3PendingRequest{ID: rr.ID, Kind: rr.Kind, Prompt: t3Scrub(rr.Prompt, 2048)})
 		}
 	}

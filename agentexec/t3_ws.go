@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/proto"
 	"io"
 	"net"
 	"net/http"
@@ -443,6 +444,7 @@ func applyT3ThreadPatch(cur *t3ThreadEntry, patch map[string]json.RawMessage, lo
 	}
 	if raw, ok := patch["pendingRuntimeRequest"]; ok {
 		cur.WaitingForInput = !jsonRawIsNull(raw)
+		cur.PendingRequestKind = extractT3PendingRequestKind(raw)
 	}
 	t3PatchVal(patch, "itemCount", func(v int) { cur.ItemCount = v })
 	if _, ok := patch["settledAt"]; ok {
@@ -521,20 +523,23 @@ func (c *t3WSClient) applyShellEvent(eventType string, payload json.RawMessage) 
 			cur.ActiveRunID, cur.ActivityRunStatus = "", ""
 			delete(c.activeRuns, e.ThreadID)
 		}
-		cur.WaitingForInput, cur.Status = false, "failed"
+		cur.WaitingForInput, cur.PendingRequestKind, cur.Status = false, "", "failed"
 		normalizeT3EntryStatus(&cur)
 	case lo == "run.completed" || lo == "run.stopped" || lo == "run.interrupted" || lo == "run.cancelled" || lo == "thread.stopped":
 		if e.RunID == "" || cur.ActiveRunID == "" || cur.ActiveRunID == e.RunID {
 			cur.ActiveRunID, cur.ActivityRunStatus = "", ""
 			delete(c.activeRuns, e.ThreadID)
 		}
-		cur.WaitingForInput, cur.Status = false, "idle"
+		cur.WaitingForInput, cur.PendingRequestKind, cur.Status = false, "", "idle"
 		normalizeT3EntryStatus(&cur)
 	case strings.Contains(lo, "runtime-request") && strings.Contains(lo, "responded"):
-		cur.WaitingForInput = false
+		cur.WaitingForInput, cur.PendingRequestKind = false, ""
 		normalizeT3EntryStatus(&cur)
 	case strings.Contains(lo, "runtime-request"):
 		cur.WaitingForInput, cur.Status = true, "waiting"
+		if kind := extractT3PendingRequestKind(payload); kind != "" {
+			cur.PendingRequestKind = kind
+		}
 	}
 	if e.Title != "" && !subItem {
 		cur.Title = e.Title
@@ -711,7 +716,7 @@ func (c *t3WSClient) StopThreadWithOptions(ctx context.Context, threadID string,
 	}
 	return stopErr
 }
-func (c *t3WSClient) RespondRuntimeRequest(ctx context.Context, threadID, requestID, decision, feedback string, answers map[string]string) (string, error) {
+func (c *t3WSClient) RespondRuntimeRequest(ctx context.Context, threadID, requestID, decision, feedback string, answers map[string]proto.RespondAnswerValue) (string, error) {
 	if decision == "dismiss" && len(answers) == 0 {
 		cmd := map[string]any{"type": "thread.user-input.dismiss", "commandId": t3RandomID("cmd:spawn:"), "threadId": threadID, "requestId": requestID}
 		if _, err := c.call(ctx, "orchestration.dispatchCommand", cmd); err != nil {
@@ -727,7 +732,11 @@ func (c *t3WSClient) RespondRuntimeRequest(ctx context.Context, threadID, reques
 		cmd["feedback"] = feedback
 	}
 	if len(answers) > 0 {
-		cmd["answers"] = answers
+		wireAnswers := make(map[string]any, len(answers))
+		for k, v := range answers {
+			wireAnswers[k] = v.WireValue()
+		}
+		cmd["answers"] = wireAnswers
 	}
 	if _, err := c.call(ctx, "orchestration.dispatchCommand", cmd); err != nil {
 		return "", err

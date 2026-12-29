@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentbackend"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -409,9 +410,20 @@ func TestT3WSAdapterDiscoveryProjectionSendAndInterrupt(t *testing.T) {
 	if res, rpcE := be.Rpc(ctx, activeLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{
 		Method:    "terminal.respond",
 		RequestID: "req-2",
-		Answers:   map[string]string{"q1": "Yes"},
+		Answers: map[string]proto.RespondAnswerValue{
+			"q1": proto.SingleAnswer("Yes"),
+			"q2": proto.MultiAnswer([]string{"opt-a", "opt-b"}),
+		},
 	}); rpcE != nil || res == nil || res.Outcome != "responded" {
 		t.Fatalf("terminal.respond user_input failed: res=%+v err=%+v", res, rpcE)
+	}
+
+	if _, rpcE := be.Rpc(ctx, activeLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{
+		Method:    "terminal.respond",
+		RequestID: "req-bad",
+		Answers:   map[string]proto.RespondAnswerValue{"q1": proto.SingleAnswer("bad\x00val")},
+	}); rpcE == nil || rpcE.Status != 400 {
+		t.Fatalf("expected 400 invalid_params on NUL answer, got %+v", rpcE)
 	}
 
 	if res, rpcE := be.Rpc(ctx, activeLocal, proto.BridgeScopeAll, proto.BridgeRpcCommand{
@@ -445,6 +457,13 @@ func TestT3WSAdapterDiscoveryProjectionSendAndInterrupt(t *testing.T) {
 	}
 	if srv.commands[3]["type"] != "runtime-request.respond" || srv.commands[3]["requestId"] != "req-2" {
 		t.Fatalf("cmd[3] = %+v, want runtime-request.respond user_input", srv.commands[3])
+	}
+	ansMap, _ := srv.commands[3]["answers"].(map[string]any)
+	if ansMap == nil || ansMap["q1"] != "Yes" {
+		t.Fatalf("cmd[3].answers.q1 = %#v, want string Yes", ansMap)
+	}
+	if q2, ok := ansMap["q2"].([]any); !ok || len(q2) != 2 || q2[0] != "opt-a" || q2[1] != "opt-b" {
+		t.Fatalf("cmd[3].answers.q2 = %#v, want [opt-a opt-b]", ansMap["q2"])
 	}
 	if srv.commands[4]["type"] != "thread.user-input.dismiss" || srv.commands[4]["requestId"] != "req-2" {
 		t.Fatalf("cmd[4] = %+v, want thread.user-input.dismiss", srv.commands[4])
@@ -1048,5 +1067,51 @@ func TestT3SnapshotCompactionLadderAndBridgeFrameLimit(t *testing.T) {
 	}
 	if len(frameRaw) > proto.MaxBridgeWSPayload {
 		t.Fatalf("full snapshot_resp BridgeFrame len=%d exceeds 256 KiB cap (%d)", len(frameRaw), proto.MaxBridgeWSPayload)
+	}
+}
+
+func TestSevenStateAgentPhaseDerivation(t *testing.T) {
+	t3Cases := []struct {
+		name string
+		th   t3ThreadEntry
+		want agentbackend.AgentPhase
+	}{
+		{"approval", t3ThreadEntry{WaitingForInput: true, PendingRequestKind: "command_execution_approval"}, agentbackend.PhaseWaitingApproval},
+		{"user_input", t3ThreadEntry{WaitingForInput: true, PendingRequestKind: "user_input"}, agentbackend.PhaseWaitingInput},
+		{"rate_limit", t3ThreadEntry{Status: "failed", LastError: "HTTP 429 quota_exhausted"}, agentbackend.PhaseRateLimited},
+		{"error", t3ThreadEntry{Status: "failed", LastError: "connection refused"}, agentbackend.PhaseError},
+		{"working", t3ThreadEntry{ActiveRunID: "run-1", Status: "running"}, agentbackend.PhaseWorking},
+		{"idle", t3ThreadEntry{Status: "idle"}, agentbackend.PhaseIdle},
+	}
+	for _, tc := range t3Cases {
+		ph, st, _ := t3EntryToAgentPhase(tc.th)
+		if ph != tc.want || st != ph.CompatLegacyStatus() {
+			t.Errorf("t3 %s: got (%q,%q), want (%q,%q)", tc.name, ph, st, tc.want, tc.want.CompatLegacyStatus())
+		}
+	}
+
+	termCases := []struct {
+		name string
+		in   statusInput
+		want agentbackend.AgentPhase
+	}{
+		{"dead", statusInput{Alive: false}, agentbackend.PhaseUnknown},
+		{"osc_approval", statusInput{Alive: true, OSC: &herdrOscRaw{State: "needs_approval", Msg: "allow bash"}}, agentbackend.PhaseWaitingApproval},
+		{"osc_input", statusInput{Alive: true, OSC: &herdrOscRaw{State: "input", Msg: "answer"}}, agentbackend.PhaseWaitingInput},
+		{"codex_approval", statusInput{Alive: true, KnownAgent: "codex", ReadAgentTail: func(string, string) string {
+			return `{"type":"event_msg","payload":{"type":"exec_approval_request"}}`
+		}}, agentbackend.PhaseWaitingApproval},
+		{"codex_input", statusInput{Alive: true, KnownAgent: "codex", ReadAgentTail: func(string, string) string {
+			return `{"type":"event_msg","payload":{"type":"request_user_input"}}`
+		}}, agentbackend.PhaseWaitingInput},
+		{"screen_429", statusInput{Alive: true, ScreenText: "API Error: 429 too many requests"}, agentbackend.PhaseRateLimited},
+		{"screen_500", statusInput{Alive: true, ScreenText: "API Error: 500 internal_server_error"}, agentbackend.PhaseError},
+		{"cli_update", statusInput{Alive: true, ScreenText: "Update available\nEnter continue · Esc skip"}, agentbackend.PhaseWaitingInput},
+	}
+	for _, tc := range termCases {
+		_, ph, st, _ := deriveTerminalPhaseAndActivity(tc.in)
+		if ph != tc.want || st != ph.CompatLegacyStatus() {
+			t.Errorf("term %s: got (%q,%q), want (%q,%q)", tc.name, ph, st, tc.want, tc.want.CompatLegacyStatus())
+		}
 	}
 }

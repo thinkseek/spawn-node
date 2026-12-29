@@ -168,10 +168,14 @@ func (b *ObserveBackend) processSummary(p HostProcess, t hostTurn) proto.NodeTer
 			labels = map[string]string{carrierLabelKey: "t3_code", sourceLabelKey: t.source, t3ThreadLabelKey: t.id}
 		}
 	}
+	phase := map[string]string{"working": "working", "blocked": "waiting_input", "idle": "idle"}[t.status]
+	if phase == "" {
+		phase = "unknown"
+	}
 	return proto.NodeTerminalSummary{
 		Local: local, Origin: proto.TerminalOrigin{Kind: "external"}, State: liveStateFromFields(true, int(p.PID), nil, nil, ""),
 		Title: title, Argv: []string{}, Labels: labels,
-		Cols: 120, Rows: 40, Agent: &agent, AgentStatus: t.status, CurrentActivity: activityPtr(activity),
+		Cols: 120, Rows: 40, Agent: &agent, AgentStatus: t.status, AgentPhase: phase, CurrentActivity: activityPtr(activity),
 	}
 }
 
@@ -180,7 +184,7 @@ func (b *ObserveBackend) processSummary(p HostProcess, t hostTurn) proto.NodeTer
 func snapshotProc(s proto.NodeTerminalSummary) *proto.RemoteRawSnapshot {
 	txt := s.Title + "\n" + s.Labels[sourceLabelKey] + " · " + s.AgentStatus + " · 只读"
 	return &proto.RemoteRawSnapshot{Local: s.Local, Origin: s.Origin, State: s.State, Cols: s.Cols, Rows: s.Rows,
-		Title: &s.Title, RawText: &txt, How: ptrStr("process"), Complete: false, Agent: s.Agent, AgentStatus: s.AgentStatus}
+		Title: &s.Title, RawText: &txt, How: ptrStr("process"), Complete: false, Agent: s.Agent, AgentStatus: s.AgentStatus, AgentPhase: s.AgentPhase}
 }
 
 func hostProcessSource(agent string, fromT3, headless bool) string {

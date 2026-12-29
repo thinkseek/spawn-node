@@ -206,3 +206,70 @@ func TestScreenPreviewSanitizeAndWire(t *testing.T) {
 		t.Fatalf("decoded screen_preview = %#v, want %#v", dec.Terminals[0].ScreenPreview, wantWire)
 	}
 }
+
+func TestRespondAnswerValueAndAgentPhaseWire(t *testing.T) {
+	// Untyped string and []string wire parity with Rust RespondAnswerValue.
+	raw := `{"method":"terminal.respond","request_id":"req-1","answers":{"q_single":"yes","q_multi":["alpha","beta"]}}`
+	var cmd BridgeRpcCommand
+	if err := json.Unmarshal([]byte(raw), &cmd); err != nil {
+		t.Fatalf("unmarshal respond_request: %v", err)
+	}
+	if cmd.Answers["q_single"].IsMulti() || cmd.Answers["q_single"].Single() != "yes" {
+		t.Fatalf("q_single = %+v, want single 'yes'", cmd.Answers["q_single"])
+	}
+	if !cmd.Answers["q_multi"].IsMulti() || !slices.Equal(cmd.Answers["q_multi"].Multi(), []string{"alpha", "beta"}) {
+		t.Fatalf("q_multi = %+v, want multi [alpha beta]", cmd.Answers["q_multi"])
+	}
+	reEnc, err := json.Marshal(cmd)
+	if err != nil {
+		t.Fatalf("marshal respond_request: %v", err)
+	}
+	if !strings.Contains(string(reEnc), `"q_single":"yes"`) || !strings.Contains(string(reEnc), `"q_multi":["alpha","beta"]`) {
+		t.Fatalf("re-encoded JSON mismatch: %s", reEnc)
+	}
+	for _, bad := range []string{`{"answers":{"q":123}}`, `{"answers":{"q":null}}`, `{"answers":{"q":{}}}`} {
+		var tmp BridgeRpcCommand
+		if json.Unmarshal([]byte(bad), &tmp) == nil {
+			t.Fatalf("expected unmarshal error for %s", bad)
+		}
+	}
+
+	// Validation bounds parity with Rust (<=32 items, <=4096 runes, zero NUL).
+	if err := ValidateRespondAnswers(map[string]RespondAnswerValue{
+		"ok_items": MultiAnswer(slices.Repeat([]string{"x"}, MaxRespondAnswerItems)),
+		"ok_chars": SingleAnswer(strings.Repeat("a", MaxRespondAnswerChars)),
+	}); err != nil {
+		t.Fatalf("valid boundary answers failed: %v", err)
+	}
+	for name, bad := range map[string]map[string]RespondAnswerValue{
+		"too_many_items": {"q": MultiAnswer(slices.Repeat([]string{"x"}, MaxRespondAnswerItems+1))},
+		"too_many_chars": {"q": SingleAnswer(strings.Repeat("a", MaxRespondAnswerChars+1))},
+		"multi_chars":    {"q": MultiAnswer([]string{strings.Repeat("a", MaxRespondAnswerChars/2+1), strings.Repeat("b", MaxRespondAnswerChars/2)})},
+		"nul_key":        {"bad\x00k": SingleAnswer("ok")},
+		"nul_single":     {"q": SingleAnswer("a\x00b")},
+		"nul_multi":      {"q": MultiAnswer([]string{"ok", "bad\x00"})},
+	} {
+		if err := ValidateRespondAnswers(bad); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+
+	// AgentPhase wire round-trip, invalid phase drop, and legacy status derivation.
+	inv, err := EncodeInventoryFrame(9, []NodeTerminalSummary{
+		{Local: "t1", Origin: TerminalOrigin{Kind: "external"}, State: TerminalLiveState{State: "live"}, AgentPhase: "waiting_approval"},
+		{Local: "t2", Origin: TerminalOrigin{Kind: "external"}, State: TerminalLiveState{State: "live"}, AgentPhase: "bogus_phase"},
+	})
+	if err != nil {
+		t.Fatalf("EncodeInventoryFrame: %v", err)
+	}
+	var dec struct{ Terminals []NodeTerminalSummary }
+	if err := json.Unmarshal(inv, &dec); err != nil {
+		t.Fatal(err)
+	}
+	if dec.Terminals[0].AgentPhase != "waiting_approval" || dec.Terminals[0].AgentStatus != "blocked" {
+		t.Fatalf("t1 = %+v, want waiting_approval/blocked", dec.Terminals[0])
+	}
+	if dec.Terminals[1].AgentPhase != "" || dec.Terminals[1].AgentStatus != "unknown" {
+		t.Fatalf("t2 = %+v, want empty phase + unknown status", dec.Terminals[1])
+	}
+}

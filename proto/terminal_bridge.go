@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha1"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -145,6 +147,7 @@ type NodeTerminalSummary struct {
 	Rows             uint16            `json:"rows"`
 	Agent            *string           `json:"agent,omitempty"`
 	AgentStatus      string            `json:"agent_status"`
+	AgentPhase       string            `json:"agent_phase,omitempty"`
 	CurrentActivity  *string           `json:"current_activity,omitempty"`
 	ScreenPreview    []string          `json:"screen_preview,omitempty"`
 	Turn             uint64            `json:"turn"`
@@ -166,24 +169,156 @@ type RemoteRawSnapshot struct {
 	OscStatus   *BridgeOscStatus  `json:"osc_status,omitempty"`
 	Agent       *string           `json:"agent,omitempty"`
 	AgentStatus string            `json:"agent_status"`
+	AgentPhase  string            `json:"agent_phase,omitempty"`
 	Turn        uint64            `json:"turn"`
 	T3JSON      *string           `json:"t3_json,omitempty"`
 }
 
+const (
+	MaxRespondAnswerItems = 32
+	MaxRespondAnswerChars = 4096
+	MaxRespondAnswerBytes = MaxRespondAnswerChars * 4
+)
+
+// RespondAnswerValue mirrors Rust RespondAnswerValue (untagged string | []string)
+// for backwards-compatible single-select and typed multi-select question answers.
+type RespondAnswerValue struct {
+	single  string
+	multi   []string
+	isMulti bool
+}
+
+func SingleAnswer(s string) RespondAnswerValue { return RespondAnswerValue{single: s} }
+func MultiAnswer(xs []string) RespondAnswerValue {
+	cp := make([]string, len(xs))
+	copy(cp, xs)
+	return RespondAnswerValue{multi: cp, isMulti: true}
+}
+
+func (v RespondAnswerValue) IsMulti() bool   { return v.isMulti }
+func (v RespondAnswerValue) Single() string  { return v.single }
+func (v RespondAnswerValue) Multi() []string { return v.multi }
+func (v RespondAnswerValue) WireValue() any {
+	if v.isMulti {
+		if v.multi == nil {
+			return []string{}
+		}
+		return v.multi
+	}
+	return v.single
+}
+
+func (v RespondAnswerValue) Valid() bool {
+	if !v.isMulti {
+		return !strings.ContainsRune(v.single, 0) &&
+			len(v.single) <= MaxRespondAnswerBytes &&
+			utf8.RuneCountInString(v.single) <= MaxRespondAnswerChars
+	}
+	if len(v.multi) > MaxRespondAnswerItems {
+		return false
+	}
+	totalBytes, totalRunes := 0, 0
+	for _, s := range v.multi {
+		if strings.ContainsRune(s, 0) {
+			return false
+		}
+		totalBytes += len(s)
+		totalRunes += utf8.RuneCountInString(s)
+		if totalBytes > MaxRespondAnswerBytes || totalRunes > MaxRespondAnswerChars {
+			return false
+		}
+	}
+	return true
+}
+
+func (v RespondAnswerValue) MarshalJSON() ([]byte, error) {
+	if v.isMulti {
+		if v.multi == nil {
+			return []byte("[]"), nil
+		}
+		return json.Marshal(v.multi)
+	}
+	return json.Marshal(v.single)
+}
+
+func (v *RespondAnswerValue) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return errors.New("empty answer value")
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*v = RespondAnswerValue{single: s}
+		return nil
+	case '[':
+		var xs []string
+		if err := json.Unmarshal(trimmed, &xs); err != nil {
+			return err
+		}
+		if xs == nil {
+			xs = []string{}
+		}
+		*v = RespondAnswerValue{multi: xs, isMulti: true}
+		return nil
+	default:
+		return errors.New("answer value must be a JSON string or array of strings")
+	}
+}
+
+func ValidateRespondAnswers(answers map[string]RespondAnswerValue) error {
+	for k, v := range answers {
+		if k == "" || strings.ContainsRune(k, 0) || len(k) > 256 {
+			return fmt.Errorf("invalid answer key %q", k)
+		}
+		if !v.Valid() {
+			return fmt.Errorf("answer %q exceeds bounds or contains NUL", k)
+		}
+	}
+	return nil
+}
+
+// ValidAgentPhase reports whether phase is one of the closed 7-state AgentPhase wire values.
+func ValidAgentPhase(phase string) bool {
+	switch phase {
+	case "working", "waiting_input", "waiting_approval", "rate_limited", "idle", "error", "unknown":
+		return true
+	default:
+		return false
+	}
+}
+
+// AgentPhaseCompatStatus maps the closed 7-state AgentPhase to legacy 4-state agent_status.
+func AgentPhaseCompatStatus(phase string) string {
+	switch phase {
+	case "working":
+		return "working"
+	case "waiting_input", "waiting_approval", "rate_limited", "error":
+		return "blocked"
+	case "idle":
+		return "idle"
+	default:
+		return "unknown"
+	}
+}
+
 type BridgeRpcCommand struct {
-	Method         string            `json:"method"`
-	Text           string            `json:"text,omitempty"`
-	Force          bool              `json:"force,omitempty"`
-	OnlyIf         *string           `json:"only_if,omitempty"`
-	WaitTimeoutMs  *uint64           `json:"wait_timeout_ms,omitempty"`
-	Keys           []string          `json:"keys,omitempty"`
-	TimeoutMs      *uint64           `json:"timeout_ms,omitempty"`
-	AfterTurn      *uint64           `json:"after_turn,omitempty"`
-	OutputContains *string           `json:"output_contains,omitempty"`
-	RequestID      string            `json:"request_id,omitempty"`
-	Decision       string            `json:"decision,omitempty"`
-	Feedback       string            `json:"feedback,omitempty"`
-	Answers        map[string]string `json:"answers,omitempty"`
+	Method         string                        `json:"method"`
+	Text           string                        `json:"text,omitempty"`
+	Force          bool                          `json:"force,omitempty"`
+	OnlyIf         *string                       `json:"only_if,omitempty"`
+	WaitTimeoutMs  *uint64                       `json:"wait_timeout_ms,omitempty"`
+	Keys           []string                      `json:"keys,omitempty"`
+	TimeoutMs      *uint64                       `json:"timeout_ms,omitempty"`
+	AfterTurn      *uint64                       `json:"after_turn,omitempty"`
+	OutputContains *string                       `json:"output_contains,omitempty"`
+	RequestID      string                        `json:"request_id,omitempty"`
+	Decision       string                        `json:"decision,omitempty"`
+	Feedback       string                        `json:"feedback,omitempty"`
+	Answers        map[string]RespondAnswerValue `json:"answers,omitempty"`
 }
 
 type BridgeRpcResult struct {
@@ -248,8 +383,15 @@ func EncodeInventoryFrame(seq uint64, terminals []NodeTerminalSummary) ([]byte, 
 		if t.Labels == nil {
 			t.Labels = map[string]string{}
 		}
+		if t.AgentPhase != "" && !ValidAgentPhase(t.AgentPhase) {
+			t.AgentPhase = ""
+		}
 		if t.AgentStatus == "" {
-			t.AgentStatus = "unknown"
+			if t.AgentPhase != "" {
+				t.AgentStatus = AgentPhaseCompatStatus(t.AgentPhase)
+			} else {
+				t.AgentStatus = "unknown"
+			}
 		}
 		if t.CurrentActivity != nil {
 			clean := SanitizeActivity(*t.CurrentActivity)

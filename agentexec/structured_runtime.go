@@ -129,6 +129,7 @@ func (j *Job) structuredSummary(pid int) proto.NodeTerminalSummary {
 		Rows:             24,
 		Agent:            &agent,
 		AgentStatus:      "working",
+		AgentPhase:       "working",
 		StructuredDriver: true,
 		DriverKind:       j.in.DriverKind,
 	}
