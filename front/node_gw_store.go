@@ -477,29 +477,49 @@ func ResolveArtifactPath(casDir, artifactsDir, hexStr string) (string, bool) {
 	return "", false
 }
 
-// openRegularPathNoFollow opens path by walking every component through
-// held *os.Root descriptors with O_NOFOLLOW/O_NONBLOCK and inode checks, then
-// verifies the opened fd itself is a regular file. No path string is re-opened
-// after verification.
-func openRegularPathNoFollow(path string) (*os.File, error) {
+// artifactPathRoot splits path into the configured store directory to open as
+// an os.Root and the relative components to walk inside it without following
+// symlinks. Store-layout paths are rooted at their cas/artifacts directory so
+// symlinked system ancestors (e.g. /tmp -> /private/tmp, /var, /home) work
+// while every component inside the store is still checked with O_NOFOLLOW.
+func artifactPathRoot(path string) (string, []string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	vol := filepath.VolumeName(abs)
-	root := vol + string(filepath.Separator)
 	rest := strings.TrimPrefix(abs[len(vol):], string(filepath.Separator))
 	if rest == "" {
-		return nil, cas.ErrNotPlain
+		return "", nil, cas.ErrNotPlain
 	}
 	parts := strings.Split(rest, string(filepath.Separator))
-	base := parts[len(parts)-1]
-	dir, err := openPlainDirNoFollow(root, false, parts[:len(parts)-1]...)
+	n := len(parts)
+	if n >= 5 && parts[n-4] == "objects" && parts[n-3] == "sha256" {
+		root := vol + string(filepath.Separator) + filepath.Join(parts[:n-4]...)
+		return root, parts[n-4:], nil
+	}
+	if n >= 4 && parts[n-3] == "sha256" {
+		root := vol + string(filepath.Separator) + filepath.Join(parts[:n-3]...)
+		return root, parts[n-3:], nil
+	}
+	return filepath.Dir(abs), []string{filepath.Base(abs)}, nil
+}
+
+// openRegularPathNoFollow opens path by walking its relative components from
+// the configured store directory through held *os.Root descriptors with
+// O_NOFOLLOW/O_NONBLOCK and inode checks, then verifies the opened fd itself is
+// a regular file. No path string is re-opened after verification.
+func openRegularPathNoFollow(path string) (*os.File, error) {
+	rootDir, parts, err := artifactPathRoot(path)
+	if err != nil || len(parts) == 0 {
+		return nil, cas.ErrNotPlain
+	}
+	dir, err := openPlainDirNoFollow(rootDir, false, parts[:len(parts)-1]...)
 	if err != nil {
 		return nil, err
 	}
 	defer dir.Close()
-	return openRootRegularNoFollow(dir, base)
+	return openRootRegularNoFollow(dir, parts[len(parts)-1])
 }
 
 // openArtifactCandidate opens and verifies one artifact candidate fd directly
@@ -674,7 +694,15 @@ func LoadRegistryManifest(artifactsDir string, nowMs uint64) ([]byte, error) {
 	if artifactsDir == "" {
 		return nil, errManifestMissing
 	}
-	f, err := openRegularPathNoFollow(filepath.Join(artifactsDir, RegistryManifestFile))
+	dir, err := openPlainDirNoFollow(artifactsDir, false)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, cas.ErrNotPlain) {
+			return nil, errManifestMissing
+		}
+		return nil, fmt.Errorf("%w: %v", errManifestInvalid, err)
+	}
+	defer dir.Close()
+	f, err := openRootRegularNoFollow(dir, RegistryManifestFile)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, cas.ErrNotPlain) {
 			return nil, errManifestMissing

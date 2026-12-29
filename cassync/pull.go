@@ -83,7 +83,27 @@ func (c *Client) PullSnapshot(ctx context.Context, lease proto.JobEpoch, snapsho
 	}
 	for _, id := range verifyLocal {
 		if err := c.verifyLocalBlob(id, small.sizes[id]); err != nil {
-			return err
+			if !errors.Is(err, cas.ErrMismatch) {
+				return err
+			}
+			// Corrupt local blob: Store.Read removes a writable mismatch, then
+			// re-fetch the authoritative copy from the hub and re-verify.
+			if _, rerr := c.store.Read(id); rerr != nil && !errors.Is(rerr, cas.ErrMismatch) {
+				return rerr
+			}
+			if c.store.Has(id) {
+				return err
+			}
+			var repair objectSizes
+			if aerr := repair.add(id, small.sizes[id]); aerr != nil {
+				return aerr
+			}
+			if perr := c.pullChunks(ctx, lease, repair); perr != nil {
+				return perr
+			}
+			if verr := c.verifyLocalBlob(id, small.sizes[id]); verr != nil {
+				return verr
+			}
 		}
 	}
 	// Bound the number of index payloads held until their chunks arrive.
@@ -322,18 +342,10 @@ func (c *Client) pullIndexes(ctx context.Context, lease proto.JobEpoch, ids []ca
 		return err
 	}
 
-	repair := func(id cas.Digest, r *resolvedIndex) error {
-		raw, err := c.fetchIndexRaw(ctx, lease, id)
-		if err != nil {
-			return err
-		}
-		idx, err := validateDecoded(id, raw)
-		if err != nil {
-			return err
-		}
+	repairWithIndex := func(id cas.Digest, r *resolvedIndex, raw []byte, idx *cas.ChunkIndex) error {
 		var need objectSizes
 		for _, chunk := range idx.Chunks {
-			if !c.store.Has(chunk.ID) {
+			if !c.validLocalObject(chunk.ID) {
 				if err := need.add(chunk.ID, uint64(chunk.Len)); err != nil {
 					return err
 				}
@@ -350,11 +362,27 @@ func (c *Client) pullIndexes(ctx context.Context, lease proto.JobEpoch, ids []ca
 		r.idx, r.raw, r.fresh = idx, raw, true
 		return nil
 	}
+	repair := func(id cas.Digest, r *resolvedIndex) error {
+		raw, err := c.fetchIndexRaw(ctx, lease, id)
+		if err != nil {
+			return err
+		}
+		idx, err := validateDecoded(id, raw)
+		if err != nil {
+			return err
+		}
+		return repairWithIndex(id, r, raw, idx)
+	}
 	for _, id := range ids {
 		r := resolved[id]
 		if r.fresh {
 			if err := c.store.PutChunkIndex(id, r.raw); err != nil {
-				return fmt.Errorf("cassync: index %s: %w", id, err)
+				if !errors.Is(err, cas.ErrMismatch) && !errors.Is(err, cas.ErrCorruptIndex) && !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("cassync: index %s: %w", id, err)
+				}
+				if rerr := repairWithIndex(id, r, r.raw, r.idx); rerr != nil {
+					return fmt.Errorf("cassync: index %s: %w", id, rerr)
+				}
 			}
 			continue
 		}
@@ -416,13 +444,30 @@ func (c *Client) verifyLocalBlob(id cas.Digest, size uint64) error {
 	if err != nil {
 		return err
 	}
-	if err := checkSize(id, size, uint64(n)); err != nil {
-		return err
-	}
 	if got != id {
 		return fmt.Errorf("%w: want %s, got %s", cas.ErrMismatch, id, got)
 	}
+	if err := checkSize(id, size, uint64(n)); err != nil {
+		return err
+	}
 	return nil
+}
+
+// validLocalObject reports whether id is present locally and its stored bytes
+// still hash to id. A corrupt writable object is removed (Store.Read deletes
+// hash mismatches) so the caller can re-fetch the hub's authoritative copy.
+func (c *Client) validLocalObject(id cas.Digest) bool {
+	if !c.store.Has(id) {
+		return false
+	}
+	err := c.store.Verify(id)
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, cas.ErrMismatch) {
+		_, _ = c.store.Read(id)
+	}
+	return false
 }
 
 type objectSizes struct {

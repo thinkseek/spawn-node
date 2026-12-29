@@ -403,33 +403,48 @@ func (o writeOnlyWriter) Write(p []byte) (int, error) { return o.w.Write(p) }
 // sources while keeping a rolling 30s deadline on large transfers.
 func (w *writeDeadlineWriter) ReadFrom(r io.Reader) (written int64, err error) {
 	var origLR *io.LimitedReader
-	remaining := int64(-1)
+	limited := false
+	remaining := int64(0)
 	if lr, ok := r.(*io.LimitedReader); ok {
 		origLR = lr
+		if lr.N <= 0 {
+			return 0, nil
+		}
+		limited = true
 		remaining = lr.N
 		r = lr.R
 	}
+	var consumed int64
 	defer func() {
-		if origLR != nil && written > 0 {
-			origLR.N -= written
+		if origLR != nil && consumed > 0 {
+			origLR.N -= consumed
 		}
 	}()
 	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
 		for {
-			if remaining == 0 {
+			if limited && remaining <= 0 {
 				return written, nil
 			}
 			chunk := int64(edgeSendfileChunkBytes)
-			if remaining >= 0 && remaining < chunk {
+			if limited && remaining < chunk {
 				chunk = remaining
 			}
 			slice := &io.LimitedReader{R: r, N: chunk}
 			w.refresh()
 			n, rerr := rf.ReadFrom(slice)
-			written += n
-			if remaining >= 0 {
-				remaining -= n
+			read := chunk - slice.N
+			if read < 0 {
+				read = 0
+			} else if read > chunk {
+				read = chunk
 			}
+			if read > 0 {
+				consumed += read
+				if limited {
+					remaining -= read
+				}
+			}
+			written += n
 			if rerr != nil {
 				if errors.Is(rerr, io.EOF) {
 					return written, nil
@@ -443,20 +458,29 @@ func (w *writeDeadlineWriter) ReadFrom(r io.Reader) (written int64, err error) {
 	}
 	buf := make([]byte, 32*1024)
 	for {
-		if remaining == 0 {
+		if limited && remaining <= 0 {
 			return written, nil
 		}
 		chunk := int64(edgeSendfileChunkBytes)
-		if remaining >= 0 && remaining < chunk {
+		if limited && remaining < chunk {
 			chunk = remaining
 		}
 		slice := &io.LimitedReader{R: r, N: chunk}
 		w.refresh()
 		n, cerr := io.CopyBuffer(writeOnlyWriter{w}, slice, buf)
-		written += n
-		if remaining >= 0 {
-			remaining -= n
+		read := chunk - slice.N
+		if read < 0 {
+			read = 0
+		} else if read > chunk {
+			read = chunk
 		}
+		if read > 0 {
+			consumed += read
+			if limited {
+				remaining -= read
+			}
+		}
+		written += n
 		if cerr != nil {
 			return written, cerr
 		}
@@ -845,22 +869,56 @@ func (h *EdgeHandler) storeStaticETag(path string, ent staticETagEntry) {
 	h.etagMu.Unlock()
 }
 
-func (h *EdgeHandler) serveStaticFile(w http.ResponseWriter, r *http.Request, resolvedPath, rel string) {
+var errStaticNotRegular = errors.New("static file is not a regular file")
+
+// openStaticRegularFile opens rel beneath root with O_NOFOLLOW|O_NONBLOCK so a
+// swapped-in symlink or FIFO can neither escape the web root nor block the
+// handler, and verifies the opened descriptor itself is a regular file.
+func openStaticRegularFile(root *os.Root, rel string) (*os.File, os.FileInfo, error) {
+	clean := filepath.Clean(rel)
+	if rel == "" || clean == "." || clean == ".." || filepath.IsAbs(rel) ||
+		strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return nil, nil, errStaticNotRegular
+	}
+	f, err := root.OpenFile(clean, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, errStaticNotRegular
+	}
+	return f, fi, nil
+}
+
+func relWithinRoot(rootReal, absPath string) (string, error) {
+	rel, err := filepath.Rel(rootReal, absPath)
+	if err != nil {
+		return "", err
+	}
+	if rel == "" || rel == "." || rel == ".." || filepath.IsAbs(rel) ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errStaticNotRegular
+	}
+	return rel, nil
+}
+
+func (h *EdgeHandler) serveStaticFile(w http.ResponseWriter, r *http.Request, root *os.Root, evalRel, rel string) {
 	w = withWriteDeadline(w, edgeWriteTimeout)
-	f, err := os.Open(resolvedPath)
+	f, fi, err := openStaticRegularFile(root, evalRel)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
 		return
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
-		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
-		return
-	}
 	size := fi.Size()
 	mtimeNs := fi.ModTime().UnixNano()
-	etag, hit := h.lookupStaticETag(resolvedPath, mtimeNs, size)
+	etag, hit := h.lookupStaticETag(evalRel, mtimeNs, size)
 	if !hit {
 		sum := sha256.New()
 		if _, err := io.Copy(sum, f); err != nil {
@@ -868,7 +926,7 @@ func (h *EdgeHandler) serveStaticFile(w http.ResponseWriter, r *http.Request, re
 			return
 		}
 		etag = fmt.Sprintf("W/\"%x\"", sum.Sum(nil)[:8])
-		h.storeStaticETag(resolvedPath, staticETagEntry{mtimeNs: mtimeNs, size: size, etag: etag})
+		h.storeStaticETag(evalRel, staticETagEntry{mtimeNs: mtimeNs, size: size, etag: etag})
 	}
 	cc := staticCacheControl(rel)
 	if WeakETagMatches(r.Header.Get("If-None-Match"), etag) {
@@ -913,6 +971,12 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		}
 		rootReal = absRoot
 	}
+	root, err := os.OpenRoot(rootReal)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+	defer root.Close()
 
 	trailingSlash := r.URL.Path != "/" && strings.HasSuffix(r.URL.Path, "/")
 	clean := filepath.Clean("/" + r.URL.Path)
@@ -941,7 +1005,12 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 				dirIdx := filepath.Join(absEval, "index.html")
 				if evalIdx, derr := filepath.EvalSymlinks(dirIdx); derr == nil {
 					if absIdx, aerr := filepath.Abs(evalIdx); aerr == nil && isPathWithin(rootReal, absIdx) {
-						h.serveStaticFile(w, r, absIdx, dirRel)
+						evalRel, rerr := relWithinRoot(rootReal, absIdx)
+						if rerr != nil {
+							writeJSONError(w, http.StatusForbidden, "forbidden", "path escapes web root")
+							return
+						}
+						h.serveStaticFile(w, r, root, evalRel, dirRel)
 						return
 					}
 					writeJSONError(w, http.StatusForbidden, "forbidden", "path escapes web root")
@@ -952,7 +1021,12 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 					writeJSONError(w, http.StatusNotFound, "not_found", "not found")
 					return
 				}
-				h.serveStaticFile(w, r, absEval, rel)
+				evalRel, rerr := relWithinRoot(rootReal, absEval)
+				if rerr != nil {
+					writeJSONError(w, http.StatusForbidden, "forbidden", "path escapes web root")
+					return
+				}
+				h.serveStaticFile(w, r, root, evalRel, rel)
 				return
 			}
 		}
@@ -974,7 +1048,12 @@ func (h *EdgeHandler) serveStatic(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "forbidden", "index.html escapes web root")
 			return
 		}
-		h.serveStaticFile(w, r, absIdx, "index.html")
+		idxRel, rerr := relWithinRoot(rootReal, absIdx)
+		if rerr != nil {
+			writeJSONError(w, http.StatusForbidden, "forbidden", "index.html escapes web root")
+			return
+		}
+		h.serveStaticFile(w, r, root, idxRel, "index.html")
 		return
 	}
 	writeJSONError(w, http.StatusNotFound, "not_found", "not found")
