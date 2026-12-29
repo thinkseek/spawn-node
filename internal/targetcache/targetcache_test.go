@@ -446,4 +446,12 @@ func TestCommitStagedRejectsInvalidKeyAndSymlinkStage(t *testing.T) {
 	if _, err := os.Stat(keep); err != nil {
 		t.Fatalf("symlinked stage path removed the victim: %v", err)
 	}
+	relLink := filepath.Join(root, "rel-link")
+	fatal(t, os.Symlink("victim", relLink))
+	if ok, err := CommitStaged(cache, "0123456789abcdef0123456789abcdef", filepath.Join(relLink, "keep")); ok || err == nil {
+		t.Fatalf("relative symlinked stage path: ok=%v err=%v", ok, err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("relative symlinked stage path removed the victim: %v", err)
+	}
 }

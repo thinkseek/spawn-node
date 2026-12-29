@@ -18,18 +18,11 @@ func checkStageDir(stageDir string) error {
 	if stageDir == "" || filepath.Clean(stageDir) != stageDir || stageDir == "/" || stageDir == "." {
 		return fmt.Errorf("targetcache: invalid stage path %q", stageDir)
 	}
-	cur, err := os.OpenFile("/", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return err
+	base := "."
+	if filepath.IsAbs(stageDir) {
+		base = "/"
 	}
-	if !filepath.IsAbs(stageDir) {
-		cur.Close()
-		cur, err = os.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-		if err != nil {
-			return err
-		}
-	}
-	defer func() { cur.Close() }()
+	var comps []string
 	for _, c := range strings.Split(strings.TrimPrefix(stageDir, "/"), "/") {
 		if c == "" {
 			continue
@@ -37,20 +30,52 @@ func checkStageDir(stageDir string) error {
 		if c == "." || c == ".." || strings.ContainsRune(c, 0) {
 			return fmt.Errorf("targetcache: unsafe stage path %q", stageDir)
 		}
-		fd, err := syscall.Openat(int(cur.Fd()), c, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		comps = append(comps, c)
+	}
+	if len(comps) == 0 {
+		return fmt.Errorf("targetcache: invalid stage path %q", stageDir)
+	}
+	return walkStageDir(base, comps, stageDir)
+}
+
+// walkStageDirRoot walks stageDir components via descriptor-relative *os.Root
+// calls so non-Linux Unix targets never re-walk a parent pathname.
+func walkStageDirRoot(base string, comps []string, stageDir string) error {
+	cur, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer func() { cur.Close() }()
+	for _, c := range comps {
+		lfi, err := cur.Lstat(c)
 		if err != nil {
 			return fmt.Errorf("targetcache: unsafe stage path %q: %w", stageDir, err)
 		}
-		next := os.NewFile(uintptr(fd), filepath.Join(cur.Name(), c))
-		fi, err := next.Stat()
-		if err != nil || !fi.IsDir() {
+		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+			return fmt.Errorf("targetcache: stage path %q is not a real directory", stageDir)
+		}
+		// Trailing "/." forces Go 1.26's rootOpenDir to open c with
+		// O_NOFOLLOW|O_CLOEXEC|O_DIRECTORY, rejecting a FIFO swapped in after
+		// Lstat immediately with ENOTDIR instead of blocking; the terminal "."
+		// then opens the already-opened directory FD.
+		next, err := cur.OpenRoot(c + "/.")
+		if err != nil {
+			return fmt.Errorf("targetcache: unsafe stage path %q: %w", stageDir, err)
+		}
+		nfi, err := next.Stat(".")
+		if err != nil || !nfi.IsDir() || !os.SameFile(lfi, nfi) {
+			next.Close()
+			return fmt.Errorf("targetcache: stage path %q is not a real directory", stageDir)
+		}
+		lfi2, err := cur.Lstat(c)
+		if err != nil || lfi2.Mode()&os.ModeSymlink != 0 || !lfi2.IsDir() || !os.SameFile(lfi, lfi2) {
 			next.Close()
 			return fmt.Errorf("targetcache: stage path %q is not a real directory", stageDir)
 		}
 		cur.Close()
 		cur = next
 	}
-	if fi, err := cur.Stat(); err != nil || !fi.IsDir() {
+	if fi, err := cur.Stat("."); err != nil || !fi.IsDir() {
 		return fmt.Errorf("targetcache: stage path %q is not a real directory", stageDir)
 	}
 	return nil
