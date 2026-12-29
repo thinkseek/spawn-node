@@ -255,6 +255,9 @@ func (j Jail) mounts(l Launch) ([]string, error) {
 	// The launch must still read these through the masks (the writable
 	// binds re-expose only the job's own paths).
 	writable := append([]string{l.Dir, l.Home}, l.Extra...)
+	if l.SnapshotDir != "" {
+		writable = append(writable, l.SnapshotDir)
+	}
 	// No mount may show a mask's files where the jail shows them: outside
 	// every mask, or in a writable bind.
 	maskPaths := make([]string, len(masks))
@@ -417,7 +420,7 @@ func formerRootMasks(roots []string, l Launch) ([]mask, error) {
 			needs = append(needs, real(p))
 		}
 	}
-	for _, p := range append([]string{l.Dir, l.Home}, l.Extra...) {
+	for _, p := range append([]string{l.Dir, l.Home, l.SnapshotDir}, l.Extra...) {
 		if p != "" {
 			writable = append(writable, real(p))
 		}
@@ -530,8 +533,9 @@ type MaskSet struct {
 
 // Masks lists s's paths, plus /tmp, /dev/shm, $XDG_CONFIG_HOME/herdr and
 // the node user's credentials, own engine logins and private state
-// (~/.cargo credentials, the runtime dir's spawn/credentials, the
-// gateway front's spawn-rsi stores, <root>/guardian and agy-homes).
+// (CredentialMaskPaths: ~/.cargo credentials and environment-named stores,
+// the gateway front's spawn-rsi and pa stores, <root>/guardian and
+// agy-homes, the runtime dir's spawn/credentials).
 func (s MaskSet) Masks() []string {
 	spawnEnv := s.Environ
 	if spawnEnv == nil {
@@ -576,38 +580,20 @@ func (s MaskSet) Masks() []string {
 	validDir := func(p string) bool {
 		return p != "" && filepath.IsAbs(p) && filepath.Clean(p) != "/"
 	}
-	if validDir(home) {
-		h := filepath.Clean(home)
-		for _, rel := range []string{
-			".ssh", ".gnupg", ".netrc", ".git-credentials", ".pgpass",
-			".config/gh", ".aws", ".docker", ".kube",
-			// The node user's own engine logins (an engine home is a
-			// separate directory, never these).
-			".claude", ".claude.json", ".codex", ".gemini", ".config/anthropic",
-			".config/antigravity", ".hermes", ".t3",
-			".spawn-node/agy-homes",
-		} {
-			add(filepath.Join(h, rel))
-		}
+	credEnv := append([]string(nil), spawnEnv...)
+	if s.Home != "" {
+		credEnv = append(credEnv, "HOME="+s.Home)
 	}
+	if s.XDGConfigHome != "" {
+		credEnv = append(credEnv, "XDG_CONFIG_HOME="+s.XDGConfigHome)
+	}
+	add(CredentialMaskPaths(home, credEnv)...)
 	root := s.nodeRoot()
 	if root == "" && validDir(home) {
 		root = filepath.Join(filepath.Clean(home), ".spawn-node")
 	}
 	if root != "" {
 		add(filepath.Join(root, "guardian"), filepath.Join(root, "agy-homes"))
-	}
-	// Cargo credentials: only the credential files, so bin/registry/git
-	// and config.toml stay readable in ~/.cargo or a custom CARGO_HOME.
-	var cargoDirs []string
-	if validDir(home) {
-		cargoDirs = append(cargoDirs, filepath.Join(filepath.Clean(home), ".cargo"))
-	}
-	if ch := env["CARGO_HOME"]; validDir(ch) {
-		cargoDirs = append(cargoDirs, filepath.Clean(ch))
-	}
-	for _, cargo := range cargoDirs {
-		add(filepath.Join(cargo, "credentials"), filepath.Join(cargo, "credentials.toml"))
 	}
 	// The runtime directory's node sockets and credential files.
 	runUser := filepath.Join("/run/user", strconv.Itoa(os.Getuid()))
@@ -619,18 +605,6 @@ func (s MaskSet) Masks() []string {
 	if validDir(xdgRuntime) {
 		xdgRuntime = filepath.Clean(xdgRuntime)
 		add(filepath.Join(xdgRuntime, "spawn"), filepath.Join(xdgRuntime, "credentials"))
-	}
-	// The gateway front's CAS, artifact and result stores.
-	var dataDirs []string
-	if validDir(home) {
-		dataDirs = append(dataDirs, filepath.Join(filepath.Clean(home), ".local", "share"))
-	}
-	if d := env["XDG_DATA_HOME"]; validDir(d) {
-		dataDirs = append(dataDirs, filepath.Clean(d))
-	}
-	for _, d := range dataDirs {
-		base := filepath.Join(d, "spawn-rsi")
-		add(filepath.Join(base, "cas"), filepath.Join(base, "node-artifacts"), filepath.Join(base, "node-results"))
 	}
 	return out
 }

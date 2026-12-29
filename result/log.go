@@ -82,8 +82,19 @@ func PlanLog(stdout, stderr int64, lim Limits) Plan {
 // hashing as it copies, and removes the capture files.
 func BuildLog(dir string, stdout, stderr *Capture, lim Limits) (LogInfo, error) {
 	plan := PlanLog(stdout.Total(), stderr.Total(), lim)
-	f, err := os.OpenFile(filepath.Join(dir, "log.part"), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(dir, ".log-*.part")
 	if err != nil {
+		return LogInfo{}, err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
 		return LogInfo{}, err
 	}
 	h := sha256.New()
@@ -106,17 +117,20 @@ func BuildLog(dir string, stdout, stderr *Capture, lim Limits) (LogInfo, error) 
 	if err == nil {
 		err = write(stderr, plan.Stderr)
 	}
+	if err == nil {
+		err = f.Sync()
+	}
 	cerr := f.Close()
 	if err != nil || cerr != nil {
-		os.Remove(f.Name())
 		return LogInfo{}, errors.Join(err, cerr)
 	}
 	if cw.n > lim.LogCap {
 		return LogInfo{}, fmt.Errorf("result: log of %d bytes over the cap", cw.n)
 	}
-	if err := os.Rename(f.Name(), filepath.Join(dir, "log")); err != nil {
+	if err := os.Rename(tmp, filepath.Join(dir, "log")); err != nil {
 		return LogInfo{}, err
 	}
+	cleanup = false
 	stdout.Close()
 	stderr.Close()
 	stdout.Remove()

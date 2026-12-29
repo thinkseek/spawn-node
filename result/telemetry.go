@@ -30,11 +30,37 @@ func WriteTelemetry(dir string, t Telemetry) error {
 		return fmt.Errorf("result telemetry validate: %w", err)
 	}
 	line = append(line, '\n')
-	tmp := filepath.Join(dir, ".telemetry.tmp")
-	if err := os.WriteFile(tmp, line, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".telemetry-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, TelemetryFile))
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(line); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, TelemetryFile)); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // ReadTelemetry reads and parses dir/telemetry.json.

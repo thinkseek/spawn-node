@@ -1575,35 +1575,27 @@ func gateFaultReason(meta result.Meta) string {
 	return ""
 }
 
-// homeCredentials are what of the node's home a gate never reads (its own
-// HOME is in its slot; the home is shielded too where it can be).
-var homeCredentials = []string{".ssh", ".gnupg", ".aws", ".docker", ".kube", ".config/gh", ".claude", ".claude.json", ".codex",
-	".spawn-node", ".netrc", ".git-credentials", ".pgpass", ".t3", ".cargo/credentials", ".cargo/credentials.toml"}
-
 // gateSensitiveMasks are the paths a gate masks without exception
 // (Plan.SensitiveMasks) if they exist when it starts (resolved then, by
-// the sandbox): the node home's credentials, $XDG_CONFIG_HOME's herdr and
-// gh, the spawn-hc socket and its directories (agentexec.HerdrMaskDirs),
-// and extra (the engine homes); each as given and as it resolves now (an
-// old target stays masked too).
+// the sandbox): the node home's credentials (agentexec.CredentialMaskPaths,
+// also shared with the agent jail), the whole ~/.spawn-node directory
+// (filtered by gateSensitiveMasksFor when it holds the slot/mirror),
+// $XDG_CONFIG_HOME's herdr, the spawn-hc socket and its directories
+// (agentexec.HerdrMaskDirs), and extra (the engine homes); each as given
+// and as it resolves now (an old target stays masked too).
 func gateSensitiveMasks(home string, environ []string, herdrSock string, extra []string) []string {
 	env := envMap(environ)
 	var cands []string
 	xdgConfig := env["XDG_CONFIG_HOME"]
+	cands = append(cands, agentexec.CredentialMaskPaths(home, environ)...)
 	if home != "" {
-		for _, c := range homeCredentials {
-			cands = append(cands, filepath.Join(home, c))
-		}
-		// Always mask the default config dir too: XDG_CONFIG_HOME may be
-		// set elsewhere (e.g. /home/runner/.config) while the node's
-		// credentials still live under ~/.config/spawn.
-		cands = append(cands, filepath.Join(home, ".config", "spawn"))
+		cands = append(cands, filepath.Join(home, ".spawn-node"))
 		if xdgConfig == "" {
 			xdgConfig = filepath.Join(home, ".config")
 		}
 	}
 	if xdgConfig != "" {
-		cands = append(cands, filepath.Join(xdgConfig, "herdr"), filepath.Join(xdgConfig, "gh"), filepath.Join(xdgConfig, "spawn"))
+		cands = append(cands, filepath.Join(xdgConfig, "herdr"))
 	}
 	if herdrSock != "" {
 		cands = append(cands, herdrSock) // the socket itself, wherever it is

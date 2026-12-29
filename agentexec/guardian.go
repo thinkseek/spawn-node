@@ -873,19 +873,32 @@ func writeGuardianHandoff(workdir, nodeName, prevModel, nextModel, reason, fault
 		nodeName, now.UTC().Format(time.RFC3339), prevModel, nextModel, reason,
 		agentobs.TruncateUTF8(agentobs.RedactString(faultDesc), 240), agentobs.TruncateUTF8(agentobs.RedactString(act), 120),
 		filepath.Join(workdir, "CHARTER.md"), strings.Join(tailLines, "\n"))
-	target, tmp := filepath.Join(workdir, "HANDOFF.md"), filepath.Join(workdir, "HANDOFF.md.tmp")
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	target := filepath.Join(workdir, "HANDOFF.md")
+	f, err := os.CreateTemp(workdir, ".HANDOFF-*.tmp")
 	if err != nil {
 		return "", err
 	}
-	_, werr := f.WriteString(agentobs.TruncateUTF8(body, maxGuardianHandoffBytes))
-	if err = cmp.Or(werr, f.Close()); err != nil {
-		_ = os.Remove(tmp)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if _, err := f.WriteString(agentobs.TruncateUTF8(body, maxGuardianHandoffBytes)); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := cmp.Or(f.Sync(), f.Close()); err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
 		return "", err
 	}
+	cleanup = false
 	return target, nil
 }

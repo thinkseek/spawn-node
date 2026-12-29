@@ -595,9 +595,34 @@ func (u *usageCollector) saveState() {
 	if err != nil {
 		return
 	}
-	tmp := u.statePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(u.statePath), "."+filepath.Base(u.statePath)+".*.tmp")
+	if err != nil {
 		return
 	}
-	_ = os.Rename(tmp, u.statePath)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return
+	}
+	if err := f.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, u.statePath); err != nil {
+		return
+	}
+	cleanup = false
 }

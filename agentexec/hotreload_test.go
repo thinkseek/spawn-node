@@ -553,3 +553,35 @@ func TestAdoptRestoresTierHoldsInStartOrder(t *testing.T) {
 		t.Fatalf("L0 Newest = (%q, %v), want agent-a-newer.2", newest, ok)
 	}
 }
+
+func TestAdoptRejectsSnapshotDirOutsideJobDir(t *testing.T) {
+	base := t.TempDir()
+	jobDir := filepath.Join(base, "agent-adopt01.3")
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i, snap := range []string{
+		filepath.Join(base, "outside"),
+		jobDir,
+		filepath.Join(base, "agent-adopt01.3", "..", "escape"),
+		"relative/snap",
+		"/",
+	} {
+		dir := t.TempDir()
+		s := adoptSession()
+		s.JobDir = jobDir
+		s.SnapshotDir = snap
+		manifestPath := writeHandoverManifest(t, dir, s)
+		api := newDetachedHerdr(false, map[string]map[string]string{
+			"a-adopt": launchLabels("agent-adopt01", "3", "nonce-adopt"),
+		})
+		exec := newSettleExec(t, api, func(c *agentexec.Config) { c.HandoverPath = manifestPath })
+		held := map[proto.JobEpoch]bool{{JobID: "agent-adopt01", LeaseEpoch: 3}: true}
+		if _, err := exec.Adopt(context.Background(), held); err == nil {
+			t.Fatalf("case %d: snapshot dir %q outside job dir accepted", i, snap)
+		}
+		if _, err := os.Stat(manifestPath); err != nil {
+			t.Fatalf("case %d: manifest consumed despite rejected attach: %v", i, err)
+		}
+	}
+}

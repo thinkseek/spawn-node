@@ -92,6 +92,9 @@ func parseFrontFlags(args []string, stderr io.Writer) ([]string, frontCLIOpts, e
 	if opts.bindRetryTimeout < 0 {
 		return nil, opts, errors.New("--bind-retry-timeout must be >= 0")
 	}
+	if opts.nodeKey != "" && (!filepath.IsAbs(opts.nodeKey) || filepath.Clean(opts.nodeKey) != opts.nodeKey || opts.nodeKey == "/") {
+		return nil, opts, fmt.Errorf("--node-key-file must be a clean absolute path below /, got %q", opts.nodeKey)
+	}
 	shutdownTimeout, err := resolvePositiveDuration("shutdown-timeout", shutdownTimeoutFlag, flagWasSet(fs, "shutdown-timeout"), "SPAWN_NODE_SHUTDOWN_TIMEOUT", front.DefaultShutdownTimeout)
 	if err != nil {
 		return nil, opts, err

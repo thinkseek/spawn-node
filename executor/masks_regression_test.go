@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/cas"
 )
 
@@ -243,6 +244,57 @@ func TestGateMasksNodeRootGuardianAndAgyHomes(t *testing.T) {
 	for _, sub := range []string{"guardian", "d6-cas", "agy-homes"} {
 		if want := filepath.Join(defHome, sub); !slices.Contains(dm, want) {
 			t.Errorf("default-root gate masks lack %s: %v", want, dm)
+		}
+	}
+}
+
+// Audit 69: gates share agentexec.CredentialMaskPaths with the agent jail,
+// mask the raw transcript and PA archive roots (never whole spawn-rsi), and
+// cover the alternate and environment-driven credential stores.
+func TestGateSensitiveMasksSharedCredentialsAndTranscriptRoots(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	customXdg := filepath.Join(t.TempDir(), "xdg-config")
+	customData := filepath.Join(t.TempDir(), "xdg-data")
+	env := []string{
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + customXdg,
+		"XDG_DATA_HOME=" + customData,
+		"CLOUDSDK_CONFIG=/opt/cloudsdk",
+		"GNUPGHOME=/opt/gnupg",
+		"DOCKER_CONFIG=/opt/docker",
+		"KUBECONFIG=/opt/k1:/opt/k2",
+		"AWS_SHARED_CREDENTIALS_FILE=/opt/aws/credentials",
+		"AWS_CONFIG_FILE=/opt/aws/config",
+		"GIT_CONFIG_GLOBAL=/opt/gitconfig",
+	}
+	masks := gateSensitiveMasks(home, env, "", nil)
+	shared := agentexec.CredentialMaskPaths(home, env)
+	for _, w := range append(shared, "/data/spawn-rsi/ws", "/data01/pa-state/archive") {
+		if n := countString(masks, w); n != 1 {
+			t.Errorf("gateSensitiveMasks lacks %s once (count=%d): %v", w, n, masks)
+		}
+	}
+	for _, want := range []string{
+		filepath.Join(home, ".npmrc"), filepath.Join(home, ".pypirc"), filepath.Join(home, ".gitconfig"),
+		filepath.Join(home, ".config", "git", "config"), filepath.Join(home, ".config", "gcloud"),
+		filepath.Join(home, ".azure"), filepath.Join(home, ".config", "pip"), filepath.Join(home, ".config", "uv"),
+		filepath.Join(home, ".config", "1password"), filepath.Join(home, ".local", "share", "keyrings"),
+		filepath.Join(home, ".local", "share", "gnupg"), filepath.Join(customXdg, "gh"),
+		filepath.Join(home, ".local", "share", "spawn-rsi", "ws"),
+		filepath.Join(home, ".local", "share", "pa", "archive"),
+		filepath.Join(customData, "spawn-rsi", "ws"),
+		filepath.Join(customData, "pa", "archive"),
+		"/data/spawn-rsi/ws", "/data01/pa-state/archive",
+		"/opt/cloudsdk", "/opt/gnupg", "/opt/docker", "/opt/k1", "/opt/k2",
+		"/opt/aws/credentials", "/opt/aws/config", "/opt/gitconfig",
+	} {
+		if !slices.Contains(masks, want) {
+			t.Errorf("gateSensitiveMasks missing %s: %v", want, masks)
+		}
+	}
+	for _, keep := range []string{home, filepath.Join(home, ".local", "share", "spawn-rsi"), "/data/spawn-rsi", filepath.Join(home, ".cargo")} {
+		if slices.Contains(masks, keep) {
+			t.Errorf("gateSensitiveMasks over-masks %s: %v", keep, masks)
 		}
 	}
 }

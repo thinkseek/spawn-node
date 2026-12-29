@@ -87,6 +87,10 @@ type Config struct {
 	// static EngineHomes entry for that engine.
 	KeepAgentSocket string
 	KeepRoutes      map[string]string
+	// ProtectedRoots are node-owned paths a Keep lease home must never
+	// overlap (the node root's private subtrees; the daemon wires the
+	// shared agentexec.NodeRootPrivatePaths SSOT).
+	ProtectedRoots []string
 	// KeepRouteSkipModelPrefixes lists, per engine, the model prefixes that
 	// bypass its Keep route: such a job runs on the engine's pinned
 	// EngineHomes entry instead (executor_missing when there is none).
@@ -307,6 +311,12 @@ func New(cfg Config) (*Executor, error) {
 	}
 	var keepClient *KeepClient
 	if cfg.KeepAgentSocket != "" {
+		if !filepath.IsAbs(cfg.KeepAgentSocket) || filepath.Clean(cfg.KeepAgentSocket) != cfg.KeepAgentSocket || cfg.KeepAgentSocket == "/" {
+			return nil, fmt.Errorf("keep-agent socket %q must be a clean absolute path below /", cfg.KeepAgentSocket)
+		}
+		if err := verifySocketOwnerAndMode(cfg.KeepAgentSocket, true); err != nil {
+			return nil, fmt.Errorf("keep-agent socket %s: %w", cfg.KeepAgentSocket, err)
+		}
 		keepClient = NewKeepClient(cfg.KeepAgentSocket)
 	}
 	ctx, cancel := context.WithCancel(context.Background())

@@ -311,10 +311,32 @@ func (e *Executor) AdoptedJob(je proto.JobEpoch) *Job {
 	return nil
 }
 
+// validateAdoptedSnapshotDir requires an adopted session's SnapshotDir
+// (when non-empty) to be a clean absolute path strictly beneath its JobDir.
+func validateAdoptedSnapshotDir(jobDir, snapshotDir string) error {
+	if snapshotDir == "" {
+		return nil
+	}
+	if !filepath.IsAbs(snapshotDir) || filepath.Clean(snapshotDir) != snapshotDir || snapshotDir == "/" {
+		return fmt.Errorf("adopt: snapshot dir %q must be a clean absolute path below /", snapshotDir)
+	}
+	if jobDir == "" || !filepath.IsAbs(jobDir) {
+		return fmt.Errorf("adopt: snapshot dir %q has no absolute job dir", snapshotDir)
+	}
+	jd := filepath.Clean(jobDir)
+	if snapshotDir == jd || !withinDir(jd, snapshotDir) {
+		return fmt.Errorf("adopt: snapshot dir %q must be strictly beneath job dir %q", snapshotDir, jobDir)
+	}
+	return nil
+}
+
 // attachAdoptedJob constructs the real supervised Job for one planned
 // adoption and starts runAdopted. It re-accounts the reserved charges so
 // the in-process admission gate stays consistent with the surviving turn.
 func (e *Executor) attachAdoptedJob(client HerdrAPI, a hotreload.AdoptedSession) error {
+	if err := validateAdoptedSnapshotDir(a.JobDir, a.SnapshotDir); err != nil {
+		return err
+	}
 	je := a.Key()
 	e.mu.Lock()
 	if _, exists := e.live[je]; exists {
