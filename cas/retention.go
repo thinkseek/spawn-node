@@ -3,12 +3,10 @@ package cas
 import (
 	"bufio"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -173,79 +171,4 @@ func RemoveTree(dir string) error {
 		return nil
 	})
 	return os.RemoveAll(dir)
-}
-
-// MakeReadOnly sets every directory under root to 0555 and every regular
-// file to 0444 (0555 when it was executable). Symlinks are left alone.
-// The root is opened with O_NOFOLLOW|O_DIRECTORY and its inode checked
-// before and after the chmod pass: a root (or its path) swapped for a
-// symlink or another directory is refused, never followed.
-func MakeReadOnly(root string) error {
-	root = filepath.Clean(root)
-	if root == "/" {
-		return errors.New("cas: refusing to make / read-only")
-	}
-	lfi, err := os.Lstat(root)
-	if err != nil {
-		return err
-	}
-	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
-		return fmt.Errorf("cas: %s is not a plain directory", root)
-	}
-	rf, err := os.OpenFile(root, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer rf.Close()
-	rfi, err := rf.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(lfi, rfi) {
-		return fmt.Errorf("cas: %s changed while opening", root)
-	}
-	var dirs []string
-	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		switch {
-		case d.IsDir():
-			dirs = append(dirs, p)
-		case d.Type().IsRegular():
-			fi, err := d.Info()
-			if err != nil {
-				return err
-			}
-			mode := os.FileMode(0o444)
-			if fi.Mode()&0o111 != 0 {
-				mode = 0o555
-			}
-			return os.Chmod(p, mode)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	for i := len(dirs) - 1; i >= 0; i-- { // children before parents
-		if err := os.Chmod(dirs[i], 0o555); err != nil {
-			return err
-		}
-	}
-	aft, err := rf.Stat()
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(rfi, aft) {
-		return fmt.Errorf("cas: %s changed during make-read-only", root)
-	}
-	lfi2, err := os.Lstat(root)
-	if err != nil {
-		return err
-	}
-	if lfi2.Mode()&os.ModeSymlink != 0 || !lfi2.IsDir() || !os.SameFile(rfi, lfi2) {
-		return fmt.Errorf("cas: %s changed during make-read-only", root)
-	}
-	return nil
 }

@@ -174,7 +174,11 @@ func engineHomeConflict(homes map[string]string, node, forbidden, credentials []
 			if p == "" || !overlap(h.path, p) {
 				continue
 			}
-			if agyDesc {
+			// Only the exact node <root>/agy-homes protected path (clean or
+			// resolved) is skipped for an agy profile home below it; any
+			// other protected path (guardian workdir, sockets, work roots,
+			// ...) that happens to overlap still refuses the home.
+			if agyDesc && isAllowedAgyProtected(nodeRoot, p) {
 				continue
 			}
 			return fmt.Errorf("agent_engine_homes[%s] overlaps node data", h.name)
@@ -231,6 +235,33 @@ func inferNodeRoot(node []string) string {
 		}
 	}
 	return ""
+}
+
+// isAllowedAgyProtected reports p is the exact node <root>/agy-homes path
+// (clean or resolved), or a pure ancestor of it (such as work_root ==
+// root, whose overlap is only the contained allowed subtree). A path
+// inside or equal to agy-homes other than agy-homes itself (a guardian
+// workdir, a socket directory, a work root) is not allowed.
+func isAllowedAgyProtected(root, p string) bool {
+	if root == "" || p == "" || !filepath.IsAbs(root) || filepath.Clean(root) == "/" {
+		return false
+	}
+	agy := filepath.Join(filepath.Clean(root), "agy-homes")
+	agyReal := resolvePath(agy)
+	p = filepath.Clean(p)
+	pReal := resolvePath(p)
+	for _, pf := range []string{p, pReal} {
+		if pf == "" || pf == "." {
+			continue
+		}
+		if pf == agy || (agyReal != "" && pf == agyReal) {
+			return true
+		}
+		if withinPath(pf, agy) || (agyReal != "" && withinPath(pf, agyReal)) {
+			return true
+		}
+	}
+	return false
 }
 
 // agyHomeDescendant reports a home strictly below the exact node
@@ -442,6 +473,24 @@ func (n *Node) l1RootsFor(c *Config) []string {
 	return slices.Compact(roots)
 }
 
+// formerL1Roots is every L1 root a job may sit under for c that is not
+// configured now (held or retained former roots), sorted.
+func (n *Node) formerL1Roots(c *Config) []string {
+	if n == nil || n.Tiers == nil || c == nil {
+		return nil
+	}
+	return slices.DeleteFunc(n.l1RootsFor(c), func(r string) bool { return slices.Contains(c.L1Roots, r) })
+}
+
+// syncExecutorFormerRoots updates the gate executor's prewarm former-root
+// masks from the tiers' current roots (the same set the agent jail masks).
+func (n *Node) syncExecutorFormerRoots(c *Config) {
+	if n == nil || n.Executor == nil || n.Tiers == nil || c == nil {
+		return
+	}
+	n.Executor.SetFormerRoots(n.formerL1Roots(c))
+}
+
 // jailMaskSet is what the agent jail hides for a configuration c whose
 // engine homes are canonical (resolved once: never resolved again here),
 // over base: the parents of its engine homes (each job's own home bound
@@ -472,7 +521,7 @@ func (n *Node) jailMaskSet(base agentexec.MaskSet, c *Config) (agentexec.MaskSet
 	}
 	// Each other one is also a FormerRoot: hidden at every launch as it is
 	// then (its spawn-node, or the empty mount point it is), never skipped.
-	former := slices.DeleteFunc(slices.Clone(roots), func(r string) bool { return slices.Contains(c.L1Roots, r) })
+	former := n.formerL1Roots(c)
 	g2, a2 := tiers.JobDirPaths(former)
 	masks.L1JobDirs = append(append(gate, agent...), append(g2, a2...)...)
 	masks.FormerRoots = former
@@ -522,6 +571,7 @@ func (n *Node) rejailAfterReconcile(ctx context.Context, c *Config, homes map[st
 	}
 	n.jailVersion = version
 	n.AgentExecutor.UpdateRuntime(homes, pins, jail)
+	n.syncExecutorFormerRoots(c)
 	n.baseMu.Lock()
 	eff, engines := probe(ctx, configured, version)
 	n.base = eff
@@ -580,6 +630,7 @@ func (n *Node) rejailAfterRelease(ctx context.Context) {
 		}
 		n.jailVersion = version
 		n.AgentExecutor.UpdateRuntime(homes, pins, jail)
+		n.syncExecutorFormerRoots(withHomes(c, homes))
 		n.base = eff
 		n.AgentExecutor.UpdateEngines(engines)
 		n.AgentExecutor.UpdateCapacities(agentCapacitiesFromSpec(eff))

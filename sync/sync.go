@@ -366,23 +366,65 @@ func (s *Syncer) currentToolchain() string {
 }
 
 // readPlainRegular reads a regular non-symlink file without following a
-// symlink at the file or its parent (O_NOFOLLOW + SameFile check).
+// symlink at the file or any parent component: each directory is opened
+// relative to the previous descriptor with O_NOFOLLOW|O_DIRECTORY (openat),
+// the file with O_NOFOLLOW, and the opened descriptor is checked regular.
 func readPlainRegular(path string, maxBytes int64) ([]byte, error) {
-	fi, err := os.Lstat(path)
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
+	}
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if len(parts) == 0 || parts[len(parts)-1] == "" {
+		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
+	}
+	cur, err := os.OpenFile("/", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return nil, errors.New("not a plain regular file")
+	prefix := "/"
+	for _, part := range parts[:len(parts)-1] {
+		if part == "" {
+			cur.Close()
+			return nil, fmt.Errorf("path %q is not clean", path)
+		}
+		nextFD, err := syscall.Openat(int(cur.Fd()), part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		cur.Close()
+		prefix = filepath.Join(prefix, part)
+		if err != nil {
+			symlink := errors.Is(err, syscall.ELOOP)
+			if !symlink {
+				if fi, lerr := os.Lstat(prefix); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+					symlink = true
+				}
+			}
+			switch {
+			case symlink:
+				return nil, fmt.Errorf("path %s has symlink ancestor %s", path, prefix)
+			case errors.Is(err, syscall.ENOTDIR):
+				return nil, fmt.Errorf("path %s has non-directory ancestor %s", path, prefix)
+			}
+			return nil, err
+		}
+		cur = os.NewFile(uintptr(nextFD), prefix)
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	base := parts[len(parts)-1]
+	if base == "" || base == "." || base == ".." {
+		cur.Close()
+		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
+	}
+	fd, err := syscall.Openat(int(cur.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	cur.Close()
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, errors.New("not a plain regular file")
+		}
 		return nil, err
 	}
+	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
-	ffi, err := f.Stat()
-	if err != nil || !ffi.Mode().IsRegular() || !os.SameFile(fi, ffi) {
-		return nil, errors.New("not the same plain regular file")
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil, errors.New("not a plain regular file")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
@@ -840,6 +882,13 @@ func (s *Syncer) syncToolchain(ctx context.Context, ch string) error {
 // same directory is written, chmod'ed 0600, closed and renamed into place.
 // The temp file is removed if any step fails.
 func writeToolchainHomeStamp(chDir, rustupHome string) error {
+	return writeToolchainHomeStampWith(chDir, rustupHome, syncParentDir)
+}
+
+// writeToolchainHomeStampWith is writeToolchainHomeStamp with the
+// directory sync injectable for tests. A failed sync removes the renamed
+// stamp so no un-synced stamp stays on disk.
+func writeToolchainHomeStampWith(chDir, rustupHome string, syncDir func(string) error) error {
 	f, err := os.CreateTemp(chDir, ".rustup-home-*")
 	if err != nil {
 		return err
@@ -866,11 +915,16 @@ func writeToolchainHomeStamp(chDir, rustupHome string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, filepath.Join(chDir, toolchainRustupHomeFile)); err != nil {
+	stamp := filepath.Join(chDir, toolchainRustupHomeFile)
+	if err := os.Rename(tmp, stamp); err != nil {
 		return err
 	}
 	committed = true
-	return syncParentDir(chDir)
+	if err := syncDir(chDir); err != nil {
+		_ = os.Remove(stamp)
+		return err
+	}
+	return nil
 }
 
 func syncParentDir(dir string) error {

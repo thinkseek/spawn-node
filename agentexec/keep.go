@@ -360,29 +360,173 @@ func (e *Executor) acquireKeepForJobCtx(parent context.Context, g *proto.Grant, 
 	}
 	st := &keepRunState{client: e.keep, lease: lease, ttl: ttl}
 	if lease.Kind == "claude_proxy" || lease.Kind == "codex_proxy" || lease.Kind == "http_proxy" || (lease.APIKeyFile != "" && lease.Home == "") {
-		st.ephemeralHome = filepath.Join(jobDir, "home")
-		if lease.APIKeyFile != "" && strings.TrimSpace(lease.BaseURL) != "" && os.MkdirAll(st.ephemeralHome, 0o700) == nil {
-			pin, err := PinHome(st.ephemeralHome)
+		// The job directory may sit under an L1 root reached through a
+		// symlink (e.g. a symlinked data mount): pin the canonical home,
+		// never a symlink at or below the home leaf.
+		canonJob, cerr := canonicalExistingDir(filepath.Clean(jobDir))
+		if cerr != nil {
+			releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
+			return nil, "", fmt.Errorf("keep lease %s: job dir %q: %w", lease.LeaseID, jobDir, cerr)
+		}
+		home := filepath.Join(canonJob, "home")
+		st.ephemeralHome = home
+		if fi, lerr := os.Lstat(home); lerr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
+				return nil, "", fmt.Errorf("keep lease %s: ephemeral home %s is not a plain directory", lease.LeaseID, home)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
+			return nil, "", fmt.Errorf("keep lease %s: ephemeral home %s: %w", lease.LeaseID, home, lerr)
+		}
+		if lease.APIKeyFile != "" && strings.TrimSpace(lease.BaseURL) != "" && os.MkdirAll(home, 0o700) == nil {
+			pin, err := PinHome(home)
 			if err != nil {
 				releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
 				return nil, "", fmt.Errorf("keep lease %s: pin home: %w", lease.LeaseID, err)
 			}
 			st.pin = pin
-			return st, st.ephemeralHome, nil
+			return st, home, nil
 		}
 	} else if h := strings.TrimSpace(lease.Home); h != "" && filepath.IsAbs(h) && filepath.Clean(h) == h && h != "/" {
 		if fi, err := os.Stat(h); err == nil && fi.IsDir() {
-			pin, perr := PinHome(h)
+			// Resolve symlink ancestors (a symlinked KeepMaskDirs root or
+			// XDG_RUNTIME_DIR) but reject a symlink at or below the lease
+			// directory or the pinned home leaf.
+			canonHome, cerr := canonicalKeepLeaseHome(lease.Dir, h)
+			if cerr != nil {
+				releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
+				return nil, "", fmt.Errorf("keep lease %s: home %q: %w", lease.LeaseID, h, cerr)
+			}
+			pin, perr := PinHome(canonHome)
 			if perr != nil {
 				releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
 				return nil, "", fmt.Errorf("keep lease %s: pin home: %w", lease.LeaseID, perr)
 			}
 			st.pin = pin
-			return st, h, nil
+			return st, canonHome, nil
 		}
 	}
 	releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
 	return nil, "", fmt.Errorf("keep lease %s (%s): invalid lease payload or home", lease.LeaseID, lease.Kind)
+}
+
+// canonicalExistingDir resolves p's existing symlink ancestors (and p
+// itself when it exists) so a path reached through a symlinked root (an L1
+// mount, XDG_RUNTIME_DIR) can be pinned as its canonical directory. Missing
+// trailing components are joined below the resolved deepest ancestor.
+func canonicalExistingDir(p string) (string, error) {
+	if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return "", fmt.Errorf("path %q must be a clean absolute path below /", p)
+	}
+	dir, tail := p, ""
+	for {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			if tail == "" {
+				return real, nil
+			}
+			return filepath.Join(real, tail), nil
+		} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", err
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", fmt.Errorf("resolve %s: no existing ancestor", p)
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		dir = parent
+	}
+}
+
+// canonicalKeepLeaseHome canonicalizes a Keep lease home while rejecting a
+// symlink at or below its lease directory and at the home leaf itself.
+func canonicalKeepLeaseHome(leaseDir, home string) (string, error) {
+	home = strings.TrimSpace(home)
+	if !filepath.IsAbs(home) || filepath.Clean(home) != home || home == "/" {
+		return "", fmt.Errorf("lease home %q must be a clean absolute path below /", home)
+	}
+	if leaseDir == "" {
+		leaseDir = filepath.Dir(home)
+	}
+	leaseDir = filepath.Clean(leaseDir)
+	canon := func(leaseDir string) (string, error) {
+		parent, leaf := filepath.Dir(leaseDir), filepath.Base(leaseDir)
+		if parent == leaseDir || leaf == "" || leaf == "." || leaf == ".." || leaf == "/" {
+			return "", fmt.Errorf("invalid lease directory %q", leaseDir)
+		}
+		canonParent, err := canonicalExistingDir(parent)
+		if err != nil {
+			return "", err
+		}
+		fi, err := os.Lstat(leaseDir)
+		switch {
+		case err == nil:
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("lease directory %s is a symlink", leaseDir)
+			}
+			if !fi.IsDir() {
+				return "", fmt.Errorf("lease directory %s is not a directory", leaseDir)
+			}
+		case errors.Is(err, os.ErrNotExist):
+		default:
+			return "", err
+		}
+		return filepath.Join(canonParent, leaf), nil
+	}
+	if withinDir(leaseDir, home) {
+		rel, err := filepath.Rel(leaseDir, home)
+		if err != nil {
+			return "", err
+		}
+		cur := leaseDir
+		if rel != "." {
+			for _, part := range strings.Split(rel, string(filepath.Separator)) {
+				if part == "" || part == "." {
+					continue
+				}
+				cur = filepath.Join(cur, part)
+				fi, err := os.Lstat(cur)
+				if err != nil {
+					return "", fmt.Errorf("lease home %s: %w", home, err)
+				}
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return "", fmt.Errorf("lease home %s has symlink %s", home, cur)
+				}
+				if !fi.IsDir() {
+					return "", fmt.Errorf("lease home %s: %s is not a directory", home, cur)
+				}
+			}
+		} else if fi, err := os.Lstat(home); err != nil {
+			return "", fmt.Errorf("lease home %s: %w", home, err)
+		} else if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("lease home %s is a symlink", home)
+		} else if !fi.IsDir() {
+			return "", fmt.Errorf("lease home %s is not a directory", home)
+		}
+		canonLease, err := canon(leaseDir)
+		if err != nil {
+			return "", err
+		}
+		if rel == "." {
+			return canonLease, nil
+		}
+		return filepath.Join(canonLease, rel), nil
+	}
+	fi, err := os.Lstat(home)
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("lease home %s is a symlink", home)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("lease home %s is not a directory", home)
+	}
+	canonParent, err := canonicalExistingDir(filepath.Dir(home))
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(canonParent, filepath.Base(home)), nil
 }
 
 // validateKeepLeaseHome refuses a lease home that is not a clean absolute
@@ -393,10 +537,15 @@ func (e *Executor) acquireKeepForJobCtx(parent context.Context, g *proto.Grant, 
 // aliasing a protected root (same inode) are refused in both directions.
 func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 	paths := e.keepProtectedRoots()
+	var keepRoots []string
 	keepMaskForms := map[string]bool{}
 	for _, q := range KeepMaskDirs(e.cfg.KeepAgentSocket, e.cfg.Home, os.Environ()) {
 		if q == "" || !filepath.IsAbs(q) || filepath.Clean(q) == "/" {
 			continue
+		}
+		q = filepath.Clean(q)
+		if !slices.Contains(keepRoots, q) {
+			keepRoots = append(keepRoots, q)
 		}
 		for _, qf := range pathForms(q) {
 			keepMaskForms[qf] = true
@@ -408,7 +557,63 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 		}
 		return pathForms(p)
 	}
-	leaseForms := forms(strings.TrimSpace(lease.Dir))
+	underKeepRoot := func(pf string) bool {
+		for _, q := range keepRoots {
+			for _, qf := range forms(q) {
+				if withinDir(qf, pf) || sameFileOrAncestor(qf, pf) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// Validate lease.Dir before building leaseForms: when it lies under a
+	// KeepMaskDirs root, no symlink may sit below that root (canonical
+	// lease.Dir must equal canonical(root) + lexical rel) and its canonical
+	// form is the only resolved alias permitted; never an arbitrary
+	// EvalSymlinks target of lease.Dir (a symlink to another lease dir).
+	leaseDir := strings.TrimSpace(lease.Dir)
+	var leaseForms []string
+	if leaseDir != "" && filepath.IsAbs(leaseDir) && filepath.Clean(leaseDir) == leaseDir && leaseDir != "/" {
+		leaseDir = filepath.Clean(leaseDir)
+		leaseForms = append(leaseForms, leaseDir)
+		matched := false
+		for _, q := range keepRoots {
+			if !withinDir(q, leaseDir) {
+				continue
+			}
+			matched = true
+			if leaseDir == q {
+				return fmt.Errorf("keep lease %s: dir %q is a Keep mask root", lease.LeaseID, leaseDir)
+			}
+			rel, err := filepath.Rel(q, leaseDir)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			if err := checkNoSymlinkBelowKeepRoot(q, rel); err != nil {
+				return fmt.Errorf("keep lease %s: dir %q: %w", lease.LeaseID, leaseDir, err)
+			}
+			canonRoot := q
+			if real, err := filepath.EvalSymlinks(q); err == nil {
+				canonRoot = real
+			}
+			canon := filepath.Join(canonRoot, rel)
+			if actual, err := filepath.EvalSymlinks(leaseDir); err == nil && actual != canon {
+				return fmt.Errorf("keep lease %s: dir %q resolves to %q below keep mask root, want %q", lease.LeaseID, leaseDir, actual, canon)
+			}
+			if !slices.Contains(leaseForms, canon) {
+				leaseForms = append(leaseForms, canon)
+			}
+			break
+		}
+		if !matched {
+			for _, pf := range forms(leaseDir) {
+				if pf != leaseDir && underKeepRoot(pf) {
+					return fmt.Errorf("keep lease %s: dir %q resolves under a keep mask root", lease.LeaseID, leaseDir)
+				}
+			}
+		}
+	}
 	withinLeaseDir := func(pf string) bool {
 		for _, ld := range leaseForms {
 			if withinDir(ld, pf) {
@@ -430,30 +635,31 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 				continue
 			}
 			qForms := pathForms(q)
-			for _, qf := range qForms {
-				if isKeepMaskRoot(q, qf) {
-					for _, pf := range pForms {
-						// Paths under a KeepMaskDirs root are allowed only inside
-						// this lease's own directory; the root itself and any
-						// ancestor or sibling lease directory are refused.
-						if qf != pf && withinDir(qf, pf) {
-							if !withinLeaseDir(pf) {
-								return q, true
-							}
-							continue
+			if slices.ContainsFunc(qForms, func(qf string) bool { return isKeepMaskRoot(q, qf) }) {
+				for _, pf := range pForms {
+					// A path under any KeepMaskDirs form (lexical, resolved
+					// or same inode) is permitted only inside this lease's
+					// validated own directory; the root itself, ancestors,
+					// sibling leases and aliases outside it are refused.
+					if underKeepRoot(pf) {
+						if !withinLeaseDir(pf) {
+							return q, true
 						}
-						if withinDir(pf, qf) || sameFileOrAncestor(pf, qf) || sameFileOrAncestor(qf, pf) {
+						continue
+					}
+					for _, qf := range qForms {
+						if withinDir(pf, qf) || sameFileOrAncestor(pf, qf) {
 							return q, true
 						}
 					}
-					continue
 				}
-				for _, pf := range pForms {
-					for _, qf := range qForms {
-						if withinDir(pf, qf) || withinDir(qf, pf) ||
-							sameFileOrAncestor(pf, qf) || sameFileOrAncestor(qf, pf) {
-							return q, true
-						}
+				continue
+			}
+			for _, pf := range pForms {
+				for _, qf := range qForms {
+					if withinDir(pf, qf) || withinDir(qf, pf) ||
+						sameFileOrAncestor(pf, qf) || sameFileOrAncestor(qf, pf) {
+						return q, true
 					}
 				}
 			}
@@ -478,6 +684,33 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 		}
 		if q, bad := overlaps(p); bad {
 			return fmt.Errorf("keep lease %s: %s %q overlaps %s", lease.LeaseID, tc.field, p, q)
+		}
+	}
+	return nil
+}
+
+// checkNoSymlinkBelowKeepRoot rejects any symlink (or non-directory) at a
+// component of rel below the KeepMaskDirs root q. Symlinks above q (a
+// symlinked /var or XDG_RUNTIME_DIR) are allowed.
+func checkNoSymlinkBelowKeepRoot(q, rel string) error {
+	cur := q
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink %s below keep mask root %s", cur, q)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("%s below keep mask root %s is not a directory", cur, q)
 		}
 	}
 	return nil
@@ -797,6 +1030,8 @@ func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration)
 	next, home, err := j.e.acquireKeepForJobCtx(j.ctx, j.g, j.in, route, st.dir)
 	same := err == nil && (next.lease.EntryID == "" || next.lease.EntryID == prev)
 	if same {
+		next.pin.Close()
+		next.pin = HomePin{}
 		releaseKeepLease(next.client, next.lease.LeaseID, j.logf) // the same entry again: no other is left
 		err = fmt.Errorf("keep route %s: no other entry (%s)", route, k.out)
 	}

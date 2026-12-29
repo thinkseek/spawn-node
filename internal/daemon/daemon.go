@@ -725,6 +725,9 @@ func Run(ctx context.Context, o Options) error {
 	if err != nil {
 		return err
 	}
+	// Former/retained L1 roots are masked by prewarm too (retainFormerRoots
+	// ran above, after the boot jail was first built).
+	n.syncExecutorFormerRoots(c)
 	tcKeep := 0
 	if seedTCSpec != nil {
 		tcKeep = seedTCSpec.Keep

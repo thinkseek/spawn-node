@@ -173,6 +173,12 @@ type Executor struct {
 	guardianWorkdir string
 	guardianSeen    map[string]bool
 	guardianInit    bool
+
+	// formerRootsMu guards formerRoots, the L1 roots no longer configured
+	// whose job trees prewarm masks (SetFormerRoots).
+	formerRootsMu   sync.RWMutex
+	formerRoots     []string
+	formerRootsInit bool
 }
 
 // TelemetrySnapshot returns a snapshot of finished-job telemetry accumulated by Executor.
@@ -224,6 +230,7 @@ func New(cfg Config) (*Executor, error) {
 		explicitGateCapMB: max(cfg.GateCapMB, 0), tmpfsBudgetMB: max(cfg.TmpfsBudgetMB, 0), minFreeGB: cfg.MinFreeGB}
 	e.prewarm = newGatePrewarm(e)
 	e.initGuardianWorkdir(cfg.GuardianWorkdir)
+	e.SetFormerRoots(cfg.FormerRoots)
 	return e, nil
 }
 
@@ -1872,19 +1879,6 @@ func resolvedFromAncestor(p string) string {
 		rest = filepath.Join(filepath.Base(dir), rest)
 		dir = filepath.Dir(dir)
 	}
-}
-
-// inHome reports p (as given or as resolved) in the node's home.
-func inHome(home, p string) bool {
-	if home == "" || p == "" || !filepath.IsAbs(home) || !filepath.IsAbs(p) {
-		return false
-	}
-	h, c := filepath.Clean(home), filepath.Clean(p)
-	if sandbox.WithinDir(h, c) {
-		return true
-	}
-	rh, rc := resolved(h), resolved(c)
-	return rh != "" && rc != "" && sandbox.WithinDir(rh, rc)
 }
 
 // shieldRoots are the directories a gate may hide whole: the node's home,
