@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/thinkseek/spawn-node/e2e"
@@ -144,8 +145,9 @@ func LoadOrCreatePrimaryKey(path string) (ed25519.PrivateKey, error) {
 }
 
 // validatePrimaryKeyPath rejects an empty, relative, unclean or root path,
-// and any existing ancestor that is a symlink (or not a directory), so the
-// key is always a private regular file at a literal absolute path.
+// and any existing ancestor that is a symlink (or not a directory), is
+// group/other writable, or (the direct parent) is not owned by this user,
+// so the key is always a private regular file at a literal absolute path.
 func validatePrimaryKeyPath(path string) error {
 	if path == "" {
 		return errors.New("node-gw: primary key path is empty")
@@ -153,16 +155,35 @@ func validatePrimaryKeyPath(path string) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return fmt.Errorf("node-gw: primary key path %q must be a clean absolute path below /", path)
 	}
+	return checkPrimaryKeyParents(path, false)
+}
+
+// checkPrimaryKeyParents validates every existing ancestor directory of
+// path. The direct parent must be owned by the effective user and not
+// group/other writable (a world-writable parent can swap the key under us);
+// higher ancestors must not be group/other writable either, except a sticky
+// directory owned by root or this user (/tmp-style). requireParent demands
+// the direct parent exist.
+func checkPrimaryKeyParents(path string, requireParent bool) error {
+	euid := uint32(os.Geteuid())
 	dir := filepath.Dir(path)
 	sep := string(filepath.Separator)
+	if dir == sep {
+		return fmt.Errorf("node-gw: primary key parent / is not a private directory")
+	}
 	cur := sep
-	for _, part := range strings.Split(strings.TrimPrefix(dir, sep), sep) {
+	parts := strings.Split(strings.TrimPrefix(dir, sep), sep)
+	for i, part := range parts {
 		if part == "" {
 			continue
 		}
 		cur = filepath.Join(cur, part)
+		direct := i == len(parts)-1
 		fi, err := os.Lstat(cur)
 		if errors.Is(err, os.ErrNotExist) {
+			if direct && requireParent {
+				return fmt.Errorf("node-gw: primary key parent %s does not exist", cur)
+			}
 			break
 		}
 		if err != nil {
@@ -173,6 +194,25 @@ func validatePrimaryKeyPath(path string) error {
 		}
 		if !fi.IsDir() {
 			return fmt.Errorf("node-gw: primary key path %s has non-directory ancestor %s", path, cur)
+		}
+		var uid uint32 = ^uint32(0)
+		if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+			uid = st.Uid
+		} else if direct {
+			return fmt.Errorf("node-gw: cannot determine owner of primary key parent %s", cur)
+		}
+		perm := fi.Mode().Perm()
+		if direct {
+			if uid != euid {
+				return fmt.Errorf("node-gw: primary key parent %s is not owned by uid %d", cur, euid)
+			}
+			if perm&0o022 != 0 {
+				return fmt.Errorf("node-gw: primary key parent %s is group/other writable (mode %04o)", cur, perm)
+			}
+			continue
+		}
+		if perm&0o022 != 0 && !(fi.Mode()&os.ModeSticky != 0 && (uid == 0 || uid == euid)) {
+			return fmt.Errorf("node-gw: primary key path %s has group/other writable ancestor %s", path, cur)
 		}
 	}
 	return nil
@@ -185,6 +225,9 @@ func createPrimaryKeyFile(path string) error {
 			return fmt.Errorf("node-gw: mkdir %s: %w", parent, err)
 		}
 	}
+	if err := checkPrimaryKeyParents(path, true); err != nil {
+		return err
+	}
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return fmt.Errorf("node-gw: generate ed25519 key: %w", err)
@@ -195,14 +238,19 @@ func createPrimaryKeyFile(path string) error {
 	}
 	defer zeroBytes(der)
 
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return fmt.Errorf("node-gw: create %s: %w", path, err)
 	}
-	_, werr := f.Write(der)
-	serr := f.Sync()
+	werr := verifyPrimaryKeyStat(path, f, nil)
+	if werr == nil {
+		_, werr = f.Write(der)
+		if werr == nil {
+			werr = f.Sync()
+		}
+	}
 	cerr := f.Close()
-	if err := errors.Join(werr, serr, cerr); err != nil {
+	if err := errors.Join(werr, cerr); err != nil {
 		_ = os.Remove(path)
 		return fmt.Errorf("node-gw: write %s: %w", path, err)
 	}
@@ -211,6 +259,29 @@ func createPrimaryKeyFile(path string) error {
 			_ = dir.Sync()
 			_ = dir.Close()
 		}
+	}
+	return nil
+}
+
+// verifyPrimaryKeyStat checks the opened key file itself: a regular file
+// owned by this user, mode 0600, and (when lstat is given) the very file
+// lstat reported (no swap between lstat and open).
+func verifyPrimaryKeyStat(path string, f *os.File, lstat os.FileInfo) error {
+	ffi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("node-gw: stat %s: %w", path, err)
+	}
+	if !ffi.Mode().IsRegular() {
+		return fmt.Errorf("node-gw: %s is not a regular file", path)
+	}
+	if st, ok := ffi.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Geteuid()) {
+		return fmt.Errorf("node-gw: %s is not owned by uid %d", path, os.Geteuid())
+	}
+	if perm := ffi.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("node-gw: %s has mode %04o; primary key must be 0600", path, perm)
+	}
+	if lstat != nil && !os.SameFile(lstat, ffi) {
+		return fmt.Errorf("node-gw: %s changed while opening", path)
 	}
 	return nil
 }
@@ -226,11 +297,14 @@ func loadPrimaryKeyFile(path string) (ed25519.PrivateKey, error) {
 	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
 		return nil, fmt.Errorf("node-gw: %s has mode %04o; primary key must be 0600", path, perm)
 	}
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, fmt.Errorf("node-gw: open %s: %w", path, err)
 	}
 	defer f.Close()
+	if err := verifyPrimaryKeyStat(path, f, fi); err != nil {
+		return nil, err
+	}
 	der, err := io.ReadAll(io.LimitReader(f, 4097))
 	if err != nil {
 		return nil, fmt.Errorf("node-gw: read %s: %w", path, err)

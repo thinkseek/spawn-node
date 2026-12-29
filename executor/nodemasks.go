@@ -196,6 +196,24 @@ func gateSensitiveMasksFor(cfg Config, slotDir, mirror, seedSrc, timesSrc, webNM
 		add(maskForms(cands))
 	}
 	add(expandRootMasks(cfg.Root, protects))
+	add(maskForms(customGuardianWorkdirs(cfg)))
 	add(agentexec.KeepMaskDirs(cfg.KeepAgentSocket, cfg.Home, env))
 	return out
+}
+
+// customGuardianWorkdirs is cfg.GuardianWorkdir when it is a clean absolute
+// path outside <root>/guardian (that directory is already masked as a node
+// root private subdir).
+func customGuardianWorkdirs(cfg Config) []string {
+	gw := cfg.GuardianWorkdir
+	if gw == "" || !filepath.IsAbs(gw) || filepath.Clean(gw) == "/" {
+		return nil
+	}
+	gw = filepath.Clean(gw)
+	if cfg.Root != "" && filepath.IsAbs(cfg.Root) {
+		if guard := filepath.Join(filepath.Clean(cfg.Root), "guardian"); sandbox.WithinDir(guard, gw) {
+			return nil
+		}
+	}
+	return []string{gw}
 }

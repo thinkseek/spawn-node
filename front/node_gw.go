@@ -474,6 +474,13 @@ func parseSourceAddr(raw string) (netip.Addr, bool) {
 	if s == "" {
 		return netip.Addr{}, false
 	}
+	if len(s) > 2 && s[0] == '[' && s[len(s)-1] == ']' {
+		if inner := s[1 : len(s)-1]; strings.Contains(inner, ":") {
+			if addr, err := netip.ParseAddr(inner); err == nil {
+				return addr.Unmap().WithZone(""), true
+			}
+		}
+	}
 	if addr, err := netip.ParseAddr(s); err == nil {
 		return addr.Unmap().WithZone(""), true
 	}

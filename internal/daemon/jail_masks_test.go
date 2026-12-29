@@ -98,3 +98,30 @@ func TestEngineHomeConflictRejectsRootPrivateSubtreeWithSeparateWorkRoot(t *test
 		}
 	}
 }
+
+// Audit 84 P2-2: a strict descendant of <root>/agy-homes is a valid engine
+// home, while <root>/agy-homes itself, its ancestors, and anything outside
+// it remain protected node data.
+func TestEngineHomeConflictAllowsStrictAgyHomesDescendant(t *testing.T) {
+	root, work := t.TempDir(), t.TempDir()
+	node := nodeProtectedPaths(root, filepath.Join(t.TempDir(), "state"), filepath.Join(t.TempDir(), "node.json"), "", &Config{}, work, work, nil, nil)
+	agy := filepath.Join(root, "agy-homes")
+	if !slices.Contains(node, agy) {
+		t.Fatalf("nodeProtectedPaths lacks %s: %v", agy, node)
+	}
+	for name, tc := range map[string]struct {
+		home string
+		ok   bool
+	}{
+		"strict descendant":  {filepath.Join(agy, "profile-a"), true},
+		"equal agy-homes":    {agy, false},
+		"contains agy-homes": {root, false},
+		"escape to cas":      {agy + "/../cas/x", false},
+		"other private":      {filepath.Join(root, "state", "x"), false},
+	} {
+		err := engineHomeConflict(map[string]string{"agy": tc.home}, node, nil, nil)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: err=%v, want ok=%v", name, err, tc.ok)
+		}
+	}
+}

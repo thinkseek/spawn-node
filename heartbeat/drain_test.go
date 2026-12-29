@@ -264,7 +264,7 @@ func TestDrainIdleExitsCleanly(t *testing.T) {
 		drainCh := make(chan struct{})
 		lp, err := New(Config{
 			Gateway: g, Key: nodeKey, BootID: "00000000000000010123456789abcdef", Primary: primary.Public().(ed25519.PublicKey),
-			Leases: mgr, Drain: drainCh, DrainTimeout: 5 * time.Second, MinNextBeat: 10 * time.Millisecond, Timeout: time.Second,
+			Leases: mgr, Drain: drainCh, DrainTimeout: 300 * time.Millisecond, MinNextBeat: 10 * time.Millisecond, Timeout: time.Second,
 			Logf: t.Logf,
 		})
 		if err != nil {
@@ -291,6 +291,118 @@ func TestDrainIdleExitsCleanly(t *testing.T) {
 		}
 		if lp.State() != WorkerStopped {
 			t.Fatalf("State = %v, want Stopped", lp.State())
+		}
+	})
+}
+
+// Audit 84 P2-13: the final draining beat's outcome is honored: revoked or
+// stale_boot exits with that ExitError, and a failed draining beat is
+// retried until DrainTimeout instead of exiting 0 immediately.
+func TestDrainFinalBeatOutcomeAndRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		miss string
+	}{
+		{"revoked", ExitRevoked, "revoked"},
+		{"stale_boot", ExitStaleBoot, "stale_boot"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			drainCh := make(chan struct{})
+			h := newHarness(t, opts{
+				script: `sleep 300`,
+				cfg: func(c *Config) {
+					c.MinNextBeat = 25 * time.Second
+					c.Drain = drainCh
+					c.DrainTimeout = 5 * time.Second
+				},
+			})
+			defer h.mgr.StopAll()
+			var sawBoot, sawDrain atomic.Bool
+			h.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
+				if hb.Edge == proto.EdgeBoot {
+					sawBoot.Store(true)
+					return h.gw.Ack(proto.Ack{NextBeatMs: 30000})
+				}
+				if hb.State == "draining" {
+					sawDrain.Store(true)
+					status := 401
+					if tc.code == ExitStaleBoot {
+						status = 409
+					}
+					return h.gw.Refusal(status, tc.miss)
+				}
+				return h.gw.Ack(proto.Ack{NextBeatMs: 30000})
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runDone := make(chan error, 1)
+			go func() { runDone <- h.loop.Run(ctx) }()
+			eventually(t, 3*time.Second, "boot beat", sawBoot.Load)
+			close(drainCh)
+			var runErr error
+			select {
+			case runErr = <-runDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("drain did not exit on final beat refusal")
+			}
+			var ee *ExitError
+			if !errors.As(runErr, &ee) || ee.Code != tc.code {
+				t.Fatalf("Run err = %v, want *ExitError{Code:%d}", runErr, tc.code)
+			}
+			if !sawDrain.Load() {
+				t.Fatal("final draining beat was not sent")
+			}
+		})
+	}
+
+	t.Run("transient failure retried until success", func(t *testing.T) {
+		drainCh := make(chan struct{})
+		h := newHarness(t, opts{
+			script: `sleep 300`,
+			cfg: func(c *Config) {
+				c.MinNextBeat = 25 * time.Second
+				c.Drain = drainCh
+				c.DrainTimeout = 3 * time.Second
+				c.TransientBackoff = transport.BackoffPolicy{Base: 20 * time.Millisecond, Cap: 100 * time.Millisecond, MaxShift: 4}
+			},
+		})
+		defer h.mgr.StopAll()
+		var sawBoot atomic.Bool
+		var drainBeats atomic.Int64
+		h.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
+			if hb.Edge == proto.EdgeBoot {
+				sawBoot.Store(true)
+				return h.gw.Ack(proto.Ack{NextBeatMs: 30000})
+			}
+			if hb.State == "draining" {
+				if drainBeats.Add(1) == 1 {
+					return fakegw.Reply{Status: 503, Body: []byte("unavailable"), Unsigned: true}
+				}
+				return h.gw.Ack(proto.Ack{NextBeatMs: 30000})
+			}
+			return h.gw.Ack(proto.Ack{NextBeatMs: 30000})
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		runDone := make(chan error, 1)
+		go func() { runDone <- h.loop.Run(ctx) }()
+		eventually(t, 3*time.Second, "boot beat", sawBoot.Load)
+		start := time.Now()
+		close(drainCh)
+		select {
+		case err := <-runDone:
+			if err != nil {
+				t.Fatalf("drain after retried final beat returned %v, want nil", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("drain did not retry final beat to success")
+		}
+		if drainBeats.Load() < 2 {
+			t.Fatalf("draining beats = %d, want >= 2 retries", drainBeats.Load())
+		}
+		if time.Since(start) < 10*time.Millisecond {
+			t.Fatal("drain exited without waiting to retry the failed final beat")
 		}
 	})
 }

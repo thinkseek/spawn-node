@@ -97,27 +97,50 @@ func (c *KeepClient) Lease(ctx context.Context, route, session string, ttlS int6
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/lease", body, &resp); err != nil {
 		return nil, err
 	}
-	if resp.Lease.LeaseID == "" || resp.LeaseFile == "" {
+	lease, err := materializeLease(resp.Lease, resp.Dir, resp.LeaseFile)
+	if err != nil {
+		// The server granted a lease before the response failed validation:
+		// release it (bounded, not tied to the caller's request context).
+		if resp.Lease.LeaseID != "" {
+			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = c.Release(rctx, resp.Lease.LeaseID)
+			cancel()
+		}
+		return nil, err
+	}
+	return lease, nil
+}
+
+// materializeLease validates a granted lease response and reads its
+// lease.json; every error after the server granted a lease leaves it to
+// Lease's caller to release.
+func materializeLease(granted KeepLease, dir, leaseFile string) (*KeepLease, error) {
+	if granted.LeaseID == "" || leaseFile == "" {
 		return nil, errors.New("keep-agent lease: missing lease_id or lease_file")
 	}
-	lease := resp.Lease
-	if raw, err := readRegularNoFollow(resp.LeaseFile, 64<<10); err != nil {
-		return nil, fmt.Errorf("keep-agent lease: %w", err)
-	} else if err := json.Unmarshal(raw, &lease); err != nil {
+	lease := granted
+	if err := checkNoSymlinkAncestors(leaseFile); err != nil {
+		return nil, fmt.Errorf("keep-agent lease: lease_file: %w", err)
+	}
+	raw, err := readRegularNoFollow(leaseFile, 64<<10)
+	if err != nil {
 		return nil, fmt.Errorf("keep-agent lease: %w", err)
 	}
-	if lease.LeaseID = cmp.Or(lease.LeaseID, resp.Lease.LeaseID); lease.LeaseID != resp.Lease.LeaseID {
+	if err := json.Unmarshal(raw, &lease); err != nil {
+		return nil, fmt.Errorf("keep-agent lease: %w", err)
+	}
+	if lease.LeaseID = cmp.Or(lease.LeaseID, granted.LeaseID); lease.LeaseID != granted.LeaseID {
 		return nil, errors.New("keep-agent lease: lease_id mismatch")
 	}
-	lease.Dir, lease.LeaseFile, lease.Kind = resp.Dir, resp.LeaseFile, cmp.Or(lease.Kind, resp.Lease.Kind)
-	leaseDir := strings.TrimSpace(resp.Dir)
+	leaseDir := dir
 	if leaseDir == "" {
-		leaseDir = filepath.Dir(resp.LeaseFile)
+		leaseDir = filepath.Dir(leaseFile)
 	}
 	if leaseDir != "" && (!filepath.IsAbs(leaseDir) || filepath.Clean(leaseDir) != leaseDir || leaseDir == "/") {
 		return nil, fmt.Errorf("keep-agent lease: dir %q must be a clean absolute path below /", leaseDir)
 	}
-	if p := strings.TrimSpace(lease.APIKeyFile); p != "" {
+	lease.Dir, lease.LeaseFile, lease.Kind = leaseDir, leaseFile, cmp.Or(lease.Kind, granted.Kind)
+	if p := lease.APIKeyFile; p != "" {
 		if leaseDir == "" {
 			return nil, errors.New("keep-agent lease: api_key_file has no lease directory")
 		}
@@ -238,6 +261,9 @@ func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return nil, fmt.Errorf("path %q must be clean and absolute", path)
 	}
+	if err := checkNoSymlinkAncestors(path); err != nil {
+		return nil, err
+	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -315,13 +341,6 @@ func (e *Executor) acquireKeepForJobCtx(parent context.Context, g *proto.Grant, 
 // path below / or that overlaps (as given or resolved, in either
 // direction) a masked credential path or a node-protected root.
 func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
-	h := strings.TrimSpace(lease.Home)
-	if h == "" {
-		return nil
-	}
-	if !filepath.IsAbs(h) || filepath.Clean(h) != h || h == "/" {
-		return fmt.Errorf("keep lease %s: home %q must be a clean absolute path below /", lease.LeaseID, h)
-	}
 	paths := append([]string(nil), CredentialMaskPaths(e.cfg.Home, os.Environ())...)
 	paths = append(paths, e.keepProtectedRoots()...)
 	forms := func(p string) []string {
@@ -331,16 +350,39 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 		}
 		return []string{clean}
 	}
-	for _, p := range paths {
-		if p == "" || !filepath.IsAbs(p) {
-			continue
-		}
-		for _, hf := range forms(h) {
+	overlaps := func(p string) (string, bool) {
+		for _, q := range paths {
+			if q == "" || !filepath.IsAbs(q) {
+				continue
+			}
 			for _, pf := range forms(p) {
-				if withinDir(hf, pf) || withinDir(pf, hf) {
-					return fmt.Errorf("keep lease %s: home %q overlaps %s", lease.LeaseID, h, p)
+				for _, qf := range forms(q) {
+					if withinDir(pf, qf) || withinDir(qf, pf) {
+						return q, true
+					}
 				}
 			}
+		}
+		return "", false
+	}
+	// Home, Dir and the resolved APIKeyFile are validated even when Home
+	// is empty (proxy leases carry no home): the node's credentials and
+	// private trees are never writable or readable through a lease path.
+	for _, tc := range []struct{ field, path string }{
+		{"home", lease.Home}, {"dir", lease.Dir}, {"api_key_file", lease.APIKeyFile},
+	} {
+		p := tc.path
+		if tc.field != "api_key_file" {
+			p = strings.TrimSpace(p)
+		}
+		if p == "" {
+			continue
+		}
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
+			return fmt.Errorf("keep lease %s: %s %q must be a clean absolute path below /", lease.LeaseID, tc.field, p)
+		}
+		if q, bad := overlaps(p); bad {
+			return fmt.Errorf("keep lease %s: %s %q overlaps %s", lease.LeaseID, tc.field, p, q)
 		}
 	}
 	return nil
@@ -358,6 +400,16 @@ func (e *Executor) keepProtectedRoots() []string {
 	for _, p := range []string{cfg.WorkRoot, cfg.TargetCache, cfg.NativeSessionDir, cfg.LaunchesPath, cfg.HandoverPath} {
 		if p != "" {
 			out = append(out, p)
+		}
+	}
+	env := os.Environ()
+	out = append(out, HerdrMaskDirs(cfg.HerdrSocket, env)...)
+	out = append(out, SpawnConfigMaskDirs("", cfg.Home, "", env)...)
+	// Live engine homes (a reload replaces them) plus the boot config copy
+	// (raw Executors in tests).
+	for _, h := range e.EngineHomes() {
+		if h != "" {
+			out = append(out, h)
 		}
 	}
 	for _, p := range cfg.EngineHomes {

@@ -493,6 +493,9 @@ func Run(ctx context.Context, o Options) error {
 		GatewayKeyFile: strings.TrimSpace(os.Getenv("SPAWN_NODE_GATEWAY_KEY_FILE")),
 		HerdrSocket:    c.HerdrSocket, KeepAgentSocket: keepSocket, Environ: os.Environ(),
 	}
+	if c.Guardian != nil {
+		baseMasks.GuardianWorkdir = c.Guardian.Workdir
+	}
 	n.noteEngineHomes(c.AgentEngineHomes, canon)
 	n.activeHomes = engineHomeForms(canon)
 	n.canonHomes = canon
@@ -687,7 +690,7 @@ func Run(ctx context.Context, o Options) error {
 	if toolchainID == "" && c.GateToolchain != nil {
 		toolchainID = c.GateToolchain.Version
 	}
-	n.Executor, err = executor.New(executor.Config{
+	execCfg := executor.Config{
 		Root: o.Root, WorkRoot: workRoot, AgentWorkRoot: agentWorkRoot, Store: store, Fetcher: fetcher, Syncer: n.Syncer,
 		Launcher: launcher, Budget: n.Budget, Tiers: n.Tiers, EnsureL1JobDirs: n.ensureConfiguredJobDirs, Watchdog: n.Watchdog, Git: gitBin,
 		ForbidReadable: c.ForbidReadablePaths, StateDir: st.Dir, ExtraMasks: n.engineHomesSeen, HerdrSocket: c.HerdrSocket,
@@ -708,7 +711,11 @@ func Run(ctx context.Context, o Options) error {
 				n.gateToolchain.TriggerDeepProbe(reason)
 			}
 		},
-	})
+	}
+	if c.Guardian != nil {
+		execCfg.GuardianWorkdir = c.Guardian.Workdir
+	}
+	n.Executor, err = executor.New(execCfg)
 	if err != nil {
 		return err
 	}

@@ -260,6 +260,7 @@ func (p *gatePrewarm) prewarmMasks(work, rustup, cargoHome string) []string {
 	sensitive := append([]string{cfg.StateDir, cfg.AgentWorkRoot}, cfg.ForbidReadable...)
 	sensitive = append(sensitive, gateSensitiveMasks(cfg.Home, env, cfg.HerdrSocket, extra)...)
 	sensitive = append(sensitive, nodeRootMaskPaths(cfg.Root)...)
+	sensitive = append(sensitive, maskForms(customGuardianWorkdirs(cfg))...)
 	sensitive = append(sensitive, agentexec.KeepMaskDirs(cfg.KeepAgentSocket, cfg.Home, env)...)
 	if cargoHome != "" {
 		if abs, err := filepath.Abs(cargoHome); err == nil {

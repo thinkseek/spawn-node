@@ -528,6 +528,7 @@ type MaskSet struct {
 	HerdrSocket     string   // the configured spawn-hc socket ("": discovered)
 	KeepAgentSocket string   // the configured keep-agent socket ("": none)
 	GatewayKeyFile  string   // optional explicit SPAWN_NODE_GATEWAY_KEY_FILE path
+	GuardianWorkdir string   // custom guardian workdir (default <root>/guardian)
 	Environ         []string // the daemon's environment (where herdr-core/keep sockets are discovered)
 }
 
@@ -561,8 +562,8 @@ func (s MaskSet) Masks() []string {
 	add(s.L1JobDirs...)
 	add(s.ForbidReadable...)
 	add("/tmp", "/dev/shm")
-	add(HerdrMaskDirs(s.HerdrSocket, s.Environ)...)
-	add(KeepMaskDirs(s.KeepAgentSocket, s.Home, s.Environ)...)
+	add(HerdrMaskDirs(s.HerdrSocket, spawnEnv)...)
+	add(KeepMaskDirs(s.KeepAgentSocket, s.Home, spawnEnv)...)
 	add(SpawnConfigMaskDirs(s.XDGConfigHome, s.Home, s.GatewayKeyFile, spawnEnv)...)
 	cfg := s.XDGConfigHome
 	if cfg == "" {
@@ -596,6 +597,11 @@ func (s MaskSet) Masks() []string {
 	if root != "" {
 		add(filepath.Join(root, "guardian"), filepath.Join(root, "agy-homes"))
 		add(cargoHomesCredentialMaskPaths(root)...)
+	}
+	if gw := s.GuardianWorkdir; gw != "" && filepath.IsAbs(gw) {
+		if root == "" || !withinDir(filepath.Join(root, "guardian"), filepath.Clean(gw)) {
+			add(gw)
+		}
 	}
 	// The runtime directory's node sockets and credential files.
 	runUser := filepath.Join("/run/user", strconv.Itoa(os.Getuid()))
@@ -652,12 +658,13 @@ func (s MaskSet) nodeRoot() string {
 	return ""
 }
 
-// envMapOf parses KEY=VALUE entries into a map (values trimmed).
+// envMapOf parses KEY=VALUE entries into a map (values preserved verbatim:
+// masking a trimmed path would not match the path a process reads).
 func envMapOf(environ []string) map[string]string {
 	env := make(map[string]string, len(environ))
 	for _, kv := range environ {
 		if k, v, ok := strings.Cut(kv, "="); ok {
-			env[k] = strings.TrimSpace(v)
+			env[k] = v
 		}
 	}
 	return env
@@ -720,14 +727,13 @@ func SpawnConfigMaskDirs(xdgConfigHome, home, keyFile string, environ []string) 
 	if xdgConfigHome == "" {
 		xdgConfigHome = env["XDG_CONFIG_HOME"]
 	}
-	cfg := strings.TrimSpace(xdgConfigHome)
+	cfg := xdgConfigHome
 	if home == "" {
 		home = env["HOME"]
 	}
 	var out []string
 	seen := map[string]bool{}
 	add := func(p string) {
-		p = strings.TrimSpace(p)
 		if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) == "/" {
 			return
 		}
@@ -737,7 +743,7 @@ func SpawnConfigMaskDirs(xdgConfigHome, home, keyFile string, environ []string) 
 			out = append(out, p)
 		}
 	}
-	if h := strings.TrimSpace(home); h != "" && filepath.IsAbs(h) && filepath.Clean(h) != "/" {
+	if h := home; h != "" && filepath.IsAbs(h) && filepath.Clean(h) != "/" {
 		add(filepath.Join(h, ".config", "spawn"))
 	}
 	if cfg != "" && filepath.IsAbs(cfg) && filepath.Clean(cfg) != "/" {

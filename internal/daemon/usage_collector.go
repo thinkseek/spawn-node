@@ -625,4 +625,5 @@ func (u *usageCollector) saveState() {
 		return
 	}
 	cleanup = false
+	_ = syncParentDir(filepath.Dir(u.statePath))
 }

@@ -257,7 +257,9 @@ func TestReleaseUnmountFailureSkipsRemoveAll(t *testing.T) {
 			return syscall.EPERM
 		},
 	}
-	s.release()
+	if err := s.release(); err == nil {
+		t.Fatal("release with failed unmount returned nil error")
+	}
 	if len(unmounted) != 1 || unmounted[0] != filepath.Join(dir, "0") {
 		t.Fatalf("unmount calls = %v, want one MNT_DETACH on %s", unmounted, filepath.Join(dir, "0"))
 	}
@@ -278,7 +280,9 @@ func TestReleaseUnmountFailureSkipsRemoveAll(t *testing.T) {
 				return ignored
 			},
 		}
-		s.release()
+		if err := s.release(); err != nil {
+			t.Fatalf("release with %v returned error: %v", ignored, err)
+		}
 		if _, err := os.Stat(dir); !os.IsNotExist(err) {
 			t.Fatalf("release with %v left input dir: %v", ignored, err)
 		}
