@@ -23,6 +23,7 @@ import (
 
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
+	"github.com/thinkseek/spawn-node/tiers"
 )
 
 const DefaultKeepLeaseTTL = 5 * time.Minute
@@ -258,14 +259,48 @@ func (c *KeepClient) doJSON(ctx context.Context, method, path string, in, out an
 }
 
 func readRegularNoFollow(path string, maxBytes int64) ([]byte, error) {
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return nil, fmt.Errorf("path %q must be clean and absolute", path)
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
 	}
-	if err := checkNoSymlinkAncestors(path); err != nil {
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	cur, err := os.OpenFile("/", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	prefix := "/"
+	for _, part := range parts[:len(parts)-1] {
+		if part == "" {
+			continue
+		}
+		next, err := openDirAt(cur, part)
+		cur.Close()
+		prefix = filepath.Join(prefix, part)
+		if err != nil {
+			symlink := false
+			if fi, lerr := os.Lstat(prefix); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				symlink = true
+			}
+			switch {
+			case symlink:
+				return nil, fmt.Errorf("path %s has symlink ancestor %s", path, prefix)
+			case errors.Is(err, syscall.ENOTDIR):
+				return nil, fmt.Errorf("path %s has non-directory ancestor %s", path, prefix)
+			}
+			return nil, fmt.Errorf("stat ancestor %s: %w", prefix, err)
+		}
+		cur = next
+	}
+	base := parts[len(parts)-1]
+	if base == "" || base == "." || base == ".." {
+		cur.Close()
+		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
+	}
+	f, err := openFileAt(cur, base)
+	cur.Close()
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("path %s is a symlink", path)
+		}
 		return nil, err
 	}
 	defer f.Close()
@@ -284,6 +319,7 @@ type keepRunState struct {
 	client             *KeepClient
 	lease              *KeepLease
 	ephemeralHome, out string
+	pin                HomePin
 	ttl                time.Duration
 	retryAfter         int64
 	// retryTrusted: the source named the wait explicitly (a reset time, a
@@ -326,10 +362,22 @@ func (e *Executor) acquireKeepForJobCtx(parent context.Context, g *proto.Grant, 
 	if lease.Kind == "claude_proxy" || lease.Kind == "codex_proxy" || lease.Kind == "http_proxy" || (lease.APIKeyFile != "" && lease.Home == "") {
 		st.ephemeralHome = filepath.Join(jobDir, "home")
 		if lease.APIKeyFile != "" && strings.TrimSpace(lease.BaseURL) != "" && os.MkdirAll(st.ephemeralHome, 0o700) == nil {
+			pin, err := PinHome(st.ephemeralHome)
+			if err != nil {
+				releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
+				return nil, "", fmt.Errorf("keep lease %s: pin home: %w", lease.LeaseID, err)
+			}
+			st.pin = pin
 			return st, st.ephemeralHome, nil
 		}
 	} else if h := strings.TrimSpace(lease.Home); h != "" && filepath.IsAbs(h) && filepath.Clean(h) == h && h != "/" {
 		if fi, err := os.Stat(h); err == nil && fi.IsDir() {
+			pin, perr := PinHome(h)
+			if perr != nil {
+				releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
+				return nil, "", fmt.Errorf("keep lease %s: pin home: %w", lease.LeaseID, perr)
+			}
+			st.pin = pin
 			return st, h, nil
 		}
 	}
@@ -339,26 +387,73 @@ func (e *Executor) acquireKeepForJobCtx(parent context.Context, g *proto.Grant, 
 
 // validateKeepLeaseHome refuses a lease home that is not a clean absolute
 // path below / or that overlaps (as given or resolved, in either
-// direction) a masked credential path or a node-protected root.
+// direction) a masked credential path or a node-protected root. A Keep
+// lease directory may lie under a KeepMaskDirs root only for paths inside
+// its own lease.Dir: a sibling lease directory is refused. Host bind mounts
+// aliasing a protected root (same inode) are refused in both directions.
 func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
-	paths := append([]string(nil), CredentialMaskPaths(e.cfg.Home, os.Environ())...)
-	paths = append(paths, e.keepProtectedRoots()...)
-	forms := func(p string) []string {
-		clean := filepath.Clean(p)
-		if real, err := filepath.EvalSymlinks(clean); err == nil && real != clean {
-			return []string{clean, real}
+	paths := e.keepProtectedRoots()
+	keepMaskForms := map[string]bool{}
+	for _, q := range KeepMaskDirs(e.cfg.KeepAgentSocket, e.cfg.Home, os.Environ()) {
+		if q == "" || !filepath.IsAbs(q) || filepath.Clean(q) == "/" {
+			continue
 		}
-		return []string{clean}
+		for _, qf := range pathForms(q) {
+			keepMaskForms[qf] = true
+		}
+	}
+	forms := func(p string) []string {
+		if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) == "/" {
+			return nil
+		}
+		return pathForms(p)
+	}
+	leaseForms := forms(strings.TrimSpace(lease.Dir))
+	withinLeaseDir := func(pf string) bool {
+		for _, ld := range leaseForms {
+			if withinDir(ld, pf) {
+				return true
+			}
+		}
+		return false
+	}
+	isKeepMaskRoot := func(q string, qf string) bool {
+		return keepMaskForms[filepath.Clean(qf)] || keepMaskForms[filepath.Clean(q)]
 	}
 	overlaps := func(p string) (string, bool) {
+		pForms := forms(p)
+		if len(pForms) == 0 {
+			return "", false
+		}
 		for _, q := range paths {
 			if q == "" || !filepath.IsAbs(q) {
 				continue
 			}
-			for _, pf := range forms(p) {
-				for _, qf := range forms(q) {
-					if withinDir(pf, qf) || withinDir(qf, pf) {
-						return q, true
+			qForms := pathForms(q)
+			for _, qf := range qForms {
+				if isKeepMaskRoot(q, qf) {
+					for _, pf := range pForms {
+						// Paths under a KeepMaskDirs root are allowed only inside
+						// this lease's own directory; the root itself and any
+						// ancestor or sibling lease directory are refused.
+						if qf != pf && withinDir(qf, pf) {
+							if !withinLeaseDir(pf) {
+								return q, true
+							}
+							continue
+						}
+						if withinDir(pf, qf) || sameFileOrAncestor(pf, qf) || sameFileOrAncestor(qf, pf) {
+							return q, true
+						}
+					}
+					continue
+				}
+				for _, pf := range pForms {
+					for _, qf := range qForms {
+						if withinDir(pf, qf) || withinDir(qf, pf) ||
+							sameFileOrAncestor(pf, qf) || sameFileOrAncestor(qf, pf) {
+							return q, true
+						}
 					}
 				}
 			}
@@ -388,25 +483,70 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 	return nil
 }
 
-// keepProtectedRoots are the node-owned paths a Keep lease home may not
-// overlap: the node's forbidden roots, configured protected roots (the
-// node root's private subtrees from the shared SSOT), work target/session/
-// handover paths, and engine homes.
+func pathForms(p string) []string {
+	clean := filepath.Clean(p)
+	if real, err := filepath.EvalSymlinks(clean); err == nil && real != clean {
+		return []string{clean, real}
+	}
+	return []string{clean}
+}
+
+// xdgConfigHerdrDirs are the XDG config directory's herdr store(s), the
+// same path MaskSet.Masks masks.
+func xdgConfigHerdrDirs(home string, environ []string) []string {
+	env := envMapOf(environ)
+	home = strings.TrimSpace(home)
+	if home == "" {
+		home = env["HOME"]
+	}
+	cfg := env["XDG_CONFIG_HOME"]
+	if cfg == "" && home != "" {
+		cfg = filepath.Join(home, ".config")
+	}
+	if cfg == "" || !filepath.IsAbs(cfg) || filepath.Clean(cfg) == "/" {
+		return nil
+	}
+	return []string{filepath.Join(filepath.Clean(cfg), "herdr")}
+}
+
+// keepProtectedRoots are the node-owned paths a Keep lease path may not
+// overlap: the node's forbidden and forbid_readable roots, configured
+// protected roots (the node root's private subtrees from the shared SSOT),
+// work target/session/handover paths and gate slots, L1 job trees, the
+// shared credential masks, spawn-hc/Keep/XDG paths, and every engine home
+// (live, boot and any configured hook's retired ones).
 func (e *Executor) keepProtectedRoots() []string {
 	cfg := &e.cfg
 	var out []string
 	out = append(out, cfg.ForbiddenRoots...)
+	out = append(out, cfg.ForbidReadablePaths...)
 	out = append(out, cfg.ProtectedRoots...)
 	for _, p := range []string{cfg.WorkRoot, cfg.TargetCache, cfg.NativeSessionDir, cfg.LaunchesPath, cfg.HandoverPath} {
 		if p != "" {
 			out = append(out, p)
 		}
 	}
+	if cfg.WorkRoot != "" {
+		out = append(out, filepath.Join(cfg.WorkRoot, "w"))
+	}
+	if cfg.Tiers != nil {
+		if roots := cfg.Tiers.L1Roots(); len(roots) > 0 {
+			gate, agent := tiers.JobDirPaths(roots)
+			out = append(out, gate...)
+			out = append(out, agent...)
+			for _, r := range roots {
+				out = append(out, filepath.Join(r, "spawn-node"))
+			}
+		}
+	}
 	env := os.Environ()
+	out = append(out, CredentialMaskPaths(cfg.Home, env)...)
 	out = append(out, HerdrMaskDirs(cfg.HerdrSocket, env)...)
+	out = append(out, xdgConfigHerdrDirs(cfg.Home, env)...)
 	out = append(out, SpawnConfigMaskDirs("", cfg.Home, "", env)...)
+	out = append(out, KeepMaskDirs(cfg.KeepAgentSocket, cfg.Home, env)...)
 	// Live engine homes (a reload replaces them) plus the boot config copy
-	// (raw Executors in tests).
+	// (raw Executors in tests) and every home seen across reloads.
 	for _, h := range e.EngineHomes() {
 		if h != "" {
 			out = append(out, h)
@@ -416,6 +556,10 @@ func (e *Executor) keepProtectedRoots() []string {
 		if p != "" {
 			out = append(out, p)
 		}
+	}
+	out = append(out, e.engineHomesSeenAll()...)
+	if cfg.KeepProtected != nil {
+		out = append(out, cfg.KeepProtected()...)
 	}
 	return out
 }
@@ -666,7 +810,7 @@ func (j *Job) keepFailover(exitCode *int, wrapErr string, elapsed time.Duration)
 		}
 		return false
 	}
-	st.keep, st.pin = next, HomePin{}
+	st.keep, st.pin = next, next.pin
 	st.stageHome(j.in.Engine, home)
 	if j.in.ResumeNativeSessionID == "" && (agyEngine(j.in.Engine) || codexEngine(j.in.Engine)) {
 		st.session = ""
@@ -688,6 +832,9 @@ func (j *Job) finishKeepLease() {
 		return
 	}
 	k := j.r2.keep
+	k.pin.Close()
+	k.pin = HomePin{}
+	j.r2.pin = HomePin{}
 	if k.renewCancel != nil {
 		k.renewCancel()
 		k.renewWG.Wait()

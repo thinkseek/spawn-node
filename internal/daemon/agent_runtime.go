@@ -144,7 +144,7 @@ func nodeProtectedPaths(root, stateDir, configPath, keepSocket string, c *Config
 // operator closed) or another engine home. It may sit below a default
 // credential mask (the jail binds it back) but never contain one (its
 // writable bind would re-expose it).
-func engineHomeConflict(homes map[string]string, node, forbidden, credentials []string) error {
+func engineHomeConflict(homes map[string]string, node, forbidden, credentials []string, root ...string) error {
 	type named struct{ name, path string }
 	var hs []named
 	for _, eng := range slices.Sorted(maps.Keys(homes)) {
@@ -158,15 +158,23 @@ func engineHomeConflict(homes map[string]string, node, forbidden, credentials []
 	overlap := func(a, b string) bool {
 		return slices.ContainsFunc(forms(b), func(f string) bool { return withinPath(a, f) || withinPath(f, a) })
 	}
+	nodeRoot := ""
+	if len(root) > 0 {
+		nodeRoot = strings.TrimSpace(root[0])
+	}
+	if nodeRoot == "" {
+		nodeRoot = inferNodeRoot(node)
+	}
 	for i, h := range hs {
 		if h.path == "/" {
 			return fmt.Errorf("agent_engine_homes[%s] is /", h.name)
 		}
+		agyDesc := agyHomeDescendant(nodeRoot, h.path)
 		for _, p := range node {
 			if p == "" || !overlap(h.path, p) {
 				continue
 			}
-			if agyHomeDescendant(h.path, p) {
+			if agyDesc {
 				continue
 			}
 			return fmt.Errorf("agent_engine_homes[%s] overlaps node data", h.name)
@@ -190,15 +198,53 @@ func engineHomeConflict(homes map[string]string, node, forbidden, credentials []
 	return nil
 }
 
-// agyHomeDescendant reports a home strictly below a node <root>/agy-homes
-// path (per-profile engine homes live there; the directory itself and all
-// its ancestors stay protected).
-func agyHomeDescendant(home, protected string) bool {
-	if home == "" || protected == "" {
+// inferNodeRoot finds the node root from a nodeProtectedPaths list when
+// the caller did not name it: the parent of a <root>/agy-homes entry whose
+// siblings include other node root private subdirectories.
+func inferNodeRoot(node []string) string {
+	has := map[string]bool{}
+	for _, p := range node {
+		if p != "" {
+			has[filepath.Clean(p)] = true
+		}
+	}
+	for _, p := range node {
+		if p == "" {
+			continue
+		}
+		p = filepath.Clean(p)
+		if filepath.Base(p) != "agy-homes" {
+			continue
+		}
+		root := filepath.Dir(p)
+		if root == "/" || root == "." {
+			continue
+		}
+		n := 0
+		for _, sub := range agentexec.NodeRootPrivateSubdirs {
+			if sub != "agy-homes" && has[filepath.Join(root, sub)] {
+				n++
+			}
+		}
+		if n >= 2 {
+			return root
+		}
+	}
+	return ""
+}
+
+// agyHomeDescendant reports a home strictly below the exact node
+// <root>/agy-homes directory (as given and resolved): per-profile engine
+// homes live there; the directory itself and every other path named
+// agy-homes elsewhere (such as a guardian workdir) stay protected.
+func agyHomeDescendant(root, home string) bool {
+	if root == "" || home == "" || !filepath.IsAbs(root) || filepath.Clean(root) == "/" {
 		return false
 	}
-	for _, f := range []string{filepath.Clean(protected), resolvePath(protected)} {
-		if filepath.Base(f) == "agy-homes" && withinPath(f, home) && filepath.Clean(home) != f {
+	home = filepath.Clean(home)
+	agy := filepath.Join(filepath.Clean(root), "agy-homes")
+	for _, f := range []string{agy, resolvePath(agy)} {
+		if f != "" && withinPath(f, home) && home != f {
 			return true
 		}
 	}
@@ -434,6 +480,7 @@ func (n *Node) jailMaskSet(base agentexec.MaskSet, c *Config) (agentexec.MaskSet
 	if c != nil && c.Guardian != nil {
 		masks.GuardianWorkdir = c.Guardian.Workdir
 	}
+	masks.RetiredGuardianWorkdirs = n.guardianWorkdirsSeen()
 	return masks, nil
 }
 

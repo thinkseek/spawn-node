@@ -248,13 +248,14 @@ func (n *Node) stageJail(ctx context.Context, st *stagedReload) (reason string) 
 
 // Commit-time failures of a reload (fixed text: never a value).
 const (
-	reasonSpecTooBig   = "new spec does not encode with the holds now in force; nothing applied"
-	reasonBeatTooBig   = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
-	reasonTmpfsBad     = "the tmpfs budget would be out of bounds; nothing applied"
-	reasonDataOnRoot   = "the reloaded configuration offers unattended capacity with node data on the root device; nothing applied"
-	reasonJailProbe    = "the agent jail does not probe with the new agent_engine_homes; nothing applied"
-	reasonHomesInUse   = "agent_engine_homes changed while a job runs or settles; nothing applied (reload once none runs)"
-	reasonHomesOverlap = "agent_engine_homes overlap node data, a spawn-hc socket, a masked path or each other; nothing applied"
+	reasonSpecTooBig           = "new spec does not encode with the holds now in force; nothing applied"
+	reasonBeatTooBig           = "the next heartbeat would not fit 4 KiB with the new configuration; nothing applied"
+	reasonTmpfsBad             = "the tmpfs budget would be out of bounds; nothing applied"
+	reasonDataOnRoot           = "the reloaded configuration offers unattended capacity with node data on the root device; nothing applied"
+	reasonJailProbe            = "the agent jail does not probe with the new agent_engine_homes; nothing applied"
+	reasonHomesInUse           = "agent_engine_homes changed while a job runs or settles; nothing applied (reload once none runs)"
+	reasonHomesOverlap         = "agent_engine_homes overlap node data, a spawn-hc socket, a masked path or each other; nothing applied"
+	reasonGuardianWorkdirInUse = "guardian.workdir changed while a job runs or settles; nothing applied (reload once none runs)"
 )
 
 // applyReload commits st as a whole; it runs inside Loop.Between. It first
@@ -309,6 +310,9 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	if !slices.Equal(nextHomes, n.activeHomes) && n.jobsActive() {
 		return reasonHomesInUse
 	}
+	if guardianWorkdirOf(next) != guardianWorkdirOf(n.cfg) && n.jobsActive() {
+		return reasonGuardianWorkdirInUse
+	}
 	// Nothing below can fail.
 	n.base = base
 	n.activeHomes, n.canonHomes = nextHomes, st.homes
@@ -319,6 +323,10 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 		n.AgentExecutor.UpdateEngines(st.engines)
 	}
 	n.noteEngineHomes(next.AgentEngineHomes, st.homes) // committed: retired ones stay hidden
+	n.noteGuardianWorkdir(next)
+	if n.Executor != nil {
+		n.Executor.SetGuardianWorkdir(guardianWorkdirOf(next))
+	}
 	if st.swapJail {
 		n.AgentExecutor.UpdateRuntime(st.homes, st.pins, st.jail)
 		n.jailVersion = st.jailVersion

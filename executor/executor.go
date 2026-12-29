@@ -77,6 +77,9 @@ type Config struct {
 	// slot is a directory <L1>/spawn-node/gate/<job>.<epoch> (Backing Dir).
 	// Its L0 ledger must be Budget.
 	Tiers *tiers.Tiers
+	// FormerRoots are L1 roots no longer configured whose job trees are
+	// still masked by gates and prewarm (the agent jail's FormerRoots).
+	FormerRoots []string
 	// EnsureL1JobDirs makes the gate and agent job directories of the L1
 	// roots in force before a gate is planned (nil: tiers.JobDirs); the
 	// daemon makes them only on each root's own disk (its id checked).
@@ -99,7 +102,8 @@ type Config struct {
 	// and the host Keep dirs are masked in each gate and prewarm.
 	KeepAgentSocket string
 	// GuardianWorkdir is a custom Guardian workdir outside <root>/guardian:
-	// masked in each gate and prewarm.
+	// masked in each gate and prewarm. A reload updates it through
+	// SetGuardianWorkdir, which also keeps every retired workdir masked.
 	GuardianWorkdir string
 
 	// The gate's environment (the node sets these itself; a grant may not).
@@ -162,6 +166,13 @@ type Executor struct {
 	// return.
 	beforeRelease func(j *Job)
 	prewarm       *gatePrewarm
+
+	// guardianMu guards the Guardian workdir in force and every workdir
+	// seen since boot (active or retired), masked by gates and prewarm.
+	guardianMu      sync.RWMutex
+	guardianWorkdir string
+	guardianSeen    map[string]bool
+	guardianInit    bool
 }
 
 // TelemetrySnapshot returns a snapshot of finished-job telemetry accumulated by Executor.
@@ -212,6 +223,7 @@ func New(cfg Config) (*Executor, error) {
 		inUseR: map[string]int{}, inUseW: map[string]int{},
 		explicitGateCapMB: max(cfg.GateCapMB, 0), tmpfsBudgetMB: max(cfg.TmpfsBudgetMB, 0), minFreeGB: cfg.MinFreeGB}
 	e.prewarm = newGatePrewarm(e)
+	e.initGuardianWorkdir(cfg.GuardianWorkdir)
 	return e, nil
 }
 
@@ -1212,6 +1224,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if e.cfg.ExtraMasks != nil {
 		extra = e.cfg.ExtraMasks()
 	}
+	extra = append(extra, e.guardianWorkdirMasks()...)
 	timesSrc := e.gateTimesRead()
 	webNM := ""
 	if w != "" {

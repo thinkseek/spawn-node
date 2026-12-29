@@ -8,6 +8,7 @@ import (
 	"github.com/thinkseek/spawn-node/internal/targetcache"
 	"github.com/thinkseek/spawn-node/mirror"
 	"github.com/thinkseek/spawn-node/sandbox"
+	"github.com/thinkseek/spawn-node/tiers"
 	"io"
 	"os"
 	"os/exec"
@@ -261,7 +262,25 @@ func (p *gatePrewarm) prewarmMasks(work, rustup, cargoHome string) []string {
 	sensitive = append(sensitive, gateSensitiveMasks(cfg.Home, env, cfg.HerdrSocket, extra)...)
 	sensitive = append(sensitive, nodeRootMaskPaths(cfg.Root)...)
 	sensitive = append(sensitive, maskForms(customGuardianWorkdirs(cfg))...)
+	if p.e != nil {
+		sensitive = append(sensitive, p.e.guardianWorkdirMasks()...)
+	}
 	sensitive = append(sensitive, agentexec.KeepMaskDirs(cfg.KeepAgentSocket, cfg.Home, env)...)
+	if cfg.WorkRoot != "" {
+		sensitive = append(sensitive, filepath.Join(cfg.WorkRoot, "w"))
+	}
+	if cfg.Tiers != nil {
+		if roots := cfg.Tiers.L1Roots(); len(roots) > 0 {
+			gate, agent := tiers.JobDirPaths(roots)
+			sensitive = append(sensitive, gate...)
+			sensitive = append(sensitive, agent...)
+		}
+	}
+	if len(cfg.FormerRoots) > 0 {
+		gate, agent := tiers.JobDirPaths(cfg.FormerRoots)
+		sensitive = append(sensitive, gate...)
+		sensitive = append(sensitive, agent...)
+	}
 	if cargoHome != "" {
 		if abs, err := filepath.Abs(cargoHome); err == nil {
 			cargoHome = abs
