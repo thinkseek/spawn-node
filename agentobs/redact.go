@@ -932,14 +932,6 @@ func bearer(text string) string {
 	return string(out)
 }
 
-func valueEnd(s string, start int, stops string) int {
-	end := start
-	for end < len(s) && !isASCIISpace(s[end]) && strings.IndexByte(stops, s[end]) < 0 {
-		end++
-	}
-	return end
-}
-
 func credentialHeader(name string) bool {
 	lower := strings.ToLower(name)
 	switch lower {
@@ -958,217 +950,6 @@ func credentialHeader(name string) bool {
 		}
 	}
 	return false
-}
-
-// obsFoldEnd extends a header line end across RFC 7230 obs-fold continuation
-// lines (\r?\n followed by one or more spaces/tabs).
-func obsFoldEnd(text string, lineEnd int) int {
-	n := len(text)
-	end := lineEnd
-	for end < n {
-		next := -1
-		switch {
-		case text[end] == '\r':
-			if end+1 < n && text[end+1] == '\n' {
-				next = end + 2
-			}
-		case text[end] == '\n':
-			next = end + 1
-		}
-		if next < 0 || next >= n || (text[next] != ' ' && text[next] != '\t') {
-			break
-		}
-		end = next
-		for end < n && text[end] != '\r' && text[end] != '\n' {
-			end++
-		}
-	}
-	return end
-}
-
-func headers(text string) string {
-	n := len(text)
-	out := make([]byte, 0, n)
-	at := 0
-	for at < n {
-		boundary := at == 0 || !wordByte(text[at-1])
-		nameLen := 0
-		for at+nameLen < n && (isASCIIAlnum(text[at+nameLen]) || text[at+nameLen] == '-' || text[at+nameLen] == '_') {
-			nameLen++
-		}
-		isJSONQuotedKey := at > 0 && text[at-1] == '"' && at+nameLen < n && text[at+nameLen] == '"'
-		if boundary && !isJSONQuotedKey && nameLen > 0 && text[at] != '-' && credentialHeader(text[at:at+nameLen]) {
-			start := at + nameLen
-			for start < n && strings.IndexByte(" \t\"'", text[start]) >= 0 {
-				start++
-			}
-			var sep byte
-			if start < n {
-				sep = text[start]
-			}
-			if sep == '=' || sep == ':' {
-				start++
-				var genericQuote byte
-				for start < n && strings.IndexByte(" \t\"'", text[start]) >= 0 {
-					if text[start] == '"' || text[start] == '\'' {
-						genericQuote = text[start]
-					}
-					start++
-				}
-				lowerName := strings.ToLower(text[at : at+nameLen])
-				if lowerName == "cookie" || lowerName == "set-cookie" {
-					end := start
-					for end < n && text[end] != '\n' && text[end] != '\r' && strings.IndexByte("\"'}", text[end]) < 0 {
-						end++
-					}
-					rawEnd := end
-					for end > start && (text[end-1] == ' ' || text[end-1] == '\t') {
-						end--
-					}
-					if rawEnd > start && rawEnd < n && (text[rawEnd] == '\r' || text[rawEnd] == '\n') {
-						if folded := obsFoldEnd(text, rawEnd); folded > rawEnd {
-							end = folded
-						}
-					}
-					if end > start && text[start:end] != Redacted {
-						out = append(out, text[at:start]...)
-						out = append(out, Redacted...)
-						at = end
-						continue
-					}
-				} else {
-					// Preserve auth scheme word (e.g. `Basic ` or `token `) only on Authorization headers.
-					quoted := false
-					var quote byte
-					if sep == ':' && (lowerName == "authorization" || lowerName == "proxy-authorization") {
-						word := 0
-						for start+word < n && isASCIIAlpha(text[start+word]) {
-							word++
-						}
-						spaces := 0
-						for start+word+spaces < n && (text[start+word+spaces] == ' ' || text[start+word+spaces] == '\t') {
-							spaces++
-						}
-						next := start + word + spaces
-						if word > 0 && spaces > 0 && next < n {
-							switch {
-							case text[next] == '"' || text[next] == '\'':
-								quoted, quote = true, text[next]
-								start = next + 1
-							case !isASCIISpace(text[next]):
-								start = next
-							}
-						}
-					}
-					if !quoted && genericQuote != 0 {
-						quoted, quote = true, genericQuote
-					}
-					end := start
-					if quoted {
-						for end < n && text[end] != quote && text[end] != '\r' && text[end] != '\n' {
-							if text[end] == '\\' {
-								if end += 2; end > n {
-									end = n
-								}
-								continue
-							}
-							end++
-						}
-					} else {
-						end = valueEndEscaped(text, start, "\"',;}&")
-					}
-					probe := end
-					if quoted && end < n && text[end] == quote {
-						probe = end + 1
-					}
-					for probe < n && (text[probe] == ' ' || text[probe] == '\t') {
-						probe++
-					}
-					if probe > start && probe < n && (text[probe] == '\r' || text[probe] == '\n') {
-						if folded := obsFoldEnd(text, probe); folded > end && (!quoted || folded > probe) {
-							end = folded
-						}
-					}
-					if end > start && text[start:end] != Redacted {
-						out = append(out, text[at:start]...)
-						out = append(out, Redacted...)
-						at = end
-						continue
-					}
-				}
-			}
-		}
-		step := nameLen
-		if step < 1 {
-			step = 1
-		}
-		out = append(out, text[at:at+step]...)
-		at += step
-	}
-	return string(out)
-}
-
-func userinfo(text string) string {
-	n := len(text)
-	out := make([]byte, 0, n)
-	at := 0
-	for at < n {
-		sepLen := 0
-		switch {
-		case strings.HasPrefix(text[at:], "://"):
-			sepLen = 3
-		case at+1 < n && text[at] == '/' && text[at+1] == '/' && (at == 0 || !wordByte(text[at-1])):
-			sepLen = 2
-		}
-		if sepLen > 0 {
-			start := at + sepLen
-			end := start
-			for end < n && !isASCIISpace(text[end]) && strings.IndexByte("?#\"'<>`", text[end]) < 0 {
-				end++
-			}
-			token := text[start:end]
-			lastAt := strings.LastIndexByte(token, '@')
-			if lastAt < 0 {
-				// Copy the whole token once when it holds no userinfo.
-				out = append(out, text[at:end]...)
-				at = end
-				continue
-			}
-			out = append(out, text[at:start]...)
-			segStart := 0
-			for i := 0; i < lastAt; {
-				sep := 0
-				switch {
-				case token[i] == ':' && i+2 < len(token) && token[i+1] == '/' && token[i+2] == '/':
-					sep = 3
-				case token[i] == '/' && i+1 < len(token) && token[i+1] == '/' && (i == 0 || !wordByte(token[i-1])):
-					sep = 2
-				}
-				if sep == 0 {
-					i++
-					continue
-				}
-				out = redactUserinfoSegment(out, token[segStart:i])
-				out = append(out, token[i:i+sep]...)
-				i += sep
-				segStart = i
-			}
-			out = redactUserinfoSegment(out, token[segStart:])
-			at = end
-			continue
-		}
-		out = append(out, text[at])
-		at++
-	}
-	return string(out)
-}
-
-func isPort(afterColon string) bool {
-	digits := 0
-	for digits < len(afterColon) && isASCIIDigit(afterColon[digits]) {
-		digits++
-	}
-	return digits > 0 && (digits == len(afterColon) || afterColon[digits] == '/')
 }
 
 func secretName(name string) bool {
@@ -1356,7 +1137,7 @@ func jsonKeys(text string) string {
 }
 
 func tokenEnd(s string, start int) int {
-	return valueEnd(s, start, "\"';&|")
+	return tokenScanEnd(s, start, "\"';&|")
 }
 
 func flags(text string) string {
@@ -1391,14 +1172,21 @@ func flags(text string) string {
 				}
 				start := from + gap
 				quoted := start < n && strings.IndexByte("\"'", text[start]) >= 0
+				var quote byte
 				if quoted {
+					quote = text[start]
 					start++
 				}
 				// Don't treat a following flag (`--token --help`) as a secret value unless quoted or `=`.
 				if !quoted && text[from] != '=' && start < n && text[start] == '-' {
 					return 0, 0, false
 				}
-				end := tokenEnd(text, start)
+				var end int
+				if quoted {
+					end = quotedScanEnd(text, start, quote)
+				} else {
+					end = tokenEnd(text, start)
+				}
 				if end > start {
 					return start, end, true
 				}
@@ -1480,12 +1268,9 @@ func assignments(text string) string {
 				}
 				var end int
 				if hasQuote {
-					end = start
-					for end < n && text[end] != quote {
-						end++
-					}
+					end = quotedScanEnd(text, start, quote)
 				} else {
-					end = valueEnd(text, start, "\"',;&")
+					end = tokenScanEnd(text, start, "\"',;&")
 				}
 				if end > start && text[start:end] != Redacted {
 					out = append(out, text[at:start]...)
