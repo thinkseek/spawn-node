@@ -3,9 +3,11 @@
 package nodesync
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -71,5 +73,30 @@ func TestReadPlainRegularRootDescriptorRelativeAndRejectsSymlinks(t *testing.T) 
 
 	if _, err := readPlainRegularRoot(root, []string{"toolchains"}, "1.82.0", realDir, 4096); err == nil || !strings.Contains(err.Error(), "not a plain regular file") {
 		t.Fatalf("directory leaf = %v, want not a plain regular file", err)
+	}
+}
+
+func TestReadPlainRegularRejectsNULWithEINVAL(t *testing.T) {
+	root := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		fn   func() ([]byte, error)
+	}{
+		{"readPlainRegular leaf NUL", func() ([]byte, error) {
+			return readPlainRegular("/a\x00b", 4096)
+		}},
+		{"readPlainRegular parent NUL", func() ([]byte, error) {
+			return readPlainRegular("/a\x00b/c", 4096)
+		}},
+		{"readPlainRegularRoot leaf NUL", func() ([]byte, error) {
+			return readPlainRegularRoot(root, nil, "a\x00b", filepath.Join(root, "a\x00b"), 4096)
+		}},
+		{"readPlainRegularRoot parent NUL", func() ([]byte, error) {
+			return readPlainRegularRoot(root, []string{"a\x00b"}, "c", filepath.Join(root, "a\x00b", "c"), 4096)
+		}},
+	} {
+		if _, err := tc.fn(); !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("%s: err=%v, want syscall.EINVAL", tc.name, err)
+		}
 	}
 }

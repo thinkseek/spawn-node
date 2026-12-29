@@ -364,8 +364,13 @@ func (s *Syncer) currentToolchain() string {
 	return ""
 }
 
-// readPlainRegular reads a regular non-symlink file without following a
-// symlink at the file or any parent component.
+// readPlainRegular reads a regular non-symlink file. On Linux it walks parent
+// directories and opens the leaf via kernel-atomic syscall.Openat with
+// O_NOFOLLOW so symlinks are never followed. On non-Linux Unix targets (where
+// Go's zero-dependency stdlib omits syscall.Openat), it uses
+// descriptor-relative *os.Root traversal (O_DIRECTORY/O_NONBLOCK) plus pre/post
+// Lstat and SameFile checks to confine traversal and reject symlinks and FIFOs
+// without blocking.
 func readPlainRegular(path string, maxBytes int64) ([]byte, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
@@ -376,12 +381,12 @@ func readPlainRegular(path string, maxBytes int64) ([]byte, error) {
 	}
 	parents := parts[:len(parts)-1]
 	for _, part := range parents {
-		if part == "" || part == "." || part == ".." || strings.ContainsRune(part, 0) {
+		if part == "" {
 			return nil, fmt.Errorf("path %q is not clean", path)
 		}
 	}
 	base := parts[len(parts)-1]
-	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, 0) {
+	if base == "" || base == "." || base == ".." {
 		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
 	}
 	return readPlainRegularParts(path, parents, base, maxBytes)
