@@ -509,27 +509,28 @@ func underAny(roots []string, p string) bool {
 // MaskSet names what the jail hides (§4.1). Every path is a candidate:
 // Argv skips what does not exist.
 type MaskSet struct {
-	NodeRoot        string   // the node's state root (<root>); inferred when empty
-	StateDir        string   // node.key
-	CAS             string   // <root>/cas
-	D6CAS           string   // <root>/d6-cas: plaintext snapshot/checkpoint CAS
-	Results         string   // the results spool
-	AgentRoot       string   // every agent job directory (this job's is bound back)
-	ReposDir        string   // <root>/repos: other repositories' mirrors (this job's is bound back read-only)
-	EngineHomeRoots []string // the parents of the engine homes (this engine's is bound back)
-	GateJobs        string   // the gate executor's per-job slots (<work_root>/w), never its mirror
-	L1JobDirs       []string // every L1 root's gate and agent job directories (this job's is bound back)
-	FormerRoots     []string // L1 roots no longer configured (Jail.FormerRoots)
-	ConfigFile      string   // the node configuration
-	ForbidReadable  []string // forbid_readable_paths
-	Home            string   // the node user's home
-	XDGConfigHome   string   // "": <home>/.config
-	XDGRuntimeDir   string   // herdr-core and the user's sockets
-	HerdrSocket     string   // the configured spawn-hc socket ("": discovered)
-	KeepAgentSocket string   // the configured keep-agent socket ("": none)
-	GatewayKeyFile  string   // optional explicit SPAWN_NODE_GATEWAY_KEY_FILE path
-	GuardianWorkdir string   // custom guardian workdir (default <root>/guardian)
-	Environ         []string // the daemon's environment (where herdr-core/keep sockets are discovered)
+	NodeRoot                string   // the node's state root (<root>); inferred when empty
+	StateDir                string   // node.key
+	CAS                     string   // <root>/cas
+	D6CAS                   string   // <root>/d6-cas: plaintext snapshot/checkpoint CAS
+	Results                 string   // the results spool
+	AgentRoot               string   // every agent job directory (this job's is bound back)
+	ReposDir                string   // <root>/repos: other repositories' mirrors (this job's is bound back read-only)
+	EngineHomeRoots         []string // the parents of the engine homes (this engine's is bound back)
+	GateJobs                string   // the gate executor's per-job slots (<work_root>/w), never its mirror
+	L1JobDirs               []string // every L1 root's gate and agent job directories (this job's is bound back)
+	FormerRoots             []string // L1 roots no longer configured (Jail.FormerRoots)
+	ConfigFile              string   // the node configuration
+	ForbidReadable          []string // forbid_readable_paths
+	Home                    string   // the node user's home
+	XDGConfigHome           string   // "": <home>/.config
+	XDGRuntimeDir           string   // herdr-core and the user's sockets
+	HerdrSocket             string   // the configured spawn-hc socket ("": discovered)
+	KeepAgentSocket         string   // the configured keep-agent socket ("": none)
+	GatewayKeyFile          string   // optional explicit SPAWN_NODE_GATEWAY_KEY_FILE path
+	GuardianWorkdir         string   // custom guardian workdir (default <root>/guardian)
+	RetiredGuardianWorkdirs []string // guardian workdirs a reload retired (never unmasked again)
+	Environ                 []string // the daemon's environment (where herdr-core/keep sockets are discovered)
 }
 
 // Masks lists s's paths, plus /tmp, /dev/shm, $XDG_CONFIG_HOME/herdr and
@@ -598,9 +599,12 @@ func (s MaskSet) Masks() []string {
 		add(filepath.Join(root, "guardian"), filepath.Join(root, "agy-homes"))
 		add(cargoHomesCredentialMaskPaths(root)...)
 	}
-	if gw := s.GuardianWorkdir; gw != "" && filepath.IsAbs(gw) {
-		if root == "" || !withinDir(filepath.Join(root, "guardian"), filepath.Clean(gw)) {
-			add(gw)
+	for _, gw := range append([]string{s.GuardianWorkdir}, s.RetiredGuardianWorkdirs...) {
+		if gw != "" && filepath.IsAbs(gw) {
+			gw = filepath.Clean(gw)
+			if gw != "/" && (root == "" || !withinDir(filepath.Join(root, "guardian"), gw)) {
+				add(gw)
+			}
 		}
 	}
 	// The runtime directory's node sockets and credential files.

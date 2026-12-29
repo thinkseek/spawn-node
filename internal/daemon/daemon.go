@@ -211,6 +211,10 @@ type Node struct {
 	// homePins pin the engine homes in force (homesMu): closed when a
 	// reload replaces them and when the daemon exits.
 	homePins map[string]agentexec.HomePin
+	// guardianWorkdirs is every explicit Guardian workdir seen since boot
+	// (active or retired across reloads), never unmasked again (guardianMu).
+	guardianMu       sync.Mutex
+	guardianWorkdirs map[string]bool
 	// activeHomes is the engine homes in force, each engine with every
 	// form (as configured, as resolved when committed): reloadMu.
 	activeHomes []string
@@ -368,7 +372,8 @@ func Run(ctx context.Context, o Options) error {
 		node := nodeProtectedPaths(o.Root, st.Dir, o.ConfigPath, keepSocket, c, wr, awr, retained, os.Environ())
 		userHome, _ := os.UserHomeDir()
 		creds := agentexec.MaskSet{NodeRoot: o.Root, Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"), GatewayKeyFile: strings.TrimSpace(os.Getenv("SPAWN_NODE_GATEWAY_KEY_FILE"))}.Masks()
-		return engineHomeConflict(c.AgentEngineHomes, node, c.ForbidReadablePaths, creds)
+		node = append(node, n.guardianWorkdirsSeen()...)
+		return engineHomeConflict(c.AgentEngineHomes, node, c.ForbidReadablePaths, creds, o.Root)
 	}
 	if c.AutoDiscoverLocalProfiles {
 		if userHome, herr := os.UserHomeDir(); herr == nil && userHome != "" {
@@ -493,9 +498,7 @@ func Run(ctx context.Context, o Options) error {
 		GatewayKeyFile: strings.TrimSpace(os.Getenv("SPAWN_NODE_GATEWAY_KEY_FILE")),
 		HerdrSocket:    c.HerdrSocket, KeepAgentSocket: keepSocket, Environ: os.Environ(),
 	}
-	if c.Guardian != nil {
-		baseMasks.GuardianWorkdir = c.Guardian.Workdir
-	}
+	n.noteGuardianWorkdir(c)
 	n.noteEngineHomes(c.AgentEngineHomes, canon)
 	n.activeHomes = engineHomeForms(canon)
 	n.canonHomes = canon
@@ -714,6 +717,9 @@ func Run(ctx context.Context, o Options) error {
 	}
 	if c.Guardian != nil {
 		execCfg.GuardianWorkdir = c.Guardian.Workdir
+	}
+	if jail != nil {
+		execCfg.FormerRoots = jail.FormerRoots
 	}
 	n.Executor, err = executor.New(execCfg)
 	if err != nil {
@@ -1041,6 +1047,8 @@ func Run(ctx context.Context, o Options) error {
 		KeepRoutes:                 keepRoutes,
 		KeepRouteSkipModelPrefixes: c.KeepRouteSkipModelPrefixes,
 		ProtectedRoots:             agentexec.NodeRootPrivatePaths(o.Root),
+		ForbidReadablePaths:        c.ForbidReadablePaths,
+		KeepProtected:              n.agentKeepProtected(workRoot),
 		Pusher:                     n.AgentPusher,
 		Bridge:                     n.TerminalBridge,
 		Cursors:                    n.AgentCursors,

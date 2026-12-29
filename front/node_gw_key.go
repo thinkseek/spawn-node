@@ -255,12 +255,21 @@ func createPrimaryKeyFile(path string) error {
 		return fmt.Errorf("node-gw: write %s: %w", path, err)
 	}
 	if parent != "" && parent != "." {
-		if dir, derr := os.Open(parent); derr == nil {
-			_ = dir.Sync()
-			_ = dir.Close()
+		if err := syncParentDir(parent); err != nil {
+			return fmt.Errorf("node-gw: sync %s: %w", parent, err)
 		}
 	}
 	return nil
+}
+
+// syncParentDir fsyncs the directory holding a just-renamed or created
+// file so its entry is durable.
+func syncParentDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }
 
 // verifyPrimaryKeyStat checks the opened key file itself: a regular file
@@ -274,7 +283,11 @@ func verifyPrimaryKeyStat(path string, f *os.File, lstat os.FileInfo) error {
 	if !ffi.Mode().IsRegular() {
 		return fmt.Errorf("node-gw: %s is not a regular file", path)
 	}
-	if st, ok := ffi.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Geteuid()) {
+	st, ok := ffi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("node-gw: cannot determine owner of %s", path)
+	}
+	if st.Uid != uint32(os.Geteuid()) {
 		return fmt.Errorf("node-gw: %s is not owned by uid %d", path, os.Geteuid())
 	}
 	if perm := ffi.Mode().Perm(); perm&0o077 != 0 {

@@ -330,8 +330,13 @@ func (e *Executor) startRuntime2Ctx(ctx context.Context, g *proto.Grant, in prot
 	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
 	st := &r2{ask: ask, home: home, pin: pin, jail: jail, unattended: unattended}
 	undo := func() {
-		if st.keep != nil && st.keep.lease != nil {
-			releaseKeepLease(st.keep.client, st.keep.lease.LeaseID, e.cfg.Logf)
+		if st.keep != nil {
+			st.keep.pin.Close()
+			st.keep.pin = HomePin{}
+			st.pin = HomePin{}
+			if st.keep.lease != nil {
+				releaseKeepLease(st.keep.client, st.keep.lease.LeaseID, e.cfg.Logf)
+			}
 			st.keep = nil
 		}
 		e.release(charges)
@@ -393,7 +398,7 @@ func (e *Executor) startRuntime2Ctx(ctx context.Context, g *proto.Grant, in prot
 		case err == nil:
 			st.keep = kState
 			st.home = kHome
-			st.pin = HomePin{}
+			st.pin = kState.pin
 			home = kHome
 		case unattended && isKeepExhaustedErr(err):
 			// No entry can serve: the job is admitted and ends as quota
@@ -1054,6 +1059,11 @@ func (j *Job) r2Done() {
 		if err := safedir.RemovePath(st.keep.ephemeralHome, j.e.cfg.fsOf); err != nil {
 			j.logf("remove ephemeral keep home: %v", err)
 		}
+	}
+	if st.keep != nil {
+		st.keep.pin.Close()
+		st.keep.pin = HomePin{}
+		st.pin = HomePin{}
 	}
 	if st.reserved {
 		j.e.cfg.Tiers.Release(id)

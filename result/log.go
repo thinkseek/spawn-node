@@ -131,13 +131,13 @@ func BuildLog(dir string, stdout, stderr *Capture, lim Limits) (LogInfo, error) 
 		return LogInfo{}, err
 	}
 	cleanup = false
-	if err := syncParentDir(dir); err != nil {
-		return LogInfo{}, err
-	}
 	stdout.Close()
 	stderr.Close()
 	stdout.Remove()
 	stderr.Remove()
+	if err := syncParentDir(dir); err != nil {
+		return LogInfo{}, err
+	}
 	return LogInfo{Bytes: cw.n, SHA256: hex.EncodeToString(h.Sum(nil)), StdoutBytes: outBytes,
 		Truncated: plan.Stdout.Cut || plan.Stderr.Cut}, nil
 }

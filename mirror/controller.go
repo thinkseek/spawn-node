@@ -78,7 +78,8 @@ func prepareControllerDir(cacheRoot, cacheKey, label string, populate func(stagi
 			return "", fmt.Errorf("%s: %s is not a plain directory", label, dir)
 		}
 		if err := cas.MakeReadOnly(dir); err != nil {
-			_ = cas.RemoveTree(dir)
+			// Existing promoted cache dir: leave it intact on a transient
+			// freeze failure rather than deleting it.
 			return "", fmt.Errorf("%s: %w", label, err)
 		}
 		return dir, nil

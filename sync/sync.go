@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -230,8 +231,12 @@ func (s *Syncer) RegistryDir(r string) string { return filepath.Join(s.cfg.Root,
 func (s *Syncer) WebDir(w string) string { return filepath.Join(s.cfg.Root, "web-deps", w) }
 
 func (s *Syncer) current(kind string) string {
-	for _, v := range cas.ReadVersions(filepath.Join(s.cfg.Root, kind)) {
-		if fi, err := os.Stat(filepath.Join(s.cfg.Root, kind, v)); err == nil && fi.IsDir() {
+	kindDir := filepath.Join(s.cfg.Root, kind)
+	if !isPlainDir(kindDir) {
+		return ""
+	}
+	for _, v := range cas.ReadVersions(kindDir) {
+		if versionComplete(kind, filepath.Join(kindDir, v)) {
 			return v
 		}
 	}
@@ -243,9 +248,13 @@ func (s *Syncer) current(kind string) string {
 func (s *Syncer) Has(key, value string) bool {
 	switch key {
 	case "registry":
-		return proto.IsLowerHex(value, 64) && isPlainDir(s.RegistryDir(value))
+		return proto.IsLowerHex(value, 64) &&
+			isPlainDir(filepath.Join(s.cfg.Root, "cargo-homes")) &&
+			versionComplete("cargo-homes", s.RegistryDir(value))
 	case "web_lock":
-		return proto.IsLowerHex(value, 64) && isPlainDir(filepath.Join(s.WebDir(value), "node_modules"))
+		return proto.IsLowerHex(value, 64) &&
+			isPlainDir(filepath.Join(s.cfg.Root, "web-deps")) &&
+			versionComplete("web-deps", s.WebDir(value))
 	}
 	if value == "" {
 		return false
@@ -332,13 +341,16 @@ func (s *Syncer) effectiveRustupHome() string {
 // for another rustup home is skipped.
 func (s *Syncer) currentToolchain() string {
 	dir := filepath.Join(s.cfg.Root, "toolchains")
+	if !isPlainDir(dir) {
+		return ""
+	}
 	active := s.effectiveRustupHome()
 	for _, v := range cas.ReadVersions(dir) {
 		chDir := filepath.Join(dir, v)
-		if !isDir(chDir) {
+		if !versionComplete("toolchains", chDir) {
 			continue
 		}
-		b, err := os.ReadFile(filepath.Join(chDir, toolchainRustupHomeFile))
+		b, err := readPlainRegular(filepath.Join(chDir, toolchainRustupHomeFile), 4096)
 		if err != nil {
 			continue // missing or unreadable stamp: not a trusted hold
 		}
@@ -351,6 +363,35 @@ func (s *Syncer) currentToolchain() string {
 		}
 	}
 	return ""
+}
+
+// readPlainRegular reads a regular non-symlink file without following a
+// symlink at the file or its parent (O_NOFOLLOW + SameFile check).
+func readPlainRegular(path string, maxBytes int64) ([]byte, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, errors.New("not a plain regular file")
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	ffi, err := f.Stat()
+	if err != nil || !ffi.Mode().IsRegular() || !os.SameFile(fi, ffi) {
+		return nil, errors.New("not the same plain regular file")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > maxBytes {
+		return nil, errors.New("file too large")
+	}
+	return b, nil
 }
 
 // InUse names the versions GC must keep besides current and previous.
@@ -478,7 +519,7 @@ func (s *Syncer) withKindLock(kind string, createDir bool, fn func(dir string) e
 }
 
 // Check and promote under the same lock so GC cannot remove the version in between.
-func (s *Syncer) promoteExisting(kind, v, path string) (bool, error) {
+func (s *Syncer) promoteExisting(kind, v string) (bool, error) {
 	found := false
 	err := s.withKindLock(kind, true, func(dir string) error {
 		vd := filepath.Join(dir, v)
@@ -496,7 +537,8 @@ func (s *Syncer) promoteExisting(kind, v, path string) (bool, error) {
 			return nil
 		}
 		if err := cas.MakeReadOnly(vd); err != nil {
-			_ = cas.RemoveTree(vd)
+			// Existing complete version: leave it intact on a transient
+			// freeze failure rather than deleting a live version.
 			return err
 		}
 		found = true
@@ -506,9 +548,10 @@ func (s *Syncer) promoteExisting(kind, v, path string) (bool, error) {
 }
 
 // install renames staging to kind/<v> under kind/.lock and makes v current.
-// Staging must be complete; an existing dst is only kept when it is a
-// complete plain directory (re-made read-only); any MakeReadOnly failure
-// removes dst rather than leaving a writable promoted version behind.
+// Staging must be complete; an existing complete dst is kept and re-made
+// read-only (a freeze failure returns the error leaving it intact); an
+// incomplete dst is replaced and a fresh rename's freeze failure cleans up
+// only the freshly staged directory.
 func (s *Syncer) install(kind, staging, v string) error {
 	return s.withKindLock(kind, true, func(dir string) error {
 		if !versionComplete(kind, staging) {
@@ -521,7 +564,8 @@ func (s *Syncer) install(kind, staging, v string) error {
 			}
 			if versionComplete(kind, dst) {
 				if err := cas.MakeReadOnly(dst); err != nil {
-					_ = cas.RemoveTree(dst)
+					// Existing complete version: never delete a live version on
+					// a transient MakeReadOnly failure.
 					return err
 				}
 				cas.RemoveTree(staging) // already there (made by an earlier attempt): never replaced
@@ -550,7 +594,7 @@ func (s *Syncer) syncRegistry(ctx context.Context, r string) error {
 	if !proto.IsLowerHex(r, 64) {
 		return fmt.Errorf("registry %q is not 64 hex", r)
 	}
-	if found, err := s.promoteExisting("cargo-homes", r, s.RegistryDir(r)); found || err != nil {
+	if found, err := s.promoteExisting("cargo-homes", r); found || err != nil {
 		return err
 	}
 	m, err := s.cfg.Fetcher.RegistryManifest(ctx)
@@ -644,7 +688,7 @@ func (s *Syncer) syncWeb(ctx context.Context, w string) error {
 	if !proto.IsLowerHex(w, 64) {
 		return fmt.Errorf("web_lock %q is not 64 hex", w)
 	}
-	if found, err := s.promoteExisting("web-deps", w, filepath.Join(s.WebDir(w), "node_modules")); found || err != nil {
+	if found, err := s.promoteExisting("web-deps", w); found || err != nil {
 		return err
 	}
 	d := cas.Digest{Algo: cas.SHA256, Hex: w}
@@ -815,6 +859,10 @@ func writeToolchainHomeStamp(chDir, rustupHome string) error {
 		_ = f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
@@ -822,7 +870,15 @@ func writeToolchainHomeStamp(chDir, rustupHome string) error {
 		return err
 	}
 	committed = true
-	return nil
+	return syncParentDir(chDir)
+}
+
+func syncParentDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
 }
 
 func (s *Syncer) runCmd(ctx context.Context, dir string, argv []string) error {

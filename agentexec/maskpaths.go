@@ -3,6 +3,7 @@ package agentexec
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -132,5 +133,14 @@ func CredentialMaskPaths(home string, environ []string) []string {
 	}
 	add("/data/spawn-rsi/ws")
 	add("/data01/pa-state/archive")
+	// The runtime directory's node sockets and credential files (shared
+	// SSOT for the jail, gates and Keep lease validation).
+	runUser := filepath.Join("/run/user", strconv.Itoa(os.Getuid()))
+	if validDir(runUser) {
+		addAll(runUser, "spawn", "credentials")
+	}
+	if xdgRuntime := env["XDG_RUNTIME_DIR"]; validDir(xdgRuntime) {
+		addAll(filepath.Clean(xdgRuntime), "spawn", "credentials")
+	}
 	return out
 }

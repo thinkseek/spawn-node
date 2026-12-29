@@ -714,6 +714,13 @@ func (l *Loop) Run(ctx context.Context) error {
 							l.cfg.Leases.StopAll()
 						}
 						return true, &ExitError{out.code, out.err.Error()}
+					case localSkip:
+						// A locally refused (over 4 KiB) beat is deterministic:
+						// retrying it until DrainTimeout can never succeed.
+						if out.err != nil {
+							l.cfg.Logf("heartbeat: %v", out.err)
+						}
+						return true, nil
 					}
 					delay := min(l.cfg.TransientBackoff.Delay(attempt, l.cfg.Rand), 2*time.Second)
 					if woke, _ := sleep(stepCtx, delay, nil, nil); !woke {

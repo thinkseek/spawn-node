@@ -327,29 +327,88 @@ func validateAdoptedSnapshotDir(jobDir, snapshotDir string) error {
 	if snapshotDir == jd || !withinDir(jd, snapshotDir) {
 		return fmt.Errorf("adopt: snapshot dir %q must be strictly beneath job dir %q", snapshotDir, jobDir)
 	}
-	realJob, realSnap := resolveAdoptPath(jd), resolveAdoptPath(snapshotDir)
+	realJob, err := resolveAdoptPath(jd)
+	if err != nil {
+		return fmt.Errorf("adopt: job dir %q: %w", jobDir, err)
+	}
+	realSnap, err := resolveAdoptPath(snapshotDir)
+	if err != nil {
+		return fmt.Errorf("adopt: snapshot dir %q: %w", snapshotDir, err)
+	}
 	if realSnap == realJob || !withinDir(realJob, realSnap) {
 		return fmt.Errorf("adopt: snapshot dir %q escapes job dir %q through a symlink", snapshotDir, jobDir)
 	}
 	return nil
 }
 
-// resolveAdoptPath resolves symlinks for p, resolving its nearest existing
-// ancestor when p (or part of it) does not exist yet.
-func resolveAdoptPath(p string) string {
+// resolveAdoptPath resolves symlinks for p component by component with
+// os.Lstat: only genuinely non-existent, non-symlink components are treated
+// as uncreated (kept lexically below the resolved prefix). A dangling,
+// looping or unreadable symlink fails closed.
+func resolveAdoptPath(p string) (string, error) {
 	p = filepath.Clean(p)
-	rest := ""
-	for {
-		if r, err := filepath.EvalSymlinks(p); err == nil {
-			return filepath.Join(r, rest)
-		}
-		parent := filepath.Dir(p)
-		if parent == p {
-			return filepath.Join(p, rest)
-		}
-		rest = filepath.Join(filepath.Base(p), rest)
-		p = parent
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("path %q must be absolute", p)
 	}
+	if p == "/" {
+		return "/", nil
+	}
+	const maxLinks = 40
+	links := 0
+	var walk func(resolved string, comps []string, inLink bool) (string, error)
+	walk = func(resolved string, comps []string, inLink bool) (string, error) {
+		for i := 0; i < len(comps); i++ {
+			comp := comps[i]
+			if comp == "" || comp == "." {
+				continue
+			}
+			if comp == ".." {
+				resolved = filepath.Dir(resolved)
+				continue
+			}
+			cand := filepath.Join(resolved, comp)
+			fi, err := os.Lstat(cand)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) && !inLink {
+					rest := append([]string{comp}, comps[i+1:]...)
+					return filepath.Join(resolved, filepath.Join(rest...)), nil
+				}
+				return "", fmt.Errorf("resolve %s: %w", cand, err)
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				links++
+				if links > maxLinks {
+					return "", fmt.Errorf("resolve %s: too many levels of symbolic links", cand)
+				}
+				target, err := os.Readlink(cand)
+				if err != nil {
+					return "", fmt.Errorf("readlink %s: %w", cand, err)
+				}
+				var next string
+				if filepath.IsAbs(target) {
+					next, err = walk("/", splitAdoptPath(target), true)
+				} else {
+					next, err = walk(resolved, splitAdoptPath(target), true)
+				}
+				if err != nil {
+					return "", err
+				}
+				resolved = next
+				continue
+			}
+			resolved = cand
+		}
+		return resolved, nil
+	}
+	return walk("/", splitAdoptPath(p), false)
+}
+
+func splitAdoptPath(p string) []string {
+	p = strings.TrimPrefix(filepath.Clean(p), "/")
+	if p == "" || p == "." {
+		return nil
+	}
+	return strings.Split(p, "/")
 }
 
 // attachAdoptedJob constructs the real supervised Job for one planned

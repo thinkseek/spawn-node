@@ -66,18 +66,21 @@ func LocalTerminalName(jobID string) string {
 type Config struct {
 	WorkRoot       string
 	ForbiddenRoots []string
-	Host           string
-	Node           string
-	Tier           string
-	BootID         string
-	NodeID         string // stamped as spawn_node_id: ReconcileDetached never kills another node's panes
-	Capacities     map[string]int64
-	Engines        map[string]string // optional explicit binary per engine
-	Path           string
-	Home           string
-	PollInterval   time.Duration
-	MaxLogBytes    int
-	MaxHerdrErrors int
+	// ForbidReadablePaths are the configuration's forbid_readable_paths:
+	// no Keep lease home, dir or api_key_file may overlap them.
+	ForbidReadablePaths []string
+	Host                string
+	Node                string
+	Tier                string
+	BootID              string
+	NodeID              string // stamped as spawn_node_id: ReconcileDetached never kills another node's panes
+	Capacities          map[string]int64
+	Engines             map[string]string // optional explicit binary per engine
+	Path                string
+	Home                string
+	PollInterval        time.Duration
+	MaxLogBytes         int
+	MaxHerdrErrors      int
 
 	HerdrSocket string
 	Herdr       HerdrAPI // optional injected client (tests)
@@ -91,6 +94,10 @@ type Config struct {
 	// overlap (the node root's private subtrees; the daemon wires the
 	// shared agentexec.NodeRootPrivatePaths SSOT).
 	ProtectedRoots []string
+	// KeepProtected, when set, names more node-owned roots a Keep lease
+	// path must never overlap, asked at each validation (the daemon wires
+	// retired engine homes, guardian workdirs, gate slots and L1 trees).
+	KeepProtected func() []string
 	// KeepRouteSkipModelPrefixes lists, per engine, the model prefixes that
 	// bypass its Keep route: such a job runs on the engine's pinned
 	// EngineHomes entry instead (executor_missing when there is none).
@@ -222,6 +229,7 @@ type Executor struct {
 	used       map[string]int64
 	engines    map[string]string
 	homes      map[string]string
+	homesSeen  map[string]bool    // every engine home seen since boot (active or retired)
 	pins       map[string]HomePin // the homes' pins (the daemon owns the handles)
 	jail       *Jail              // the agent jail in force (nil: none); a reload swaps it with the homes
 	keep       *KeepClient        // default UDS keep-agent client when KeepAgentSocket is set
@@ -343,8 +351,34 @@ func New(cfg Config) (*Executor, error) {
 // running job keeps the home and the jail it started with.
 func (e *Executor) UpdateRuntime(homes map[string]string, pins map[string]HomePin, jail *Jail) {
 	e.mu.Lock()
+	e.noteHomesLocked(homes)
 	e.homes, e.pins, e.jail = maps.Clone(homes), maps.Clone(pins), jail
 	e.mu.Unlock()
+}
+
+func (e *Executor) noteHomesLocked(homes map[string]string) {
+	if e.homesSeen == nil {
+		e.homesSeen = map[string]bool{}
+	}
+	for _, h := range homes {
+		h = strings.TrimSpace(h)
+		if h != "" && filepath.IsAbs(h) && filepath.Clean(h) != "/" {
+			e.homesSeen[filepath.Clean(h)] = true
+		}
+	}
+}
+
+// engineHomesSeenAll is every engine home seen since boot (active and
+// retired across reloads), sorted.
+func (e *Executor) engineHomesSeenAll() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, 0, len(e.homesSeen))
+	for h := range e.homesSeen {
+		out = append(out, h)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // EngineHomes is a copy of the engine homes in force.
@@ -365,6 +399,7 @@ func (e *Executor) Jail() *Jail {
 // reload); a running job keeps the home it started with.
 func (e *Executor) UpdateEngineHomes(homes map[string]string, pins map[string]HomePin) {
 	e.mu.Lock()
+	e.noteHomesLocked(homes)
 	e.homes, e.pins = maps.Clone(homes), maps.Clone(pins)
 	e.mu.Unlock()
 }

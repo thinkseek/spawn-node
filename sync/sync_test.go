@@ -339,7 +339,7 @@ func TestInstallAndPromoteValidation(t *testing.T) {
 	if err := s.install("web-deps", mkStaging(true, "x"), w4); err == nil || !strings.Contains(err.Error(), "not a plain directory") {
 		t.Fatalf("symlink dst accepted: %v", err)
 	}
-	if found, err := s.promoteExisting("web-deps", w4, filepath.Join(s.WebDir(w4), "node_modules")); err == nil || found {
+	if found, err := s.promoteExisting("web-deps", w4); err == nil || found {
 		t.Fatalf("promoteExisting symlink = (%v, %v), want error", found, err)
 	}
 
@@ -347,7 +347,7 @@ func TestInstallAndPromoteValidation(t *testing.T) {
 	if err := os.Chmod(filepath.Join(webRoot, w2, "node_modules"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if found, err := s.promoteExisting("web-deps", w2, filepath.Join(s.WebDir(w2), "node_modules")); err != nil || !found {
+	if found, err := s.promoteExisting("web-deps", w2); err != nil || !found {
 		t.Fatalf("promoteExisting = (%v, %v), want (true, nil)", found, err)
 	}
 	if fi, err := os.Lstat(filepath.Join(webRoot, w2, "node_modules")); err != nil || fi.Mode().Perm() != 0o555 {
