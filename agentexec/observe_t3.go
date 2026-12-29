@@ -7,16 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/proto"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/thinkseek/spawn-node/agentobs"
-	"github.com/thinkseek/spawn-node/proto"
 )
 
 const (
@@ -33,7 +33,6 @@ type t3ListCacheEntry struct {
 	fetchedAt time.Time
 	threads   []t3ThreadEntry
 }
-
 type t3ThreadEntry struct {
 	ThreadID               string `json:"threadId"`
 	Title                  string `json:"title"`
@@ -59,20 +58,17 @@ type t3ThreadEntry struct {
 	ItemCount              int    `json:"itemCount"`
 	UpdatedAt              string `json:"updatedAt"`
 }
-
 type t3MessageAttachment struct {
 	Name     string `json:"name,omitempty"`
 	Kind     string `json:"kind,omitempty"`
 	MimeType string `json:"mime_type,omitempty"`
 }
-
 type t3WireAttachment struct {
 	Name     string `json:"name,omitempty"`
 	Type     string `json:"type,omitempty"`
 	Kind     string `json:"kind,omitempty"`
 	MimeType string `json:"mimeType,omitempty"`
 }
-
 type t3ThreadMessage struct {
 	ID                  string             `json:"id,omitempty"`
 	Role                string             `json:"role"`
@@ -90,7 +86,6 @@ type t3ThreadMessage struct {
 	ScheduledTaskID     *string            `json:"scheduledTaskId,omitempty"`
 	Attachments         []t3WireAttachment `json:"attachments,omitempty"`
 }
-
 type t3WorkItem struct {
 	ID          string `json:"id,omitempty"`
 	RunID       string `json:"run_id,omitempty"`
@@ -107,13 +102,11 @@ type t3WorkItem struct {
 	StartedAt   string `json:"started_at,omitempty"`
 	CompletedAt string `json:"completed_at,omitempty"`
 }
-
 type t3PlanStep struct {
 	ID     string `json:"id,omitempty"`
 	Text   string `json:"text"`
 	Status string `json:"status,omitempty"`
 }
-
 type t3Plan struct {
 	ID       string       `json:"id,omitempty"`
 	RunID    string       `json:"run_id,omitempty"`
@@ -123,13 +116,11 @@ type t3Plan struct {
 	Markdown string       `json:"markdown,omitempty"`
 	Steps    []t3PlanStep `json:"steps,omitempty"`
 }
-
 type t3TurnDiffFile struct {
 	Path      string `json:"path"`
 	Additions int    `json:"additions,omitempty"`
 	Deletions int    `json:"deletions,omitempty"`
 }
-
 type t3TurnDiff struct {
 	RunID      string           `json:"run_id,omitempty"`
 	FilesCount int              `json:"files_count,omitempty"`
@@ -137,19 +128,16 @@ type t3TurnDiff struct {
 	Deletions  int              `json:"deletions,omitempty"`
 	Files      []t3TurnDiffFile `json:"files,omitempty"`
 }
-
 type t3ApprovalOption struct {
 	Decision string `json:"decision"`
 	Label    string `json:"label"`
 	Warning  string `json:"warning,omitempty"`
 }
-
 type t3UserInputOption struct {
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
 	Value       string `json:"value,omitempty"`
 }
-
 type t3UserInputQuestion struct {
 	ID                string              `json:"id"`
 	Header            string              `json:"header,omitempty"`
@@ -158,7 +146,6 @@ type t3UserInputQuestion struct {
 	MultiSelect       bool                `json:"multi_select,omitempty"`
 	AllowCustomAnswer bool                `json:"allow_custom_answer,omitempty"`
 }
-
 type t3PendingRequest struct {
 	ID        string                `json:"id"`
 	Kind      string                `json:"kind"`
@@ -167,7 +154,6 @@ type t3PendingRequest struct {
 	Options   []t3ApprovalOption    `json:"options,omitempty"`
 	Questions []t3UserInputQuestion `json:"questions,omitempty"`
 }
-
 type t3ThreadShowResponse struct {
 	Thread          t3ThreadEntry      `json:"thread"`
 	Messages        []t3ThreadMessage  `json:"messages"`
@@ -197,14 +183,12 @@ func defaultRunT3Command(ctx context.Context, bin string, args []string, stdin s
 	}
 	return stdout.Bytes(), nil
 }
-
 func (b *ObserveBackend) runT3(ctx context.Context, bin string, args []string, stdin string) ([]byte, error) {
 	if b.opts.RunT3Command != nil {
 		return b.opts.RunT3Command(ctx, bin, args, stdin)
 	}
 	return defaultRunT3Command(ctx, bin, args, stdin)
 }
-
 func t3ProviderToAgent(provider string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "codex":
@@ -217,7 +201,6 @@ func t3ProviderToAgent(provider string) string {
 		return "t3_code"
 	}
 }
-
 func isT3EntryActive(th t3ThreadEntry) bool {
 	return th.WaitingForInput ||
 		th.ActiveRunID != "" ||
@@ -227,7 +210,6 @@ func isT3EntryActive(th t3ThreadEntry) bool {
 		th.AwaitedBackgroundTasks > 0 ||
 		th.BlockedOnThreadWait
 }
-
 func t3EntryToAgentStatus(th t3ThreadEntry) (string, string) {
 	if th.WaitingForInput {
 		return "blocked", "等待确认"
@@ -256,12 +238,17 @@ func t3EntryToAgentStatus(th t3ThreadEntry) (string, string) {
 	}
 	return "idle", cmp.Or(t3Scrub(th.LatestVisiblePreview, 96), "待命")
 }
-
 func t3LocalAddress(agent, threadID string) string {
 	key := "t3_code/" + agent + "/" + threadID
 	return "proc-" + proto.SHA256Hex([]byte(key))[:20]
 }
-
+func t3LocalAddressQualified(agent, homeID, threadID string) string {
+	key := "t3_code/" + homeID + "/" + agent + "/" + threadID
+	return "proc-" + proto.SHA256Hex([]byte(key))[:20]
+}
+func t3CoveredKey(homeID, threadID string) string {
+	return homeID + "\x00" + threadID
+}
 func defaultDiscoverT3Homes() []string {
 	var out []string
 	seen := map[string]bool{}
@@ -279,17 +266,11 @@ func defaultDiscoverT3Homes() []string {
 	}
 	return out
 }
-
-// discoverT3Catalog enumerates active/unsettled T3 Code threads across running
-// local `t3` daemons so idle, waiting, and Codex threads also surface with real
-// titles and full bidirectional control.
 func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProcess, t3PIDs map[uint32]bool) ([]proto.NodeTerminalSummary, map[string]bool, map[string]bool) {
-	coveredHomes := map[string]bool{}
-	coveredIDs := map[string]bool{}
+	coveredHomes, coveredIDs := map[string]bool{}, map[string]bool{}
 	if b.opts.ResolveT3Binary == nil {
 		return nil, coveredHomes, coveredIDs
 	}
-
 	type homeInfo struct {
 		pid  uint32
 		bin  string
@@ -307,39 +288,42 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 		}
 		hi.dirs = append(hi.dirs, d)
 	}
-
+	addHome := func(home string, pid uint32, cwd, homeDir string) {
+		if !filepath.IsAbs(home) {
+			return
+		}
+		bin := b.opts.ResolveT3Binary(home)
+		if bin == "" {
+			return
+		}
+		hi := homes[home]
+		if hi == nil {
+			hi = &homeInfo{pid: pid, bin: bin}
+			homes[home] = hi
+		}
+		addDir(hi, cwd)
+		addDir(hi, homeDir)
+	}
 	if len(t3PIDs) > 0 && b.procRoot != "" {
 		parents := make(map[uint32]uint32, len(procs))
 		for _, p := range procs {
 			parents[p.PID] = p.PPID
 		}
-		for _, p := range procs {
-			if !t3PIDs[p.PID] {
-				continue
-			}
+		procHome := func(p HostProcess) (string, string) {
 			env := processPaths(ctx, b.procRoot, filepath.Join(b.procRoot, strconv.Itoa(int(p.PID))), p.PID)
 			home := env["T3CODE_HOME"]
 			if home == "" && filepath.IsAbs(env["HOME"]) {
 				home = filepath.Join(env["HOME"], ".t3")
 			}
-			if !filepath.IsAbs(home) {
-				continue
-			}
-			bin := b.opts.ResolveT3Binary(home)
-			if bin == "" {
-				continue
-			}
-			hi := homes[home]
-			if hi == nil {
-				hi = &homeInfo{pid: p.PID, bin: bin}
-				homes[home] = hi
-			}
-			addDir(hi, env["HOME"])
-			addDir(hi, p.Cwd)
+			return home, env["HOME"]
 		}
-		// Also inspect child processes of t3 for their T3CODE_HOME and project Cwd.
 		for _, p := range procs {
-			if t3PIDs[p.PID] || p.PID == 0 {
+			if t3PIDs[p.PID] {
+				home, hdir := procHome(p)
+				addHome(home, p.PID, p.Cwd, hdir)
+				continue
+			}
+			if p.PID == 0 {
 				continue
 			}
 			fromT3 := false
@@ -349,92 +333,96 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 					break
 				}
 			}
-			if !fromT3 {
-				continue
-			}
-			env := processPaths(ctx, b.procRoot, filepath.Join(b.procRoot, strconv.Itoa(int(p.PID))), p.PID)
-			home := env["T3CODE_HOME"]
-			if home == "" && filepath.IsAbs(env["HOME"]) {
-				home = filepath.Join(env["HOME"], ".t3")
-			}
-			if !filepath.IsAbs(home) {
-				continue
-			}
-			bin := b.opts.ResolveT3Binary(home)
-			if bin == "" {
-				continue
-			}
-			hi := homes[home]
-			if hi == nil {
-				hi = &homeInfo{pid: p.PPID, bin: bin}
-				homes[home] = hi
-			}
-			addDir(hi, p.Cwd)
-			addDir(hi, env["HOME"])
-		}
-	}
-	// Cross-platform fallback (macOS / proc-less hosts): probe configured T3 homes
-	// directly via server-runtime.json.
-	if b.opts.DiscoverT3Homes != nil {
-		for _, home := range b.opts.DiscoverT3Homes() {
-			if _, exists := homes[home]; exists || !filepath.IsAbs(home) {
-				continue
-			}
-			if rt, ok := readT3ServerRuntime(home); ok {
-				if bin := b.opts.ResolveT3Binary(home); bin != "" {
-					homes[home] = &homeInfo{pid: uint32(rt.PID), bin: bin}
-				}
+			if fromT3 {
+				home, hdir := procHome(p)
+				addHome(home, p.PPID, p.Cwd, hdir)
 			}
 		}
 	}
-
-	var out []proto.NodeTerminalSummary
-	for home, hi := range homes {
-		var threads []t3ThreadEntry
-		var ok bool
-		if wsThreads, wsErr := b.t3WSClientFor(home, hi.bin).ListThreads(ctx); wsErr == nil {
-			threads, ok = wsThreads, true
-		} else {
+	for _, home := range b.opts.DiscoverT3Homes() {
+		if _, exists := homes[home]; exists || !filepath.IsAbs(home) {
+			continue
+		}
+		if rt, ok := readT3ServerRuntime(home); ok {
+			addHome(home, uint32(rt.PID), "", "")
+		}
+	}
+	type homeCatalog struct {
+		home, homeID string
+		hi           *homeInfo
+		threads      []t3ThreadEntry
+	}
+	keys := make([]string, 0, len(homes))
+	for home := range homes {
+		keys = append(keys, home)
+	}
+	sort.Strings(keys)
+	threadHomes, homeIDs := map[string]map[string]bool{}, map[string]bool{}
+	var catalogs []homeCatalog
+	for _, home := range keys {
+		hi, homeID := homes[home], t3HomeID(home)
+		homeIDs[homeID] = true
+		threads, err := b.t3WSClientFor(home, hi.bin).ListThreads(ctx)
+		ok := err == nil
+		if !ok {
 			threads, ok = b.listT3ThreadsCached(ctx, hi.bin, home, hi.dirs)
 		}
 		if !ok {
 			continue
 		}
 		coveredHomes[home] = true
-		added := 0
+		catalogs = append(catalogs, homeCatalog{home: home, homeID: homeID, hi: hi, threads: threads})
 		for _, th := range threads {
 			if th.ThreadID == "" || th.Archived {
 				continue
 			}
+			if threadHomes[th.ThreadID] == nil {
+				threadHomes[th.ThreadID] = map[string]bool{}
+			}
+			threadHomes[th.ThreadID][homeID] = true
+		}
+	}
+	multiHome := len(homeIDs) > 1
+	var out []proto.NodeTerminalSummary
+	for _, hc := range catalogs {
+		added := 0
+		for _, th := range hc.threads {
 			active := isT3EntryActive(th)
-			if th.Settled && !active {
+			if th.ThreadID == "" || th.Archived || (th.Settled && !active) {
 				continue
 			}
-			if coveredIDs[th.ThreadID] {
+			ck := t3CoveredKey(hc.homeID, th.ThreadID)
+			if coveredIDs[ck] {
 				continue
 			}
-			coveredIDs[th.ThreadID] = true
+			coveredIDs[ck] = true
+			single := len(threadHomes[th.ThreadID]) == 1
+			if single {
+				coveredIDs[th.ThreadID] = true
+			}
 			agent := t3ProviderToAgent(th.ProviderInstanceID)
+			qualified := multiHome || !single
 			local := t3LocalAddress(agent, th.ThreadID)
+			if qualified {
+				local = t3LocalAddressQualified(agent, hc.homeID, th.ThreadID)
+			}
 			agentStatus, activity := t3EntryToAgentStatus(th)
 			title := strings.TrimSpace(th.Title)
 			if title == "" {
 				title = agent + " · " + proto.SHA256Hex([]byte(th.ThreadID))[:8]
 			}
 			fullTitle := "T3 Code · " + title
-			labels := map[string]string{
-				carrierLabelKey:  "t3_code",
-				sourceLabelKey:   "t3_code",
-				t3ThreadLabelKey: th.ThreadID,
+			labels := map[string]string{carrierLabelKey: "t3_code", sourceLabelKey: "t3_code", t3ThreadLabelKey: th.ThreadID}
+			if qualified {
+				labels[t3HomeLabelKey] = hc.homeID
 			}
 			if th.Model != "" {
-				if th.ProviderInstanceID != "" {
-					labels[t3ModelLabelKey] = th.ProviderInstanceID + "/" + th.Model
-				} else {
+				labels[t3ModelLabelKey] = t3FirstNonEmpty(th.ProviderInstanceID+"/"+th.Model, th.ProviderInstanceID, th.Model)
+				if th.ProviderInstanceID == "" {
 					labels[t3ModelLabelKey] = th.Model
 				}
 			}
-			b.setT3Target(local, t3ControlTarget{bin: hi.bin, home: home, threadID: th.ThreadID, title: fullTitle, agent: agent})
+			b.setT3Target(local, t3ControlTarget{bin: hc.hi.bin, home: hc.home, threadID: th.ThreadID, title: fullTitle, agent: agent})
 			var preview []string
 			if th.BackgroundTaskSummary != "" && (th.AwaitedBackgroundTasks > 0 || th.BlockedOnThreadWait) {
 				preview = append(preview, t3Scrub(th.BackgroundTaskSummary, 96))
@@ -447,11 +435,10 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 			agentCopy := agent
 			out = append(out, proto.NodeTerminalSummary{
 				Local: local, Origin: proto.TerminalOrigin{Kind: "external"},
-				State: liveStateFromFields(true, int(hi.pid), nil, nil, ""),
+				State: liveStateFromFields(true, int(hc.hi.pid), nil, nil, ""),
 				Cwd:   th.WorktreePath, Title: fullTitle, Argv: []string{}, Labels: labels,
 				Cols: 120, Rows: 40, Agent: &agentCopy, AgentStatus: agentStatus,
-				CurrentActivity: activityPtr(activity),
-				ScreenPreview:   preview,
+				CurrentActivity: activityPtr(activity), ScreenPreview: preview,
 			})
 			added++
 			if added >= t3MaxListedThreads {
@@ -461,7 +448,6 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 	}
 	return out, coveredHomes, coveredIDs
 }
-
 func (b *ObserveBackend) invalidateT3ListCache(home string) {
 	b.t3ListMu.Lock()
 	if b.t3ListCache != nil {
@@ -469,7 +455,6 @@ func (b *ObserveBackend) invalidateT3ListCache(home string) {
 	}
 	b.t3ListMu.Unlock()
 }
-
 func (b *ObserveBackend) listT3ThreadsCached(ctx context.Context, bin, home string, dirs []string) ([]t3ThreadEntry, bool) {
 	b.t3ListMu.Lock()
 	if b.t3ListCache != nil {
@@ -479,7 +464,6 @@ func (b *ObserveBackend) listT3ThreadsCached(ctx context.Context, bin, home stri
 		}
 	}
 	b.t3ListMu.Unlock()
-
 	seen := map[string]bool{}
 	var combined []t3ThreadEntry
 	anyOK := false
@@ -513,25 +497,17 @@ func (b *ObserveBackend) listT3ThreadsCached(ctx context.Context, bin, home stri
 	b.t3ListMu.Unlock()
 	return combined, true
 }
-
 func (b *ObserveBackend) formatT3ShowResponse(resp t3ThreadShowResponse, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string) {
 	var sb strings.Builder
-	title := strings.TrimSpace(resp.Thread.Title)
-	if title == "" {
-		title = fallbackTitle
-	}
-	status := strings.TrimSpace(resp.Thread.Status)
-	if status == "" {
-		status = fallbackStatus
-	}
+	title, status := cmp.Or(strings.TrimSpace(resp.Thread.Title), fallbackTitle), cmp.Or(strings.TrimSpace(resp.Thread.Status), fallbackStatus)
 	fmt.Fprintf(&sb, "═══ T3 Code · %s ═══\n", title)
-	meta := make([]string, 0, 4)
+	meta := []string{}
 	if resp.Thread.Model != "" {
+		model := resp.Thread.Model
 		if resp.Thread.ProviderInstanceID != "" {
-			meta = append(meta, "模型: "+resp.Thread.ProviderInstanceID+"/"+resp.Thread.Model)
-		} else {
-			meta = append(meta, "模型: "+resp.Thread.Model)
+			model = resp.Thread.ProviderInstanceID + "/" + model
 		}
+		meta = append(meta, "模型: "+model)
 	}
 	meta = append(meta, "状态: "+status)
 	if resp.Thread.ItemCount > 0 {
@@ -546,20 +522,13 @@ func (b *ObserveBackend) formatT3ShowResponse(resp t3ThreadShowResponse, target 
 	}
 	sb.WriteString("────────────────────────────────────────\n")
 	for _, m := range resp.Messages {
-		role := m.Role
-		switch role {
-		case "user":
-			role = "用户"
-		case "assistant":
-			role = "助手"
-		case "system":
-			role = "系统"
+		role := map[string]string{"user": "用户", "assistant": "助手", "system": "系统"}[m.Role]
+		if role == "" {
+			role = m.Role
 		}
-		text := strings.TrimSpace(m.Text)
-		if text == "" {
-			continue
+		if text := strings.TrimSpace(m.Text); text != "" {
+			fmt.Fprintf(&sb, "\n[%s]\n%s\n", role, text)
 		}
-		fmt.Fprintf(&sb, "\n[%s]\n%s\n", role, text)
 	}
 	for _, pr := range resp.PendingRequests {
 		if pr.Prompt != "" {
@@ -570,11 +539,7 @@ func (b *ObserveBackend) formatT3ShowResponse(resp t3ThreadShowResponse, target 
 	}
 	if isActiveT3RunStatus(status) && !resp.Thread.WaitingForInput {
 		sb.WriteString("\n⏳ 运行中...")
-		hint := strings.TrimSpace(resp.LiveActivity)
-		if hint == "" {
-			hint = t3LatestLogActivity(target.home, target.threadID)
-		}
-		if hint != "" {
+		if hint := strings.TrimSpace(resp.LiveActivity); hint != "" {
 			sb.WriteString(" (" + hint + ")")
 		}
 		sb.WriteString("\n")
@@ -583,64 +548,44 @@ func (b *ObserveBackend) formatT3ShowResponse(resp t3ThreadShowResponse, target 
 	vt := agentobs.TailUTF8(strings.ReplaceAll(strings.ReplaceAll(plain, "\r\n", "\n"), "\n", "\r\n"), proto.MaxSnapshotVTBytes)
 	th := resp.Thread
 	th.Status = status
-	agentStatus, _ := t3EntryToAgentStatus(th)
-	return plain, vt, agentStatus
+	statusOut, _ := t3EntryToAgentStatus(th)
+	return plain, vt, statusOut
 }
-
 func populateT3LiveActivity(resp *t3ThreadShowResponse, target t3ControlTarget, fallbackStatus string) {
-	status := strings.TrimSpace(resp.Thread.Status)
-	if status == "" {
-		status = fallbackStatus
-	}
-	if !isActiveT3RunStatus(status) && resp.Thread.RunningSubagentCount == 0 && resp.Thread.AwaitedBackgroundTasks == 0 && !resp.Thread.BlockedOnThreadWait {
-		return
-	}
-	if strings.TrimSpace(resp.LiveActivity) != "" {
+	status := cmp.Or(strings.TrimSpace(resp.Thread.Status), fallbackStatus)
+	if (!isActiveT3RunStatus(status) && resp.Thread.RunningSubagentCount == 0 && resp.Thread.AwaitedBackgroundTasks == 0 && !resp.Thread.BlockedOnThreadWait) || strings.TrimSpace(resp.LiveActivity) != "" {
 		return
 	}
 	for i := len(resp.WorkItems) - 1; i >= 0; i-- {
 		wi := resp.WorkItems[i]
-		if wi.Status != "running" {
-			continue
-		}
-		act := strings.TrimSpace(wi.Title)
-		if act == "" {
-			act = strings.TrimSpace(wi.Command)
-		}
-		if act == "" {
-			act = strings.TrimSpace(wi.ToolName)
-		}
-		if act == "" {
-			act = strings.TrimSpace(wi.FilePath)
-		}
-		if act == "" {
-			act = wi.Type
-		}
-		if act != "" {
-			resp.LiveActivity = act
-			return
+		if wi.Status == "running" {
+			if act := strings.TrimSpace(cmp.Or(wi.Title, wi.Command, wi.ToolName, wi.FilePath, wi.Type)); act != "" {
+				resp.LiveActivity = act
+				return
+			}
 		}
 	}
-	if resp.Thread.RunningSubagentCount > 0 {
-		resp.LiveActivity = fmt.Sprintf("%d 个子代理运行中", resp.Thread.RunningSubagentCount)
-		return
-	}
-	if sum := t3Scrub(resp.Thread.BackgroundTaskSummary, 96); sum != "" {
-		resp.LiveActivity = sum
-		return
-	}
-	if hint := t3LatestLogActivity(target.home, target.threadID); hint != "" {
-		resp.LiveActivity = hint
-	}
+	resp.LiveActivity = cmp.Or(
+		func() string {
+			if resp.Thread.RunningSubagentCount > 0 {
+				return fmt.Sprintf("%d 个子代理运行中", resp.Thread.RunningSubagentCount)
+			}
+			return ""
+		}(), t3Scrub(resp.Thread.BackgroundTaskSummary, 96))
 }
-
 func (b *ObserveBackend) renderT3Thread(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, bool) {
 	plain, vt, status, _, _, ok := b.renderT3ThreadSnapshot(ctx, target, fallbackTitle, fallbackStatus)
 	return plain, vt, status, ok
 }
-
 func (b *ObserveBackend) renderT3ThreadSnapshot(ctx context.Context, target t3ControlTarget, fallbackTitle, fallbackStatus string) (string, string, string, *string, *t3ThreadShowResponse, bool) {
-	if resp, err := b.t3WSClientFor(target.home, target.bin).GetThreadProjection(ctx, target.threadID); err == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0 || len(resp.PendingRequests) > 0 || len(resp.WorkItems) > 0) {
+	client := b.t3WSClientFor(target.home, target.bin)
+	if resp, ok := client.HotThreadProjection(target.threadID); ok {
+		populateT3LiveActivity(&resp, target, fallbackStatus)
+		plain, vt, status := b.formatT3ShowResponse(resp, target, fallbackTitle, fallbackStatus)
+		return plain, vt, status, buildT3SnapshotJSON(resp), &resp, true
+	}
+	if resp, err := client.GetThreadProjection(ctx, target.threadID); err == nil && (resp.Thread.ThreadID != "" || len(resp.Messages) > 0 || len(resp.PendingRequests) > 0 || len(resp.WorkItems) > 0) {
+		_ = client.EnsureThreadSubscription(ctx, target.threadID)
 		populateT3LiveActivity(&resp, target, fallbackStatus)
 		plain, vt, status := b.formatT3ShowResponse(resp, target, fallbackTitle, fallbackStatus)
 		return plain, vt, status, buildT3SnapshotJSON(resp), &resp, true
@@ -660,61 +605,10 @@ func (b *ObserveBackend) renderT3ThreadSnapshot(ctx context.Context, target t3Co
 		plain, vt, status := b.formatT3ShowResponse(resp, target, fallbackTitle, fallbackStatus)
 		return plain, vt, status, buildT3SnapshotJSON(resp), &resp, true
 	}
-
-	// Fallback for plain text output (older t3 versions or mocks).
 	plain := agentobs.TailUTF8(agentobs.RedactString(string(out)), proto.MaxSnapshotVTBytes)
 	vt := agentobs.TailUTF8(strings.ReplaceAll(strings.ReplaceAll(plain, "\r\n", "\n"), "\n", "\r\n"), proto.MaxSnapshotVTBytes)
 	return plain, vt, fallbackStatus, nil, nil, true
 }
-
-func t3LatestLogActivity(t3Home, threadID string) string {
-	if !filepath.IsAbs(t3Home) || threadID == "" {
-		return ""
-	}
-	logPath := filepath.Join(t3Home, "userdata", "logs", "provider", t3ProviderLogName(threadID))
-	tail := readFileTail(logPath, 0, 16<<10)
-	lines := strings.Split(strings.TrimSpace(tail), "\n")
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := lines[i]
-		start := strings.IndexByte(line, '{')
-		if start < 0 {
-			continue
-		}
-		var e struct {
-			ObservedAt string `json:"observedAt"`
-			Event      struct {
-				Payload struct {
-					Method  string `json:"method"`
-					Type    string `json:"type"`
-					Status  string `json:"status"`
-					Subtype string `json:"subtype"`
-				} `json:"payload"`
-			} `json:"event"`
-		}
-		if json.Unmarshal([]byte(line[start:]), &e) != nil {
-			continue
-		}
-		p := e.Event.Payload
-		label := p.Method
-		if label == "" {
-			label = p.Type
-		}
-		if label == "" {
-			continue
-		}
-		if p.Status != "" {
-			label += ":" + p.Status
-		} else if p.Subtype != "" {
-			label += ":" + p.Subtype
-		}
-		if len(e.ObservedAt) >= 19 {
-			return e.ObservedAt[11:19] + "Z " + label
-		}
-		return label
-	}
-	return ""
-}
-
 func (b *ObserveBackend) snapshotT3Thread(ctx context.Context, s proto.NodeTerminalSummary, target t3ControlTarget) *proto.RemoteRawSnapshot {
 	plain, vt, status, t3JSON, resp, ok := b.renderT3ThreadSnapshot(ctx, target, s.Title, s.AgentStatus)
 	var rawVT *string
@@ -731,9 +625,6 @@ func (b *ObserveBackend) snapshotT3Thread(ctx context.Context, s proto.NodeTermi
 	fitT3SnapshotFrame(snap, resp)
 	return snap
 }
-
-// fitT3SnapshotFrame guarantees that the full marshaled snapshot_resp BridgeFrame
-// fits cleanly under proto.MaxBridgeWSPayload (256 KiB) even under heavy JSON escaping.
 func fitT3SnapshotFrame(snap *proto.RemoteRawSnapshot, resp *t3ThreadShowResponse) {
 	if snap == nil {
 		return
@@ -750,20 +641,20 @@ func fitT3SnapshotFrame(snap *proto.RemoteRawSnapshot, resp *t3ThreadShowRespons
 		return
 	}
 	if snap.T3JSON != nil {
-		for _, rawCap := range []int{8 * 1024, 2 * 1024, 0} {
-			if rawCap == 0 {
+		for _, cap := range []int{8 * 1024, 2 * 1024, 0} {
+			if cap == 0 {
 				snap.RawText = nil
 			} else if snap.RawText != nil {
-				trimmed := agentobs.TailUTF8(*snap.RawText, rawCap)
-				snap.RawText = &trimmed
+				v := agentobs.TailUTF8(*snap.RawText, cap)
+				snap.RawText = &v
 			}
 			if frameSize() <= proto.MaxBridgeWSPayload {
 				return
 			}
 		}
 		if resp != nil {
-			for _, jsonCap := range []int{88 * 1024, 64 * 1024, 48 * 1024, 32 * 1024, 16 * 1024} {
-				snap.T3JSON = buildT3SnapshotJSONWithLimit(*resp, jsonCap)
+			for _, cap := range []int{88 * 1024, 64 * 1024, 48 * 1024, 32 * 1024, 16 * 1024} {
+				snap.T3JSON = buildT3SnapshotJSONWithLimit(*resp, cap)
 				if frameSize() <= proto.MaxBridgeWSPayload {
 					return
 				}
@@ -771,28 +662,25 @@ func fitT3SnapshotFrame(snap *proto.RemoteRawSnapshot, resp *t3ThreadShowRespons
 		}
 		return
 	}
-	// Plain-text fallback without t3_json: trim RawVT/RawText proportionally.
-	for _, capBytes := range []int{96 * 1024, 64 * 1024, 32 * 1024, 16 * 1024, 8 * 1024} {
+	for _, cap := range []int{96 * 1024, 64 * 1024, 32 * 1024, 16 * 1024, 8 * 1024} {
 		if snap.RawText != nil {
-			p := agentobs.TailUTF8(*snap.RawText, capBytes)
-			snap.RawText = &p
+			v := agentobs.TailUTF8(*snap.RawText, cap)
+			snap.RawText = &v
 		}
 		if snap.RawVT != nil {
-			v := agentobs.TailUTF8(*snap.RawVT, capBytes)
+			v := agentobs.TailUTF8(*snap.RawVT, cap)
 			snap.RawVT = &v
 		}
 		if frameSize() <= proto.MaxBridgeWSPayload {
 			return
 		}
 	}
-	// Final force-fit fallback for worst-case dense JSON-escaping bytes.
 	snap.RawVT = nil
 	if snap.RawText != nil {
-		p := agentobs.TailUTF8(*snap.RawText, 4*1024)
-		snap.RawText = &p
+		v := agentobs.TailUTF8(*snap.RawText, 4*1024)
+		snap.RawText = &v
 	}
 }
-
 func (b *ObserveBackend) sendT3Message(ctx context.Context, target t3ControlTarget, text string) error {
 	defer b.invalidateT3ListCache(target.home)
 	if err := b.t3WSClientFor(target.home, target.bin).SendMessage(ctx, target.threadID, text); err == nil {
@@ -803,8 +691,10 @@ func (b *ObserveBackend) sendT3Message(ctx context.Context, target t3ControlTarg
 	_, err := b.runT3(runCtx, target.bin, []string{"thread", "send", "--base-dir", target.home, target.threadID, "-"}, text)
 	return err
 }
-
 func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3ControlTarget, cmd proto.BridgeRpcCommand) (*proto.BridgeRpcResult, *proto.BridgeRpcError) {
+	sendRes := func(turn uint64) *proto.BridgeRpcResult {
+		return &proto.BridgeRpcResult{Method: "terminal.send", Terminal: local, Status: ptrStr("working"), Turn: &turn, Started: ptrBool(true)}
+	}
 	switch cmd.Method {
 	case "terminal.send":
 		text := strings.TrimSpace(cmd.Text)
@@ -820,27 +710,29 @@ func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3C
 		}
 		turn := b.tmuxTurn.Add(1)
 		if cmd.WaitTimeoutMs != nil && *cmd.WaitTimeoutMs > 0 {
-			waitMs := min(*cmd.WaitTimeoutMs, uint64(15000))
-			deadline := time.Now().Add(time.Duration(waitMs) * time.Millisecond)
+			deadline := time.Now().Add(time.Duration(min(*cmd.WaitTimeoutMs, uint64(15000))) * time.Millisecond)
 			tk := time.NewTicker(500 * time.Millisecond)
 			defer tk.Stop()
 			for time.Now().Before(deadline) {
 				select {
 				case <-ctx.Done():
-					return &proto.BridgeRpcResult{Method: "terminal.send", Terminal: local, Status: ptrStr("working"), Turn: &turn, Started: ptrBool(true)}, nil
+					return sendRes(turn), nil
 				case <-tk.C:
 					if cur, _, _, ok := b.renderT3Thread(ctx, target, target.title, "working"); ok && cur != before {
-						return &proto.BridgeRpcResult{Method: "terminal.send", Terminal: local, Status: ptrStr("working"), Turn: &turn, Started: ptrBool(true)}, nil
+						return sendRes(turn), nil
 					}
 				}
 			}
 		}
-		return &proto.BridgeRpcResult{Method: "terminal.send", Terminal: local, Status: ptrStr("working"), Turn: &turn, Started: ptrBool(true)}, nil
-
+		return sendRes(turn), nil
 	case "terminal.wait":
 		ms := uint64(5000)
 		if cmd.TimeoutMs != nil {
 			ms = min(*cmd.TimeoutMs, uint64(120000))
+		}
+		waitRes := func(reason, status string, turn uint64) *proto.BridgeRpcResult {
+			ended := true
+			return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: local, Ended: &ended, Reason: reason, Status: &status, Turn: &turn}
 		}
 		check := func() (*proto.BridgeRpcResult, bool) {
 			cur, _, status, ok := b.renderT3Thread(ctx, target, target.title, "working")
@@ -850,14 +742,12 @@ func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3C
 			}
 			if cmd.OutputContains != nil {
 				if strings.Contains(cur, *cmd.OutputContains) {
-					ended := true
-					return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: local, Ended: &ended, Reason: "output", Status: &status, Turn: &turn}, true
+					return waitRes("output", status, turn), true
 				}
 				return nil, false
 			}
 			if status != "working" {
-				ended := true
-				return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: local, Ended: &ended, Reason: "idle", Status: &status, Turn: &turn}, true
+				return waitRes("idle", status, turn), true
 			}
 			return nil, false
 		}
@@ -870,24 +760,20 @@ func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3C
 		for time.Now().Before(deadline) {
 			select {
 			case <-ctx.Done():
-				ended, turn := false, b.tmuxTurn.Load()
-				return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: local, Ended: &ended, Reason: "timeout", Status: ptrStr("working"), Turn: &turn}, nil
+				return waitRes("timeout", "working", b.tmuxTurn.Load()), nil
 			case <-tk.C:
 				if res, done := check(); done {
 					return res, nil
 				}
 			}
 		}
-		ended, turn := false, b.tmuxTurn.Load()
-		return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: local, Ended: &ended, Reason: "timeout", Status: ptrStr("working"), Turn: &turn}, nil
-
+		return waitRes("timeout", "working", b.tmuxTurn.Load()), nil
 	case "terminal.interrupt":
 		if err := b.t3WSClientFor(target.home, target.bin).StopThreadWithOptions(ctx, target.threadID, cmd.Force); err != nil {
 			return nil, rpcErr(502, "t3_stop_failed", agentobs.TruncateUTF8(err.Error(), 240))
 		}
 		b.invalidateT3ListCache(target.home)
 		return &proto.BridgeRpcResult{Method: "terminal.interrupt", Terminal: local, Outcome: "stopped"}, nil
-
 	case "terminal.respond":
 		reqID := strings.TrimSpace(cmd.RequestID)
 		if reqID == "" || (strings.TrimSpace(cmd.Decision) == "" && len(cmd.Answers) == 0) {
@@ -899,10 +785,8 @@ func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3C
 		}
 		b.invalidateT3ListCache(target.home)
 		return &proto.BridgeRpcResult{Method: "terminal.respond", RequestID: reqID, Outcome: outcome}, nil
-
-	default:
-		return nil, rpcErr(409, "unsupported_method", "t3_code thread supports terminal.send, terminal.interrupt, terminal.respond, and terminal.wait")
 	}
+	return nil, rpcErr(409, "unsupported_method", "t3_code thread supports terminal.send, terminal.interrupt, terminal.respond, and terminal.wait")
 }
 
 type t3AttachStream struct {
@@ -918,7 +802,6 @@ type t3AttachStream struct {
 
 func (s *t3AttachStream) Credit(uint32) error { return nil }
 func (s *t3AttachStream) Close()              { s.cancel() }
-
 func (s *t3AttachStream) Resize(cols, rows uint16) error {
 	if !s.interactive {
 		return errors.New("t3_code attach is observe-only; resize refused")
@@ -928,41 +811,40 @@ func (s *t3AttachStream) Resize(cols, rows uint16) error {
 	}
 	return nil
 }
-
 func (s *t3AttachStream) Write(data []byte) error {
 	if !s.interactive {
 		return errors.New("t3_code attach is observe-only; write refused")
+	}
+	emitErr := func(prefix string, err error) {
+		if s.emit != nil {
+			s.emit(herdrWireData, []byte(prefix+agentobs.TruncateUTF8(agentobs.RedactString(err.Error()), 160)+"]\r\n"))
+		}
 	}
 	var toSend []string
 	var echo bytes.Buffer
 	interrupt := false
 	s.mu.Lock()
 	for _, b := range data {
-		switch b {
-		case 0x03: // Ctrl+C
+		switch {
+		case b == 0x03:
 			s.lineBuf.Reset()
 			echo.WriteString("^C\r\n")
 			interrupt = true
-		case '\r', '\n':
-			msg := strings.TrimSpace(s.lineBuf.String())
-			s.lineBuf.Reset()
-			echo.WriteString("\r\n")
-			if msg != "" {
+		case b == '\r' || b == '\n':
+			if msg := strings.TrimSpace(s.lineBuf.String()); msg != "" {
 				toSend = append(toSend, msg)
 			}
-		case 0x7f, '\b':
-			cur := s.lineBuf.String()
-			if len(cur) > 0 {
-				runes := []rune(cur)
+			s.lineBuf.Reset()
+			echo.WriteString("\r\n")
+		case b == 0x7f || b == '\b':
+			if cur := []rune(s.lineBuf.String()); len(cur) > 0 {
 				s.lineBuf.Reset()
-				s.lineBuf.WriteString(string(runes[:len(runes)-1]))
+				s.lineBuf.WriteString(string(cur[:len(cur)-1]))
 				echo.WriteString("\b \b")
 			}
-		default:
-			if b >= 0x20 || b == '\t' {
-				s.lineBuf.WriteByte(b)
-				echo.WriteByte(b)
-			}
+		case b >= 0x20 || b == '\t':
+			s.lineBuf.WriteByte(b)
+			echo.WriteByte(b)
 		}
 	}
 	s.mu.Unlock()
@@ -974,9 +856,7 @@ func (s *t3AttachStream) Write(data []byte) error {
 			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			if err := s.b.t3WSClientFor(s.target.home, s.target.bin).StopThread(stopCtx, s.target.threadID); err != nil {
-				if s.emit != nil {
-					s.emit(herdrWireData, []byte("[T3 Code 中断失败: "+agentobs.TruncateUTF8(agentobs.RedactString(err.Error()), 160)+"]\r\n"))
-				}
+				emitErr("[T3 Code 中断失败: ", err)
 				return
 			}
 			if s.emit != nil {
@@ -985,11 +865,8 @@ func (s *t3AttachStream) Write(data []byte) error {
 		}()
 	}
 	for _, msg := range toSend {
-		err := s.b.sendT3Message(context.Background(), s.target, msg)
-		if err != nil {
-			if s.emit != nil {
-				s.emit(herdrWireData, []byte("\r\n[T3 Code 发送失败: "+agentobs.TruncateUTF8(agentobs.RedactString(err.Error()), 160)+"]\r\n"))
-			}
+		if err := s.b.sendT3Message(context.Background(), s.target, msg); err != nil {
+			emitErr("\r\n[T3 Code 发送失败: ", err)
 			return err
 		}
 		if s.emit != nil {
@@ -998,7 +875,6 @@ func (s *t3AttachStream) Write(data []byte) error {
 	}
 	return nil
 }
-
 func (b *ObserveBackend) attachT3Thread(ctx context.Context, local string, target t3ControlTarget, emit func(byte, []byte) bool, interactive bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
 	sCtx, cancel := context.WithCancel(ctx)
 	_, initialVT, _, _ := b.renderT3Thread(sCtx, target, target.title, "working")
@@ -1009,33 +885,52 @@ func (b *ObserveBackend) attachT3Thread(ctx context.Context, local string, targe
 	if interval <= 0 {
 		interval = t3AttachPollInterval
 	}
-	stream := &t3AttachStream{
-		b: b, local: local, target: target, interactive: interactive, emit: emit, cancel: cancel,
-	}
+	stream := &t3AttachStream{b: b, local: local, target: target, interactive: interactive, emit: emit, cancel: cancel}
+	client := b.t3WSClientFor(target.home, target.bin)
 	go func() {
 		prev := initialVT
 		tk := time.NewTicker(interval)
 		defer tk.Stop()
+		notifyCh, _ := client.ThreadSubscriptionNotify(target.threadID)
+		refreshNotify := func() {
+			if ch, ok := client.ThreadSubscriptionNotify(target.threadID); ok {
+				notifyCh = ch
+			}
+		}
+		emitUpdate := func() bool {
+			_, nextVT, _, ok := b.renderT3Thread(sCtx, target, target.title, "working")
+			if !ok || nextVT == "" || nextVT == prev {
+				return true
+			}
+			payload := []byte("\x1b[2J\x1b[H" + nextVT)
+			if prev != "" && strings.HasPrefix(nextVT, prev) {
+				payload = []byte(nextVT[len(prev):])
+			}
+			prev = nextVT
+			if emit != nil && !emit(herdrWireData, payload) {
+				cancel()
+				return false
+			}
+			return true
+		}
 		for {
 			select {
 			case <-sCtx.Done():
 				return
-			case <-tk.C:
-				_, nextVT, _, ok := b.renderT3Thread(sCtx, target, target.title, "working")
-				if !ok || nextVT == "" || nextVT == prev {
-					continue
-				}
-				var payload []byte
-				if prev != "" && strings.HasPrefix(nextVT, prev) {
-					payload = []byte(nextVT[len(prev):])
-				} else {
-					payload = append([]byte("\x1b[2J\x1b[H"), []byte(nextVT)...)
-				}
-				prev = nextVT
-				if emit != nil && !emit(herdrWireData, payload) {
-					cancel()
+			case <-notifyCh:
+				if !emitUpdate() {
 					return
 				}
+				refreshNotify()
+			case <-tk.C:
+				if client.ThreadSubscriptionReady(target.threadID) {
+					refreshNotify()
+					continue
+				}
+				if !emitUpdate() {
+					return
+				}
+				refreshNotify()
 			}
 		}
 	}()
