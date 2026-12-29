@@ -373,9 +373,15 @@ func (p *Pusher) enqueue(terminal, fidelity, latestKey string, mode enqueueMode,
 		return 0, nil, true, nil
 	}
 
+	redacted := make([]proto.AgentEventEntry, len(entries))
+	copy(redacted, entries)
+	for i := range redacted {
+		RedactEvent(&redacted[i])
+	}
+
 	p.mu.Lock()
 	maxQ := p.cfg.MaxQueuePerTerminal
-	if mode != enqueuePlain && maxQ > 0 && protectedQueued(p.queues[terminal])+len(entries) > maxQ {
+	if mode != enqueuePlain && maxQ > 0 && protectedQueued(p.queues[terminal])+len(redacted) > maxQ {
 		p.mu.Unlock()
 		return 0, nil, false, nil
 	}
@@ -385,9 +391,8 @@ func (p *Pusher) enqueue(terminal, fidelity, latestKey string, mode enqueueMode,
 		p.queues[terminal] = q
 	}
 	first := p.nextID + 1
-	for i := range entries {
-		e := entries[i]
-		RedactEvent(&e)
+	for i := range redacted {
+		e := redacted[i]
 		lk := latestKey
 		if lk == "" {
 			lk = e.SourceEventID
@@ -756,7 +761,6 @@ func buildBoundedBatch(cellID, terminal string, items []queuedItem) (count int, 
 		lk := ""
 		for i := 0; i < n; i++ {
 			entries[i] = items[i].entry
-			RedactEvent(&entries[i])
 			if items[i].fidelity != "" {
 				fidelity = items[i].fidelity
 			}

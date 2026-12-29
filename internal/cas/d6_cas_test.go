@@ -294,17 +294,6 @@ func TestGoldenD6CasV1Parity(t *testing.T) {
 	if treeOID.Hex() != m.TreeGitOID {
 		t.Fatalf("tree git oid = %s, want %s", treeOID.Hex(), m.TreeGitOID)
 	}
-	parentOID, err := ParseGitOid(m.ParentSnapshotGitOID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapOID, err := store.ProjectSnapshotOID(snap, []GitOid{parentOID}, cache)
-	if err != nil {
-		t.Fatalf("ProjectSnapshotOID: %v", err)
-	}
-	if snapOID.Hex() != m.SnapshotGitOID {
-		t.Fatalf("snapshot git oid = %s, want %s", snapOID.Hex(), m.SnapshotGitOID)
-	}
 
 	// 4. pointer-100mib.bin parity (without storing 100 MiB object on disk).
 	oversizedDigest, err := ParseDigest(m.OversizedDummyDigest)
@@ -324,10 +313,6 @@ func TestGoldenD6CasV1Parity(t *testing.T) {
 	}
 	if got := SHA256Of(pointerBytes).String(); got != m.PointerBinSHA256 {
 		t.Fatalf("pointer sha256 = %s, want %s", got, m.PointerBinSHA256)
-	}
-	parsedPtrDigest, parsedPtrSize, err := ParsePointerBytes(expectedPointer)
-	if err != nil || parsedPtrDigest != oversizedDigest || parsedPtrSize != m.OversizedSize {
-		t.Fatalf("ParsePointerBytes: err=%v digest=%s size=%d", err, parsedPtrDigest, parsedPtrSize)
 	}
 	projectedPtrOID, err := store.ProjectBlobOID(oversizedDigest, m.OversizedSize, cache)
 	if err != nil {

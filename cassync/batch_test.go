@@ -1,6 +1,7 @@
 package cassync
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
@@ -47,6 +48,18 @@ func (h *testHub) clientWith(t *testing.T, s *cas.Store, concurrency int) *Clien
 		t.Fatal(err)
 	}
 	return c
+}
+
+func collectObjects(ctx context.Context, c *Client, lease proto.JobEpoch, ids []cas.Digest, sizes map[cas.Digest]uint64) (map[cas.Digest][]byte, error) {
+	out := make(map[cas.Digest][]byte, len(ids))
+	err := c.getObjects(ctx, lease, ids, sizes, func(id cas.Digest, raw []byte) error {
+		out[id] = raw
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func bytesEqual(a, b []byte) bool {
@@ -159,7 +172,7 @@ func TestSCB1BatchTruncatedRetryContinuation(t *testing.T) {
 	hub.truncateOnce = map[string]int{ids[1].String(): 1}
 
 	c := hub.clientWith(t, store, 4)
-	raws, err := c.getObjects(t.Context(), testLease, ids, nil)
+	raws, err := collectObjects(t.Context(), c, testLease, ids, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +201,7 @@ func TestSCB1BatchTruncatedZeroProgressGuard(t *testing.T) {
 	c := hub.clientWith(t, openTestStore(t), 4)
 	id := cas.SHA256Of([]byte("doomed"))
 	start := time.Now()
-	_, err := c.getObjects(t.Context(), testLease, []cas.Digest{id}, nil)
+	_, err := collectObjects(t.Context(), c, testLease, []cas.Digest{id}, nil)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("expected zero-progress truncated_retry error")
@@ -326,7 +339,7 @@ func TestSCB1FallbackWorkerPool(t *testing.T) {
 			lease := testLease
 
 			// GET fallback.
-			raws, err := c.getObjects(t.Context(), lease, ids, nil)
+			raws, err := collectObjects(t.Context(), c, lease, ids, nil)
 			if err != nil {
 				t.Fatalf("getObjects fallback: %v", err)
 			}
@@ -465,7 +478,7 @@ func TestSCB1Benchmark200RTT(t *testing.T) {
 	cPullSer := hPullSer.clientWith(t, openTestStore(t), 1)
 	cPullSer.batchUnsupported.Store(true)
 	start := time.Now()
-	rawsSer, err := cPullSer.getObjects(ctx, lease, ids, sizes)
+	rawsSer, err := collectObjects(ctx, cPullSer, lease, ids, sizes)
 	pullSerialMs := time.Since(start).Milliseconds()
 	if err != nil {
 		t.Fatalf("serial pull: %v", err)
@@ -485,7 +498,7 @@ func TestSCB1Benchmark200RTT(t *testing.T) {
 	}
 	cPullBat := hPullBat.clientWith(t, openTestStore(t), 16)
 	start = time.Now()
-	rawsBat, err := cPullBat.getObjects(ctx, lease, ids, sizes)
+	rawsBat, err := collectObjects(ctx, cPullBat, lease, ids, sizes)
 	pullBatchMs := time.Since(start).Milliseconds()
 	if err != nil {
 		t.Fatalf("batch pull: %v", err)
@@ -564,4 +577,208 @@ func maxInt64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+// TestSCB1StreamingHandleAndSiblingCancel verifies:
+//  1. batchGetAll invokes handle as each batchGetOne group completes, before
+//     slower sibling groups finish.
+//  2. runBatchGetGroups and batchPutAll cancel sibling in-flight requests
+//     immediately when another group fails (e.g. 409 conflict).
+func TestSCB1StreamingHandleAndSiblingCancel(t *testing.T) {
+	t.Run("streaming handle invoked before sibling group finishes", func(t *testing.T) {
+		// Create 260 tiny objects so groupGetDigests splits them into 2 groups (256 + 4).
+		const n = proto.MaxCASBatchObjects + 4
+		ids := make([]cas.Digest, n)
+		sizes := make(map[cas.Digest]uint64, n)
+		objs := make(map[string][]byte, n)
+		for i := range n {
+			p := []byte(fmt.Sprintf("stream-obj-%04d", i))
+			id := cas.SHA256Of(p)
+			ids[i] = id
+			sizes[id] = uint64(len(p))
+			objs[id.String()] = p
+		}
+		releaseSlow := make(chan struct{})
+		var reqNum atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != proto.CASBatchGetPath {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			var req proto.CASBatchGetRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if reqNum.Add(1) == 2 {
+				select {
+				case <-releaseSlow:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			entries := make([]proto.CASBatchGetEntry, len(req.Digests))
+			for i, d := range req.Digests {
+				rawD, _ := proto.CASBatchRawDigest(d)
+				entries[i] = proto.CASBatchGetEntry{Digest: rawD, Status: proto.CASBatchStatusFound, Data: objs[d]}
+			}
+			body, err := proto.EncodeCASBatchGetResponse(entries)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(body)
+		}))
+		defer srv.Close()
+
+		_, key, _ := ed25519.GenerateKey(nil)
+		gw, err := transport.ParseGateway(srv.URL, srv.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := New(Config{
+			Store:   openTestStore(t),
+			Gateway: gw,
+			Signer:  &testSigner{key: key, boot: strings.Repeat("c", 32)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var handled atomic.Int32
+		var releasedOnce sync.Once
+		err = c.getObjects(t.Context(), testLease, ids, sizes, func(id cas.Digest, raw []byte) error {
+			if !bytesEqual(raw, objs[id.String()]) {
+				return fmt.Errorf("mismatch for %s", id)
+			}
+			// As soon as the first group delivers an object to handle while
+			// group 2 is still blocked on releaseSlow, unblock group 2!
+			if handled.Add(1) == 1 {
+				releasedOnce.Do(func() { close(releaseSlow) })
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("streaming getObjects: %v", err)
+		}
+		if got := handled.Load(); got != n {
+			t.Fatalf("handled = %d, want %d", got, n)
+		}
+	})
+
+	t.Run("batchGet cancels sibling on first 409 error", func(t *testing.T) {
+		const n = proto.MaxCASBatchObjects + 4
+		ids := make([]cas.Digest, n)
+		sizes := make(map[cas.Digest]uint64, n)
+		for i := range n {
+			p := []byte(fmt.Sprintf("cancel-get-%04d", i))
+			ids[i] = cas.SHA256Of(p)
+			sizes[ids[i]] = uint64(len(p))
+		}
+		siblingStarted := make(chan struct{})
+		siblingCanceled := make(chan struct{})
+		testDone := make(chan struct{})
+		defer close(testDone)
+		var reqNum atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Drain request body so net/http starts background read to detect
+			// client-side context cancellation / TCP close promptly.
+			_, _ = io.Copy(io.Discard, r.Body)
+			if reqNum.Add(1) == 1 {
+				close(siblingStarted)
+				select {
+				case <-r.Context().Done():
+					close(siblingCanceled)
+				case <-testDone:
+				}
+				return
+			}
+			select {
+			case <-siblingStarted:
+			case <-testDone:
+				return
+			}
+			w.WriteHeader(http.StatusConflict)
+		}))
+		defer srv.Close()
+
+		_, key, _ := ed25519.GenerateKey(nil)
+		gw, _ := transport.ParseGateway(srv.URL, srv.Client())
+		c, _ := New(Config{
+			Store:   openTestStore(t),
+			Gateway: gw,
+			Signer:  &testSigner{key: key, boot: strings.Repeat("d", 32)},
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		err := c.getObjects(ctx, testLease, ids, sizes, func(cas.Digest, []byte) error { return nil })
+		if err == nil {
+			t.Fatal("expected error from 409 sibling")
+		}
+		select {
+		case <-siblingCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("sibling batch-get request was not canceled after 409")
+		}
+	})
+
+	t.Run("batchPut cancels sibling on first 409 error", func(t *testing.T) {
+		store := openTestStore(t)
+		const n = proto.MaxCASBatchObjects + 4
+		objs := make([]uploadObject, n)
+		for i := range n {
+			p := []byte(fmt.Sprintf("cancel-put-%04d", i))
+			id, err := store.PutBytes(cas.NSBlob, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			objs[i] = uploadObject{id: id, kind: proto.CASChunk}
+		}
+		siblingStarted := make(chan struct{})
+		siblingCanceled := make(chan struct{})
+		testDone := make(chan struct{})
+		defer close(testDone)
+		var reqNum atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Drain request body so net/http starts background read to detect
+			// client-side context cancellation / TCP close promptly.
+			_, _ = io.Copy(io.Discard, r.Body)
+			if reqNum.Add(1) == 1 {
+				close(siblingStarted)
+				select {
+				case <-r.Context().Done():
+					close(siblingCanceled)
+				case <-testDone:
+				}
+				return
+			}
+			select {
+			case <-siblingStarted:
+			case <-testDone:
+				return
+			}
+			w.WriteHeader(http.StatusConflict)
+		}))
+		defer srv.Close()
+
+		_, key, _ := ed25519.GenerateKey(nil)
+		gw, _ := transport.ParseGateway(srv.URL, srv.Client())
+		c, _ := New(Config{
+			Store:   store,
+			Gateway: gw,
+			Signer:  &testSigner{key: key, boot: strings.Repeat("e", 32)},
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		err := c.putObjects(ctx, testLease, objs)
+		if err == nil {
+			t.Fatal("expected error from 409 sibling")
+		}
+		select {
+		case <-siblingCanceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("sibling batch-put request was not canceled after 409")
+		}
+	})
 }

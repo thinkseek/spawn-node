@@ -292,14 +292,27 @@ func (s *Syncer) Has(key, value string) bool {
 		return proto.IsLowerHex(value, 64) &&
 			isPlainDir(filepath.Join(s.cfg.Root, "web-deps")) &&
 			versionComplete("web-deps", s.WebDir(value))
+	case "toolchain":
+		if value == "" {
+			return false
+		}
+		if t := s.currentToolchain(); t != "" {
+			return t == value
+		}
+		if v, ok := s.cfg.Static["toolchain"]; ok {
+			return v == value
+		}
+		s.derivedMu.RLock()
+		defer s.derivedMu.RUnlock()
+		return s.derived["toolchain"] == value
 	}
 	if value == "" {
 		return false
 	}
-	// An explicit hold (Static plus the live registry/web_lock/toolchain
-	// versions) wins by key presence: even an explicit empty value suppresses
-	// label-derived fallback, matching the gateway's effective_holds merge.
-	if v, ok := s.Holds()[key]; ok {
+	// An explicit Static hold wins by key presence: even an explicit empty
+	// value suppresses label-derived fallback, matching the gateway's
+	// effective_holds merge.
+	if v, ok := s.cfg.Static[key]; ok {
 		return v == value
 	}
 	s.derivedMu.RLock()

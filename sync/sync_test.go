@@ -354,3 +354,32 @@ func TestInstallAndPromoteValidation(t *testing.T) {
 		t.Fatalf("promoteExisting left version writable: %v %v", fi.Mode().Perm(), err)
 	}
 }
+
+func TestHasResolvesStaticToolchainAndDerivedWithoutReadingVersionDirs(t *testing.T) {
+	s, _, root := setup(t)
+	s.SetDerived(map[string]string{"os": "linux", "arch": "x86_64", "pg": "99", "toolchain": "1.80.0"})
+
+	// Remove cargo-homes and web-deps entirely: Has for Static/derived/toolchain
+	// must resolve without touching them.
+	if err := os.RemoveAll(filepath.Join(root, "cargo-homes")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "web-deps")); err != nil {
+		t.Fatal(err)
+	}
+
+	if !s.Has("pg", "16") || s.Has("pg", "99") {
+		t.Fatal("Static pg should win over derived")
+	}
+	if !s.Has("os", "linux") || !s.Has("arch", "x86_64") || s.Has("os", "macos") {
+		t.Fatal("derived os/arch resolution failed")
+	}
+	if !s.Has("toolchain", "1.80.0") || s.Has("toolchain", "") {
+		t.Fatal("derived toolchain fallback failed")
+	}
+	// Explicit empty Static entry suppresses derived fallback.
+	s.cfg.Static["os"] = ""
+	if s.Has("os", "linux") {
+		t.Fatal("explicit empty Static[os] failed to suppress derived os")
+	}
+}

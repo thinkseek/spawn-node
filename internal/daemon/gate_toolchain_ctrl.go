@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thinkseek/spawn-node/internal/gatetoolchain"
@@ -39,9 +40,11 @@ type gateToolchainCtrlOptions struct {
 // detection (fast inspection + deep bwrap/PG16 probe), single-flight auto-push
 // receiver, and zero-restart hot-swap wiring.
 type gateToolchainController struct {
-	opt       gateToolchainCtrlOptions
-	probeKick chan struct{}
-	wg        sync.WaitGroup
+	opt        gateToolchainCtrlOptions
+	probeKick  chan struct{}
+	retryKick  chan struct{}
+	retryPolls atomic.Int64
+	wg         sync.WaitGroup
 
 	mu                sync.Mutex
 	closed            bool
@@ -88,7 +91,11 @@ func newGateToolchainController(opt gateToolchainCtrlOptions) *gateToolchainCont
 	if opt.Logf == nil {
 		opt.Logf = func(string, ...any) {}
 	}
-	c := &gateToolchainController{opt: opt, probeKick: make(chan struct{}, 1)}
+	c := &gateToolchainController{
+		opt:       opt,
+		probeKick: make(chan struct{}, 1),
+		retryKick: make(chan struct{}, 1),
+	}
 	if opt.SeedSpec != nil {
 		sp := *opt.SeedSpec
 		if sp.Dir == "" {
@@ -215,14 +222,47 @@ func (c *gateToolchainController) Run(ctx context.Context) {
 	}()
 	ticker := time.NewTicker(c.opt.ProbeInterval)
 	defer ticker.Stop()
-	retry := time.NewTicker(50 * time.Millisecond)
-	defer retry.Stop()
+	var retryTimer *time.Timer
+	var retryC <-chan time.Time
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+			retryC = nil
+		}
+	}
+	defer stopRetry()
+	armRetry := func() {
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(50 * time.Millisecond)
+			retryC = retryTimer.C
+		}
+	}
+	if c.hasPendingOffer() {
+		armRetry()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-retry.C:
-			c.retryPendingOffer(ctx)
+		case <-c.retryKick:
+			if c.retryPendingOffer(ctx) {
+				armRetry()
+			} else {
+				stopRetry()
+			}
+		case <-retryC:
+			retryTimer = nil
+			retryC = nil
+			c.retryPolls.Add(1)
+			if c.retryPendingOffer(ctx) {
+				armRetry()
+			}
 		case <-ticker.C:
 			if !c.opt.GateOffered() || c.opt.IsBusy() {
 				continue
@@ -358,6 +398,7 @@ func (c *gateToolchainController) OnOffer(ctx context.Context, offer proto.GateT
 			c.pendingOffer = &cp
 		}
 		c.mu.Unlock()
+		c.kickRetry()
 		return
 	}
 	if c.pendingOffer != nil && c.pendingOffer.Seq <= offer.Seq {
@@ -375,19 +416,37 @@ func (c *gateToolchainController) OnOffer(ctx context.Context, offer proto.GateT
 	}()
 }
 
-func (c *gateToolchainController) retryPendingOffer(ctx context.Context) {
+func (c *gateToolchainController) kickRetry() {
+	select {
+	case c.retryKick <- struct{}{}:
+	default:
+	}
+}
+
+func (c *gateToolchainController) hasPendingOffer() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.closed && c.pendingOffer != nil
+}
+
+func (c *gateToolchainController) retryPendingOffer(ctx context.Context) bool {
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	c.mu.Lock()
-	if c.closed || c.pendingOffer == nil || c.syncing || c.opt.IsBusy() {
+	if c.closed || c.pendingOffer == nil {
 		c.mu.Unlock()
-		return
+		return false
+	}
+	if c.syncing || c.opt.IsBusy() {
+		c.mu.Unlock()
+		return true
 	}
 	offer := *c.pendingOffer
 	c.pendingOffer = nil
 	c.mu.Unlock()
 	c.OnOffer(ctx, offer)
+	return c.hasPendingOffer()
 }
 
 func (c *gateToolchainController) runSync(ctx context.Context, offer proto.GateToolchainOffer, spec gatetoolchain.Spec, forceRedownload bool) {
@@ -406,7 +465,11 @@ func (c *gateToolchainController) runSync(ctx context.Context, offer proto.GateT
 			Version: offer.Version, SHA256: offer.SHA256, State: proto.GateToolchainStateReady,
 			Seq: offer.Seq, ProbeSHA256: st.ProbeSHA256,
 		}
+		hasPending := c.pendingOffer != nil
 		c.mu.Unlock()
+		if hasPending {
+			c.kickRetry()
+		}
 		c.opt.Logf("gate_toolchain: synced version=%s seq=%d downloaded=%v adopted=%v",
 			offer.Version, offer.Seq, st.Downloaded, st.Adopted)
 		c.opt.Notify(proto.EdgeSync)
@@ -428,7 +491,11 @@ func (c *gateToolchainController) runSync(ctx context.Context, offer proto.GateT
 	c.syncing, c.hasBeat, c.unhealthy = false, true, !usable
 	c.beat.State, c.beat.Seq, c.beat.Reason = proto.GateToolchainStateFailed, offer.Seq, reason
 	c.beat.Attempts++
+	hasPending := c.pendingOffer != nil
 	c.mu.Unlock()
+	if hasPending {
+		c.kickRetry()
+	}
 	c.opt.Logf("gate_toolchain: sync failed version=%s seq=%d reason=%s: %v",
 		offer.Version, offer.Seq, reason, err)
 	c.opt.Notify(proto.EdgeSync)

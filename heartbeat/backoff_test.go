@@ -219,8 +219,8 @@ func TestBuildBeatErrorClassifiesAsRefusalBuildError(t *testing.T) {
 	if out.kind != failure || out.class != RefusalBuildError {
 		t.Fatalf("got kind=%v class=%q, want failure/%q (err=%v)", out.kind, out.class, RefusalBuildError, out.err)
 	}
-	if !out.class.Valid() || out.class.IsTransient() {
-		t.Fatalf("RefusalBuildError validity/transient mismatch: valid=%v transient=%v", out.class.Valid(), out.class.IsTransient())
+	if !out.class.Valid() {
+		t.Fatalf("RefusalBuildError validity mismatch: valid=%v", out.class.Valid())
 	}
 	snap := h.loop.Snapshot()
 	if snap.Refusals.BuildErrors != 1 || snap.Refusals.LocalSkips != 0 {

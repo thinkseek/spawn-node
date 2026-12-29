@@ -183,4 +183,59 @@ func TestSpoolCorruptMetaDoesNotWedgeLaterItems(t *testing.T) {
 	if len(ents) != 0 {
 		t.Fatalf("spool still has entries after drain: %v", ents)
 	}
+	if got := a.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes after full drain = %d, want 0", got)
+	}
+}
+
+func TestSpoolAtomicBytesTracksInitEnqueueCapAndReap(t *testing.T) {
+	sk, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	spoolDir := filepath.Join(root, "spool")
+	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(spoolDir, "00000000000000000001-000001-orphan.srw1")
+	if err := os.WriteFile(stale, make([]byte, 200), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * spoolOrphanGrace)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := NewArchiver(UploaderOptions{
+		StateDir:      root,
+		CellID:        "c0",
+		Config:        &Config{PublicKey: sk.PublicKey().Encode()},
+		MaxSpoolBytes: 2048,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := a.spoolBytes.Load(); got != 200 {
+		t.Fatalf("initial spoolBytes = %d, want 200", got)
+	}
+	a.DrainSpoolOnce(context.Background())
+	if got := a.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes after orphan reap = %d, want 0", got)
+	}
+	in := SegmentInput{
+		SourceKind: "t3_code", Engine: "claude", ArtifactKind: "native_transcript",
+		SessionKey: "sess", LogicalPath: "session.jsonl", CapturedAtMs: uint64(time.Now().UnixMilli()),
+	}
+	if err := a.EnqueuePlaintext(in, bytes.Repeat([]byte("a"), 512)); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := a.spoolBytes.Load(), a.scanSpoolUsedBytes(); got != want || got == 0 {
+		t.Fatalf("spoolBytes=%d vs on-disk=%d", got, want)
+	}
+	// Shrink cap below current usage to verify O(1) cap rejection.
+	a.spoolCapBytes = a.spoolBytes.Load()
+	if err := a.EnqueuePlaintext(in, []byte("over cap")); err == nil {
+		t.Fatal("expected spool capacity error")
+	}
 }

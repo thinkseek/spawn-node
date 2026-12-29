@@ -130,20 +130,6 @@ func ParseRawRequest(b []byte) (*RawRequest, error) {
 	return r, nil
 }
 
-// Render is the inverse of ParseRawRequest (headers in envelope order).
-func (r *RawRequest) Render() []byte {
-	var b bytes.Buffer
-	b.WriteString(r.Method + " " + r.Target + "\n")
-	for _, name := range []string{HeaderNodeID, HeaderNodeBoot, HeaderNodeSeq, HeaderNodeTs, HeaderNodeSig} {
-		for _, v := range r.Header.Values(name) {
-			b.WriteString(name + ": " + v + "\n")
-		}
-	}
-	b.WriteString("\n")
-	b.Write(r.Body)
-	return b.Bytes()
-}
-
 // CheckRequest does what a gateway does before any work (section 4.2,
 // steps 1 and 4–5 without the clock and rate checks): parse the target and
 // the five headers strictly, apply the verb's cap and the JSON rules, and

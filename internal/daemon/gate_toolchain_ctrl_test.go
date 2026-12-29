@@ -915,3 +915,65 @@ func TestGateToolchainOnOfferNeverAddsWaitGroupOnShutdown(t *testing.T) {
 		c.OnOffer(context.Background(), proto.GateToolchainOffer{Seq: 999999, Version: "v1-shutdown", URL: "https://example.test/a.tar.gz", SHA256: tcProbeHex, Size: 1})
 	}
 }
+
+func TestGateToolchainRetryTimerIdleZeroWakeupAndOnDemandRetry(t *testing.T) {
+	var busy atomic.Bool
+	var ensureCalls atomic.Int32
+	c := newGateToolchainController(gateToolchainCtrlOptions{
+		Root:       t.TempDir(),
+		InstallDir: t.TempDir(),
+		SeedSpec:   &gatetoolchain.Spec{Version: "v1-idle", SHA256: tcProbeHex},
+		IsBusy:     func() bool { return busy.Load() },
+		Ensure: func(_ context.Context, _ gatetoolchain.Spec, _ gatetoolchain.Options) (gatetoolchain.Status, error) {
+			ensureCalls.Add(1)
+			return gatetoolchain.Status{ProbeSHA256: tcProbeHex}, nil
+		},
+		Probe: func(context.Context, string) (gatetoolchain.ProbeResult, error) {
+			return gatetoolchain.ProbeResult{ProbeSHA256: tcProbeHex}, nil
+		},
+		QuickInspect: func(gatetoolchain.Spec, string) *gatetoolchain.InspectReport {
+			return &gatetoolchain.InspectReport{Ready: false}
+		},
+		ProbeInterval: time.Hour,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	// Idle with no pending offer: zero retry timer wakeups over 180ms.
+	time.Sleep(180 * time.Millisecond)
+	if polls := c.retryPolls.Load(); polls != 0 {
+		t.Fatalf("idle retryPolls = %d, want 0 (no perpetual 20 Hz wakeup)", polls)
+	}
+
+	// Queue a same-version repair while busy: retry timer arms and polls until idle.
+	busy.Store(true)
+	c.OnOffer(ctx, proto.GateToolchainOffer{
+		Seq: 2, Version: "v1-idle", URL: "https://example.test/v1.tar.gz", SHA256: tcProbeHex, Size: 1,
+	})
+	eventually(t, 2*time.Second, "retry timer polls while busy", func() bool {
+		return c.retryPolls.Load() >= 1
+	})
+	if ensureCalls.Load() != 0 {
+		t.Fatalf("Ensure ran while busy: %d", ensureCalls.Load())
+	}
+
+	// Become idle: deferred offer completes and retry timer disarms again.
+	busy.Store(false)
+	eventually(t, 5*time.Second, "deferred repair completes", func() bool {
+		b := c.Beat()
+		return ensureCalls.Load() == 1 && b != nil && b.State == proto.GateToolchainStateReady && b.Seq == 2
+	})
+	settledPolls := c.retryPolls.Load()
+	time.Sleep(180 * time.Millisecond)
+	if after := c.retryPolls.Load(); after != settledPolls {
+		t.Fatalf("retry timer stayed armed after drain: polls %d -> %d", settledPolls, after)
+	}
+}
