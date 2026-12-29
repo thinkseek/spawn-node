@@ -158,6 +158,7 @@ func (w t3ShellThreadWire) toEntry() t3ThreadEntry {
 	}
 	ent := t3ThreadEntry{
 		ThreadID:               w.ID,
+		ProjectID:              w.ProjectID,
 		Title:                  w.Title,
 		Status:                 w.Status,
 		ActivityRunStatus:      derefStr(w.ActivityRunStatus),
@@ -390,6 +391,9 @@ func (c *t3WSClient) cachedThread(threadID string) (t3ThreadEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ent, ok := c.threads[threadID]
+	if ok {
+		c.resolveThreadCwdLocked(&ent)
+	}
 	return ent, ok
 }
 
@@ -1005,6 +1009,7 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 			}
 		}
 		fill(&entry.Title, cached.Title)
+		fill(&entry.ProjectID, cached.ProjectID)
 		fill(&entry.ProviderInstanceID, cached.ProviderInstanceID)
 		fill(&entry.Model, cached.Model)
 		fill(&entry.Branch, cached.Branch)

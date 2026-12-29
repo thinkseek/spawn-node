@@ -36,6 +36,7 @@ type t3ListCacheEntry struct {
 }
 type t3ThreadEntry struct {
 	ThreadID               string `json:"threadId"`
+	ProjectID              string `json:"projectId,omitempty"`
 	Title                  string `json:"title"`
 	Status                 string `json:"status"`
 	ActivityRunStatus      string `json:"activityRunStatus,omitempty"`
@@ -199,6 +200,25 @@ func t3ProviderToAgent(provider string) string {
 		return "claude"
 	case "agy", "antigravity", "ano":
 		return "agy"
+	default:
+		return "t3_code"
+	}
+}
+func t3ResolveAgent(provider, model string) string {
+	if agent := t3ProviderToAgent(provider); agent != "t3_code" {
+		return agent
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	if idx := strings.LastIndex(m, "/"); idx >= 0 {
+		m = m[idx+1:]
+	}
+	switch {
+	case strings.HasPrefix(m, "gemini"):
+		return "agy"
+	case strings.HasPrefix(m, "claude"), strings.HasPrefix(m, "deepseek"):
+		return "claude"
+	case strings.HasPrefix(m, "gpt"), strings.HasPrefix(m, "codex"), strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"):
+		return "codex"
 	default:
 		return "t3_code"
 	}
@@ -420,7 +440,7 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 			if single {
 				coveredIDs[th.ThreadID] = true
 			}
-			agent := t3ProviderToAgent(th.ProviderInstanceID)
+			agent := t3ResolveAgent(th.ProviderInstanceID, th.Model)
 			qualified := multiHome || !single
 			local := t3LocalAddress(agent, th.ThreadID)
 			if qualified {

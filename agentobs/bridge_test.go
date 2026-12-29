@@ -243,6 +243,62 @@ func TestTerminalBridge409BeatFirstWakesOnNotify(t *testing.T) {
 	}
 }
 
+func TestTerminalBridge409BeatFirstBacksOffAcrossRepeatedRefusals(t *testing.T) {
+	nodePub, nodePriv, _ := ed25519.GenerateKey(nil)
+	gwPub, gwPriv, _ := ed25519.GenerateKey(nil)
+	signer := &stubSigner{priv: nodePriv, nodeID: proto.SHA256Hex(nodePub), boot: strings.Repeat("b", 32)}
+	backend := &stubBackend{attach: &fakeAttach{}}
+
+	var mu sync.Mutex
+	var stamps []time.Time
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawReq := &proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header}
+		env, err := proto.CheckRequest(rawReq, nodePub)
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		mu.Lock()
+		stamps = append(stamps, time.Now())
+		mu.Unlock()
+		body := []byte(`{"error":"beat_first"}`)
+		sig, _ := (proto.RespInput{Status: 409, NodeID: env.NodeID, BootID: env.BootID, Seq: env.Seq, ServerTimeMs: 1795600000123, BodySHA256Hex: proto.SHA256Hex(body)}).Sign(gwPriv)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(proto.HeaderPrimaryKey, proto.KeyID(gwPub))
+		w.Header().Set(proto.HeaderPrimarySig, sig)
+		w.Header().Set(proto.HeaderServerTimeMs, "1795600000123")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	gw, err := transport.ParseGateway(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	br, err := NewTerminalBridge(BridgeConfig{
+		Gateway: gw,
+		Signer:  signer,
+		Primary: gwPub,
+		Backend: backend,
+		Backoff: transport.BackoffPolicy{Base: 30 * time.Millisecond, Cap: 400 * time.Millisecond, MaxShift: 4},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go br.Run(ctx)
+	time.Sleep(260 * time.Millisecond)
+	cancel()
+
+	mu.Lock()
+	got := append([]time.Time(nil), stamps...)
+	mu.Unlock()
+	if len(got) < 3 || len(got) > 5 {
+		t.Fatalf("expected exponential backoff (3..5 attempts in 260ms, not a constant-base storm), got %d attempts", len(got))
+	}
+}
+
 func hijackBridgeWS(t *testing.T, w http.ResponseWriter, r *http.Request, nodePub, gwPub ed25519.PublicKey, gwPriv ed25519.PrivateKey) (io.Closer, *bufio.ReadWriter, bool) {
 	t.Helper()
 	env, err := proto.CheckRequest(&proto.RawRequest{Method: r.Method, Target: r.RequestURI, Header: r.Header}, nodePub)

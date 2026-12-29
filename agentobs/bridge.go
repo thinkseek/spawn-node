@@ -128,8 +128,11 @@ func (b *TerminalBridge) Run(ctx context.Context) {
 			if b.cfg.OnBeatFirst != nil {
 				b.cfg.OnBeatFirst()
 			}
-			// Keep backoff minimal while waiting for Loop.OnAck -> Notify().
-			failures = 1
+			// Back off across consecutive 409 beat_first refusals to prevent
+			// a 1s reconnect storm while Loop.OnAck -> Notify() still wakes immediately.
+			if failures < 5 {
+				failures++
+			}
 		} else {
 			failures++
 		}
