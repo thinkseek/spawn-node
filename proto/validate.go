@@ -277,10 +277,19 @@ func CapFor(method, target string) (int, bool) {
 		return MaxResultMeta, true // the signed metadata line
 	case method == "POST" && path == RawSessionSegmentsPath && query == "":
 		return MaxRawSessionMetaBytes, true // the signed metadata line
-	case method == "GET" && (strings.HasPrefix(path, "/node/v1/artifacts/") || path == "/node/v1/registry-manifest" || path == TerminalBridgePath):
+	case method == "GET" && path == "/node/v1/registry-manifest":
+		return 0, true
+	case method == "GET" && path == TerminalBridgePath:
+		return 0, true
+	case method == "GET" && validArtifactGetPath(path):
 		return 0, true
 	}
 	return 0, false
+}
+
+func validArtifactGetPath(path string) bool {
+	digest, ok := strings.CutPrefix(path, "/node/v1/artifacts/")
+	return ok && validCASDigest(digest)
 }
 
 func isASCIIAlnum(b byte) bool {

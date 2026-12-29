@@ -278,3 +278,29 @@ func TestHeartbeatPowerMarshalAndValidate(t *testing.T) {
 		t.Fatal("expected rejection for remaining_mins > 999_999_999")
 	}
 }
+
+// Audit 146 P2-6: CapFor only accepts GET /node/v1/artifacts/<exact sha256 digest>.
+func TestCapForArtifactDigestExactAudit146(t *testing.T) {
+	hexDigest := strings.Repeat("a", 64)
+	if capBytes, ok := proto.CapFor("GET", "/node/v1/artifacts/sha256:"+hexDigest); !ok || capBytes != 0 {
+		t.Fatalf("CapFor(valid artifact GET) = (%d, %v), want (0, true)", capBytes, ok)
+	}
+	for _, bad := range []string{
+		"/node/v1/artifacts/",
+		"/node/v1/artifacts/not-a-digest",
+		"/node/v1/artifacts/sha256:abc",
+		"/node/v1/artifacts/sha256:" + strings.Repeat("A", 64),
+		"/node/v1/artifacts/" + hexDigest,
+		"/node/v1/artifacts/sha256:" + hexDigest + "x",
+		"/node/v1/artifacts/../registry-manifest",
+	} {
+		if _, ok := proto.CapFor("GET", bad); ok {
+			t.Errorf("CapFor(GET %q) accepted, want rejected", bad)
+		}
+	}
+	for _, good := range []string{"/node/v1/registry-manifest", proto.TerminalBridgePath} {
+		if _, ok := proto.CapFor("GET", good); !ok {
+			t.Errorf("CapFor(GET %q) rejected, want accepted", good)
+		}
+	}
+}

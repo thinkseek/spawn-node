@@ -41,6 +41,9 @@ const (
 	DefaultBindRetryInterval = 50 * time.Millisecond
 	// DefaultBindRetryTimeout is the CLI default window to wait for an exiting listener to release its port.
 	DefaultBindRetryTimeout = 5 * time.Second
+	// edgeWriteTimeout bounds non-SSE edge handler writes so a stalled client
+	// cannot pin a handler goroutine. SSE streams set their own per-write deadlines.
+	edgeWriteTimeout = 30 * time.Second
 )
 
 // Config configures `spawn-node front --serve edge`.
@@ -349,6 +352,9 @@ func (h *EdgeHandler) StreamHub() *StreamHub { return h.stream }
 // ServeHTTP dispatches `/api/stream`, `/api/*`, and optional static web assets.
 func (h *EdgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+	if path != "/api/stream" {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(edgeWriteTimeout))
+	}
 	if path == "/api/stream" || strings.HasPrefix(path, "/api/") {
 		if !h.authorizeAPIRequest(w, r) {
 			return

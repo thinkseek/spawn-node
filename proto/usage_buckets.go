@@ -17,6 +17,9 @@ const MaxUsageBuckets = 256
 // HourMs is one UTC hour in milliseconds.
 const HourMs int64 = 3_600_000
 
+// maxUsageInt bounds every numeric usage field strictly below 2^53.
+const maxUsageInt int64 = 1 << 53
+
 // NodeUsageBucket is one zero-secret cumulative UTC-hour token bucket for
 // `(source, model)`. Never carries conversation text, emails, or credentials.
 type NodeUsageBucket struct {
@@ -73,14 +76,18 @@ func (p NodeUsagePush) Validate() error {
 		if b.Model == "" || len(b.Model) > 160 || !validReportString(b.Model) {
 			return fmt.Errorf("usage[%d]: invalid model", i)
 		}
-		if b.BucketMs <= 0 || b.BucketMs%HourMs != 0 {
-			return fmt.Errorf("usage[%d]: bucket_ms must be positive UTC hour", i)
+		if b.BucketMs <= 0 || b.BucketMs >= maxUsageInt || b.BucketMs%HourMs != 0 {
+			return fmt.Errorf("usage[%d]: bucket_ms must be positive UTC hour below 2^53", i)
 		}
-		if b.Messages < 0 || b.InputTokens < 0 || b.OutputTokens < 0 || b.CacheWriteTokens < 0 || b.CacheReadTokens < 0 {
-			return fmt.Errorf("usage[%d]: negative count", i)
+		if b.Messages < 0 || b.Messages >= maxUsageInt ||
+			b.InputTokens < 0 || b.InputTokens >= maxUsageInt ||
+			b.OutputTokens < 0 || b.OutputTokens >= maxUsageInt ||
+			b.CacheWriteTokens < 0 || b.CacheWriteTokens >= maxUsageInt ||
+			b.CacheReadTokens < 0 || b.CacheReadTokens >= maxUsageInt {
+			return fmt.Errorf("usage[%d]: count out of bounds", i)
 		}
-		if b.ObservedAtMs <= 0 {
-			return fmt.Errorf("usage[%d]: observed_at_ms required", i)
+		if b.ObservedAtMs <= 0 || b.ObservedAtMs >= maxUsageInt {
+			return fmt.Errorf("usage[%d]: observed_at_ms required below 2^53", i)
 		}
 	}
 	return nil
@@ -90,6 +97,9 @@ func (p NodeUsagePush) Validate() error {
 func ParseNodeUsagePush(raw []byte) (NodeUsagePush, error) {
 	if len(raw) > MaxAgentEventsBody {
 		return NodeUsagePush{}, ErrBodyTooLarge
+	}
+	if err := ValidateJSON(raw); err != nil {
+		return NodeUsagePush{}, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()

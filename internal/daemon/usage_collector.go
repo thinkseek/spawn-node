@@ -11,7 +11,6 @@ import (
 	"io"
 	"io/fs"
 	"maps"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -471,16 +470,19 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 	return int64(end) + 1, true
 }
 
+// maxUsageCount is the largest integer accepted by proto.NodeUsagePush.Validate (< 2^53).
+const maxUsageCount = int64(1)<<53 - 1
+
 func satInt64(v uint64) int64 {
-	if v > math.MaxInt64 {
-		return math.MaxInt64
+	if v > uint64(maxUsageCount) {
+		return maxUsageCount
 	}
 	return int64(v)
 }
 
 func addSatInt64(a, b int64) int64 {
-	if b > 0 && a > math.MaxInt64-b {
-		return math.MaxInt64
+	if b > 0 && a > maxUsageCount-b {
+		return maxUsageCount
 	}
 	return a + b
 }

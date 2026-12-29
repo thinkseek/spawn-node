@@ -334,7 +334,11 @@ func (s *Store) hasChunkIndex(d Digest) bool {
 	if len(d.Hex) < 2 {
 		return false
 	}
-	fi, err := os.Lstat(filepath.Join(s.Root, "chunk-index", d.Algo, d.Hex[:2], d.Hex))
+	p := filepath.Join(s.Root, "chunk-index", d.Algo, d.Hex[:2], d.Hex)
+	if err := verifyNoSymlinkUnderRoot(s.Root, p); err != nil {
+		return false
+	}
+	fi, err := os.Lstat(p)
 	return err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular()
 }
 
@@ -633,7 +637,21 @@ func (s *Store) Pin(owner, name string, ds []Digest) error {
 		b.WriteString(d.String() + "\n")
 	}
 	dir := filepath.Join(s.Root, "pins", owner)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := verifyNoSymlinkUnderRoot(s.Root, dir); err != nil {
+		return err
+	}
+	if err := ensurePlainDir(dir, 0o700); err != nil {
+		return err
+	}
+	target := filepath.Join(dir, name)
+	if err := verifyNoSymlinkUnderRoot(s.Root, target); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(target); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s", ErrNotPlain, target)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	f, err := os.CreateTemp(dir, ".pin-*")
@@ -646,12 +664,28 @@ func (s *Store) Pin(owner, name string, ds []Digest) error {
 		os.Remove(f.Name())
 		return errors.Join(werr, cerr)
 	}
-	return os.Rename(f.Name(), filepath.Join(dir, name))
+	return os.Rename(f.Name(), target)
 }
 
 // Unpin removes pins/<owner>/<name>; a missing pin is not an error.
 func (s *Store) Unpin(owner, name string) error {
-	err := os.Remove(filepath.Join(s.Root, "pins", owner, name))
+	if !isValidName(owner) || !isValidName(name) {
+		return fmt.Errorf("cas: pin %q/%q: bad name", owner, name)
+	}
+	target := filepath.Join(s.Root, "pins", owner, name)
+	if err := verifyNoSymlinkUnderRoot(s.Root, target); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(target); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s", ErrNotPlain, target)
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else {
+		return err
+	}
+	err := os.Remove(target)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -660,12 +694,27 @@ func (s *Store) Unpin(owner, name string) error {
 
 // PinNames lists the pin names of owner.
 func (s *Store) PinNames(owner string) []string {
-	ents, _ := os.ReadDir(filepath.Join(s.Root, "pins", owner))
+	if !isValidName(owner) {
+		return nil
+	}
+	dir := filepath.Join(s.Root, "pins", owner)
+	if err := verifyNoSymlinkUnderRoot(s.Root, dir); err != nil {
+		return nil
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return nil
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
 	var out []string
 	for _, e := range ents {
-		if !strings.HasPrefix(e.Name(), ".") {
-			out = append(out, e.Name())
+		if strings.HasPrefix(e.Name(), ".") || e.Type()&os.ModeSymlink != 0 {
+			continue
 		}
+		out = append(out, e.Name())
 	}
 	return out
 }
@@ -674,19 +723,45 @@ func (s *Store) PinNames(owner string) []string {
 // ignored (a torn pin file pins less, never more than it says).
 func (s *Store) Pinned() (map[Digest]bool, error) {
 	out := map[Digest]bool{}
-	err := filepath.WalkDir(filepath.Join(s.Root, "pins"), func(p string, d fs.DirEntry, err error) error {
+	pinsDir := filepath.Join(s.Root, "pins")
+	if err := verifyNoSymlinkUnderRoot(s.Root, pinsDir); err != nil {
+		return out, err
+	}
+	fi, err := os.Lstat(pinsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return out, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return out, fmt.Errorf("%w: %s", ErrNotPlain, pinsDir)
+	}
+	err = filepath.WalkDir(pinsDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
 			return err
 		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s", ErrNotPlain, p)
+		}
 		if d.IsDir() || strings.HasPrefix(d.Name(), ".") {
 			return nil
 		}
-		f, err := os.Open(p)
+		if err := verifyNoSymlinkUnderRoot(s.Root, p); err != nil {
+			return err
+		}
+		f, err := openRegularNoFollow(p)
 		if err != nil {
-			return nil
+			if errors.Is(err, ErrNotPlain) {
+				return err
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
 		defer f.Close()
 		sc := bufio.NewScanner(f)
@@ -730,11 +805,31 @@ func (s *Store) GC(quotas map[string]int64) (GCReport, error) {
 	if err := s.evict(quotas, &rep); err != nil {
 		return rep, err
 	}
-	tmps, _ := os.ReadDir(filepath.Join(s.Root, "tmp"))
+	tmpDir := filepath.Join(s.Root, "tmp")
+	if err := verifyNoSymlinkUnderRoot(s.Root, tmpDir); err != nil {
+		return rep, err
+	}
+	tfi, terr := os.Lstat(tmpDir)
+	if terr != nil {
+		if errors.Is(terr, os.ErrNotExist) {
+			return rep, nil
+		}
+		return rep, terr
+	}
+	if tfi.Mode()&os.ModeSymlink != 0 || !tfi.IsDir() {
+		return rep, fmt.Errorf("%w: %s", ErrNotPlain, tmpDir)
+	}
+	tmps, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return rep, err
+	}
 	for _, e := range tmps {
+		if e.Type()&os.ModeSymlink != 0 {
+			return rep, fmt.Errorf("%w: %s", ErrNotPlain, filepath.Join(tmpDir, e.Name()))
+		}
 		fi, err := e.Info()
 		if err == nil && s.Now().Sub(fi.ModTime()) > TmpMaxAge {
-			if os.RemoveAll(filepath.Join(s.Root, "tmp", e.Name())) == nil {
+			if os.RemoveAll(filepath.Join(tmpDir, e.Name())) == nil {
 				rep.StaleTmp++
 			}
 		}
@@ -754,18 +849,57 @@ func (s *Store) evict(quotas map[string]int64, rep *GCReport) error {
 	if s.afterPinned != nil {
 		s.afterPinned()
 	}
-	nss, _ := os.ReadDir(filepath.Join(s.Root, "access"))
+	accessDir := filepath.Join(s.Root, "access")
+	if err := verifyNoSymlinkUnderRoot(s.Root, accessDir); err != nil {
+		return err
+	}
+	afi, aerr := os.Lstat(accessDir)
+	if aerr != nil {
+		if errors.Is(aerr, os.ErrNotExist) {
+			return nil
+		}
+		return aerr
+	}
+	if afi.Mode()&os.ModeSymlink != 0 || !afi.IsDir() {
+		return fmt.Errorf("%w: %s", ErrNotPlain, accessDir)
+	}
+	nss, err := os.ReadDir(accessDir)
+	if err != nil {
+		return err
+	}
 	for _, nsEnt := range nss {
+		nsPath := filepath.Join(accessDir, nsEnt.Name())
+		if nsEnt.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s", ErrNotPlain, nsPath)
+		}
 		if !nsEnt.IsDir() {
 			continue
 		}
 		ns := nsEnt.Name()
 		var recs []accessRec
 		var total int64
-		root := filepath.Join(s.Root, "access", ns)
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+		root := nsPath
+		if err := verifyNoSymlinkUnderRoot(s.Root, root); err != nil {
+			return err
+		}
+		werr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: %s", ErrNotPlain, p)
+			}
+			if d.IsDir() {
 				return nil
+			}
+			if !d.Type().IsRegular() {
+				return fmt.Errorf("%w: %s", ErrNotPlain, p)
+			}
+			if err := verifyNoSymlinkUnderRoot(s.Root, p); err != nil {
+				return err
 			}
 			rel, _ := filepath.Rel(root, p)
 			algo, h, _ := strings.Cut(filepath.ToSlash(rel), "/")
@@ -777,19 +911,34 @@ func (s *Store) evict(quotas map[string]int64, rep *GCReport) error {
 			if err != nil {
 				return nil
 			}
-			ofi, err := os.Stat(s.Path(dg))
+			objPath := s.Path(dg)
+			if err := verifyNoSymlinkUnderRoot(s.Root, objPath); err != nil {
+				return err
+			}
+			ofi, err := os.Lstat(objPath)
 			if err != nil {
-				if s.hasChunkIndex(dg) {
-					// d6-cas-v1 chunked blobs keep chunks via chunk-index/<d> rather than objects/<d>.
+				if errors.Is(err, os.ErrNotExist) {
+					if s.hasChunkIndex(dg) {
+						// d6-cas-v1 chunked blobs keep chunks via chunk-index/<d> rather than objects/<d>.
+						return nil
+					}
+					if rerr := os.Remove(p); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+						return rerr
+					}
 					return nil
 				}
-				os.Remove(p) // the object is gone: its record names nothing
-				return nil
+				return err
+			}
+			if ofi.Mode()&os.ModeSymlink != 0 || !ofi.Mode().IsRegular() {
+				return fmt.Errorf("%w: %s", ErrNotPlain, objPath)
 			}
 			recs = append(recs, accessRec{dg, p, fi.ModTime(), ofi.Size()})
 			total += ofi.Size()
 			return nil
 		})
+		if werr != nil {
+			return werr
+		}
 		quota, ok := quotas[ns]
 		if ok {
 			sort.Slice(recs, func(i, j int) bool { return recs[i].at.Before(recs[j].at) })
@@ -801,10 +950,19 @@ func (s *Store) evict(quotas map[string]int64, rep *GCReport) error {
 					rep.KeptPinned++
 					continue
 				}
-				if err := os.Remove(s.Path(r.d)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				objPath := s.Path(r.d)
+				if err := verifyNoSymlinkUnderRoot(s.Root, objPath); err != nil {
+					return err
+				}
+				if err := verifyNoSymlinkUnderRoot(s.Root, r.path); err != nil {
+					return err
+				}
+				if err := os.Remove(objPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 					continue
 				}
-				os.Remove(r.path)
+				if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
 				total -= r.size
 				rep.FreedBytes += r.size
 				rep.Evicted = append(rep.Evicted, r.d)
