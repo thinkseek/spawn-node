@@ -611,7 +611,7 @@ func fileNlink(t *testing.T, p string) uint64 {
 	if !ok {
 		t.Skip("syscall.Stat_t is unavailable on this platform")
 	}
-	return st.Nlink
+	return uint64(st.Nlink)
 }
 
 // TestRejectHardlinks checks the helper itself: ordinary copied files pass,

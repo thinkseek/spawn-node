@@ -37,11 +37,10 @@ func checkStageDir(stageDir string) error {
 		if c == "." || c == ".." || strings.ContainsRune(c, 0) {
 			return fmt.Errorf("targetcache: unsafe stage path %q", stageDir)
 		}
-		fd, err := syscall.Openat(int(cur.Fd()), c, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		next, err := openDirStep(cur, c)
 		if err != nil {
 			return fmt.Errorf("targetcache: unsafe stage path %q: %w", stageDir, err)
 		}
-		next := os.NewFile(uintptr(fd), filepath.Join(cur.Name(), c))
 		fi, err := next.Stat()
 		if err != nil || !fi.IsDir() {
 			next.Close()
