@@ -1060,8 +1060,9 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	}
 	if ctl.LockSHA256 != "" && ctl.LockFile != "" {
 		// The lockfile is the content-addressed web_lock: a later
-		// web sync finds it here instead of fetching it.
-		if b, err := os.ReadFile(filepath.Join(ctl.Dir, "web", ctl.LockFile)); err == nil {
+		// web sync finds it here instead of fetching it. Read it with
+		// O_NOFOLLOW, regular-file and size checks.
+		if b, err := mirror.ReadWebLockFile(ctl.Dir, ctl.LockFile); err == nil {
 			_, _ = e.cfg.Store.PutBytes(cas.NSArtifacts, b)
 		}
 	}

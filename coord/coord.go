@@ -831,6 +831,18 @@ func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
 	})
 }
 
+// newHTTPServer builds the coord HTTP server: ReadTimeout bounds slow
+// request bodies; WriteTimeout stays unset so long-lived SSE streams work.
+func newHTTPServer(h http.Handler, baseCtx context.Context) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
+	}
+}
+
 // ListenAndServe runs the HTTP blind relay until ctx is canceled.
 func ListenAndServe(ctx context.Context, cfg Config) error {
 	if err := CheckZeroDatabaseEnv(os.Environ()); err != nil {
@@ -864,12 +876,7 @@ func ListenAndServe(ctx context.Context, cfg Config) error {
 	}
 	baseCtx, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
-	srv := &http.Server{
-		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		BaseContext:       func(net.Listener) context.Context { return baseCtx },
-	}
+	srv := newHTTPServer(h, baseCtx)
 	srv.RegisterOnShutdown(h.Close)
 	errCh := make(chan error, 1)
 	go func() {

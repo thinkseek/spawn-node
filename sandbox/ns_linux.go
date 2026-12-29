@@ -25,6 +25,7 @@ import (
 // Linux constants not all present in package syscall.
 const (
 	prCapbsetDrop           = 24
+	prSetDumpable           = 4
 	prSetNoNewPrivs         = 38
 	prCapAmbient            = 47
 	prCapAmbientClear       = 4
@@ -97,27 +98,44 @@ func (n Namespace) Start(ctx context.Context, plan *Plan, stdout, stderr io.Writ
 		planW.Write(planJSON)
 		planW.Close()
 	}()
-	statusCh := make(chan []byte, 1)
+	type statusRead struct {
+		b   []byte
+		err error
+	}
+	statusCh := make(chan statusRead, 1)
 	go func() {
-		b, _ := io.ReadAll(io.LimitReader(statusR, maxStatusBytes))
+		b, err := io.ReadAll(io.LimitReader(statusR, maxStatusBytes+1))
 		statusR.Close()
-		statusCh <- b
+		if len(b) > maxStatusBytes {
+			err = errors.New("over cap")
+		}
+		statusCh <- statusRead{b: b, err: err}
 	}()
 	go func() {
 		werr := cmd.Wait()
-		st := <-statusCh
-		o, ok := parseStatus(st)
+		sr := <-statusCh
+		var o Outcome
+		ok := false
+		if sr.err != nil {
+			// Never trust lines parsed before the cap: a forged or
+			// truncated status stream fails closed.
+			o = Outcome{WrapperError: ErrSandbox, Detail: "helper status over cap"}
+		} else {
+			o, ok = parseStatus(sr.b)
+		}
 		sig, killed := signalOf(cmd.ProcessState)
 		if code := cmd.ProcessState.ExitCode(); code > 128 {
 			sig, killed = code-128, true // supervisor relays the helper's wait status
 		}
-		if killed {
-			// The helper itself died (the group was killed): its last
-			// status line says whether the gate had started.
-			o.Signal, o.ExitCode = &sig, nil
-			o.Verdict, o.HasVerdict = nil, false
-		} else if !ok {
-			o = Outcome{WrapperError: ErrSandbox, Detail: fmt.Sprintf("helper exited without a status: %v", werr)}
+		if sr.err == nil {
+			if killed {
+				// The helper itself died (the group was killed): its last
+				// status line says whether the gate had started.
+				o.Signal, o.ExitCode = &sig, nil
+				o.Verdict, o.HasVerdict = nil, false
+			} else if !ok {
+				o = Outcome{WrapperError: ErrSandbox, Detail: fmt.Sprintf("helper exited without a status: %v", werr)}
+			}
 		}
 		p.finish(o)
 	}()
@@ -473,6 +491,12 @@ func RunInit() int {
 	if err := enableChildSubreaper(); err != nil && !errors.Is(err, syscall.EINVAL) {
 		return fail(ErrSandbox, "subreaper: %v", err)
 	}
+	// Block /proc/1/fd/* (the status pipe), /proc/1/mem and ptrace from
+	// the gate and any same-uid process. Last step before any gate child:
+	// the helper itself needs /proc/self/fd and fdinfo for its mounts.
+	if err := setNoDumpable(); err != nil {
+		return fail(ErrSandbox, "PR_SET_DUMPABLE: %v", err)
+	}
 	// 6. The gate, as a child; then the verdict, before the tmpfs ends.
 	argv0, err := LookPath(plan.Argv[0], plan.Env)
 	if err != nil {
@@ -524,6 +548,15 @@ func RunInit() int {
 	}
 	report(o)
 	return 0
+}
+
+// setNoDumpable makes this process undumpable: /proc/<pid>/fd/*, mem and
+// environ are then unreachable by same-uid processes without CAP_SYS_PTRACE.
+func setNoDumpable() error {
+	if _, _, errno := syscall.Syscall6(syscall.SYS_PRCTL, prSetDumpable, 0, 0, 0, 0, 0); errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 // stRDOnly is statfs's ST_RDONLY.

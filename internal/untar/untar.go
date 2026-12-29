@@ -64,6 +64,8 @@ func Extract(r io.Reader, dst string, opt Options) error {
 	tr := tar.NewReader(src)
 	var total int64
 	buf := make([]byte, 64<<10)
+	symlinks := map[string]string{}
+	var symlinkOrder []string
 	for n := 0; ; n++ {
 		h, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -83,6 +85,9 @@ func Extract(r io.Reader, dst string, opt Options) error {
 				if cerr != nil {
 					return fmt.Errorf("untar: %w", cerr)
 				}
+			}
+			if err := validateSymlinkChains(symlinks, symlinkOrder); err != nil {
+				return err
 			}
 			return nil
 		}
@@ -157,6 +162,8 @@ func Extract(r io.Reader, dst string, opt Options) error {
 			if err := os.Symlink(h.Linkname, target); err != nil {
 				return fmt.Errorf("untar: %w", err)
 			}
+			symlinks[name] = h.Linkname
+			symlinkOrder = append(symlinkOrder, name)
 		case tar.TypeLink:
 			if !opt.AllowHardlinks {
 				return fmt.Errorf("untar: %s: entry type %q refused", h.Name, h.Typeflag)
@@ -184,6 +191,57 @@ func Extract(r io.Reader, dst string, opt Options) error {
 			return fmt.Errorf("untar: %s: entry type %q refused", h.Name, h.Typeflag)
 		}
 	}
+}
+
+// maxSymlinkHops caps in-tree symlink chain expansion (as in internal/cas).
+const maxSymlinkHops = 40
+
+// validateSymlinkChains expands every extracted symlink target through
+// in-tree symlinks component by component, rejecting any chain that walks
+// above the extraction root or hops beyond maxSymlinkHops (a loop).
+func validateSymlinkChains(symlinks map[string]string, order []string) error {
+	for _, name := range order {
+		cur := []string{}
+		if dir := path.Dir(name); dir != "." {
+			cur = strings.Split(dir, "/")
+		}
+		rem := strings.Split(symlinks[name], "/")
+		hops := 0
+		for i := 0; i < len(rem); i++ {
+			seg := rem[i]
+			switch seg {
+			case "", ".":
+				continue
+			case "..":
+				if len(cur) == 0 {
+					return fmt.Errorf("untar: %s: symlink chain leaves the root", name)
+				}
+				cur = cur[:len(cur)-1]
+			default:
+				cand := append(append([]string(nil), cur...), seg)
+				key := strings.Join(cand, "/")
+				if target, isSym := symlinks[key]; isSym {
+					hops++
+					if hops > maxSymlinkHops {
+						return fmt.Errorf("untar: %s: symlink loop", name)
+					}
+					if target == "" || path.IsAbs(target) || strings.ContainsAny(target, "\x00\\") {
+						return fmt.Errorf("untar: %s: chained symlink %s leaves the root", name, key)
+					}
+					expanded := strings.Split(target, "/")
+					rest := rem[i+1:]
+					next := make([]string, 0, len(expanded)+len(rest))
+					next = append(next, expanded...)
+					next = append(next, rest...)
+					rem = next
+					i = -1
+					continue
+				}
+				cur = cand
+			}
+		}
+	}
+	return nil
 }
 
 // checkNotSparse refuses a sparse file: an old GNU one, or one PAX

@@ -738,7 +738,7 @@ func Run(ctx context.Context, o Options) error {
 				n.reloadMu.Lock()
 				defer n.reloadMu.Unlock()
 				homes := maps.Clone(n.canonHomes)
-				return c.AgentEngines["agy"], homes
+				return n.cfg.AgentEngines["agy"], homes
 			},
 			defaultAgyUsageProbe,
 			func() {
@@ -1006,7 +1006,7 @@ func Run(ctx context.Context, o Options) error {
 			func() []string {
 				n.reloadMu.Lock()
 				defer n.reloadMu.Unlock()
-				return slices.Clone(c.UsageScanHomes)
+				return slices.Clone(n.cfg.UsageScanHomes)
 			},
 			func() []string {
 				n.reloadMu.Lock()
@@ -1015,7 +1015,7 @@ func Run(ctx context.Context, o Options) error {
 				for _, dir := range n.canonHomes {
 					roots = append(roots, dir)
 				}
-				for _, dir := range c.AgentEngineHomes {
+				for _, dir := range n.cfg.AgentEngineHomes {
 					roots = append(roots, dir)
 				}
 				return roots
