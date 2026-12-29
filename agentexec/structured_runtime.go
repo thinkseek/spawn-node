@@ -228,7 +228,7 @@ func forwardCommands(ctx context.Context, s *agentobs.TurnSession, d *streamDriv
 			cancel()
 			if err != nil {
 				why := err.Error()
-				ack = TurnAck{MsgID: cmd.MsgID, Disposition: "rejected", Reason: &why}
+				ack = TurnAck{MsgID: cmp.Or(cmd.MsgID, cmd.RequestID), Disposition: "rejected", Reason: &why}
 			}
 			_ = s.Ack(ack)
 		}

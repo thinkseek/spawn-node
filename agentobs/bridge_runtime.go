@@ -22,6 +22,16 @@ type TurnCommand struct {
 	MsgID     string `json:"msg_id,omitempty"`
 	Text      string `json:"text,omitempty"`
 	Reason    string `json:"reason,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+	Decision  string `json:"decision,omitempty"`
+	Feedback  string `json:"feedback,omitempty"`
+	OptionID  string `json:"option_id,omitempty"`
+}
+
+// RedactJSON scrubs secret values and sensitive keys from a JSON document
+// using the same egress redaction rules as TurnSession.Item.
+func RedactJSON(raw json.RawMessage) json.RawMessage {
+	return redactMetadataJSON(raw)
 }
 
 type TurnAck struct {
@@ -274,6 +284,29 @@ func (r *bridgeSession) receive(raw []byte) bool {
 	case "turn.interrupt":
 		c.MsgID = c.TurnID
 	case "turn.followup", "turn.steer":
+	case "turn.respond":
+		if !proto.ValidRuntimeID(c.RequestID) || (c.MsgID != "" && !proto.ValidRuntimeID(c.MsgID)) {
+			return true
+		}
+		ackID := c.MsgID
+		if ackID == "" {
+			ackID = c.RequestID
+		}
+		reason := "unknown session"
+		if (c.TurnID != "" && !proto.ValidRuntimeID(c.TurnID)) ||
+			strings.TrimSpace(c.Decision) == "" ||
+			strings.ContainsRune(c.Decision+c.Feedback+c.OptionID, 0) {
+			reason = "invalid command"
+		} else if s, ok := r.b.sessions.Load(c.SessionID); ok {
+			select {
+			case s.(*TurnSession).commands <- c:
+				return true
+			default:
+				reason = "queue full"
+			}
+		}
+		_ = r.ack(c.SessionID, TurnAck{ackID, "rejected", &reason})
+		return true
 	default:
 		return true
 	}
