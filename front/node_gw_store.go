@@ -29,8 +29,15 @@ const (
 	APIPerWindow = 20
 	// ArtifactPerWindow matches Rust `limits.rs::ARTIFACT_PER_WINDOW`.
 	ArtifactPerWindow = 200
-	ratePruneAt       = 16 * 1024
-	rateMaxBuckets    = 64 * 1024
+	// PeerAPIPerWindow and PeerArtifactPerWindow are the aggregate budgets
+	// for the actual TCP peer bucket (the loopback reverse proxy in front of
+	// the gateway), independent of the per-source budgets applied to each
+	// X-Forwarded-For source behind it. The policy limit stays on each source
+	// bucket; the peer bucket only caps fleet-wide abuse of the proxy socket.
+	PeerAPIPerWindow      = 4096
+	PeerArtifactPerWindow = 16384
+	ratePruneAt           = 16 * 1024
+	rateMaxBuckets        = 64 * 1024
 
 	// MaxManifestBytes matches Rust `artifacts.rs::MAX_MANIFEST` (1 MiB).
 	MaxManifestBytes = 1024 * 1024
@@ -55,6 +62,7 @@ func (c limitClass) perWindow() float64 {
 type bucketKey struct {
 	class   limitClass
 	isNode  bool
+	peer    bool
 	subject string
 }
 
@@ -69,6 +77,10 @@ type NodeLimiter struct {
 	mu      sync.Mutex
 	buckets map[bucketKey]tokenBucket
 	now     func() time.Time
+	// peerAPI and peerArtifact override PeerAPIPerWindow/PeerArtifactPerWindow
+	// when positive (tests may lower them).
+	peerAPI      int
+	peerArtifact int
 }
 
 // NewNodeLimiter constructs a rate limiter with an optional custom clock.
@@ -77,46 +89,85 @@ func NewNodeLimiter(now func() time.Time) *NodeLimiter {
 		now = time.Now
 	}
 	return &NodeLimiter{
-		buckets: make(map[bucketKey]tokenBucket),
-		now:     now,
+		buckets:      make(map[bucketKey]tokenBucket),
+		now:          now,
+		peerAPI:      PeerAPIPerWindow,
+		peerArtifact: PeerArtifactPerWindow,
 	}
 }
 
-// Allow checks and consumes one token from both source and node_id buckets.
-// If the source bucket is empty, the node_id bucket is untouched.
-func (l *NodeLimiter) Allow(class limitClass, source netip.Addr, nodeID string) bool {
-	return l.AllowPeer(class, source, source, nodeID)
+// capacity is the bucket's full token count: the per-source/node budget for
+// policy buckets and the dedicated aggregate peer budget for the peer bucket.
+func (l *NodeLimiter) capacity(key bucketKey) float64 {
+	if !key.peer {
+		return key.class.perWindow()
+	}
+	if key.class == limitClassArtifact {
+		if l.peerArtifact > 0 {
+			return float64(l.peerArtifact)
+		}
+		return PeerArtifactPerWindow
+	}
+	if l.peerAPI > 0 {
+		return float64(l.peerAPI)
+	}
+	return PeerAPIPerWindow
 }
 
-// AllowPeer checks and consumes one token from the source bucket, always also
-// consumes the actual TCP peer bucket when it differs from source (a loopback
-// proxy's X-Forwarded-For source cannot bypass per-source limits), and finally
-// the node_id bucket. If any source/peer bucket is empty, later buckets are
-// untouched.
+// AllowPeer checks and consumes one token from the actual TCP peer bucket
+// (dedicated aggregate budget) when the peer differs from the source, the
+// per-source bucket, and the node_id bucket. Every required bucket is checked
+// before any is mutated: a refused request consumes no token from any bucket.
 func (l *NodeLimiter) AllowPeer(class limitClass, source, peer netip.Addr, nodeID string) bool {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.buckets) >= ratePruneAt {
 		for k, b := range l.buckets {
-			if refillBucket(k.class, b, now) >= k.class.perWindow() {
+			capVal := l.capacity(k)
+			if refillBucket(capVal, b, now) >= capVal {
 				delete(l.buckets, k)
 			}
 		}
 	}
+	var keys [3]bucketKey
+	n := 0
 	if peer.IsValid() && peer != source {
-		if !l.takeLocked(bucketKey{class: class, isNode: false, subject: peer.String()}, now) {
+		keys[n] = bucketKey{class: class, peer: true, subject: peer.String()}
+		n++
+	}
+	keys[n] = bucketKey{class: class, subject: source.String()}
+	n++
+	keys[n] = bucketKey{class: class, isNode: true, subject: nodeID}
+	n++
+
+	var available [3]float64
+	newBuckets := 0
+	for i := 0; i < n; i++ {
+		key := keys[i]
+		b, exists := l.buckets[key]
+		var tokens float64
+		if !exists {
+			newBuckets++
+			tokens = l.capacity(key)
+		} else {
+			tokens = refillBucket(l.capacity(key), b, now)
+		}
+		if tokens < 1.0 {
 			return false
 		}
+		available[i] = tokens
 	}
-	if !l.takeLocked(bucketKey{class: class, isNode: false, subject: source.String()}, now) {
+	if len(l.buckets)+newBuckets > rateMaxBuckets {
 		return false
 	}
-	return l.takeLocked(bucketKey{class: class, isNode: true, subject: nodeID}, now)
+	for i := 0; i < n; i++ {
+		l.buckets[keys[i]] = tokenBucket{tokens: available[i] - 1.0, at: now}
+	}
+	return true
 }
 
-func refillBucket(class limitClass, b tokenBucket, now time.Time) float64 {
-	capVal := class.perWindow()
+func refillBucket(capVal float64, b tokenBucket, now time.Time) float64 {
 	rate := capVal / RateWindow.Seconds()
 	elapsed := now.Sub(b.at).Seconds()
 	if elapsed < 0 {
@@ -127,25 +178,6 @@ func refillBucket(class limitClass, b tokenBucket, now time.Time) float64 {
 		tokens = capVal
 	}
 	return tokens
-}
-
-func (l *NodeLimiter) takeLocked(key bucketKey, now time.Time) bool {
-	b, exists := l.buckets[key]
-	var tokens float64
-	if !exists {
-		if len(l.buckets) >= rateMaxBuckets {
-			return false
-		}
-		tokens = key.class.perWindow()
-	} else {
-		tokens = refillBucket(key.class, b, now)
-	}
-	if tokens < 1.0 {
-		l.buckets[key] = tokenBucket{tokens: tokens, at: now}
-		return false
-	}
-	l.buckets[key] = tokenBucket{tokens: tokens - 1.0, at: now}
-	return true
 }
 
 // ResultInFlight claims `<job_id>.<lease_epoch>` so concurrent uploads for the

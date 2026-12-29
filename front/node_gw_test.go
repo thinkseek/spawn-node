@@ -1149,12 +1149,15 @@ func TestNodeGWArtifactRoutesFailClosedOnEmptyCoreBootID(t *testing.T) {
 	}
 }
 
-// Audit 62 P2-4: a loopback peer cannot bypass per-source rate limits by
-// rotating X-Forwarded-For; the actual TCP peer bucket is always consumed.
+// Audit 76 P0-1/P1-2: a loopback proxy peer has its own dedicated aggregate
+// budget, so per-source X-Forwarded-For buckets stay at APIPerWindow without
+// throttling the whole fleet behind 127.0.0.1; peer overflow still trips at
+// the dedicated peer cap; and rejected requests mutate no bucket.
 func TestSourceAddressesPeerLimitBlocksXFFSpoofing(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	lim := NewNodeLimiter(func() time.Time { return now })
-	for i := 0; i < APIPerWindow; i++ {
+	lim.peerAPI = 6
+	for i := 0; i < 6; i++ {
 		req := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
 		req.RemoteAddr = "127.0.0.1:5000"
 		spoof := fmt.Sprintf("203.0.113.%d", i+1)
@@ -1165,7 +1168,7 @@ func TestSourceAddressesPeerLimitBlocksXFFSpoofing(t *testing.T) {
 		}
 		nodeID := fmt.Sprintf("%064x", i+1)
 		if !lim.AllowPeer(limitClassAPI, source, peer, nodeID) {
-			t.Fatalf("request %d with fresh spoofed source unexpectedly limited", i)
+			t.Fatalf("request %d with fresh source unexpectedly limited", i)
 		}
 	}
 	req := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
@@ -1173,7 +1176,7 @@ func TestSourceAddressesPeerLimitBlocksXFFSpoofing(t *testing.T) {
 	req.Header.Set("X-Forwarded-For", "198.51.100.99")
 	peer, source := sourceAddresses(req)
 	if lim.AllowPeer(limitClassAPI, source, peer, fmt.Sprintf("%064x", 9999)) {
-		t.Fatal("loopback request with fresh spoofed X-Forwarded-For bypassed peer rate limit")
+		t.Fatal("loopback request with fresh X-Forwarded-For bypassed dedicated peer rate limit")
 	}
 
 	// Non-loopback peers ignore X-Forwarded-For entirely.
@@ -1183,6 +1186,183 @@ func TestSourceAddressesPeerLimitBlocksXFFSpoofing(t *testing.T) {
 	peer2, source2 := sourceAddresses(req2)
 	if source2 != peer2 || source2.String() != "192.0.2.10" {
 		t.Fatalf("non-loopback sourceAddresses = peer %s source %s, want 192.0.2.10 both", peer2, source2)
+	}
+}
+
+// Audit 76 P0-1: 100+ distinct XFF sources behind the loopback proxy must not
+// exhaust the per-source API budget of the whole fleet (the shared peer
+// bucket uses PeerAPIPerWindow, not APIPerWindow).
+func TestLoopbackPeerFleetBehindProxySucceeds(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	lim := NewNodeLimiter(func() time.Time { return now })
+	const sources = 150
+	for round := 0; round < 2; round++ {
+		for i := 0; i < sources; i++ {
+			req := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+			req.RemoteAddr = "127.0.0.1:5000"
+			spoof := fmt.Sprintf("198.51.%d.%d", round, i+1)
+			req.Header.Set("X-Forwarded-For", spoof)
+			peer, source := sourceAddresses(req)
+			nodeID := fmt.Sprintf("%064x", round*sources+i+1)
+			if !lim.AllowPeer(limitClassAPI, source, peer, nodeID) {
+				t.Fatalf("round %d source %s unexpectedly limited behind loopback proxy", round, spoof)
+			}
+		}
+	}
+	// Per-source buckets keep the strict APIPerWindow budget even behind the proxy.
+	single := NewNodeLimiter(func() time.Time { return now })
+	req := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+	req.RemoteAddr = "127.0.0.1:5000"
+	req.Header.Set("X-Forwarded-For", "203.0.113.50")
+	peer, source := sourceAddresses(req)
+	for i := 0; i < APIPerWindow; i++ {
+		if !single.AllowPeer(limitClassAPI, source, peer, fmt.Sprintf("%064x", i+1)) {
+			t.Fatalf("single source request %d unexpectedly limited", i)
+		}
+	}
+	if single.AllowPeer(limitClassAPI, source, peer, fmt.Sprintf("%064x", APIPerWindow+1)) {
+		t.Fatal("single XFF source exceeded APIPerWindow behind loopback proxy")
+	}
+}
+
+// Audit 76 P1-2: a refused request consumes no token from the peer, source or
+// node buckets (exhausting source A must not drain the shared peer bucket,
+// break source B, or poison a fresh node's bucket).
+func TestRejectedRequestDoesNotConsumeOtherBuckets(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	lim := NewNodeLimiter(func() time.Time { return now })
+	lim.peerAPI = APIPerWindow + 5
+	peer := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+	peer.RemoteAddr = "127.0.0.1:5000"
+	peer.Header.Set("X-Forwarded-For", "203.0.113.10")
+	loopPeer, sourceA := sourceAddresses(peer)
+	for i := 0; i < APIPerWindow; i++ {
+		if !lim.AllowPeer(limitClassAPI, sourceA, loopPeer, fmt.Sprintf("%064x", i+1)) {
+			t.Fatalf("source A request %d unexpectedly limited", i)
+		}
+	}
+	peerKey := bucketKey{class: limitClassAPI, peer: true, subject: loopPeer.String()}
+	srcKey := bucketKey{class: limitClassAPI, subject: sourceA.String()}
+	lim.mu.Lock()
+	beforePeer := lim.buckets[peerKey]
+	beforeSrc := lim.buckets[srcKey]
+	beforeCount := len(lim.buckets)
+	lim.mu.Unlock()
+	if beforePeer.tokens != 5 {
+		t.Fatalf("peer bucket tokens after source A = %v, want 5", beforePeer.tokens)
+	}
+
+	rejectedNode := fmt.Sprintf("%064x", 999)
+	for i := 0; i < 10; i++ {
+		if lim.AllowPeer(limitClassAPI, sourceA, loopPeer, rejectedNode) {
+			t.Fatalf("exhausted source A request %d succeeded", i)
+		}
+	}
+	lim.mu.Lock()
+	afterPeer := lim.buckets[peerKey]
+	afterSrc := lim.buckets[srcKey]
+	afterCount := len(lim.buckets)
+	lim.mu.Unlock()
+	if afterPeer.tokens != beforePeer.tokens || afterPeer.at != beforePeer.at {
+		t.Fatalf("refused requests mutated peer bucket: %+v -> %+v", beforePeer, afterPeer)
+	}
+	if afterSrc.tokens != beforeSrc.tokens || afterSrc.at != beforeSrc.at {
+		t.Fatalf("refused requests mutated exhausted source bucket: %+v -> %+v", beforeSrc, afterSrc)
+	}
+	if afterCount != beforeCount {
+		t.Fatalf("refused requests created buckets: %d -> %d", beforeCount, afterCount)
+	}
+	if _, exists := lim.buckets[bucketKey{class: limitClassAPI, isNode: true, subject: rejectedNode}]; exists {
+		t.Fatal("refused request created a node bucket")
+	}
+
+	// Fresh source B using the refused request's node id still succeeds.
+	reqB := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+	reqB.RemoteAddr = "127.0.0.1:5000"
+	reqB.Header.Set("X-Forwarded-For", "203.0.113.11")
+	peerB, sourceB := sourceAddresses(reqB)
+	if !lim.AllowPeer(limitClassAPI, sourceB, peerB, rejectedNode) {
+		t.Fatal("source B was throttled by rejected requests from source A")
+	}
+}
+
+// Audit 76 P2-5: peer and XFF addresses are normalized (%zone stripped,
+// IPv4-mapped unmapped, optional ports accepted) and an unparseable
+// RemoteAddr fails closed without trusting X-Forwarded-For.
+func TestSourceAddressesNormalizationAndFailClosed(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+	req.RemoteAddr = "127.0.0.1:5000"
+	req.Header.Set("X-Forwarded-For", "::ffff:203.0.113.5")
+	peer, source := sourceAddresses(req)
+	if !peer.IsLoopback() || source.String() != "203.0.113.5" {
+		t.Fatalf("IPv4-mapped XFF = peer %s source %s, want loopback/203.0.113.5", peer, source)
+	}
+	req.Header.Set("X-Forwarded-For", "[2001:db8::1]:443")
+	if _, source = sourceAddresses(req); source.String() != "2001:db8::1" {
+		t.Fatalf("bracketed v6:port XFF = %s, want 2001:db8::1", source)
+	}
+	req.Header.Set("X-Forwarded-For", "203.0.113.7:54321")
+	if _, source = sourceAddresses(req); source.String() != "203.0.113.7" {
+		t.Fatalf("v4:port XFF = %s, want 203.0.113.7", source)
+	}
+
+	// %zone rotation must not mint unlimited buckets.
+	req.Header.Set("X-Forwarded-For", "fe80::1%eth0")
+	_, source1 := sourceAddresses(req)
+	req.Header.Set("X-Forwarded-For", "fe80::1%eth1")
+	_, source2 := sourceAddresses(req)
+	if source1 != source2 || source1.String() != "fe80::1" {
+		t.Fatalf("zone rotation = %s vs %s, want equal fe80::1", source1, source2)
+	}
+	now := time.Unix(1700000000, 0)
+	lim := NewNodeLimiter(func() time.Time { return now })
+	for i := 0; i < APIPerWindow; i++ {
+		if !lim.AllowPeer(limitClassAPI, source1, peer, fmt.Sprintf("%064x", i+1)) {
+			t.Fatalf("zone source request %d unexpectedly limited", i)
+		}
+	}
+	if lim.AllowPeer(limitClassAPI, source2, peer, fmt.Sprintf("%064x", APIPerWindow+1)) {
+		t.Fatal("rotating %zone bypassed the shared source bucket")
+	}
+
+	// Peer itself is normalized too (IPv4-mapped loopback, zone-stripped).
+	req2 := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+	req2.RemoteAddr = "[::ffff:127.0.0.1]:5000"
+	peer2, sourceBase := sourceAddresses(req2)
+	if !peer2.IsLoopback() || peer2.String() != "127.0.0.1" || sourceBase != peer2 {
+		t.Fatalf("IPv4-mapped loopback peer = %s source %s, want 127.0.0.1 both", peer2, sourceBase)
+	}
+	req3 := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+	req3.RemoteAddr = "[::1%lo]:5000"
+	peer3, _ := sourceAddresses(req3)
+	if peer3.String() != "::1" || peer3.Zone() != "" || !peer3.IsLoopback() {
+		t.Fatalf("zoned loopback peer = %q (zone %q), want ::1", peer3, peer3.Zone())
+	}
+
+	// Unparseable RemoteAddr fails closed: invalid address, XFF ignored.
+	bad := httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", nil)
+	bad.RemoteAddr = "not-an-address"
+	bad.Header.Set("X-Forwarded-For", "203.0.113.9")
+	badPeer, badSource := sourceAddresses(bad)
+	if badPeer.IsValid() || badSource.IsValid() {
+		t.Fatalf("unparseable RemoteAddr = peer %v source %v, want invalid addresses", badPeer, badSource)
+	}
+	if badPeer.IsLoopback() || badSource == source1 {
+		t.Fatalf("unparseable RemoteAddr must not become loopback or the XFF source")
+	}
+	badLim := NewNodeLimiter(func() time.Time { return now })
+	for i := 0; i < APIPerWindow; i++ {
+		bad.RemoteAddr = fmt.Sprintf("garbage-%d", i)
+		bad.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
+		p, s := sourceAddresses(bad)
+		if !badLim.AllowPeer(limitClassAPI, s, p, fmt.Sprintf("%064x", i+1)) {
+			t.Fatalf("invalid peer request %d unexpectedly limited", i)
+		}
+	}
+	bad.Header.Set("X-Forwarded-For", "198.51.100.1")
+	p, s := sourceAddresses(bad)
+	if badLim.AllowPeer(limitClassAPI, s, p, fmt.Sprintf("%064x", APIPerWindow+1)) {
+		t.Fatal("unparseable RemoteAddr bypassed its fail-closed shared bucket")
 	}
 }
 
