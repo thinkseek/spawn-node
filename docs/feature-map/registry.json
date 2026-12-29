@@ -694,6 +694,11 @@
         "sync/needsync_test.go",
         "sync/pnpm.go",
         "sync/pnpm_test.go",
+        "sync/read_plain_fifo_test.go",
+        "sync/read_plain_linux.go",
+        "sync/read_plain_root.go",
+        "sync/read_plain_unix_other.go",
+        "sync/read_plain_unix_test.go",
         "sync/sync.go",
         "sync/sync_test.go",
         "sync/testdata/pnpm-lock-v9.yaml"
