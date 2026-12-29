@@ -165,6 +165,24 @@ func TestRuntimeMultiplex(t *testing.T) {
 			}
 			send(resp)
 		}
+		send(`{"type":"turn.respond","session_id":"s","msg_id":"resp-1","request_id":"req-9","decision":"accept","feedback":"ok","option_id":"allow-once"}`)
+		select {
+		case c := <-s.Commands():
+			if c.Type != "turn.respond" || c.MsgID != "resp-1" || c.RequestID != "req-9" || c.Decision != "accept" || c.Feedback != "ok" || c.OptionID != "allow-once" {
+				t.Errorf("unexpected turn.respond: %+v", c)
+			}
+			s.Ack(TurnAck{MsgID: c.MsgID, Disposition: "responded"})
+		case <-time.After(time.Second):
+			t.Error("missing turn.respond")
+			return
+		}
+		if !expectTextFrame(t, rw.Reader, "respond ack", `"type":"turn.ack"`, `"msg_id":"resp-1"`, `"disposition":"responded"`) {
+			return
+		}
+		send(`{"type":"turn.respond","session_id":"s","request_id":"req-bad","decision":""}`)
+		if !expectTextFrame(t, rw.Reader, "invalid respond ack", `"type":"turn.ack"`, `"msg_id":"req-bad"`, `"disposition":"rejected"`, `"invalid command"`) {
+			return
+		}
 		send(`{"kind":"ping","ts_ms":1}`)
 		expectTextFrame(t, rw.Reader, "legacy pong", `"kind":"pong"`)
 	}, func(b *TerminalBridge) { bridge = b })

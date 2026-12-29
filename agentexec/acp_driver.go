@@ -1,10 +1,13 @@
 package agentexec
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/thinkseek/spawn-node/agentobs"
 )
 
 // acpTextMax bounds the buffered assistant text of one ACP turn.
@@ -101,8 +104,49 @@ func (c *acpCodec) handle(d *streamDriver, m object) (turnOutcome, error) {
 	}
 	switch str(m, "method") {
 	case "session/request_permission":
-		d.emit(TurnItem{Kind: "blocked", Text: str(child(p, "toolCall"), "title")})
-		return turnOutcome{status: turnRunning}, d.write(object{"jsonrpc": "2.0", "id": m["id"], "result": object{"outcome": object{"outcome": "cancelled"}}})
+		toolCall := child(p, "toolCall")
+		title := str(toolCall, "title")
+		if !d.Attended || m["id"] == nil {
+			d.emit(TurnItem{Kind: "blocked", Text: agentobs.RedactString(title)})
+			return turnOutcome{status: turnRunning}, d.write(object{
+				"jsonrpc": "2.0",
+				"id":      m["id"],
+				"result":  object{"outcome": object{"outcome": "cancelled"}},
+			})
+		}
+		rawID := m["id"]
+		reqID := fmt.Sprint(rawID)
+		opts := parseACPOptions(p["options"])
+		toolName := cmp.Or(str(toolCall, "kind"), title)
+		pa := &pendingApproval{
+			requestID: reqID,
+			respond: func(resp ApprovalResponse) (string, error) {
+				outcome, rejectReason := acpSelectOutcome(opts, resp)
+				if rejectReason != "" {
+					return rejectReason, nil
+				}
+				return "", d.write(object{
+					"jsonrpc": "2.0",
+					"id":      rawID,
+					"result":  object{"outcome": outcome},
+				})
+			},
+			cancel: func(string) error {
+				return d.write(object{
+					"jsonrpc": "2.0",
+					"id":      rawID,
+					"result":  object{"outcome": object{"outcome": "cancelled"}},
+				})
+			},
+		}
+		d.emitApprovalPending(pa, ApprovalPendingPayload{
+			Method:   "session/request_permission",
+			ToolName: toolName,
+			Summary:  acpApprovalSummary(toolCall),
+			Input:    raw(toolCall),
+			Options:  opts,
+		})
+		return turnOutcome{status: turnRunning}, nil
 	case "session/update":
 		u := child(p, "update")
 		switch str(u, "sessionUpdate") {
@@ -145,4 +189,93 @@ func (c *acpCodec) appendText(s string) {
 		}
 	}
 	c.text.WriteString(s)
+}
+
+func parseACPOptions(v any) []ApprovalOption {
+	rawOpts, _ := v.([]any)
+	opts := make([]ApprovalOption, 0, len(rawOpts))
+	for _, entry := range rawOpts {
+		o, ok := entry.(object)
+		if !ok {
+			continue
+		}
+		oid := str(o, "optionId")
+		if oid == "" {
+			continue
+		}
+		kind := str(o, "kind")
+		label := cmp.Or(str(o, "name"), str(o, "label"), oid)
+		var dec ApprovalDecision
+		switch kind {
+		case "allow_once":
+			dec = ApprovalAccept
+		case "allow_always":
+			dec = ApprovalAcceptForSession
+		case "reject_once", "reject_always":
+			dec = ApprovalDecline
+		}
+		opts = append(opts, ApprovalOption{
+			OptionID: oid,
+			Decision: dec,
+			Label:    label,
+			Kind:     kind,
+		})
+	}
+	return opts
+}
+
+func acpSelectOutcome(opts []ApprovalOption, resp ApprovalResponse) (object, string) {
+	if resp.Decision == ApprovalCancel {
+		return object{"outcome": "cancelled"}, ""
+	}
+	if resp.OptionID != "" {
+		for _, o := range opts {
+			if o.OptionID == resp.OptionID {
+				return object{"outcome": "selected", "optionId": o.OptionID}, ""
+			}
+		}
+		return nil, ApprovalRejectUnknownOption
+	}
+	pickByKind := func(kinds ...string) (string, bool) {
+		for _, want := range kinds {
+			for _, o := range opts {
+				if o.Kind == want {
+					return o.OptionID, true
+				}
+			}
+		}
+		return "", false
+	}
+	switch resp.Decision {
+	case ApprovalAccept:
+		if oid, ok := pickByKind("allow_once", "allow_always"); ok {
+			return object{"outcome": "selected", "optionId": oid}, ""
+		}
+		return nil, ApprovalRejectUnknownOption
+	case ApprovalAcceptForSession:
+		if oid, ok := pickByKind("allow_always", "allow_once"); ok {
+			return object{"outcome": "selected", "optionId": oid}, ""
+		}
+		return nil, ApprovalRejectUnknownOption
+	case ApprovalDecline:
+		if oid, ok := pickByKind("reject_once", "reject_always"); ok {
+			return object{"outcome": "selected", "optionId": oid}, ""
+		}
+		return object{"outcome": "cancelled"}, ""
+	default:
+		return nil, ApprovalRejectInvalidDecision
+	}
+}
+
+func acpApprovalSummary(toolCall object) string {
+	title := str(toolCall, "title")
+	if in := child(toolCall, "rawInput"); in != nil {
+		if detail := cmp.Or(str(in, "command"), str(in, "path"), str(in, "file_path")); detail != "" {
+			if title != "" && !strings.Contains(title, detail) {
+				return title + ": " + detail
+			}
+			return detail
+		}
+	}
+	return title
 }

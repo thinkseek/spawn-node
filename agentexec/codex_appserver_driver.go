@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
+
+	"github.com/thinkseek/spawn-node/agentobs"
 )
 
 // codexCodec speaks the Codex app-server JSON-RPC dialect.
@@ -23,7 +26,9 @@ func (c *codexCodec) init(d *streamDriver, rpc callRPC, server object) error {
 	if d.Model != "" {
 		p["model"] = d.Model
 	}
-	if d.OneShot {
+	if d.Attended {
+		p["approvalPolicy"] = "on-request"
+	} else if d.OneShot {
 		p["approvalPolicy"] = "never"
 		p["sandbox"] = "danger-full-access"
 	}
@@ -80,9 +85,48 @@ func (c *codexCodec) handle(d *streamDriver, m object) (turnOutcome, error) {
 	if id := str(p, "threadId"); id != "" && id != d.thread {
 		return turnOutcome{status: turnRunning}, nil
 	}
+	if id := str(p, "conversationId"); id != "" && id != d.thread {
+		return turnOutcome{status: turnRunning}, nil
+	}
 	if m["id"] != nil && method != "" {
-		d.emit(TurnItem{Kind: "blocked", Text: method})
-		return turnOutcome{status: turnRunning}, d.write(object{"jsonrpc": "2.0", "id": m["id"], "error": object{"code": -32601, "message": "interactive request unavailable"}})
+		if !d.Attended || !isCodexApprovalMethod(method) {
+			d.emit(TurnItem{Kind: "blocked", Text: agentobs.RedactString(method)})
+			return turnOutcome{status: turnRunning}, d.write(object{
+				"jsonrpc": "2.0",
+				"id":      m["id"],
+				"error":   object{"code": -32601, "message": "interactive request unavailable"},
+			})
+		}
+		rawID := m["id"]
+		reqID := fmt.Sprint(rawID)
+		toolName, summary := codexApprovalMeta(method, p)
+		options := []ApprovalOption{
+			{Decision: ApprovalAccept, Label: "Accept"},
+			{Decision: ApprovalAcceptForSession, Label: "Accept for session"},
+			{Decision: ApprovalDecline, Label: "Decline"},
+			{Decision: ApprovalCancel, Label: "Cancel"},
+		}
+		pa := &pendingApproval{
+			requestID: reqID,
+			respond: func(resp ApprovalResponse) (string, error) {
+				return "", d.write(codexApprovalResponse(rawID, method, resp))
+			},
+			cancel: func(reason string) error {
+				return d.write(codexApprovalResponse(rawID, method, ApprovalResponse{
+					RequestID: reqID,
+					Decision:  ApprovalCancel,
+					Feedback:  reason,
+				}))
+			},
+		}
+		d.emitApprovalPending(pa, ApprovalPendingPayload{
+			Method:   method,
+			ToolName: toolName,
+			Summary:  summary,
+			Input:    raw(p),
+			Options:  options,
+		})
+		return turnOutcome{status: turnRunning}, nil
 	}
 	if id := str(p, "turnId"); id != "" && id != d.turn {
 		return turnOutcome{status: turnRunning}, nil
@@ -128,4 +172,72 @@ func (c *codexCodec) handle(d *streamDriver, m object) (turnOutcome, error) {
 		}
 	}
 	return turnOutcome{status: turnRunning}, nil
+}
+
+func isCodexApprovalMethod(method string) bool {
+	switch method {
+	case "item/commandExecution/requestApproval",
+		"item/fileChange/requestApproval",
+		"execCommandApproval",
+		"applyPatchApproval":
+		return true
+	default:
+		return false
+	}
+}
+
+func codexApprovalResponse(rawID any, method string, resp ApprovalResponse) object {
+	var wireDecision any = string(resp.Decision)
+	switch method {
+	case "execCommandApproval", "applyPatchApproval":
+		switch resp.Decision {
+		case ApprovalAccept:
+			wireDecision = "approved"
+		case ApprovalAcceptForSession:
+			wireDecision = "approved_for_session"
+		case ApprovalDecline:
+			msg := strings.TrimSpace(resp.Feedback)
+			if msg == "" {
+				msg = "approval declined"
+			}
+			wireDecision = object{"denied": object{"rejection": msg}}
+		default:
+			wireDecision = "abort"
+		}
+	}
+	return object{
+		"jsonrpc": "2.0",
+		"id":      rawID,
+		"result":  object{"decision": wireDecision},
+	}
+}
+
+func codexApprovalMeta(method string, p object) (toolName, summary string) {
+	switch method {
+	case "item/commandExecution/requestApproval":
+		toolName = "commandExecution"
+		summary = cmp.Or(str(p, "command"), str(p, "reason"), method)
+	case "execCommandApproval":
+		toolName = "commandExecution"
+		cmd := str(p, "command")
+		if cmd == "" {
+			if argv, ok := p["command"].([]any); ok {
+				parts := make([]string, 0, len(argv))
+				for _, a := range argv {
+					if s, ok := a.(string); ok && s != "" {
+						parts = append(parts, s)
+					}
+				}
+				cmd = strings.Join(parts, " ")
+			}
+		}
+		summary = cmp.Or(cmd, str(p, "reason"), method)
+	case "item/fileChange/requestApproval", "applyPatchApproval":
+		toolName = "fileChange"
+		summary = cmp.Or(str(p, "reason"), str(p, "grantRoot"), method)
+	default:
+		toolName = method
+		summary = cmp.Or(str(p, "reason"), method)
+	}
+	return toolName, summary
 }
