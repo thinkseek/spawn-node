@@ -140,13 +140,36 @@ func (n *Node) PersistTelemetry() error {
 	}
 	raw = append(raw, '\n')
 
-	tmp := filepath.Join(n.stateDir, ".telemetry.tmp")
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(n.stateDir, ".telemetry-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, filepath.Join(n.stateDir, TelemetryFile)); err != nil {
 		return err
 	}
+	cleanup = false
 	n.telemetryWrites.Add(1)
 	return nil
 }

@@ -104,6 +104,35 @@ func checkRootWrites(disks hostdisk.Host, paths []string) error {
 	return nil
 }
 
+// nodeProtectedPaths are the node's own paths an engine home may not
+// overlap: the state dir, the configuration, the work roots, every node
+// root private subtree (agentexec.NodeRootPrivatePaths: state, cas,
+// d6-cas, results, raw-archive, agent-work, target-cache, controllers,
+// repos, guardian, agy-homes, gate-times, gate-toolchains, cargo-homes),
+// an explicit guardian workdir, the spawn-hc and Keep socket directories,
+// and every configured or retained L1 root's spawn-node directory.
+func nodeProtectedPaths(root, stateDir, configPath, keepSocket string, c *Config, workRoot, agentWorkRoot string, retainedL1, environ []string) []string {
+	node := []string{stateDir, configPath, workRoot, agentWorkRoot}
+	node = append(node, agentexec.NodeRootPrivatePaths(root)...)
+	if c != nil {
+		if c.Guardian != nil && c.Guardian.Workdir != "" {
+			node = append(node, c.Guardian.Workdir)
+		}
+		node = append(node, agentexec.HerdrMaskDirs(c.HerdrSocket, environ)...)
+	}
+	userHome, _ := os.UserHomeDir()
+	node = append(node, agentexec.KeepMaskDirs(keepSocket, userHome, environ)...)
+	var roots []string
+	if c != nil {
+		roots = slices.Clone(c.L1Roots)
+	}
+	roots = append(roots, retainedL1...)
+	for _, r := range roots {
+		node = append(node, filepath.Join(r, "spawn-node"))
+	}
+	return node
+}
+
 // engineHomeConflict refuses engine homes that overlap what the node
 // protects (H2/H3). The homes are compared as given (the caller checks
 // them as configured and as resolved once, at boot or when staged: never

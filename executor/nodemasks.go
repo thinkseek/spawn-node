@@ -11,12 +11,21 @@ import (
 )
 
 // nodeRootMaskSubdirs are the node root's private subtrees a gate must
-// never read. repos is expanded around the gate's own mirror and
-// target-cache around a bound target seed by expandRootMasks.
-var nodeRootMaskSubdirs = []string{
-	"state", "cas", "d6-cas", "results", "raw-archive", "agent-work", "target-cache", "controllers", "repos",
-	"guardian", "agy-homes",
-}
+// never read, derived from agentexec.NodeRootPrivateSubdirs (the shared
+// SSOT). gate-toolchains and cargo-homes are read by gates (the toolchain
+// and CARGO_HOME registry), so they are protected against engine homes but
+// not masked wholesale here. repos is expanded around the gate's own
+// mirror and target-cache around a bound target seed by expandRootMasks.
+var nodeRootMaskSubdirs = func() []string {
+	out := make([]string, 0, len(agentexec.NodeRootPrivateSubdirs))
+	for _, sub := range agentexec.NodeRootPrivateSubdirs {
+		if sub == "gate-toolchains" || sub == "cargo-homes" {
+			continue
+		}
+		out = append(out, sub)
+	}
+	return out
+}()
 
 func nodeRootMaskPaths(root string) []string {
 	if root == "" || !filepath.IsAbs(root) {

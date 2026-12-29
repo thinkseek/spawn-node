@@ -517,30 +517,6 @@ func (h *StreamHub) dropSubscriberLocked(sub *sseSubscriber) {
 	delete(h.subscribers, sub)
 }
 
-func trySendNonBlocking(sub *sseSubscriber, data []byte) bool {
-	return trySendBounded(sub, data, MaxSubscriberQueueBytes)
-}
-
-func trySendBounded(sub *sseSubscriber, data []byte, limit int64) bool {
-	n := int64(len(data))
-	for {
-		cur := sub.queuedBytes.Load()
-		if cur+n > limit {
-			return false
-		}
-		if sub.queuedBytes.CompareAndSwap(cur, cur+n) {
-			break
-		}
-	}
-	select {
-	case sub.ch <- data:
-		return true
-	default:
-		sub.queuedBytes.Add(-n)
-		return false
-	}
-}
-
 func (h *StreamHub) pushRingLocked(ev RingEvent) {
 	evBytes := ringEventBytes(ev)
 	if h.ringCount == len(h.ring) {
@@ -745,14 +721,6 @@ var (
 	errStreamClosed     = errors.New("stream hub closed")
 	errStreamAtCapacity = errors.New("stream subscriber limit reached")
 )
-
-func (h *StreamHub) attachSubscriber(cursor int64, hasCursor bool) ([]RingEvent, string, uint64, *sseSubscriber) {
-	replay, resyncReason, latest, sub, err := h.attachSubscriberChecked(cursor, hasCursor)
-	if err != nil {
-		return nil, "", 0, nil
-	}
-	return replay, resyncReason, latest, sub
-}
 
 func (h *StreamHub) attachSubscriberChecked(cursor int64, hasCursor bool) ([]RingEvent, string, uint64, *sseSubscriber, error) {
 	h.mu.Lock()

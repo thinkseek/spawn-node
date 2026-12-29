@@ -110,12 +110,72 @@ func (c *KeepClient) Lease(ctx context.Context, route, session string, ttlS int6
 		return nil, errors.New("keep-agent lease: lease_id mismatch")
 	}
 	lease.Dir, lease.LeaseFile, lease.Kind = resp.Dir, resp.LeaseFile, cmp.Or(lease.Kind, resp.Lease.Kind)
-	if p := strings.TrimSpace(lease.APIKeyFile); p != "" && !filepath.IsAbs(p) {
-		lease.APIKeyFile = filepath.Clean(filepath.Join(cmp.Or(lease.Dir, filepath.Dir(lease.LeaseFile)), p))
-	} else if p != "" {
-		lease.APIKeyFile = filepath.Clean(p)
+	leaseDir := strings.TrimSpace(resp.Dir)
+	if leaseDir == "" {
+		leaseDir = filepath.Dir(resp.LeaseFile)
+	}
+	if leaseDir != "" && (!filepath.IsAbs(leaseDir) || filepath.Clean(leaseDir) != leaseDir || leaseDir == "/") {
+		return nil, fmt.Errorf("keep-agent lease: dir %q must be a clean absolute path below /", leaseDir)
+	}
+	if p := strings.TrimSpace(lease.APIKeyFile); p != "" {
+		if leaseDir == "" {
+			return nil, errors.New("keep-agent lease: api_key_file has no lease directory")
+		}
+		keyPath := p
+		if !filepath.IsAbs(keyPath) {
+			keyPath = filepath.Join(leaseDir, keyPath)
+		}
+		keyPath = filepath.Clean(keyPath)
+		if !withinDir(leaseDir, keyPath) || keyPath == leaseDir {
+			return nil, fmt.Errorf("keep-agent lease: api_key_file %q escapes lease directory %q", p, leaseDir)
+		}
+		if err := checkNoSymlinkAncestors(keyPath); err != nil {
+			return nil, fmt.Errorf("keep-agent lease: api_key_file: %w", err)
+		}
+		if fi, err := os.Lstat(keyPath); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+				return nil, fmt.Errorf("keep-agent lease: api_key_file %s is not a regular file", keyPath)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("keep-agent lease: stat api_key_file: %w", err)
+		}
+		lease.APIKeyFile = keyPath
+	} else {
+		lease.APIKeyFile = ""
 	}
 	return &lease, nil
+}
+
+// checkNoSymlinkAncestors rejects path unless it is clean and absolute below
+// / and every existing ancestor component up to its parent is a real
+// directory (no symlink can redirect the final open outside).
+func checkNoSymlinkAncestors(path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+		return fmt.Errorf("path %q must be a clean absolute path below /", path)
+	}
+	dir := filepath.Dir(path)
+	sep := string(filepath.Separator)
+	cur := sep
+	for _, part := range strings.Split(strings.TrimPrefix(dir, sep), sep) {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("stat ancestor %s: %w", cur, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("path %s has symlink ancestor %s", path, cur)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("path %s has non-directory ancestor %s", path, cur)
+		}
+	}
+	return nil
 }
 func (c *KeepClient) Renew(ctx context.Context, leaseID string, ttlS int64) error {
 	return c.doJSON(ctx, http.MethodPost, "/v1/renew", map[string]any{"lease_id": leaseID, "ttl_seconds": ttlS}, nil)
@@ -217,6 +277,11 @@ func (e *Executor) acquireKeepForJobCtx(parent context.Context, g *proto.Grant, 
 	if parent == nil {
 		parent = context.TODO()
 	}
+	if sock := e.cfg.KeepAgentSocket; sock != "" {
+		if err := verifySocketOwnerAndMode(sock, true); err != nil {
+			return nil, "", fmt.Errorf("keep-agent socket %s: %w", sock, err)
+		}
+	}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 	var nativeSess string
@@ -225,6 +290,10 @@ func (e *Executor) acquireKeepForJobCtx(parent context.Context, g *proto.Grant, 
 	}
 	lease, err := e.keep.Lease(ctx, route, cmp.Or(nativeSess, in.ResumeNativeSessionID, g.JobID), max(int64(ttl/time.Second), 1))
 	if err != nil {
+		return nil, "", err
+	}
+	if err := e.validateKeepLeaseHome(lease); err != nil {
+		releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
 		return nil, "", err
 	}
 	st := &keepRunState{client: e.keep, lease: lease, ttl: ttl}
@@ -240,6 +309,63 @@ func (e *Executor) acquireKeepForJobCtx(parent context.Context, g *proto.Grant, 
 	}
 	releaseKeepLease(e.keep, lease.LeaseID, e.cfg.Logf)
 	return nil, "", fmt.Errorf("keep lease %s (%s): invalid lease payload or home", lease.LeaseID, lease.Kind)
+}
+
+// validateKeepLeaseHome refuses a lease home that is not a clean absolute
+// path below / or that overlaps (as given or resolved, in either
+// direction) a masked credential path or a node-protected root.
+func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
+	h := strings.TrimSpace(lease.Home)
+	if h == "" {
+		return nil
+	}
+	if !filepath.IsAbs(h) || filepath.Clean(h) != h || h == "/" {
+		return fmt.Errorf("keep lease %s: home %q must be a clean absolute path below /", lease.LeaseID, h)
+	}
+	paths := append([]string(nil), CredentialMaskPaths(e.cfg.Home, os.Environ())...)
+	paths = append(paths, e.keepProtectedRoots()...)
+	forms := func(p string) []string {
+		clean := filepath.Clean(p)
+		if real, err := filepath.EvalSymlinks(clean); err == nil && real != clean {
+			return []string{clean, real}
+		}
+		return []string{clean}
+	}
+	for _, p := range paths {
+		if p == "" || !filepath.IsAbs(p) {
+			continue
+		}
+		for _, hf := range forms(h) {
+			for _, pf := range forms(p) {
+				if withinDir(hf, pf) || withinDir(pf, hf) {
+					return fmt.Errorf("keep lease %s: home %q overlaps %s", lease.LeaseID, h, p)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// keepProtectedRoots are the node-owned paths a Keep lease home may not
+// overlap: the node's forbidden roots, configured protected roots (the
+// node root's private subtrees from the shared SSOT), work target/session/
+// handover paths, and engine homes.
+func (e *Executor) keepProtectedRoots() []string {
+	cfg := &e.cfg
+	var out []string
+	out = append(out, cfg.ForbiddenRoots...)
+	out = append(out, cfg.ProtectedRoots...)
+	for _, p := range []string{cfg.WorkRoot, cfg.TargetCache, cfg.NativeSessionDir, cfg.LaunchesPath, cfg.HandoverPath} {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	for _, p := range cfg.EngineHomes {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func (j *Job) applyKeepEnv(env map[string]string) error {

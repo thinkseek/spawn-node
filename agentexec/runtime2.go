@@ -975,13 +975,27 @@ func copyChecked(jobDir, name, dst string, size int64, sum string) error {
 	if n != size {
 		return fmt.Errorf("bundle is %d bytes, handoff says %d", n, size)
 	}
-	tmp := dst + ".part"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	tmpDir, tmpBase := filepath.Dir(dst), filepath.Base(dst)
+	f, err := os.CreateTemp(tmpDir, "."+tmpBase+".*.part")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
 		return err
 	}
 	h := sha256.New()
 	copied, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(in, size+1))
+	if err == nil {
+		err = f.Sync()
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -993,10 +1007,13 @@ func copyChecked(jobDir, name, dst string, size int64, sum string) error {
 		err = errors.New("bundle digest differs from handoff.json")
 	}
 	if err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // r2Done releases what a runtime-2 job held and removes its scratch (the
@@ -1070,10 +1087,18 @@ func markUsageAcked(jobDir string) error {
 		return err
 	}
 	defer root.Close()
-	tmp := UsageAckedFile + ".part"
-	_ = root.Remove(tmp)
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmp := "." + UsageAckedFile + "." + hex.EncodeToString(suffix[:]) + ".part"
 	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmp)
 		return err
 	}
 	_, err = f.WriteString("acked\n")
@@ -1087,6 +1112,7 @@ func markUsageAcked(jobDir string) error {
 		err = root.Rename(tmp, UsageAckedFile)
 	}
 	if err != nil {
+		_ = root.Remove(tmp)
 		return err
 	}
 	d, err := root.Open(".")

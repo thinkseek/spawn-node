@@ -361,17 +361,12 @@ func Run(ctx context.Context, o Options) error {
 	var n *Node
 	homeConflict := func(c *Config) error {
 		wr, awr := c.WorkRoots(o.Root)
-		node := []string{st.Dir, filepath.Join(o.Root, "cas"), filepath.Join(o.Root, "results"), wr, awr, o.ConfigPath}
-		node = append(node, agentexec.HerdrMaskDirs(c.HerdrSocket, os.Environ())...)
-		userHome, _ := os.UserHomeDir()
-		node = append(node, agentexec.KeepMaskDirs(keepSocket, userHome, os.Environ())...)
-		roots := slices.Clone(c.L1Roots)
+		var retained []string
 		if n != nil && n.Tiers != nil {
-			roots = append(roots, n.Tiers.L1Roots()...) // held and retained former roots
+			retained = n.Tiers.L1Roots() // held and retained former roots
 		}
-		for _, r := range roots {
-			node = append(node, filepath.Join(r, "spawn-node"))
-		}
+		node := nodeProtectedPaths(o.Root, st.Dir, o.ConfigPath, keepSocket, c, wr, awr, retained, os.Environ())
+		userHome, _ := os.UserHomeDir()
 		creds := agentexec.MaskSet{NodeRoot: o.Root, Home: userHome, XDGConfigHome: os.Getenv("XDG_CONFIG_HOME"), XDGRuntimeDir: os.Getenv("XDG_RUNTIME_DIR"), GatewayKeyFile: strings.TrimSpace(os.Getenv("SPAWN_NODE_GATEWAY_KEY_FILE"))}.Masks()
 		return engineHomeConflict(c.AgentEngineHomes, node, c.ForbidReadablePaths, creds)
 	}
@@ -1038,6 +1033,7 @@ func Run(ctx context.Context, o Options) error {
 		KeepAgentSocket:            keepSocket,
 		KeepRoutes:                 keepRoutes,
 		KeepRouteSkipModelPrefixes: c.KeepRouteSkipModelPrefixes,
+		ProtectedRoots:             agentexec.NodeRootPrivatePaths(o.Root),
 		Pusher:                     n.AgentPusher,
 		Bridge:                     n.TerminalBridge,
 		Cursors:                    n.AgentCursors,

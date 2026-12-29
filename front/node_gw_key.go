@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -122,11 +123,12 @@ func (c *NodeKeyCache) Evict(nodeID string) {
 }
 
 // LoadOrCreatePrimaryKey loads an Ed25519 PKCS#8 private key (v1, v2_ring, or
-// v2_rfc8410) from path, refusing symlinks or loose permissions (`mode & 0o077 != 0`).
+// v2_rfc8410) from path, refusing relative or unclean paths, symlink
+// ancestors, a symlinked key file, or loose permissions (`mode & 0o077 != 0`).
 // When path does not exist, a fresh mode-0600 PKCS#8 v1 key is generated and synced.
 func LoadOrCreatePrimaryKey(path string) (ed25519.PrivateKey, error) {
-	if path == "" {
-		return nil, errors.New("node-gw: primary key path is empty")
+	if err := validatePrimaryKeyPath(path); err != nil {
+		return nil, err
 	}
 	_, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -139,6 +141,41 @@ func LoadOrCreatePrimaryKey(path string) (ed25519.PrivateKey, error) {
 		return nil, fmt.Errorf("node-gw: stat %s: %w", path, err)
 	}
 	return loadPrimaryKeyFile(path)
+}
+
+// validatePrimaryKeyPath rejects an empty, relative, unclean or root path,
+// and any existing ancestor that is a symlink (or not a directory), so the
+// key is always a private regular file at a literal absolute path.
+func validatePrimaryKeyPath(path string) error {
+	if path == "" {
+		return errors.New("node-gw: primary key path is empty")
+	}
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
+		return fmt.Errorf("node-gw: primary key path %q must be a clean absolute path below /", path)
+	}
+	dir := filepath.Dir(path)
+	sep := string(filepath.Separator)
+	cur := sep
+	for _, part := range strings.Split(strings.TrimPrefix(dir, sep), sep) {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("node-gw: stat primary key parent %s: %w", cur, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("node-gw: primary key path %s has symlink ancestor %s", path, cur)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("node-gw: primary key path %s has non-directory ancestor %s", path, cur)
+		}
+	}
+	return nil
 }
 
 func createPrimaryKeyFile(path string) error {

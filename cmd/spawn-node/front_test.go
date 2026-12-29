@@ -569,3 +569,19 @@ func sliceContains(items []string, target string) bool {
 	}
 	return false
 }
+
+func TestFrontRejectsRelativeNodeKeyFile(t *testing.T) {
+	var errb bytes.Buffer
+	if _, _, err := parseFrontFlags([]string{"--serve", "node", "--node-key-file", "relative.pk8"}, &errb); err == nil {
+		t.Fatal("parseFrontFlags accepted relative --node-key-file")
+	}
+	t.Setenv("SPAWN_NODE_GATEWAY_KEY_FILE", "relative-env.pk8")
+	errb.Reset()
+	if _, _, err := parseFrontFlags([]string{"--serve", "node"}, &errb); err == nil {
+		t.Fatal("parseFrontFlags accepted relative SPAWN_NODE_GATEWAY_KEY_FILE")
+	}
+	errb.Reset()
+	if code := run([]string{"front", "--serve", "node", "--core-sock", "/tmp/c.sock", "--node-key-file", "relative.pk8"}, nil, &errb, &errb); code != exitUsage {
+		t.Fatalf("relative node key exit=%d, want %d", code, exitUsage)
+	}
+}

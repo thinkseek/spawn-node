@@ -1198,3 +1198,33 @@ func generateGatewayKeys(t *testing.T) (ed25519.PrivateKey, ed25519.PrivateKey, 
 	}
 	return primaryPriv, nodePriv, nodePriv.Public().(ed25519.PublicKey)
 }
+
+func TestLoadOrCreatePrimaryKeyRejectsUnsafePaths(t *testing.T) {
+	dir := t.TempDir()
+	for _, p := range []string{"", "gw.pk8", "./gw.pk8", dir + "/./gw.pk8", dir + "//gw.pk8", "/", dir + "/"} {
+		if _, err := LoadOrCreatePrimaryKey(p); err == nil {
+			t.Errorf("LoadOrCreatePrimaryKey(%q) accepted unsafe path", p)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "gw.pk8")); !os.IsNotExist(err) {
+		t.Fatalf("unsafe relative path created a key: %v", err)
+	}
+	realParent := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(realParent, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrCreatePrimaryKey(filepath.Join(link, "gw.pk8")); err == nil || !strings.Contains(err.Error(), "symlink ancestor") {
+		t.Fatalf("symlinked parent accepted: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(realParent, "gw.pk8")); !os.IsNotExist(err) {
+		t.Fatalf("key created through symlinked parent: %v", err)
+	}
+	nested := filepath.Join(dir, "nested", "sub", "gw.pk8")
+	if _, err := LoadOrCreatePrimaryKey(nested); err != nil {
+		t.Fatalf("valid nested key path refused: %v", err)
+	}
+}
