@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -366,9 +365,7 @@ func (s *Syncer) currentToolchain() string {
 }
 
 // readPlainRegular reads a regular non-symlink file without following a
-// symlink at the file or any parent component: each directory is opened
-// relative to the previous descriptor with O_NOFOLLOW|O_DIRECTORY (openat),
-// the file with O_NOFOLLOW, and the opened descriptor is checked regular.
+// symlink at the file or any parent component.
 func readPlainRegular(path string, maxBytes int64) ([]byte, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
 		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
@@ -377,63 +374,17 @@ func readPlainRegular(path string, maxBytes int64) ([]byte, error) {
 	if len(parts) == 0 || parts[len(parts)-1] == "" {
 		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
 	}
-	cur, err := os.OpenFile("/", os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	prefix := "/"
-	for _, part := range parts[:len(parts)-1] {
-		if part == "" {
-			cur.Close()
+	parents := parts[:len(parts)-1]
+	for _, part := range parents {
+		if part == "" || part == "." || part == ".." || strings.ContainsRune(part, 0) {
 			return nil, fmt.Errorf("path %q is not clean", path)
 		}
-		nextFD, err := syscall.Openat(int(cur.Fd()), part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-		cur.Close()
-		prefix = filepath.Join(prefix, part)
-		if err != nil {
-			symlink := errors.Is(err, syscall.ELOOP)
-			if !symlink {
-				if fi, lerr := os.Lstat(prefix); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-					symlink = true
-				}
-			}
-			switch {
-			case symlink:
-				return nil, fmt.Errorf("path %s has symlink ancestor %s", path, prefix)
-			case errors.Is(err, syscall.ENOTDIR):
-				return nil, fmt.Errorf("path %s has non-directory ancestor %s", path, prefix)
-			}
-			return nil, err
-		}
-		cur = os.NewFile(uintptr(nextFD), prefix)
 	}
 	base := parts[len(parts)-1]
-	if base == "" || base == "." || base == ".." {
-		cur.Close()
+	if base == "" || base == "." || base == ".." || strings.ContainsRune(base, 0) {
 		return nil, fmt.Errorf("path %q must be a clean absolute path below /", path)
 	}
-	fd, err := syscall.Openat(int(cur.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	cur.Close()
-	if err != nil {
-		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.ENOTDIR) {
-			return nil, errors.New("not a plain regular file")
-		}
-		return nil, err
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
-		return nil, errors.New("not a plain regular file")
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(b)) > maxBytes {
-		return nil, errors.New("file too large")
-	}
-	return b, nil
+	return readPlainRegularParts(path, parents, base, maxBytes)
 }
 
 // InUse names the versions GC must keep besides current and previous.
