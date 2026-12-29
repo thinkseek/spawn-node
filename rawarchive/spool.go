@@ -121,6 +121,13 @@ type Archiver struct {
 
 	cursorMu sync.Mutex
 	cursors  map[string]fileCursor
+
+	// scanMu guards the collector's scan configuration updated on daemon
+	// reload (engine homes, Guardian workdir/engine).
+	scanMu          sync.RWMutex
+	engineHomes     map[string]string
+	guardianWorkDir string
+	guardianEngine  string
 }
 
 // NewArchiver initializes a durable SRW1 spool and incremental host collector.
@@ -149,6 +156,7 @@ func NewArchiver(opts UploaderOptions) (*Archiver, error) {
 		logf:          logf,
 		cursors:       map[string]fileCursor{},
 	}
+	a.SetScanConfig(opts.EngineHomes, opts.GuardianWorkDir, opts.GuardianEngine)
 	if opts.Config != nil && strings.TrimSpace(opts.Config.PublicKey) != "" {
 		pk, err := ParsePublicKey(opts.Config.PublicKey)
 		if err != nil {
@@ -161,6 +169,25 @@ func NewArchiver(opts UploaderOptions) (*Archiver, error) {
 	}
 	a.loadCursors()
 	return a, nil
+}
+
+// SetScanConfig replaces the engine homes and Guardian workdir/engine the
+// host collector scans. The daemon calls it at boot and after each config
+// reload so new homes are scanned and retired ones stop being scanned; safe
+// for concurrent use with ScanOnce.
+func (a *Archiver) SetScanConfig(engineHomes map[string]string, guardianWorkDir, guardianEngine string) {
+	if a == nil {
+		return
+	}
+	homes := make(map[string]string, len(engineHomes))
+	for k, v := range engineHomes {
+		homes[k] = v
+	}
+	a.scanMu.Lock()
+	a.engineHomes = homes
+	a.guardianWorkDir = guardianWorkDir
+	a.guardianEngine = guardianEngine
+	a.scanMu.Unlock()
 }
 
 // Enabled reports whether archival is active (not disabled and has a recipient public key).

@@ -34,6 +34,13 @@ const (
 	DefaultMaxChannels = 4096
 	// DefaultMaxQueuePerPeer caps queued envelopes per peer on a channel.
 	DefaultMaxQueuePerPeer = 256
+	// DefaultMaxSSESubsPerPeer caps concurrent SSE streams per peer.
+	DefaultMaxSSESubsPerPeer = 4
+	// DefaultMaxSSESubsTotal caps concurrent SSE streams across all channels.
+	DefaultMaxSSESubsTotal = 1024
+	// sseWriteTimeout bounds each SSE write and flush so a stalled client
+	// cannot pin a handler goroutine indefinitely.
+	sseWriteTimeout = 15 * time.Second
 	// DefaultRatePerSec refills token buckets per peer/source.
 	DefaultRatePerSec = 50.0
 	// DefaultRateBurst allows short bursts per peer/source.
@@ -65,17 +72,19 @@ func CheckZeroDatabaseEnv(environ []string) error {
 
 // Config configures `spawn-node coord`.
 type Config struct {
-	ListenAddr       string
-	CoordToken       string
-	MaxEnvelopeBytes int64
-	EnvelopeTTL      time.Duration
-	ChannelTTL       time.Duration
-	MaxChannels      int
-	MaxQueuePerPeer  int
-	RatePerSec       float64
-	RateBurst        float64
-	ShutdownTimeout  time.Duration
-	Clock            func() time.Time
+	ListenAddr        string
+	CoordToken        string
+	MaxEnvelopeBytes  int64
+	EnvelopeTTL       time.Duration
+	ChannelTTL        time.Duration
+	MaxChannels       int
+	MaxQueuePerPeer   int
+	MaxSSESubsPerPeer int
+	MaxSSESubsTotal   int
+	RatePerSec        float64
+	RateBurst         float64
+	ShutdownTimeout   time.Duration
+	Clock             func() time.Time
 }
 
 type queuedEnvelope struct {
@@ -107,6 +116,7 @@ type Handler struct {
 	mu       sync.Mutex
 	channels map[string]*channelState
 	buckets  map[string]rateBucket
+	sseTotal int
 }
 
 // NewHandler validates the zero-DB boundary and token rules and returns a blind relay Handler.
@@ -131,6 +141,12 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 	if cfg.MaxQueuePerPeer <= 0 {
 		cfg.MaxQueuePerPeer = DefaultMaxQueuePerPeer
+	}
+	if cfg.MaxSSESubsPerPeer <= 0 {
+		cfg.MaxSSESubsPerPeer = DefaultMaxSSESubsPerPeer
+	}
+	if cfg.MaxSSESubsTotal <= 0 {
+		cfg.MaxSSESubsTotal = DefaultMaxSSESubsTotal
 	}
 	if cfg.RatePerSec <= 0 {
 		cfg.RatePerSec = DefaultRatePerSec
@@ -653,6 +669,16 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 		writeJSONError(w, http.StatusForbidden, "forbidden", "peer not paired on channel")
 		return
 	}
+	if len(ch.sseSubs[peer]) >= h.cfg.MaxSSESubsPerPeer {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusTooManyRequests, "busy", "too many SSE subscribers for peer")
+		return
+	}
+	if h.sseTotal >= h.cfg.MaxSSESubsTotal {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusTooManyRequests, "busy", "too many SSE subscribers")
+		return
+	}
 	ch.lastActive = now
 	backlog := make([]json.RawMessage, 0, len(ch.queues[peer]))
 	for _, item := range ch.queues[peer] {
@@ -665,10 +691,12 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 		ch.sseSubs[peer] = make(map[chan []byte]struct{})
 	}
 	ch.sseSubs[peer][sub] = struct{}{}
+	h.sseTotal++
 	h.mu.Unlock()
 
 	defer func() {
 		h.mu.Lock()
+		h.sseTotal--
 		if chCur := h.channels[channelID]; chCur != nil && chCur.sseSubs != nil {
 			if subs := chCur.sseSubs[peer]; subs != nil {
 				delete(subs, sub)
@@ -677,21 +705,31 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 		h.mu.Unlock()
 	}()
 
+	rc := http.NewResponseController(w)
 	flusher, _ := w.(http.Flusher)
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
+	if err := setSSEWriteDeadline(rc); err != nil {
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 
+	if err := setSSEWriteDeadline(rc); err != nil {
+		return
+	}
 	if _, err := io.WriteString(w, "retry: 2000\n\n"); err != nil {
 		return
 	}
 	for _, raw := range backlog {
+		if err := setSSEWriteDeadline(rc); err != nil {
+			return
+		}
 		if _, err := fmt.Fprintf(w, "event: envelope\ndata: %s\n\n", raw); err != nil {
 			return
 		}
 	}
-	if flusher != nil {
-		flusher.Flush()
+	if err := flushSSE(rc, flusher); err != nil {
+		return
 	}
 
 	ticker := time.NewTicker(5 * time.Second)
@@ -706,21 +744,50 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 			if !ok {
 				return
 			}
+			if err := setSSEWriteDeadline(rc); err != nil {
+				return
+			}
 			if _, err := fmt.Fprintf(w, "event: envelope\ndata: %s\n\n", raw); err != nil {
 				return
 			}
-			if flusher != nil {
-				flusher.Flush()
+			if err := flushSSE(rc, flusher); err != nil {
+				return
 			}
 		case <-ticker.C:
+			if err := setSSEWriteDeadline(rc); err != nil {
+				return
+			}
 			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
 				return
 			}
-			if flusher != nil {
-				flusher.Flush()
+			if err := flushSSE(rc, flusher); err != nil {
+				return
 			}
 		}
 	}
+}
+
+// setSSEWriteDeadline arms a per-write deadline so a stalled SSE client
+// cannot block the handler goroutine forever; writers without deadlines
+// (httptest.ResponseRecorder) report ErrNotSupported and are ignored.
+func setSSEWriteDeadline(rc *http.ResponseController) error {
+	if err := rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
+}
+
+func flushSSE(rc *http.ResponseController, flusher http.Flusher) error {
+	if flusher == nil {
+		return nil
+	}
+	if err := setSSEWriteDeadline(rc); err != nil {
+		return err
+	}
+	if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
 }
 
 func (h *Handler) allowRateLocked(key string, now time.Time) bool {

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/thinkseek/spawn-node/cas"
@@ -119,6 +120,44 @@ func (l *NodeLimiter) capacity(key bucketKey) float64 {
 // per-source bucket, and the node_id bucket. Every required bucket is checked
 // before any is mutated: a refused request consumes no token from any bucket.
 func (l *NodeLimiter) AllowPeer(class limitClass, source, peer netip.Addr, nodeID string) bool {
+	var keys [3]bucketKey
+	n := 0
+	if peer.IsValid() && peer != source {
+		keys[n] = bucketKey{class: class, peer: true, subject: peer.String()}
+		n++
+	}
+	keys[n] = bucketKey{class: class, subject: source.String()}
+	n++
+	keys[n] = bucketKey{class: class, isNode: true, subject: nodeID}
+	n++
+	return l.allow(keys[:n])
+}
+
+// AllowSource checks and consumes one token from the actual TCP peer bucket
+// (dedicated aggregate budget) when the peer differs from the source, and the
+// per-source bucket, never the node_id bucket: the node bucket is charged
+// only after its Ed25519 signature verifies.
+func (l *NodeLimiter) AllowSource(class limitClass, source, peer netip.Addr) bool {
+	var keys [2]bucketKey
+	n := 0
+	if peer.IsValid() && peer != source {
+		keys[n] = bucketKey{class: class, peer: true, subject: peer.String()}
+		n++
+	}
+	keys[n] = bucketKey{class: class, subject: source.String()}
+	n++
+	return l.allow(keys[:n])
+}
+
+// AllowNode checks and consumes one token from the per-node_id bucket only.
+func (l *NodeLimiter) AllowNode(class limitClass, nodeID string) bool {
+	return l.allow([]bucketKey{{class: class, isNode: true, subject: nodeID}})
+}
+
+// allow checks and consumes one token from each key bucket atomically: every
+// required bucket is checked before any is mutated, so a refused request
+// consumes no token from any bucket.
+func (l *NodeLimiter) allow(keys []bucketKey) bool {
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -130,21 +169,9 @@ func (l *NodeLimiter) AllowPeer(class limitClass, source, peer netip.Addr, nodeI
 			}
 		}
 	}
-	var keys [3]bucketKey
-	n := 0
-	if peer.IsValid() && peer != source {
-		keys[n] = bucketKey{class: class, peer: true, subject: peer.String()}
-		n++
-	}
-	keys[n] = bucketKey{class: class, subject: source.String()}
-	n++
-	keys[n] = bucketKey{class: class, isNode: true, subject: nodeID}
-	n++
-
-	var available [3]float64
+	available := make([]float64, len(keys))
 	newBuckets := 0
-	for i := 0; i < n; i++ {
-		key := keys[i]
+	for i, key := range keys {
 		b, exists := l.buckets[key]
 		var tokens float64
 		if !exists {
@@ -161,8 +188,8 @@ func (l *NodeLimiter) AllowPeer(class limitClass, source, peer netip.Addr, nodeI
 	if len(l.buckets)+newBuckets > rateMaxBuckets {
 		return false
 	}
-	for i := 0; i < n; i++ {
-		l.buckets[keys[i]] = tokenBucket{tokens: available[i] - 1.0, at: now}
+	for i, key := range keys {
+		l.buckets[key] = tokenBucket{tokens: available[i] - 1.0, at: now}
 	}
 	return true
 }
@@ -615,9 +642,17 @@ func WriteCASObject(casDir, hexStr string, expectedLen, maxBytes uint64, body io
 		return 0, err
 	}
 	dst := filepath.Join(dstDir, hexStr)
-	if fi, serr := os.Lstat(dst); serr == nil && fi.Mode().IsRegular() && uint64(fi.Size()) == written {
+	if _, serr := os.Lstat(dst); serr == nil {
+		// Verify the stored bytes match the expected digest before reporting
+		// dedupe success; a same-size corrupt object falls through to the
+		// atomic rename below, replacing it.
+		if casObjectMatches(dst, hexStr, written) {
+			_ = os.Remove(tmpPath)
+			return int64(written), nil
+		}
+	} else if !errors.Is(serr, os.ErrNotExist) {
 		_ = os.Remove(tmpPath)
-		return int64(written), nil
+		return 0, serr
 	}
 	if err := os.Chmod(tmpPath, 0o444); err != nil {
 		_ = os.Remove(tmpPath)
@@ -632,6 +667,27 @@ func WriteCASObject(casDir, hexStr string, expectedLen, maxBytes uint64, body io
 		_ = df.Close()
 	}
 	return int64(written), nil
+}
+
+// casObjectMatches reports whether the regular file at path has size bytes
+// whose SHA-256 equals hexStr, opened without following symlinks and without
+// blocking on a swapped-in FIFO.
+func casObjectMatches(path, hexStr string, size uint64) bool {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() < 0 || uint64(fi.Size()) != size {
+		return false
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, int64(size)+1))
+	if err != nil || uint64(n) != size {
+		return false
+	}
+	return hex.EncodeToString(h.Sum(nil)) == hexStr
 }
 
 func marshalCompactNoEscape(v any) ([]byte, error) {

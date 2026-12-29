@@ -102,8 +102,19 @@ func (n *Node) reloadLoop(ctx context.Context, reload <-chan struct{}, path stri
 // and the daemon keeps running on the configuration it had. Grants already
 // running keep the limits they started with.
 func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
+	n.reloadOpMu.Lock()
+	defer n.reloadOpMu.Unlock()
+
+	// Snapshot the in-memory generation under reloadMu and release it before
+	// any blocking I/O or probe: Config() (and other readers) must stay
+	// non-blocking while a reload reads the file, stages the jail, probes
+	// engines or waits for Loop.Between.
 	n.reloadMu.Lock()
-	defer n.reloadMu.Unlock()
+	curCfg := n.cfg
+	curCanon := maps.Clone(n.canonHomes)
+	curJailVersion := n.jailVersion
+	n.reloadMu.Unlock()
+
 	next, unknown, err := readConfig(path)
 	if err == nil {
 		var effBudget int64
@@ -120,7 +131,7 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 	if err != nil {
 		return n.reloadFailed(safeReloadError(err))
 	}
-	keys := changedKeys(n.cfg, next)
+	keys := changedKeys(curCfg, next)
 	refused := slices.Clone(unknown)
 	needSpec := false
 	for _, k := range keys {
@@ -147,7 +158,7 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 			EventReloadRefused, gen, joinKeys(refused))
 		return ReloadResult{Event: EventReloadRefused, Generation: gen, Keys: refused}
 	}
-	st := &stagedReload{next: next, jailVersion: n.jailVersion}
+	st := &stagedReload{next: next, jailVersion: curJailVersion}
 	st.homes, st.pins = pinHomes(canonicalHomes(next.AgentEngineHomes))
 	committed := false
 	defer func() {
@@ -161,7 +172,9 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 	if n.unattended != nil && n.rootPaths != nil {
 		b := base
 		if b == nil {
+			n.baseMu.Lock()
 			b = n.base
+			n.baseMu.Unlock()
 		}
 		if n.unattended(b, next) && RootWritesErr(n.disks, append(n.rootPaths(next), n.rootPaths(withHomes(next, st.homes))...)) != nil {
 			return n.reloadFailed(reasonDataOnRoot)
@@ -179,7 +192,7 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 	// configuration's map unchanged (bwrap fixed, a home now on disk)
 	// change what the spec advertises (versions["agent-jail"], the agent
 	// capacities): published again.
-	if !needSpec && (st.jailVersion != n.jailVersion || !maps.Equal(st.homes, n.canonHomes)) {
+	if !needSpec && (st.jailVersion != curJailVersion || !maps.Equal(st.homes, curCanon)) {
 		if base, err = BaseSpec(n.enrolled, next); err != nil {
 			return n.reloadFailed("enrolled spec unreadable")
 		}
@@ -193,14 +206,20 @@ func (n *Node) Reload(ctx context.Context, path string) ReloadResult {
 	}
 	// Validated: commit between two beats. The commit re-checks the spec
 	// against the holds then in force (a sync may have changed them since)
-	// before it changes anything.
+	// before it changes anything; reloadMu is reacquired only around the
+	// commit so readers stay unblocked through the staging above.
 	var refusal string
-	n.Loop.Between(func() { refusal = n.applyReload(st) })
+	n.Loop.Between(func() {
+		n.reloadMu.Lock()
+		defer n.reloadMu.Unlock()
+		if refusal = n.applyReload(st); refusal == "" {
+			n.cfg = st.next
+		}
+	})
 	if refusal != "" {
 		return n.reloadFailed(refusal)
 	}
 	committed = true
-	n.cfg = next
 	gen := n.reloads.generation.Add(1)
 	n.reloads.reloaded.Add(1)
 	n.logf("%s generation=%d keys=%s", EventReloaded, gen, joinKeys(keys))
@@ -324,6 +343,13 @@ func (n *Node) applyReload(st *stagedReload) (refusal string) {
 	}
 	n.noteEngineHomes(next.AgentEngineHomes, st.homes) // committed: retired ones stay hidden
 	n.noteGuardianWorkdir(next)
+	if n.RawArchiver != nil {
+		guardianWorkDir, guardianEngine := "", ""
+		if next.Guardian != nil {
+			guardianWorkDir, guardianEngine = next.Guardian.Workdir, next.Guardian.Engine
+		}
+		n.RawArchiver.SetScanConfig(st.homes, guardianWorkDir, guardianEngine)
+	}
 	if n.Executor != nil {
 		n.Executor.SetGuardianWorkdir(guardianWorkdirOf(next))
 	}

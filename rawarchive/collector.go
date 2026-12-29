@@ -84,6 +84,12 @@ func (a *Archiver) discoverRoots() []scanRoot {
 		roots = append(roots, r)
 	}
 
+	a.scanMu.RLock()
+	engineHomes := a.engineHomes
+	guardianWorkDir := a.guardianWorkDir
+	guardianEngine := a.guardianEngine
+	a.scanMu.RUnlock()
+
 	if !a.opts.SkipDefaultRoots {
 		includeHomes := true
 		if a.opts.Config != nil && a.opts.Config.IncludeUserHomes != nil {
@@ -185,7 +191,7 @@ func (a *Archiver) discoverRoots() []scanRoot {
 		}
 
 		// Configured static engine homes + node root agy-homes + Guardian
-		for key, dir := range a.opts.EngineHomes {
+		for key, dir := range engineHomes {
 			eng := strings.SplitN(key, ":", 2)[0]
 			add(scanRoot{
 				path:         dir,
@@ -206,13 +212,13 @@ func (a *Archiver) discoverRoots() []scanRoot {
 				match:        isAgyTranscript,
 			})
 		}
-		if a.opts.GuardianWorkDir != "" {
-			eng := a.opts.GuardianEngine
+		if guardianWorkDir != "" {
+			eng := guardianEngine
 			if eng == "" {
 				eng = "claude"
 			}
 			add(scanRoot{
-				path:         a.opts.GuardianWorkDir,
+				path:         guardianWorkDir,
 				sourceKind:   "guardian",
 				engine:       eng,
 				artifactKind: "native_transcript",

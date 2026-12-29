@@ -35,6 +35,7 @@ func (n *Node) initRawArchiver(o Options, c *Config, stateDir, cellID string, ca
 	if err != nil {
 		return err
 	}
+	arch.SetScanConfig(canon, guardianWorkDir, guardianEngine)
 	n.RawArchiver = arch
 	return nil
 }

@@ -313,13 +313,15 @@ func (h *NodeGWHandler) route(w http.ResponseWriter, r *http.Request, nowMs uint
 		return ref
 	}
 
-	// Per-source & per-node rate limit.
+	// Per-source peer budget pre-auth; the per-node bucket is charged only
+	// after the Ed25519 signature verifies (an unauthenticated flood naming
+	// another node must never drain that node's bucket).
 	class := limitClassAPI
 	if verb == verbArtifactGet || verb == verbManifest || verb == verbArtifactPut {
 		class = limitClassArtifact
 	}
 	peer, source := sourceAddresses(r)
-	if !h.limiter.AllowPeer(class, source, peer, nodeID) {
+	if !h.limiter.AllowSource(class, source, peer) {
 		return refRateLimited
 	}
 
@@ -545,17 +547,17 @@ func verifyRawEnvelope(env proto.Envelope, pub ed25519.PublicKey, sigRaw []byte)
 	return ed25519.Verify(pub, env.SigningInput(), sigRaw)
 }
 
-func (h *NodeGWHandler) resolveVerifiedNode(ctx context.Context, env proto.Envelope, sigRaw []byte) (ed25519.PublicKey, string, *gwRefusal) {
-	return h.resolveVerifiedNodeChecked(ctx, env, sigRaw, false)
+func (h *NodeGWHandler) resolveVerifiedNode(ctx context.Context, class limitClass, env proto.Envelope, sigRaw []byte) (ed25519.PublicKey, string, *gwRefusal) {
+	return h.resolveVerifiedNodeChecked(ctx, class, env, sigRaw, false)
 }
 
 // resolveVerifiedNodeFresh always consults core /ipc/v1/node/key, ignoring a
 // warm NodeKeyCache, and refuses a revoked node with 403 (artifact routes).
-func (h *NodeGWHandler) resolveVerifiedNodeFresh(ctx context.Context, env proto.Envelope, sigRaw []byte) (ed25519.PublicKey, string, *gwRefusal) {
-	return h.resolveVerifiedNodeChecked(ctx, env, sigRaw, true)
+func (h *NodeGWHandler) resolveVerifiedNodeFresh(ctx context.Context, class limitClass, env proto.Envelope, sigRaw []byte) (ed25519.PublicKey, string, *gwRefusal) {
+	return h.resolveVerifiedNodeChecked(ctx, class, env, sigRaw, true)
 }
 
-func (h *NodeGWHandler) resolveVerifiedNodeChecked(ctx context.Context, env proto.Envelope, sigRaw []byte, fresh bool) (ed25519.PublicKey, string, *gwRefusal) {
+func (h *NodeGWHandler) resolveVerifiedNodeChecked(ctx context.Context, class limitClass, env proto.Envelope, sigRaw []byte, fresh bool) (ed25519.PublicKey, string, *gwRefusal) {
 	if cached, ok := h.keys.Get(env.NodeID); ok {
 		// Verify locally before any fresh core lookup so unauthenticated
 		// bad-signature requests cannot amplify IPC traffic.
@@ -563,6 +565,9 @@ func (h *NodeGWHandler) resolveVerifiedNodeChecked(ctx context.Context, env prot
 			return nil, "", refBadSignature
 		}
 		if !fresh {
+			if !h.limiter.AllowNode(class, env.NodeID) {
+				return nil, "", refRateLimited
+			}
 			return cached.Pub, cached.BootID, nil
 		}
 	}
@@ -611,6 +616,9 @@ func (h *NodeGWHandler) resolveVerifiedNodeChecked(ctx context.Context, env prot
 	boot := ""
 	if ans.BootID != nil {
 		boot = *ans.BootID
+	}
+	if !h.limiter.AllowNode(class, env.NodeID) {
+		return nil, "", refRateLimited
 	}
 	h.keys.Put(env.NodeID, pub, boot)
 	return pub, boot, nil
@@ -696,6 +704,9 @@ func (h *NodeGWHandler) handleEnroll(w http.ResponseWriter, r *http.Request, env
 	if !verifyRawEnvelope(env, pub, sigRaw) {
 		return refBadSignature
 	}
+	if !h.limiter.AllowNode(limitClassAPI, env.NodeID) {
+		return refRateLimited
+	}
 
 	tokSum := sha256.Sum256([]byte(tok.Raw))
 	ipcReq, err := marshalCompactNoEscape(struct {
@@ -772,7 +783,7 @@ func (h *NodeGWHandler) handleBeat(w http.ResponseWriter, r *http.Request, env p
 	env.BodySHA256Hex = proto.SHA256Hex(body)
 
 	// Verify node Ed25519 signature BEFORE committing beat in PG via /ipc/v1/node/beat.
-	pub, _, ref := h.resolveVerifiedNode(r.Context(), env, sigRaw)
+	pub, _, ref := h.resolveVerifiedNode(r.Context(), limitClassAPI, env, sigRaw)
 	if ref != nil {
 		return ref
 	}
@@ -907,7 +918,7 @@ func (h *NodeGWHandler) handleSpec(w http.ResponseWriter, r *http.Request, env p
 	env.BodySHA256Hex = proto.SHA256Hex(body)
 
 	// Verify signature BEFORE calling /ipc/v1/node/spec.
-	pub, _, ref := h.resolveVerifiedNode(r.Context(), env, sigRaw)
+	pub, _, ref := h.resolveVerifiedNode(r.Context(), limitClassAPI, env, sigRaw)
 	if ref != nil {
 		return ref
 	}
@@ -981,7 +992,7 @@ func (h *NodeGWHandler) handleUsageBuckets(w http.ResponseWriter, r *http.Reques
 		return refBadRequest
 	}
 	env.BodySHA256Hex = proto.SHA256Hex(body)
-	pub, _, ref := h.resolveVerifiedNode(r.Context(), env, sigRaw)
+	pub, _, ref := h.resolveVerifiedNode(r.Context(), limitClassAPI, env, sigRaw)
 	if ref != nil {
 		return ref
 	}
@@ -1064,7 +1075,7 @@ func (h *NodeGWHandler) handleAgentEvents(w http.ResponseWriter, r *http.Request
 	env.BodySHA256Hex = proto.SHA256Hex(body)
 
 	// Verify signature BEFORE calling /ipc/v1/node/agent-events.
-	pub, _, ref := h.resolveVerifiedNode(r.Context(), env, sigRaw)
+	pub, _, ref := h.resolveVerifiedNode(r.Context(), limitClassAPI, env, sigRaw)
 	if ref != nil {
 		return ref
 	}
@@ -1169,7 +1180,7 @@ func (h *NodeGWHandler) handleResult(w http.ResponseWriter, r *http.Request, env
 	}
 
 	env.BodySHA256Hex = proto.SHA256Hex(metaLine)
-	_, _, ref := h.resolveVerifiedNode(r.Context(), env, sigRaw)
+	_, _, ref := h.resolveVerifiedNode(r.Context(), limitClassAPI, env, sigRaw)
 	if ref != nil {
 		return ref
 	}
@@ -1266,7 +1277,7 @@ func (h *NodeGWHandler) handleResult(w http.ResponseWriter, r *http.Request, env
 
 func (h *NodeGWHandler) handleArtifactGet(w http.ResponseWriter, r *http.Request, env proto.Envelope, sigRaw []byte, hexStr string, nowMs uint64, rid nodeRid) *gwRefusal {
 	env.BodySHA256Hex = proto.EmptySHA256Hex
-	_, boot, ref := h.resolveVerifiedNodeFresh(r.Context(), env, sigRaw)
+	_, boot, ref := h.resolveVerifiedNodeFresh(r.Context(), limitClassArtifact, env, sigRaw)
 	if ref != nil {
 		return ref
 	}
@@ -1283,7 +1294,7 @@ func (h *NodeGWHandler) handleArtifactGet(w http.ResponseWriter, r *http.Request
 func (h *NodeGWHandler) handleArtifactPut(w http.ResponseWriter, r *http.Request, env proto.Envelope, sigRaw []byte, cl uint64, hexStr string, nowMs uint64, rid nodeRid) *gwRefusal {
 	// For binary artifact uploads, the request signature binds the target content SHA-256 hex.
 	env.BodySHA256Hex = hexStr
-	_, boot, ref := h.resolveVerifiedNodeFresh(r.Context(), env, sigRaw)
+	_, boot, ref := h.resolveVerifiedNodeFresh(r.Context(), limitClassArtifact, env, sigRaw)
 	if ref != nil {
 		return ref
 	}
@@ -1351,7 +1362,7 @@ func (h *NodeGWHandler) handleArtifactPut(w http.ResponseWriter, r *http.Request
 
 func (h *NodeGWHandler) handleManifest(w http.ResponseWriter, r *http.Request, env proto.Envelope, sigRaw []byte, nowMs uint64, rid nodeRid) *gwRefusal {
 	env.BodySHA256Hex = proto.EmptySHA256Hex
-	_, boot, ref := h.resolveVerifiedNodeFresh(r.Context(), env, sigRaw)
+	_, boot, ref := h.resolveVerifiedNodeFresh(r.Context(), limitClassArtifact, env, sigRaw)
 	if ref != nil {
 		return ref
 	}

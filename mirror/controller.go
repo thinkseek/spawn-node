@@ -53,45 +53,42 @@ type Controller struct {
 // MaxWebLockBytes caps a controller web lockfile read (8 MiB).
 const MaxWebLockBytes = 8 << 20
 
-func checkNoSymlinkComponents(root, p string) error {
-	rel, err := filepath.Rel(root, p)
-	if err != nil || rel == "." {
-		return err
-	}
-	cur := root
-	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
-		if seg == "" || seg == "." {
-			continue
-		}
-		cur = filepath.Join(cur, seg)
-		fi, err := os.Lstat(cur)
-		if err != nil {
-			return err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink component %s", cur)
-		}
-	}
-	return nil
-}
-
 // ReadWebLockFile reads web/<name> under dir without following symlinks:
-// no path component may be a symlink, the opened regular file must match
-// its Lstat identity, and it must not exceed MaxWebLockBytes.
+// the root and web directory are opened through os.Root with O_DIRECTORY
+// (rejecting a symlink or non-directory at every step without blocking on a
+// FIFO), the lockfile is opened with O_NOFOLLOW|O_NONBLOCK, the opened
+// regular file must match its Lstat identity, and it must not exceed
+// MaxWebLockBytes.
 func ReadWebLockFile(dir, name string) ([]byte, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
 		return nil, fmt.Errorf("web lockfile name %q", name)
 	}
-	webDir := filepath.Join(dir, "web")
-	if err := checkNoSymlinkComponents(dir, webDir); err != nil {
-		return nil, err
-	}
-	p := filepath.Join(webDir, name)
-	if err := checkNoSymlinkComponents(webDir, p); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	webPath := filepath.Join(dir, "web")
+	webDir, err := openPlainDirInRoot(root, "web", webPath)
+	if err != nil {
+		return nil, err
+	}
+	defer webDir.Close()
+	p := filepath.Join(webPath, name)
+	lfi, err := webDir.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
+		return nil, fmt.Errorf("web lockfile %s is not a plain regular file", p)
+	}
+	// O_NONBLOCK prevents blocking if the entry is swapped to a FIFO after
+	// Lstat; O_NOFOLLOW refuses a symlink swapped in at the final component.
+	f, err := webDir.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENXIO) {
+			return nil, fmt.Errorf("web lockfile %s is not a plain regular file", p)
+		}
 		return nil, err
 	}
 	defer f.Close()
@@ -102,15 +99,12 @@ func ReadWebLockFile(dir, name string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("web lockfile %s is not a regular file", p)
 	}
-	lfi, err := os.Lstat(p)
-	if err != nil {
-		return nil, err
-	}
-	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() || !os.SameFile(fi, lfi) {
-		return nil, fmt.Errorf("web lockfile %s is not a plain regular file", p)
-	}
 	if fi.Size() < 0 || fi.Size() > MaxWebLockBytes {
 		return nil, fmt.Errorf("web lockfile %s exceeds %d bytes", p, MaxWebLockBytes)
+	}
+	lfi2, err := webDir.Lstat(name)
+	if err != nil || lfi2.Mode()&os.ModeSymlink != 0 || !lfi2.Mode().IsRegular() || !os.SameFile(fi, lfi2) || !os.SameFile(lfi, fi) {
+		return nil, fmt.Errorf("web lockfile %s is not a plain regular file", p)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, MaxWebLockBytes+1))
 	if err != nil {
@@ -122,10 +116,48 @@ func ReadWebLockFile(dir, name string) ([]byte, error) {
 	return b, nil
 }
 
+// openPlainDirInRoot opens a single child directory of root without
+// following symlinks (Lstat + O_DIRECTORY open through "name/." + SameFile
+// checks) and without blocking if a FIFO was swapped in.
+func openPlainDirInRoot(root *os.Root, name, display string) (*os.Root, error) {
+	lfi, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("symlink component %s", display)
+	}
+	if !lfi.IsDir() {
+		if lfi.Mode().IsRegular() {
+			// A regular file named web/ has no lockfile inside it.
+			return nil, &os.PathError{Op: "open", Path: display, Err: syscall.ENOTDIR}
+		}
+		return nil, fmt.Errorf("web directory %s is not a plain directory", display)
+	}
+	next, err := root.OpenRoot(name + "/.")
+	if err != nil {
+		if errors.Is(err, syscall.ENOTDIR) {
+			return nil, &os.PathError{Op: "open", Path: display, Err: syscall.ENOTDIR}
+		}
+		return nil, err
+	}
+	nfi, err := next.Stat(".")
+	if err != nil || !nfi.IsDir() || !os.SameFile(lfi, nfi) {
+		next.Close()
+		return nil, fmt.Errorf("symlink component %s", display)
+	}
+	lfi2, err := root.Lstat(name)
+	if err != nil || lfi2.Mode()&os.ModeSymlink != 0 || !lfi2.IsDir() || !os.SameFile(lfi, lfi2) {
+		next.Close()
+		return nil, fmt.Errorf("symlink component %s", display)
+	}
+	return next, nil
+}
+
 func detectWebLock(dir string) (string, string, error) {
 	for _, name := range []string{"package-lock.json", "pnpm-lock.yaml"} {
 		b, err := ReadWebLockFile(dir, name)
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			continue
 		}
 		if err != nil {

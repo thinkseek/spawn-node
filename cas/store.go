@@ -292,7 +292,16 @@ func (s *Store) Path(d Digest) string {
 	if isCleanAbsUnix(s.Root) && isValidDigestLayout(d) && strings.IndexByte(d.Hex, '/') < 0 && strings.IndexByte(d.Hex, '.') < 0 {
 		return s.Root + "/objects/" + d.Algo + "/" + d.Hex[:2] + "/" + d.Hex
 	}
-	return filepath.Join(s.Root, "objects", d.Algo, d.Hex[:2], d.Hex)
+	return filepath.Join(s.Root, "objects", d.Algo, digestShard(d.Hex), d.Hex)
+}
+
+// digestShard returns the two-hex shard directory, never panicking on a
+// short or empty digest hex.
+func digestShard(hexStr string) string {
+	if len(hexStr) < 2 {
+		return hexStr
+	}
+	return hexStr[:2]
 }
 
 func (s *Store) accessPath(ns string, d Digest) string {
@@ -451,6 +460,12 @@ func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, err
 	if err := s.verifyTmpPath(tmpPath); err != nil {
 		return PutResult{}, err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	f, err := openRegularNoFollow(tmpPath)
 	if err != nil {
 		return PutResult{}, err
@@ -483,6 +498,7 @@ func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, err
 		if exErr == nil {
 			closeF()
 			_ = os.Remove(tmpPath)
+			committed = true
 			if terr := s.Touch(ns, want); terr != nil {
 				return PutResult{}, terr
 			}
@@ -522,6 +538,7 @@ func (s *Store) CommitWithStats(ns, tmpPath string, want Digest) (PutResult, err
 	if err := os.Rename(tmpPath, dst); err != nil {
 		return PutResult{}, err
 	}
+	committed = true
 	if err := s.Touch(ns, want); err != nil {
 		return PutResult{}, err
 	}
@@ -542,27 +559,34 @@ func (s *Store) PutWithStats(ns string, r io.Reader, want Digest) (PutResult, er
 	if !isValidName(ns) {
 		return PutResult{}, fmt.Errorf("cas: namespace %q", ns)
 	}
-	if isValidDigestLayout(want) {
-		p := s.Path(want)
-		if verifyNoSymlinkUnderRoot(s.Root, p) == nil {
-			if existing, err := openRegularNoFollow(p); err == nil {
-				size, verr := verifyReader(existing, want)
-				_ = existing.Close()
-				if verr == nil {
-					if err := s.Touch(ns, want); err != nil {
-						return PutResult{}, err
-					}
-					return PutResult{Path: p, Digest: want, Size: size, Deduped: true}, nil
+	if !isValidDigestLayout(want) {
+		return PutResult{}, fmt.Errorf("cas: invalid digest %q", want.String())
+	}
+	p := s.Path(want)
+	if verifyNoSymlinkUnderRoot(s.Root, p) == nil {
+		if existing, err := openRegularNoFollow(p); err == nil {
+			size, verr := verifyReader(existing, want)
+			_ = existing.Close()
+			if verr == nil {
+				if err := s.Touch(ns, want); err != nil {
+					return PutResult{}, err
 				}
-				// Corrupt or wrong-content object: fall through to the
-				// temp-file + atomic rename path that replaces it.
+				return PutResult{Path: p, Digest: want, Size: size, Deduped: true}, nil
 			}
+			// Corrupt or wrong-content object: fall through to the
+			// temp-file + atomic rename path that replaces it.
 		}
 	}
 	f, err := s.TempFile("put-*")
 	if err != nil {
 		return PutResult{}, err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(f.Name())
+		}
+	}()
 	bp := ioBufPool.Get().(*[64 << 10]byte)
 	_, werr := io.CopyBuffer(f, r, bp[:])
 	ioBufPool.Put(bp)
@@ -571,7 +595,11 @@ func (s *Store) PutWithStats(ns string, r io.Reader, want Digest) (PutResult, er
 		_ = os.Remove(f.Name())
 		return PutResult{}, errors.Join(werr, cerr)
 	}
-	return s.CommitWithStats(ns, f.Name(), want)
+	res, cerr2 := s.CommitWithStats(ns, f.Name(), want)
+	if cerr2 == nil {
+		committed = true
+	}
+	return res, cerr2
 }
 
 // PutBytes stores b under its sha256 digest.
