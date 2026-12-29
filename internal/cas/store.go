@@ -690,12 +690,12 @@ func (s *Store) putChunkIndex(fileID Digest, encoded []byte) (string, error) {
 	switch {
 	case err == nil:
 		if size <= ChunkMax {
-			existing, rerr := readAllSized(f, size)
+			existing, rerr := io.ReadAll(io.LimitReader(f, ChunkMax+1))
 			_ = f.Close()
 			if rerr != nil {
 				return "", rerr
 			}
-			if bytes.Equal(existing, encoded) {
+			if len(existing) <= ChunkMax && bytes.Equal(existing, encoded) {
 				return target, nil
 			}
 		} else {
@@ -719,12 +719,34 @@ func (s *Store) putChunkIndex(fileID Digest, encoded []byte) (string, error) {
 }
 
 func (s *Store) stageAndReplace(prefix string, data []byte, fileID Digest, target string) error {
-	f, staged, err := s.tempFile(prefix)
+	if err := checkName("temp prefix", prefix); err != nil {
+		return err
+	}
+	if err := ensurePlainDir(s.TmpDir(), 0o700); err != nil {
+		return err
+	}
+	tmpRoot, err := s.openPlainDir("tmp")
 	if err != nil {
 		return err
 	}
+	defer tmpRoot.Close()
+	pid := strconv.Itoa(os.Getpid())
+	var f *os.File
+	var stagedName string
+	for {
+		n := s.seq.Add(1)
+		stagedName = prefix + "-" + pid + "-" + strconv.FormatUint(n, 10)
+		f, err = tmpRoot.OpenFile(stagedName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return err
+		}
+		break
+	}
 	defer func() {
-		_ = removeMissingOK(staged)
+		_ = tmpRoot.Remove(stagedName)
 	}()
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
@@ -740,7 +762,17 @@ func (s *Store) stageAndReplace(prefix string, data []byte, fileID Digest, targe
 	if _, err := s.chunkIndexShardDir(fileID); err != nil {
 		return err
 	}
-	return os.Rename(staged, target)
+	root, err := s.openPlainDir()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	relTarget, err := filepath.Rel(s.root, target)
+	if err != nil || relTarget == "." || relTarget == ".." ||
+		strings.HasPrefix(relTarget, ".."+string(filepath.Separator)) || filepath.IsAbs(relTarget) {
+		return fmt.Errorf("%w: %s", ErrNotPlain, target)
+	}
+	return root.Rename(filepath.Join("tmp", stagedName), relTarget)
 }
 
 func (s *Store) stageAndPublish(prefix string, data []byte, target string, want *Digest, ensureDir func() error) error {

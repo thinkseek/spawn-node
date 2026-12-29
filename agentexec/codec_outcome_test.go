@@ -12,7 +12,7 @@ import (
 
 func codecDriver() *streamDriver {
 	return &streamDriver{turn: "turn-1", promptID: "3", events: make(chan TurnItemEvent, 16), ctx: context.Background(),
-		receipts: map[string]TurnAck{}, pending: map[string]submission{}}
+		receipts: map[receiptKey]TurnAck{}, pending: map[string]submission{}}
 }
 
 func TestWireCodecOutcomes(t *testing.T) {

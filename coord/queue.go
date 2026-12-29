@@ -1,0 +1,50 @@
+package coord
+
+import "time"
+
+func queuedEnvelopesBytes(q []queuedEnvelope) int64 {
+	var n int64
+	for _, env := range q {
+		n += int64(len(env.raw))
+	}
+	return n
+}
+
+func (h *Handler) releaseOfflineLocked(n int64) {
+	if n <= 0 {
+		return
+	}
+	h.offlineQueuedBytes -= n
+	if h.offlineQueuedBytes < 0 {
+		h.offlineQueuedBytes = 0
+	}
+}
+
+func (h *Handler) expireQueueLocked(ch *channelState, peer string, now time.Time) []queuedEnvelope {
+	before := queuedEnvelopesBytes(ch.queues[peer])
+	kept := expireQueueLocked(ch, peer, now)
+	h.releaseOfflineLocked(before - queuedEnvelopesBytes(kept))
+	return kept
+}
+
+func (h *Handler) deleteChannelLocked(id string) {
+	ch := h.channels[id]
+	if ch == nil {
+		return
+	}
+	for _, q := range ch.queues {
+		h.releaseOfflineLocked(queuedEnvelopesBytes(q))
+	}
+	delete(h.channels, id)
+}
+
+func (h *Handler) sweepLocked(now time.Time) {
+	for id, ch := range h.channels {
+		for peer := range ch.queues {
+			h.expireQueueLocked(ch, peer, now)
+		}
+		if h.channelExpiredLocked(ch, now) {
+			h.deleteChannelLocked(id)
+		}
+	}
+}

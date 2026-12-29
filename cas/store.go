@@ -3,6 +3,7 @@ package cas
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -621,6 +622,78 @@ func (s *Store) PutBytesWithStats(ns string, b []byte) (PutResult, error) {
 	return s.PutWithStats(ns, bytes.NewReader(b), d)
 }
 
+// openPlainDirRoot opens base and walks parts through os.Root, refusing a
+// symlink or non-directory at every component and checking each opened
+// directory is the inode lstat observed. Missing components are created when
+// create is true.
+func openPlainDirRoot(base string, create bool, parts ...string) (*os.Root, error) {
+	fi, err := os.Lstat(base)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return nil, fmt.Errorf("%w: %s", ErrNotPlain, base)
+	}
+	cur, err := os.OpenRoot(base)
+	if err != nil {
+		return nil, err
+	}
+	for i, part := range parts {
+		display := filepath.Join(append([]string{base}, parts[:i+1]...)...)
+		fi, err := cur.Lstat(part)
+		if errors.Is(err, os.ErrNotExist) && create {
+			if merr := cur.Mkdir(part, 0o700); merr != nil && !errors.Is(merr, os.ErrExist) {
+				cur.Close()
+				return nil, merr
+			}
+			fi, err = cur.Lstat(part)
+		}
+		if err != nil {
+			cur.Close()
+			return nil, err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			cur.Close()
+			return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+		}
+		next, err := cur.OpenRoot(part)
+		if err != nil {
+			cur.Close()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+		}
+		nfi, serr := next.Stat(".")
+		if serr != nil || !os.SameFile(fi, nfi) {
+			next.Close()
+			cur.Close()
+			return nil, fmt.Errorf("%w: %s", ErrNotPlain, display)
+		}
+		cur.Close()
+		cur = next
+	}
+	return cur, nil
+}
+
+func createRootTempFile(dir *os.Root, prefix string) (*os.File, string, error) {
+	for range 100 {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return nil, "", err
+		}
+		name := prefix + hex.EncodeToString(rnd[:])
+		f, err := dir.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, name, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", errors.New("cas: could not create temp pin file")
+}
+
 // Pin writes pins/<owner>/<name>: one digest per line (tmp + rename). It
 // never interleaves with a GC pass (see pinMu).
 func (s *Store) Pin(owner, name string, ds []Digest) error {
@@ -636,35 +709,35 @@ func (s *Store) Pin(owner, name string, ds []Digest) error {
 		}
 		b.WriteString(d.String() + "\n")
 	}
-	dir := filepath.Join(s.Root, "pins", owner)
-	if err := verifyNoSymlinkUnderRoot(s.Root, dir); err != nil {
+	dir, err := openPlainDirRoot(s.Root, true, "pins", owner)
+	if err != nil {
 		return err
 	}
-	if err := ensurePlainDir(dir, 0o700); err != nil {
-		return err
-	}
-	target := filepath.Join(dir, name)
-	if err := verifyNoSymlinkUnderRoot(s.Root, target); err != nil {
-		return err
-	}
-	if fi, err := os.Lstat(target); err == nil {
+	defer dir.Close()
+	target := filepath.Join(s.Root, "pins", owner, name)
+	if fi, err := dir.Lstat(name); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			return fmt.Errorf("%w: %s", ErrNotPlain, target)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".pin-*")
+	f, tmpName, err := createRootTempFile(dir, ".pin-")
 	if err != nil {
 		return err
 	}
+	cleanup := func() { _ = dir.Remove(tmpName) }
 	_, werr := f.WriteString(b.String())
 	cerr := f.Close()
 	if werr != nil || cerr != nil {
-		os.Remove(f.Name())
+		cleanup()
 		return errors.Join(werr, cerr)
 	}
-	return os.Rename(f.Name(), target)
+	if err := dir.Rename(tmpName, name); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 // Unpin removes pins/<owner>/<name>; a missing pin is not an error.
@@ -672,11 +745,16 @@ func (s *Store) Unpin(owner, name string) error {
 	if !isValidName(owner) || !isValidName(name) {
 		return fmt.Errorf("cas: pin %q/%q: bad name", owner, name)
 	}
-	target := filepath.Join(s.Root, "pins", owner, name)
-	if err := verifyNoSymlinkUnderRoot(s.Root, target); err != nil {
+	dir, err := openPlainDirRoot(s.Root, false, "pins", owner)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
-	if fi, err := os.Lstat(target); err == nil {
+	defer dir.Close()
+	target := filepath.Join(s.Root, "pins", owner, name)
+	if fi, err := dir.Lstat(name); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			return fmt.Errorf("%w: %s", ErrNotPlain, target)
 		}
@@ -685,7 +763,7 @@ func (s *Store) Unpin(owner, name string) error {
 	} else {
 		return err
 	}
-	err := os.Remove(target)
+	err = dir.Remove(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

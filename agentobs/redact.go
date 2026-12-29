@@ -1075,7 +1075,7 @@ func isPort(afterColon string) bool {
 
 func secretName(name string) bool {
 	upper := strings.ToUpper(name)
-	for _, suffix := range []string{"TOKEN", "SECRET", "KEY", "AUTH", "CREDENTIALS", "COOKIE"} {
+	for _, suffix := range []string{"TOKEN", "SECRET", "KEY", "AUTH", "AUTHORIZATION", "CREDENTIALS", "COOKIE"} {
 		if strings.HasSuffix(upper, suffix) {
 			return true
 		}
@@ -1274,7 +1274,8 @@ func isSensitiveKey(k string) bool {
 	upper := strings.ToUpper(k)
 	return secretName(upper) ||
 		strings.Contains(upper, "DATABASE_URL") ||
-		upper == "AUTHORIZATION"
+		upper == "AUTHORIZATION" ||
+		upper == "PROXY-AUTHORIZATION"
 }
 
 func scrubAny(v any, keyHint string) any {

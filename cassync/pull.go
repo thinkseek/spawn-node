@@ -154,7 +154,18 @@ func (c *Client) storeMetadata(id cas.Digest, raw []byte, kind proto.CASObjectKi
 
 func (c *Client) pullIndexes(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest, sizes map[cas.Digest]uint64) error {
 	fetched := make(map[cas.Digest][]byte)
-	if err := c.pullObjects(ctx, lease, ids, c.store.HasChunkIndex, nil,
+	hasValidIndex := func(id cas.Digest) bool {
+		if !c.store.HasChunkIndex(id) {
+			return false
+		}
+		idx, err := c.store.ReadChunkIndex(id)
+		if err != nil {
+			return false
+		}
+		wantSize, ok := sizes[id]
+		return ok && idx.FileSize == wantSize
+	}
+	if err := c.pullObjects(ctx, lease, ids, hasValidIndex, nil,
 		func(id cas.Digest, raw []byte) error {
 			// Chunk-index wire digests are the named FileID, not the hash
 			// of the encoded index; structural validation happens below.

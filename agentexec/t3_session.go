@@ -341,6 +341,7 @@ type t3WSClient struct {
 	home                                     string
 	bin                                      string
 	mu                                       sync.Mutex
+	closed                                   bool
 	conn                                     *t3WSConn
 	hostPort                                 string
 	token                                    string
@@ -380,6 +381,7 @@ func newT3WSClient(b *ObserveBackend, home, bin string) *t3WSClient {
 func (c *t3WSClient) Close() {
 	c.stopOnce.Do(func() { close(c.stopCh) })
 	c.mu.Lock()
+	c.closed = true
 	conn, st := c.conn, c.shellReadyState
 	c.conn = nil
 	c.mu.Unlock()
@@ -489,6 +491,12 @@ func (c *t3WSClient) requestShellResubscribe(conn *t3WSConn, writer *t3WSWriter,
 	return writer.EnqueueControl(0x1, raw)
 }
 func (c *t3WSClient) ensureConnected(ctx context.Context) (*t3WSConn, chan struct{}, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil, nil, net.ErrClosed
+	}
+	c.mu.Unlock()
 	rt, ok := readT3ServerRuntime(c.home)
 	if !ok {
 		return nil, nil, errors.New("t3 server-runtime.json unavailable")
@@ -502,6 +510,10 @@ func (c *t3WSClient) ensureConnected(ctx context.Context) (*t3WSConn, chan struc
 			return nil, nil, err
 		}
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, nil, net.ErrClosed
+		}
 		if c.dialing {
 			done := c.dialDone
 			c.mu.Unlock()
@@ -538,26 +550,46 @@ func (c *t3WSClient) ensureConnected(ctx context.Context) (*t3WSConn, chan struc
 			writer := newT3WSWriter(conn, t3WSCtrlQueueSize, t3WSAckQueueSize)
 			conn.writer = writer
 			conn.lastPong.Store(t3NowFn().UnixNano())
+			c.mu.Lock()
+			if c.closed {
+				c.dialing = false
+				if c.dialDone == done {
+					c.dialDone = nil
+				}
+				c.mu.Unlock()
+				writer.Stop()
+				conn.Close()
+				close(done)
+				return nil, nil, net.ErrClosed
+			}
 			state := &t3ShellReadyState{ch: make(chan struct{})}
 			shellID := strconv.FormatUint(c.reqSeq.Add(1), 10)
-			c.mu.Lock()
 			gen := c.gen + 1
 			c.gen, conn.gen = gen, gen
 			c.conn, c.hostPort, c.token = conn, hostPort, tok
 			c.shellReqID, c.shellReady, c.shellReadyState = shellID, state.ch, state
 			c.connectAt, c.nextDialAt = t3NowFn(), time.Time{}
 			raw, merr := c.shellSubscribeFrame(shellID, c.shellPayloadLocked())
-			c.mu.Unlock()
 			if merr == nil {
 				writer.Start()
 				go c.readLoop(conn, shellID, state.ch, gen)
+			}
+			c.mu.Unlock()
+			if merr == nil {
 				merr = writer.EnqueueRequest(ctx, raw)
 			}
 			if merr == nil {
 				c.mu.Lock()
 				c.dialing, c.dialDone = false, nil
+				closed := c.closed || c.conn != conn
 				c.mu.Unlock()
 				close(done)
+				if closed {
+					writer.Stop()
+					conn.Close()
+					state.close()
+					return nil, nil, net.ErrClosed
+				}
 				c.resubscribeThreadSubsOnConn(conn, gen)
 				c.startSupervisor()
 				return conn, state.ch, nil
@@ -574,6 +606,11 @@ func (c *t3WSClient) ensureConnected(ctx context.Context) (*t3WSConn, chan struc
 		}
 		if c.conn != nil && c.conn.gen == c.gen && c.token == tok {
 			c.conn = nil
+		}
+		if c.closed {
+			c.mu.Unlock()
+			close(done)
+			return nil, nil, net.ErrClosed
 		}
 		c.scheduleRetryLocked()
 		c.mu.Unlock()
@@ -623,6 +660,10 @@ func (c *t3WSClient) supervisorLoop() {
 				break
 			}
 			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				return
+			}
 			if c.conn == nil && !c.nextDialAt.After(t3NowFn()) {
 				c.scheduleRetryLocked()
 			}
