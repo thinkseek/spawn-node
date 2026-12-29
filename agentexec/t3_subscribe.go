@@ -196,11 +196,11 @@ func (c *t3WSClient) handleThreadChunk(reqID string, conn *t3WSConn, f t3RPCFram
 		return ok
 	}
 	if f.Tag == "Chunk" {
-		if c.applyThreadChunks(sub, f.Values) == nil && conn.writer != nil {
+		if c.applyThreadChunks(sub, reqID, conn.gen, f.Values) == nil && conn.writer != nil {
 			_ = conn.writer.EnqueueAck(reqID)
 		}
 		c.mu.Lock()
-		need := sub.needsResync && !sub.resyncing && sub.want && sub.reqID == reqID
+		need := sub.needsResync && !sub.resyncing && sub.want && sub.reqID == reqID && sub.connGen == conn.gen
 		if need {
 			sub.resyncing = true
 		}
@@ -211,7 +211,7 @@ func (c *t3WSClient) handleThreadChunk(reqID string, conn *t3WSConn, f t3RPCFram
 		}
 	} else if f.Tag == "Exit" {
 		c.mu.Lock()
-		if sub.reqID == reqID {
+		if sub.reqID == reqID && sub.connGen == conn.gen {
 			delete(c.threadReqIndex, reqID)
 			sub.reqID, sub.ready, sub.dirty = "", false, true
 			sub.notifyLocked()
@@ -220,10 +220,10 @@ func (c *t3WSClient) handleThreadChunk(reqID string, conn *t3WSConn, f t3RPCFram
 	}
 	return true
 }
-func (c *t3WSClient) applyThreadChunks(sub *t3ThreadSub, values []json.RawMessage) error {
+func (c *t3WSClient) applyThreadChunks(sub *t3ThreadSub, reqID string, connGen uint64, values []json.RawMessage) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if sub == nil || !sub.want || sub.needsResync || sub.resyncing {
+	if sub == nil || !sub.want || sub.needsResync || sub.resyncing || sub.reqID != reqID || sub.connGen != connGen {
 		return nil
 	}
 	resp, changed := sub.resp, false

@@ -349,11 +349,54 @@ func (h *EdgeHandler) Cache() *Cache { return h.cache }
 // StreamHub returns the upstream NDJSON -> SSE fan-out hub.
 func (h *EdgeHandler) StreamHub() *StreamHub { return h.stream }
 
+type writeDeadlineWriter struct {
+	http.ResponseWriter
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+// withWriteDeadline wraps w so every body write refreshes an idle write
+// deadline instead of using one absolute request-start deadline that would
+// abort slow-but-progressing uploads/downloads or long upstream waits.
+func withWriteDeadline(w http.ResponseWriter, timeout time.Duration) http.ResponseWriter {
+	if timeout <= 0 {
+		timeout = edgeWriteTimeout
+	}
+	if _, ok := w.(*writeDeadlineWriter); ok {
+		return w
+	}
+	return &writeDeadlineWriter{
+		ResponseWriter: w,
+		rc:             http.NewResponseController(w),
+		timeout:        timeout,
+	}
+}
+
+func (w *writeDeadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *writeDeadlineWriter) refresh() {
+	_ = w.rc.SetWriteDeadline(time.Now().Add(w.timeout))
+}
+
+func (w *writeDeadlineWriter) Write(p []byte) (int, error) {
+	w.refresh()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *writeDeadlineWriter) Flush() {
+	w.refresh()
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+		return
+	}
+	_ = w.rc.Flush()
+}
+
 // ServeHTTP dispatches `/api/stream`, `/api/*`, and optional static web assets.
 func (h *EdgeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if path != "/api/stream" {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(edgeWriteTimeout))
+		w = withWriteDeadline(w, edgeWriteTimeout)
 	}
 	if path == "/api/stream" || strings.HasPrefix(path, "/api/") {
 		if !h.authorizeAPIRequest(w, r) {
@@ -720,6 +763,7 @@ func (h *EdgeHandler) storeStaticETag(path string, ent staticETagEntry) {
 }
 
 func (h *EdgeHandler) serveStaticFile(w http.ResponseWriter, r *http.Request, resolvedPath, rel string) {
+	w = withWriteDeadline(w, edgeWriteTimeout)
 	f, err := os.Open(resolvedPath)
 	if err != nil {
 		writeJSONError(w, http.StatusNotFound, "not_found", "not found")

@@ -141,6 +141,7 @@ type StreamHub struct {
 	lastRecorded  int64
 	subscribers   map[*sseSubscriber]struct{}
 	closed        bool
+	droppedEvents uint64
 	shutdownCh    chan struct{}
 	shutdownOnce  sync.Once
 
@@ -180,6 +181,14 @@ func NewStreamHubWithMaxBytes(transport *http.Transport, cache *Cache, maxRingBy
 		subscribers:       make(map[*sseSubscriber]struct{}),
 		shutdownCh:        make(chan struct{}),
 	}
+}
+
+// DroppedEvents returns the count of upstream events dropped for unsafe
+// control characters in their event name.
+func (h *StreamHub) DroppedEvents() uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.droppedEvents
 }
 
 // QueuedBytes returns the aggregate bytes currently queued across all SSE subscribers.
@@ -355,8 +364,24 @@ func (h *StreamHub) IngestMessage(msg upstreamMsg) {
 		// have actually been consumed (event, resync, or empty-replay ready).
 
 	case "event":
-		if !proto.ValidEventName(msg.EventName) {
+		if hasEventNameControlChar(msg.EventName) {
+			h.mu.Lock()
+			if msg.ID > h.latestID {
+				h.latestID = msg.ID
+			}
+			if msg.ID >= h.cursorID {
+				h.cursorID = msg.ID
+				h.cursorTsMs = msg.RecordedAtMs
+			}
+			if msg.RecordedAtMs > h.lastRecorded {
+				h.lastRecorded = msg.RecordedAtMs
+			}
+			h.droppedEvents++
+			h.mu.Unlock()
 			return
+		}
+		if !proto.ValidEventName(msg.EventName) {
+			msg.EventName = "message"
 		}
 		if h.cache != nil {
 			h.cache.Invalidate()
@@ -910,6 +935,15 @@ func parseSSECursor(lastEventID, rawQuery string) (int64, bool, error) {
 		return 0, false, fmt.Errorf("bad request: invalid stream cursor %q", *chosen)
 	}
 	return n, true, nil
+}
+
+func hasEventNameControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func formatSSEEvent(msg upstreamMsg) []byte {

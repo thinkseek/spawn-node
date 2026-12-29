@@ -197,6 +197,11 @@ type pendingApproval struct {
 
 // The loop exclusively owns the turn, FIFO and engine request ids. In
 // particular a stale steer can never be applied to a queued successor.
+type receiptKey struct {
+	kind  string
+	msgID string
+}
+
 type streamDriver struct {
 	Spec
 	ctx             context.Context
@@ -212,7 +217,7 @@ type streamDriver struct {
 	seq, requestID  uint64
 	promptID        string
 	queue           []string
-	receipts        map[string]TurnAck
+	receipts        map[receiptKey]TurnAck
 	pending         map[string]submission
 	approvals       map[string]*pendingApproval
 	approvalOrder   []string
@@ -236,7 +241,7 @@ func (d *streamDriver) Start(ctx context.Context, s Spec) error {
 	}
 	*d = streamDriver{
 		Spec: s, codec: codec, events: make(chan TurnItemEvent, 32), commands: make(chan submission),
-		done: make(chan struct{}), receipts: make(map[string]TurnAck), pending: make(map[string]submission),
+		done: make(chan struct{}), receipts: make(map[receiptKey]TurnAck), pending: make(map[string]submission),
 		approvals: make(map[string]*pendingApproval), approvalHistory: make(map[string]approvalState),
 	}
 	d.ctx, d.cancel = context.WithCancel(ctx)
@@ -324,7 +329,7 @@ func (d *streamDriver) ack(c submission, disposition, reason string) {
 		if len(d.receipts) >= 1024 {
 			clear(d.receipts)
 		}
-		d.receipts[c.MsgID] = a
+		d.receipts[receiptKey{kind: c.Type, msgID: c.MsgID}] = a
 	}
 	c.reply <- a
 }
@@ -542,7 +547,7 @@ func (d *streamDriver) command(c submission) error {
 		c.MsgID = d.turn
 	}
 	if c.MsgID != "" {
-		if a, ok := d.receipts[c.MsgID]; ok {
+		if a, ok := d.receipts[receiptKey{kind: c.Type, msgID: c.MsgID}]; ok {
 			c.reply <- a
 			return nil
 		}

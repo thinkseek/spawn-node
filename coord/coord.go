@@ -21,6 +21,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/thinkseek/spawn-node/proto"
 )
 
 const (
@@ -42,6 +44,10 @@ const (
 	MaxSubscriberQueueBytes int64 = 4 * 1024 * 1024
 	// MaxHubQueuedBytes caps aggregate queued SSE frame bytes across all subscribers (32 MiB).
 	MaxHubQueuedBytes int64 = 32 * 1024 * 1024
+	// MaxOfflineQueuedBytes caps aggregate queued offline envelope bytes across all channels (32 MiB).
+	MaxOfflineQueuedBytes int64 = 32 * 1024 * 1024
+	// DefaultMaxQueuedPeersPerChannel caps distinct per-peer offline queues on one channel.
+	DefaultMaxQueuedPeersPerChannel = 2
 	// sseWriteTimeout bounds each SSE write and flush so a stalled client
 	// cannot pin a handler goroutine indefinitely.
 	sseWriteTimeout = 15 * time.Second
@@ -82,21 +88,23 @@ func CheckZeroDatabaseEnv(environ []string) error {
 
 // Config configures `spawn-node coord`.
 type Config struct {
-	ListenAddr              string
-	CoordToken              string
-	MaxEnvelopeBytes        int64
-	EnvelopeTTL             time.Duration
-	ChannelTTL              time.Duration
-	MaxChannels             int
-	MaxQueuePerPeer         int
-	MaxSSESubsPerPeer       int
-	MaxSSESubsTotal         int
-	MaxSubscriberQueueBytes int64
-	MaxHubQueuedBytes       int64
-	RatePerSec              float64
-	RateBurst               float64
-	ShutdownTimeout         time.Duration
-	Clock                   func() time.Time
+	ListenAddr               string
+	CoordToken               string
+	MaxEnvelopeBytes         int64
+	EnvelopeTTL              time.Duration
+	ChannelTTL               time.Duration
+	MaxChannels              int
+	MaxQueuePerPeer          int
+	MaxSSESubsPerPeer        int
+	MaxSSESubsTotal          int
+	MaxSubscriberQueueBytes  int64
+	MaxHubQueuedBytes        int64
+	MaxOfflineQueuedBytes    int64
+	MaxQueuedPeersPerChannel int
+	RatePerSec               float64
+	RateBurst                float64
+	ShutdownTimeout          time.Duration
+	Clock                    func() time.Time
 }
 
 type queuedEnvelope struct {
@@ -131,15 +139,17 @@ type Handler struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
 
-	mu                sync.Mutex
-	closed            bool
-	channels          map[string]*channelState
-	buckets           map[string]rateBucket
-	lastPrune         time.Time
-	sseTotal          int
-	sseQueuedBytes    int64
-	maxSubQueueBytes  int64
-	maxHubQueuedBytes int64
+	mu                    sync.Mutex
+	closed                bool
+	channels              map[string]*channelState
+	buckets               map[string]rateBucket
+	lastPrune             time.Time
+	sseTotal              int
+	sseQueuedBytes        int64
+	offlineQueuedBytes    int64
+	maxSubQueueBytes      int64
+	maxHubQueuedBytes     int64
+	maxOfflineQueuedBytes int64
 }
 
 // NewHandler validates the zero-DB boundary and token rules and returns a blind relay Handler.
@@ -177,6 +187,12 @@ func NewHandler(cfg Config) (*Handler, error) {
 	if cfg.MaxHubQueuedBytes <= 0 {
 		cfg.MaxHubQueuedBytes = MaxHubQueuedBytes
 	}
+	if cfg.MaxOfflineQueuedBytes <= 0 {
+		cfg.MaxOfflineQueuedBytes = MaxOfflineQueuedBytes
+	}
+	if cfg.MaxQueuedPeersPerChannel <= 0 {
+		cfg.MaxQueuedPeersPerChannel = DefaultMaxQueuedPeersPerChannel
+	}
 	if cfg.RatePerSec <= 0 {
 		cfg.RatePerSec = DefaultRatePerSec
 	}
@@ -188,13 +204,14 @@ func NewHandler(cfg Config) (*Handler, error) {
 		clk = time.Now
 	}
 	h := &Handler{
-		cfg:               cfg,
-		clock:             clk,
-		stopCh:            make(chan struct{}),
-		channels:          make(map[string]*channelState),
-		buckets:           make(map[string]rateBucket),
-		maxSubQueueBytes:  cfg.MaxSubscriberQueueBytes,
-		maxHubQueuedBytes: cfg.MaxHubQueuedBytes,
+		cfg:                   cfg,
+		clock:                 clk,
+		stopCh:                make(chan struct{}),
+		channels:              make(map[string]*channelState),
+		buckets:               make(map[string]rateBucket),
+		maxSubQueueBytes:      cfg.MaxSubscriberQueueBytes,
+		maxHubQueuedBytes:     cfg.MaxHubQueuedBytes,
+		maxOfflineQueuedBytes: cfg.MaxOfflineQueuedBytes,
 	}
 	go h.sweepLoop()
 	return h, nil
@@ -281,17 +298,6 @@ func (h *Handler) channelExpiredLocked(ch *channelState, now time.Time) bool {
 		}
 	}
 	return now.Sub(ch.lastActive) >= h.cfg.ChannelTTL
-}
-
-func (h *Handler) sweepLocked(now time.Time) {
-	for id, ch := range h.channels {
-		for peer := range ch.queues {
-			expireQueueLocked(ch, peer, now)
-		}
-		if h.channelExpiredLocked(ch, now) {
-			delete(h.channels, id)
-		}
-	}
 }
 
 func validateToken(token string) error {
@@ -418,7 +424,7 @@ func (h *Handler) handlePair(w http.ResponseWriter, r *http.Request, channelID s
 
 	ch, exists := h.channels[channelID]
 	if exists && h.channelExpiredLocked(ch, now) {
-		delete(h.channels, channelID)
+		h.deleteChannelLocked(channelID)
 		exists = false
 	}
 	if !exists {
@@ -468,6 +474,10 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID s
 		writeJSONError(w, status, code, msg)
 		return
 	}
+	if err := proto.ValidateJSON(raw); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "malformed envelope JSON")
+		return
+	}
 
 	// Inspect ONLY cleartext routing metadata. Never decrypt or touch ciphertext plaintext.
 	var meta struct {
@@ -504,11 +514,7 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID s
 			writeJSONError(w, http.StatusBadRequest, "bad_request", "missing at_ms")
 			return
 		}
-		skew := now.UnixMilli() - *meta.AtMs
-		if skew < 0 {
-			skew = -skew
-		}
-		if skew > MaxClockSkewMs {
+		if clockSkewExceeded(*meta.AtMs, now.UnixMilli()) {
 			writeJSONError(w, http.StatusConflict, "clock_skew", "envelope timestamp outside ±120s window")
 			return
 		}
@@ -526,7 +532,7 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID s
 	h.mu.Lock()
 	ch, exists := h.channels[channelID]
 	if exists && h.channelExpiredLocked(ch, now) {
-		delete(h.channels, channelID)
+		h.deleteChannelLocked(channelID)
 		exists = false
 	}
 	if !exists {
@@ -556,15 +562,28 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID s
 			}
 		}
 	}
-	q := expireQueueLocked(ch, meta.To, now)
+	q := h.expireQueueLocked(ch, meta.To, now)
 	if !deliveredSSE {
 		if len(q) >= h.cfg.MaxQueuePerPeer {
 			h.mu.Unlock()
 			writeJSONError(w, http.StatusTooManyRequests, "queue_full", "recipient queue full")
 			return
 		}
+		if _, queued := ch.queues[meta.To]; !queued && len(ch.queues) >= h.cfg.MaxQueuedPeersPerChannel {
+			h.mu.Unlock()
+			writeJSONError(w, http.StatusTooManyRequests, "queue_full", "channel queued peer limit reached")
+			return
+		}
+		n := int64(len(rawCopy))
+		if h.offlineQueuedBytes+n > h.maxOfflineQueuedBytes ||
+			h.sseQueuedBytes+h.offlineQueuedBytes+n > h.maxHubQueuedBytes {
+			h.mu.Unlock()
+			writeJSONError(w, http.StatusTooManyRequests, "queue_full", "offline queue byte budget exceeded")
+			return
+		}
 		q = append(q, queuedEnvelope{raw: json.RawMessage(rawCopy), expiresAt: expiresAt})
 		ch.queues[meta.To] = q
+		h.offlineQueuedBytes += n
 	}
 	ch.lastActive = now
 
@@ -631,7 +650,7 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 		}
 		ch, exists := h.channels[channelID]
 		if exists && h.channelExpiredLocked(ch, now) {
-			delete(h.channels, channelID)
+			h.deleteChannelLocked(channelID)
 			exists = false
 		}
 		if !exists {
@@ -645,12 +664,13 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 			return
 		}
 		ch.lastActive = now
-		q := expireQueueLocked(ch, peer, now)
+		q := h.expireQueueLocked(ch, peer, now)
 		if len(q) > 0 {
 			out := make([]json.RawMessage, 0, len(q))
 			for _, item := range q {
 				out = append(out, item.raw)
 			}
+			h.releaseOfflineLocked(queuedEnvelopesBytes(q))
 			delete(ch.queues, peer)
 			h.mu.Unlock()
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -734,7 +754,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 	}
 	ch, exists := h.channels[channelID]
 	if exists && h.channelExpiredLocked(ch, now) {
-		delete(h.channels, channelID)
+		h.deleteChannelLocked(channelID)
 		exists = false
 	}
 	if !exists {
@@ -758,11 +778,12 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 		return
 	}
 	ch.lastActive = now
-	q := expireQueueLocked(ch, peer, now)
+	q := h.expireQueueLocked(ch, peer, now)
 	backlog := make([]json.RawMessage, 0, len(q))
 	for _, item := range q {
 		backlog = append(backlog, item.raw)
 	}
+	h.releaseOfflineLocked(queuedEnvelopesBytes(q))
 	delete(ch.queues, peer)
 
 	sub := &sseSubscriber{ch: make(chan []byte, h.cfg.MaxQueuePerPeer)}
@@ -1018,6 +1039,15 @@ func readBoundedBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]
 		return nil, http.StatusBadRequest, "bad_request", "empty request body"
 	}
 	return body, 0, "", ""
+}
+
+// clockSkewExceeded reports whether atMs lies outside nowMs ± MaxClockSkewMs
+// without signed subtraction or negation overflow (including math.MinInt64).
+func clockSkewExceeded(atMs, nowMs int64) bool {
+	if atMs >= nowMs {
+		return uint64(atMs)-uint64(nowMs) > uint64(MaxClockSkewMs)
+	}
+	return uint64(nowMs)-uint64(atMs) > uint64(MaxClockSkewMs)
 }
 
 func isLowerHex64(s string) bool {

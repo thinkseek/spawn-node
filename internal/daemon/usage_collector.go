@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -425,27 +424,75 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 		return int64(n), changed
 	}
 	chunk := buf[:n]
+	if len(chunk) == 0 {
+		return 0, changed
+	}
 	end := bytes.LastIndexByte(chunk, '\n')
 	if end < 0 {
-		return int64(n), changed
+		if len(chunk) >= agentobs.MaxUsageLineBytes {
+			// Oversized line with no newline yet in this read: skip whole
+			// through its terminating newline (or EOF) so it never stalls
+			// the pass budget indefinitely.
+			remaining := fi.Size() - mark.Offset
+			skipped := int64(len(chunk))
+			if remaining > skipped {
+				skipBuf := make([]byte, 64*1024)
+				for skipped < remaining {
+					want := min(int64(len(skipBuf)), remaining-skipped)
+					got, serr := f.Read(skipBuf[:want])
+					if got > 0 {
+						if idx := bytes.IndexByte(skipBuf[:got], '\n'); idx >= 0 {
+							skipped += int64(idx) + 1
+							break
+						}
+						skipped += int64(got)
+					}
+					if serr != nil {
+						if errors.Is(serr, io.EOF) {
+							break
+						}
+						return skipped, changed
+					}
+					if got == 0 {
+						break
+					}
+				}
+			}
+			mark.Offset += skipped
+			mark.LineIdx++
+			mark.Size = fi.Size()
+			mark.ModTime = fi.ModTime().UnixNano()
+			u.state.Files[c.path] = mark
+			return skipped, true
+		}
+		// Partial line (waiting for its '\n') or a budget-truncated read:
+		// leave the offset untouched and spend no pass budget.
+		return 0, changed
 	}
-	sc := bufio.NewScanner(bytes.NewReader(chunk[:end+1]))
-	sc.Buffer(make([]byte, 0, 64*1024), agentobs.MaxUsageLineBytes)
+	lineEnd := end + 1
 	claudeMax := map[string]agentobs.UsageLine{}
 	model := mark.Model
 	lineIdx := mark.LineIdx
-	for sc.Scan() {
+	for pos := 0; pos < lineEnd; {
+		nl := bytes.IndexByte(chunk[pos:lineEnd], '\n')
+		if nl < 0 {
+			break
+		}
+		line := chunk[pos : pos+nl]
+		pos += nl + 1
 		lineIdx++
-		line := sc.Text()
+		if len(line) > agentobs.MaxUsageLineBytes {
+			continue
+		}
 		switch c.source {
 		case "claude", "t3":
-			if ul, ok := agentobs.ClaudeUsage(line); ok {
+			if ul, ok := agentobs.ClaudeUsage(string(line)); ok {
 				if prev, exists := claudeMax[ul.MessageID]; !exists || ul.OutputTokens >= prev.OutputTokens {
 					claudeMax[ul.MessageID] = ul
 				}
 			}
 		case "codex":
-			nextModel, ul, ok := agentobs.CodexUsageLine([]byte(line), model)
+			nextModel, ul, ok := agentobs.CodexUsageLine(line, model)
 			if nextModel != "" {
 				model = nextModel
 			}
@@ -453,7 +500,7 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 				u.addBucket(&mark, c.source, ul)
 			}
 		case "agy":
-			if ul, ok := agentobs.AgyUsageLine([]byte(line)); ok {
+			if ul, ok := agentobs.AgyUsageLine(line); ok {
 				u.addBucket(&mark, c.source, ul)
 			}
 		}
@@ -461,13 +508,13 @@ func (u *usageCollector) scanFile(c usageCandidate, fi os.FileInfo, budget int64
 	for _, ul := range claudeMax {
 		u.addBucket(&mark, c.source, ul)
 	}
-	mark.Offset += int64(end) + 1
+	mark.Offset += int64(lineEnd)
 	mark.Size = fi.Size()
 	mark.ModTime = fi.ModTime().UnixNano()
 	mark.Model = model
 	mark.LineIdx = lineIdx
 	u.state.Files[c.path] = mark
-	return int64(end) + 1, true
+	return int64(lineEnd), true
 }
 
 // maxUsageCount is the largest integer accepted by proto.NodeUsagePush.Validate (< 2^53).
@@ -647,6 +694,25 @@ func (u *usageCollector) upload(ctx context.Context, nowMs int64) error {
 	return flush()
 }
 
+func clampUsageCount(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	if v > maxUsageCount {
+		return maxUsageCount
+	}
+	return v
+}
+
+func clampUsageBucketVal(v usageBucketVal) usageBucketVal {
+	v.Messages = clampUsageCount(v.Messages)
+	v.InputTokens = clampUsageCount(v.InputTokens)
+	v.OutputTokens = clampUsageCount(v.OutputTokens)
+	v.CacheWriteTokens = clampUsageCount(v.CacheWriteTokens)
+	v.CacheReadTokens = clampUsageCount(v.CacheReadTokens)
+	return v
+}
+
 func (u *usageCollector) loadState() {
 	raw, err := os.ReadFile(u.statePath)
 	if err != nil {
@@ -655,9 +721,18 @@ func (u *usageCollector) loadState() {
 	var st usageCollectorState
 	if json.Unmarshal(raw, &st) == nil {
 		if st.Files != nil {
+			for path, mark := range st.Files {
+				for rawKey, contrib := range mark.Contrib {
+					mark.Contrib[rawKey] = clampUsageBucketVal(contrib)
+				}
+				st.Files[path] = mark
+			}
 			u.state.Files = st.Files
 		}
 		if st.Buckets != nil {
+			for rawKey, bucket := range st.Buckets {
+				st.Buckets[rawKey] = clampUsageBucketVal(bucket)
+			}
 			u.state.Buckets = st.Buckets
 		}
 	}

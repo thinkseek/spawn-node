@@ -470,13 +470,29 @@ func ResolveArtifactPath(casDir, artifactsDir, hexStr string) (string, bool) {
 	return "", false
 }
 
+func openRegularPathNoFollow(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, cas.ErrNotPlain
+		}
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, cas.ErrNotPlain
+	}
+	return f, nil
+}
+
 // ServeArtifactFile serves a regular artifact file with 200, single-Range 206, or 416.
 func ServeArtifactFile(w http.ResponseWriter, r *http.Request, path string) bool {
-	fi, err := os.Lstat(path)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return false
-	}
-	f, err := os.Open(path)
+	f, err := openRegularPathNoFollow(path)
 	if err != nil {
 		return false
 	}
@@ -486,6 +502,7 @@ func ServeArtifactFile(w http.ResponseWriter, r *http.Request, path string) bool
 		return false
 	}
 	size := fstat.Size()
+	w = withWriteDeadline(w, edgeWriteTimeout)
 
 	w.Header().Set("Cache-Control", "no-store, no-transform")
 	w.Header().Set("Accept-Ranges", "bytes")
@@ -689,18 +706,25 @@ func writeCASObject(casRoot, hexStr string, expectedLen, maxBytes uint64, body i
 		return 0, errCASUploadTooLarge
 	}
 
+	root, err := openPlainDirNoFollow(casRoot, false)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
 	tmpRoot, err := openPlainDirNoFollow(casRoot, true, "tmp")
 	if err != nil {
 		return 0, err
 	}
+	defer tmpRoot.Close()
 	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
 	tmpName := fmt.Sprintf("gw-%s-%d-%x.part", hexStr[:12], os.Getpid(), rnd)
-	tmpPath := filepath.Join(casRoot, "tmp", tmpName)
 	f, err := tmpRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
-	_ = tmpRoot.Close()
 	if err != nil {
 		return 0, err
+	}
+	cleanup := func() {
+		_ = tmpRoot.Remove(tmpName)
 	}
 	h := sha256.New()
 	buf := make([]byte, 64*1024)
@@ -712,13 +736,13 @@ func writeCASObject(casRoot, hexStr string, expectedLen, maxBytes uint64, body i
 			written += uint64(n)
 			if written > maxBytes {
 				_ = f.Close()
-				_ = os.Remove(tmpPath)
+				cleanup()
 				return 0, errCASUploadTooLarge
 			}
 			_, _ = h.Write(buf[:n])
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				_ = f.Close()
-				_ = os.Remove(tmpPath)
+				cleanup()
 				return 0, werr
 			}
 		}
@@ -727,63 +751,77 @@ func writeCASObject(casRoot, hexStr string, expectedLen, maxBytes uint64, body i
 		}
 		if rerr != nil {
 			_ = f.Close()
-			_ = os.Remove(tmpPath)
+			cleanup()
 			return 0, rerr
 		}
 	}
 	if written != expectedLen || hex.EncodeToString(h.Sum(nil)) != hexStr {
 		_ = f.Close()
-		_ = os.Remove(tmpPath)
+		cleanup()
 		return 0, errCASDigestMismatch
 	}
-	if err := errors.Join(f.Sync(), f.Close()); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		cleanup()
+		return 0, err
+	}
+	fStat, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		cleanup()
 		return 0, err
 	}
 
 	shard := hexStr[:2]
 	shardRoot, err := openPlainDirNoFollow(casRoot, true, "objects", "sha256", shard)
 	if err != nil {
-		_ = os.Remove(tmpPath)
+		_ = f.Close()
+		cleanup()
 		return 0, err
 	}
-	dstDir := filepath.Join(casRoot, "objects", "sha256", shard)
-	dst := filepath.Join(dstDir, hexStr)
+	defer shardRoot.Close()
+	dst := filepath.Join(casRoot, "objects", "sha256", shard, hexStr)
 	if lfi, lerr := shardRoot.Lstat(hexStr); lerr == nil {
 		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
-			_ = shardRoot.Close()
-			_ = os.Remove(tmpPath)
+			_ = f.Close()
+			cleanup()
 			return 0, fmt.Errorf("%w: %s", cas.ErrNotPlain, dst)
 		}
 		// Verify the stored bytes match the expected digest before reporting
 		// dedupe success; a same-size corrupt object falls through to the
 		// atomic rename below, replacing it.
 		if casObjectMatches(shardRoot, hexStr, hexStr, written) {
-			_ = shardRoot.Close()
-			_ = os.Remove(tmpPath)
+			_ = f.Close()
+			cleanup()
 			return int64(written), nil
 		}
 	} else if !errors.Is(lerr, os.ErrNotExist) {
-		_ = shardRoot.Close()
-		_ = os.Remove(tmpPath)
+		_ = f.Close()
+		cleanup()
 		return 0, lerr
 	}
-	_ = shardRoot.Close()
-	if err := os.Chmod(tmpPath, 0o444); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := f.Chmod(0o444); err != nil {
+		_ = f.Close()
+		cleanup()
 		return 0, err
 	}
-	check, err := openPlainDirNoFollow(casRoot, false, "objects", "sha256", shard)
-	if err != nil {
-		_ = os.Remove(tmpPath)
+	if err := f.Close(); err != nil {
+		cleanup()
 		return 0, err
 	}
-	_ = check.Close()
-	if err := os.Rename(tmpPath, dst); err != nil {
-		_ = os.Remove(tmpPath)
+	if lfi, lerr := tmpRoot.Lstat(tmpName); lerr != nil || lfi.Mode()&os.ModeSymlink != 0 ||
+		!lfi.Mode().IsRegular() || !os.SameFile(fStat, lfi) {
+		cleanup()
+		if lerr != nil {
+			return 0, lerr
+		}
+		return 0, fmt.Errorf("%w: %s", cas.ErrNotPlain, filepath.Join(casRoot, "tmp", tmpName))
+	}
+	if err := root.Rename(filepath.Join("tmp", tmpName), filepath.Join("objects", "sha256", shard, hexStr)); err != nil {
+		cleanup()
 		return 0, err
 	}
-	if df, derr := os.Open(dstDir); derr == nil {
+	if df, derr := shardRoot.Open("."); derr == nil {
 		_ = df.Sync()
 		_ = df.Close()
 	}
