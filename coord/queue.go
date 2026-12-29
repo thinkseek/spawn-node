@@ -47,6 +47,16 @@ func (h *Handler) deleteChannelLocked(id string) {
 	for _, q := range ch.queues {
 		h.releaseOfflineLocked(queuedEnvelopesBytes(q))
 	}
+	for peer, ws := range ch.waiters {
+		for _, wch := range ws {
+			close(wch)
+		}
+		h.waitersTotal -= len(ws)
+		delete(ch.waiters, peer)
+	}
+	if h.waitersTotal < 0 {
+		h.waitersTotal = 0
+	}
 	delete(h.channels, id)
 }
 

@@ -304,9 +304,17 @@ func (c *Client) pullIndexes(ctx context.Context, lease proto.JobEpoch, ids []ca
 		}
 	}
 	if len(absentChunks) > 0 {
-		hubMissing, err := c.missing(ctx, lease, absentChunks)
-		if err != nil {
-			return err
+		hubMissing := make(map[cas.Digest]bool)
+		for batch := range slices.Chunk(absentChunks, proto.MaxCASHaveDigests) {
+			missing, err := c.missing(ctx, lease, batch)
+			if err != nil {
+				return err
+			}
+			for id, miss := range missing {
+				if miss {
+					hubMissing[id] = true
+				}
+			}
 		}
 		if len(hubMissing) > 0 {
 			repaired := false

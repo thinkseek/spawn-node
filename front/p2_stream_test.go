@@ -415,7 +415,9 @@ func TestStreamHubSlowConsumerResyncUsesLastDeliveredID(t *testing.T) {
 		}
 	}
 	frameLen := int64(len(formatSSEEvent(event(11, 1010))))
-	hub.maxSubBytes = frameLen + frameLen/2 // room for one queued frame, not two
+	// Event 11's in-flight bytes stay charged until its write+flush completes,
+	// so the budget must fit the in-flight frame plus one queued frame, not two.
+	hub.maxSubBytes = 2*frameLen + frameLen/2
 	tw := &gateWriter{
 		gateAt:  3, // retry, ready, then the first live event
 		entered: make(chan struct{}),
@@ -443,8 +445,8 @@ func TestStreamHubSlowConsumerResyncUsesLastDeliveredID(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("handler never blocked writing event 11")
 	}
-	// Event 11 was dequeued (bytes released) and its write is blocked: queue
-	// event 12 (fits) and event 13 (exceeds cap, drops the subscriber).
+	// Event 11's write is blocked and its bytes remain charged: queue event 12
+	// (fits) and event 13 (exceeds cap, drops the subscriber).
 	hub.IngestMessage(event(12, 1020))
 	hub.IngestMessage(event(13, 1030))
 	close(tw.release)

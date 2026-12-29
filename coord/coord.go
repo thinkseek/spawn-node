@@ -15,7 +15,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -40,6 +39,10 @@ const (
 	DefaultMaxSSESubsPerPeer = 4
 	// DefaultMaxSSESubsTotal caps concurrent SSE streams across all channels.
 	DefaultMaxSSESubsTotal = 1024
+	// DefaultMaxWaitersPerPeer caps concurrent long-poll /recv waiters per peer.
+	DefaultMaxWaitersPerPeer = 16
+	// DefaultMaxWaitersTotal caps concurrent long-poll /recv waiters across all channels.
+	DefaultMaxWaitersTotal = 1024
 	// MaxSubscriberQueueBytes caps queued SSE frame bytes per subscriber (4 MiB).
 	MaxSubscriberQueueBytes int64 = 4 * 1024 * 1024
 	// MaxHubQueuedBytes caps aggregate queued SSE frame bytes across all subscribers (32 MiB).
@@ -97,6 +100,8 @@ type Config struct {
 	MaxQueuePerPeer          int
 	MaxSSESubsPerPeer        int
 	MaxSSESubsTotal          int
+	MaxWaitersPerPeer        int
+	MaxWaitersTotal          int
 	MaxSubscriberQueueBytes  int64
 	MaxHubQueuedBytes        int64
 	MaxOfflineQueuedBytes    int64
@@ -127,11 +132,6 @@ type sseSubscriber struct {
 	closed      bool
 }
 
-type rateBucket struct {
-	tokens float64
-	at     time.Time
-}
-
 // Handler is a pure-stdlib blind relay for `spawn-e2e-v2` ciphertext envelopes.
 type Handler struct {
 	cfg      Config
@@ -145,6 +145,7 @@ type Handler struct {
 	buckets               map[string]rateBucket
 	lastPrune             time.Time
 	sseTotal              int
+	waitersTotal          int
 	sseQueuedBytes        int64
 	offlineQueuedBytes    int64
 	maxSubQueueBytes      int64
@@ -180,6 +181,12 @@ func NewHandler(cfg Config) (*Handler, error) {
 	}
 	if cfg.MaxSSESubsTotal <= 0 {
 		cfg.MaxSSESubsTotal = DefaultMaxSSESubsTotal
+	}
+	if cfg.MaxWaitersPerPeer <= 0 {
+		cfg.MaxWaitersPerPeer = DefaultMaxWaitersPerPeer
+	}
+	if cfg.MaxWaitersTotal <= 0 {
+		cfg.MaxWaitersTotal = DefaultMaxWaitersTotal
 	}
 	if cfg.MaxSubscriberQueueBytes <= 0 {
 		cfg.MaxSubscriberQueueBytes = MaxSubscriberQueueBytes
@@ -237,6 +244,7 @@ func (h *Handler) Close() {
 			}
 			ch.waiters = nil
 		}
+		h.waitersTotal = 0
 		h.mu.Unlock()
 	})
 }
@@ -421,6 +429,10 @@ func (h *Handler) handlePair(w http.ResponseWriter, r *http.Request, channelID s
 	now := h.clock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if !h.allowRateLocked("pair:src:"+clientIP(r.RemoteAddr), now) {
+		writeJSONError(w, http.StatusTooManyRequests, "rate_limited", "relay rate limit exceeded")
+		return
+	}
 
 	ch, exists := h.channels[channelID]
 	if exists && h.channelExpiredLocked(ch, now) {
@@ -592,6 +604,10 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID s
 		for _, wch := range ws {
 			close(wch)
 		}
+		h.waitersTotal -= len(ws)
+		if h.waitersTotal < 0 {
+			h.waitersTotal = 0
+		}
 		delete(ch.waiters, meta.To)
 	}
 	queuedCount := len(q)
@@ -625,7 +641,17 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 		waitMs = v
 	}
 
-	deadline := h.clock().Add(time.Duration(waitMs) * time.Millisecond)
+	now := h.clock()
+	h.mu.Lock()
+	rateOK := h.allowRateLocked("recv:src:"+clientIP(r.RemoteAddr), now) &&
+		h.allowRateLocked("recv:peer:"+channelID+":"+peer, now)
+	h.mu.Unlock()
+	if !rateOK {
+		writeJSONError(w, http.StatusTooManyRequests, "rate_limited", "relay rate limit exceeded")
+		return
+	}
+
+	deadline := now.Add(time.Duration(waitMs) * time.Millisecond)
 	for {
 		select {
 		case <-h.stopCh:
@@ -691,8 +717,14 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 			})
 			return
 		}
+		if len(ch.waiters[peer]) >= h.cfg.MaxWaitersPerPeer || h.waitersTotal >= h.cfg.MaxWaitersTotal {
+			h.mu.Unlock()
+			writeJSONError(w, http.StatusTooManyRequests, "busy", "too many long-poll waiters")
+			return
+		}
 		wch := make(chan struct{})
 		ch.waiters[peer] = append(ch.waiters[peer], wch)
+		h.waitersTotal++
 		h.mu.Unlock()
 
 		timer := time.NewTimer(rem)
@@ -729,6 +761,9 @@ func (h *Handler) removeWaiter(channelID, peer string, target chan struct{}) {
 	for i, c := range ws {
 		if c == target {
 			ch.waiters[peer] = append(ws[:i], ws[i+1:]...)
+			if h.waitersTotal > 0 {
+				h.waitersTotal--
+			}
 			break
 		}
 	}
@@ -766,6 +801,12 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 	if _, ok := ch.peers[peer]; !ok {
 		h.mu.Unlock()
 		writeJSONError(w, http.StatusForbidden, "forbidden", "peer not paired on channel")
+		return
+	}
+	if !h.allowRateLocked("stream:src:"+clientIP(r.RemoteAddr), now) ||
+		!h.allowRateLocked("stream:peer:"+channelID+":"+peer, now) {
+		h.mu.Unlock()
+		writeJSONError(w, http.StatusTooManyRequests, "rate_limited", "relay rate limit exceeded")
 		return
 	}
 	if len(ch.sseSubs[peer]) >= h.cfg.MaxSSESubsPerPeer {
@@ -843,7 +884,6 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 			if !ok {
 				return
 			}
-			h.releaseSSEQueued(sub, int64(len(raw)))
 			if err := setSSEWriteDeadline(rc); err != nil {
 				return
 			}
@@ -853,6 +893,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 			if err := flushSSE(rc, flusher); err != nil {
 				return
 			}
+			h.releaseSSEQueued(sub, int64(len(raw)))
 		case <-ticker.C:
 			if err := setSSEWriteDeadline(rc); err != nil {
 				return
@@ -994,38 +1035,6 @@ func flushSSE(rc *http.ResponseController, flusher http.Flusher) error {
 	return nil
 }
 
-func (h *Handler) allowRateLocked(key string, now time.Time) bool {
-	if len(h.buckets) >= ratePruneAt && (h.lastPrune.IsZero() || now.Sub(h.lastPrune) >= ratePruneCooldown) {
-		h.lastPrune = now
-		for k, b := range h.buckets {
-			if b.tokens+now.Sub(b.at).Seconds()*h.cfg.RatePerSec >= h.cfg.RateBurst {
-				delete(h.buckets, k)
-			}
-		}
-	}
-	b, ok := h.buckets[key]
-	if !ok && len(h.buckets) >= rateMaxBuckets {
-		return false
-	}
-	tokens := h.cfg.RateBurst
-	if ok {
-		elapsed := now.Sub(b.at).Seconds()
-		if elapsed < 0 {
-			elapsed = 0
-		}
-		tokens = b.tokens + elapsed*h.cfg.RatePerSec
-		if tokens > h.cfg.RateBurst {
-			tokens = h.cfg.RateBurst
-		}
-	}
-	if tokens < 1.0 {
-		h.buckets[key] = rateBucket{tokens: tokens, at: now}
-		return false
-	}
-	h.buckets[key] = rateBucket{tokens: tokens - 1.0, at: now}
-	return true
-}
-
 func readBoundedBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]byte, int, string, string) {
 	if len(r.TransferEncoding) > 0 || len(r.Header.Values("Transfer-Encoding")) > 0 {
 		return nil, http.StatusBadRequest, "bad_request", "Transfer-Encoding is not allowed"
@@ -1087,33 +1096,6 @@ func isStrictB64UNonEmpty(s string) bool {
 	}
 	_, err := strictB64U.DecodeString(s)
 	return err == nil
-}
-
-func clientIP(remoteAddr string) string {
-	host := remoteAddr
-	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		host = h
-	}
-	if addr, err := netip.ParseAddr(strings.TrimSpace(host)); err == nil {
-		return addr.String()
-	}
-	return "127.0.0.1"
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	b, _ := json.Marshal(payload)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store, no-transform")
-	setUnaryWriteDeadline(w)
-	w.WriteHeader(status)
-	_, _ = w.Write(b)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]any{
-		"error": msg,
-		"code":  code,
-	})
 }
 
 // newHTTPServer builds the coord HTTP server: ReadTimeout bounds slow

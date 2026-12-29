@@ -353,8 +353,8 @@ func (a *Archiver) syncFile(rh *os.Root, root scanRoot, fullPath, relSlash strin
 		return 0, false
 	}
 
-	f, ffi, err := openRegularInRoot(rh, relSlash, maxTrackedFile)
-	if err != nil || !os.SameFile(fi, ffi) {
+	f, _, err := openRegularSameInRoot(rh, relSlash, maxTrackedFile, fi)
+	if err != nil {
 		return 0, false
 	}
 	defer f.Close()
