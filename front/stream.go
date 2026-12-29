@@ -741,6 +741,10 @@ func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			lastID = int64(frame.ID)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			h.releaseSubQueued(sub, int64(len(frame.WireBytes)))
 		}
 	}
 	readyJSON, _ := json.Marshal(map[string]any{
@@ -779,7 +783,6 @@ func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			h.releaseSubQueued(sub, int64(len(msg)))
 			if err := writeBytes(msg); err != nil {
 				return
 			}
@@ -789,6 +792,7 @@ func (h *StreamHub) ServeSSE(w http.ResponseWriter, r *http.Request) {
 			if flusher != nil {
 				flusher.Flush()
 			}
+			h.releaseSubQueued(sub, int64(len(msg)))
 		case <-ticker.C:
 			if err := writeString(":\n\n"); err != nil {
 				return
@@ -856,12 +860,37 @@ func (h *StreamHub) attachSubscriberChecked(cursor int64, hasCursor bool) ([]Rin
 
 	sub.minID = c
 	var out []RingEvent
+	var replayBytes int64
 	for i := 0; i < h.ringCount; i++ {
 		ev := h.ring[(h.ringStart+i)%len(h.ring)]
 		if ev.ID > c {
 			out = append(out, ev)
+			replayBytes += int64(len(ev.WireBytes))
 			sub.minID = ev.ID
 		}
+	}
+	if replayBytes > 0 {
+		subLimit := h.maxSubBytes
+		if subLimit <= 0 {
+			subLimit = MaxSubscriberQueueBytes
+		}
+		hubLimit := h.maxHubQueuedBytes
+		if hubLimit <= 0 {
+			hubLimit = MaxHubQueuedBytes
+		}
+		if replayBytes > subLimit || replayBytes > hubLimit {
+			sub.minID = h.latestID
+			return nil, "behind", h.latestID, sub, nil
+		}
+		if h.queuedBytes+replayBytes > hubLimit {
+			h.evictForHubBudgetLocked(sub, replayBytes, hubLimit)
+			if h.queuedBytes+replayBytes > hubLimit {
+				sub.minID = h.latestID
+				return nil, "behind", h.latestID, sub, nil
+			}
+		}
+		sub.queuedBytes.Add(replayBytes)
+		h.queuedBytes += replayBytes
 	}
 	return out, "", h.latestID, sub, nil
 }

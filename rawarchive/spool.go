@@ -477,15 +477,28 @@ func (a *Archiver) reapSpool(now time.Time, entries []os.DirEntry) {
 				isOrphan = !hasMeta
 			}
 		}
+		isMeta := false
 		if !isTmp && !isOrphan {
+			_, isMeta = strings.CutSuffix(name, ".meta.json")
+		}
+		if !isTmp && !isOrphan && !isMeta {
 			continue
 		}
 		p := filepath.Join(a.spoolDir, name)
 		fi, err := os.Lstat(p)
-		if err != nil || !fi.Mode().IsRegular() || now.Sub(fi.ModTime()) < spoolOrphanGrace {
+		if err != nil || now.Sub(fi.ModTime()) < spoolOrphanGrace {
 			continue
 		}
-		if os.Remove(p) == nil {
+		if isMeta {
+			// Regular live metadata pairs with ciphertext and must never be
+			// reaped; only symlinked metadata entries are unsafe leftovers.
+			if fi.Mode()&os.ModeSymlink == 0 {
+				continue
+			}
+		} else if !fi.Mode().IsRegular() {
+			continue
+		}
+		if os.Remove(p) == nil && fi.Mode().IsRegular() {
 			a.subSpoolBytes(fi.Size())
 		}
 	}
@@ -506,12 +519,22 @@ func validateSpoolMeta(raw []byte) error {
 }
 
 func (a *Archiver) uploadSpoolItem(ctx context.Context, metaPath, ctPath string) (remove bool, stop bool) {
-	meta, err := os.ReadFile(metaPath)
-	if err != nil {
-		if os.IsNotExist(err) {
+	mf, _, merr := openRegularAt(metaPath, proto.MaxRawSessionMetaBytes)
+	if merr != nil {
+		if os.IsNotExist(merr) {
 			return true, false
 		}
-		a.logf("rawarchive: unreadable spool metadata %s: %v; dropping", filepath.Base(metaPath), err)
+		if errors.Is(merr, errNotRegular) {
+			a.logf("rawarchive: unsafe spool metadata %s: %v; dropping", filepath.Base(metaPath), merr)
+			return true, false
+		}
+		a.logf("rawarchive: unreadable spool metadata %s: %v; dropping", filepath.Base(metaPath), merr)
+		return true, false
+	}
+	meta, rerr := io.ReadAll(io.LimitReader(mf, int64(proto.MaxRawSessionMetaBytes)+1))
+	mf.Close()
+	if rerr != nil {
+		a.logf("rawarchive: unreadable spool metadata %s: %v; dropping", filepath.Base(metaPath), rerr)
 		return true, false
 	}
 	meta = bytes.TrimSpace(meta)

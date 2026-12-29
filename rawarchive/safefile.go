@@ -29,6 +29,21 @@ func openRegularInRoot(root *os.Root, name string, max int64) (*os.File, os.File
 	return f, fi, nil
 }
 
+// openRegularSameInRoot opens name below root as openRegularInRoot does and
+// requires the opened descriptor to be the same file as want. On mismatch the
+// opened descriptor is closed before returning errNotRegular.
+func openRegularSameInRoot(root *os.Root, name string, max int64, want os.FileInfo) (*os.File, os.FileInfo, error) {
+	f, ffi, err := openRegularInRoot(root, name, max)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !os.SameFile(want, ffi) {
+		f.Close()
+		return nil, nil, errNotRegular
+	}
+	return f, ffi, nil
+}
+
 // openRegularAt opens path as openRegularInRoot does, pinning its parent
 // directory and checking the opened descriptor is the same inode lstat saw.
 func openRegularAt(path string, max int64) (*os.File, os.FileInfo, error) {
