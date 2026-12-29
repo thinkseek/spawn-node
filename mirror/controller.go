@@ -3,6 +3,7 @@ package mirror
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -49,13 +50,90 @@ type Controller struct {
 	LockSHA256      string // sha256 of web/<LockFile>, "" if absent
 }
 
-func detectWebLock(dir string) (string, string) {
-	for _, name := range []string{"package-lock.json", "pnpm-lock.yaml"} {
-		if b, err := os.ReadFile(filepath.Join(dir, "web", name)); err == nil {
-			return name, proto.SHA256Hex(b)
+// MaxWebLockBytes caps a controller web lockfile read (8 MiB).
+const MaxWebLockBytes = 8 << 20
+
+func checkNoSymlinkComponents(root, p string) error {
+	rel, err := filepath.Rel(root, p)
+	if err != nil || rel == "." {
+		return err
+	}
+	cur := root
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink component %s", cur)
 		}
 	}
-	return "", ""
+	return nil
+}
+
+// ReadWebLockFile reads web/<name> under dir without following symlinks:
+// no path component may be a symlink, the opened regular file must match
+// its Lstat identity, and it must not exceed MaxWebLockBytes.
+func ReadWebLockFile(dir, name string) ([]byte, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return nil, fmt.Errorf("web lockfile name %q", name)
+	}
+	webDir := filepath.Join(dir, "web")
+	if err := checkNoSymlinkComponents(dir, webDir); err != nil {
+		return nil, err
+	}
+	p := filepath.Join(webDir, name)
+	if err := checkNoSymlinkComponents(webDir, p); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("web lockfile %s is not a regular file", p)
+	}
+	lfi, err := os.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() || !os.SameFile(fi, lfi) {
+		return nil, fmt.Errorf("web lockfile %s is not a plain regular file", p)
+	}
+	if fi.Size() < 0 || fi.Size() > MaxWebLockBytes {
+		return nil, fmt.Errorf("web lockfile %s exceeds %d bytes", p, MaxWebLockBytes)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, MaxWebLockBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > MaxWebLockBytes {
+		return nil, fmt.Errorf("web lockfile %s exceeds %d bytes", p, MaxWebLockBytes)
+	}
+	return b, nil
+}
+
+func detectWebLock(dir string) (string, string, error) {
+	for _, name := range []string{"package-lock.json", "pnpm-lock.yaml"} {
+		b, err := ReadWebLockFile(dir, name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("web/%s: %w", name, err)
+		}
+		return name, proto.SHA256Hex(b), nil
+	}
+	return "", "", nil
 }
 
 func prepareControllerDir(cacheRoot, cacheKey, label string, populate func(staging string) error) (string, error) {
@@ -115,7 +193,10 @@ func finishController(dir, label, scenariosDir, want string) (*Controller, error
 	if want != "" && got != want {
 		return nil, &ScenariosMismatchError{Want: want, Got: got}
 	}
-	lockFile, lockSHA := detectWebLock(dir)
+	lockFile, lockSHA, err := detectWebLock(dir)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", label, err)
+	}
 	return &Controller{
 		Dir:             dir,
 		ScenariosSHA256: got,

@@ -545,11 +545,17 @@ func (s *Store) PutWithStats(ns string, r io.Reader, want Digest) (PutResult, er
 	if isValidDigestLayout(want) {
 		p := s.Path(want)
 		if verifyNoSymlinkUnderRoot(s.Root, p) == nil {
-			if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() {
-				if err := s.Touch(ns, want); err != nil {
-					return PutResult{}, err
+			if existing, err := openRegularNoFollow(p); err == nil {
+				size, verr := verifyReader(existing, want)
+				_ = existing.Close()
+				if verr == nil {
+					if err := s.Touch(ns, want); err != nil {
+						return PutResult{}, err
+					}
+					return PutResult{Path: p, Digest: want, Size: size, Deduped: true}, nil
 				}
-				return PutResult{Path: p, Digest: want, Size: fi.Size(), Deduped: true}, nil
+				// Corrupt or wrong-content object: fall through to the
+				// temp-file + atomic rename path that replaces it.
 			}
 		}
 	}
