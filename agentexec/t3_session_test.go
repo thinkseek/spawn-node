@@ -403,3 +403,46 @@ func TestT3MultiHomeIsolationAndSecurity(t *testing.T) {
 	_, err = c401.ListThreads(ctx)
 	check(t, err != nil && !strings.Contains(err.Error(), canary) && issues.Load() == 2, "401 err=%v issues=%d", err, issues.Load())
 }
+
+func TestT3WildcardHostAndProjectFreeCLIFallback(t *testing.T) {
+	saveGlobals(t)
+	mk := func(host, origin string) string {
+		h := t.TempDir()
+		_ = os.MkdirAll(filepath.Join(h, "userdata"), 0o700)
+		b, _ := json.Marshal(map[string]any{"version": 1, "pid": os.Getpid(), "host": host, "port": 3773, "origin": origin})
+		_ = os.WriteFile(filepath.Join(h, "userdata", "server-runtime.json"), b, 0o600)
+		return h
+	}
+	// Wildcard listen hosts (0.0.0.0 / ::) with loopback origin or empty origin dial 127.0.0.1:3773.
+	for _, tc := range []struct {
+		host, origin, want string
+	}{
+		{"0.0.0.0", "http://127.0.0.1:3773", "127.0.0.1:3773"},
+		{"::", "", "127.0.0.1:3773"},
+	} {
+		rt, ok := readT3ServerRuntime(mk(tc.host, tc.origin))
+		check(t, ok, "wildcard host %q origin %q rejected", tc.host, tc.origin)
+		addr, err := t3WSAddrForRuntime(rt)
+		check(t, err == nil && addr == tc.want, "addr=%q err=%v want %q", addr, err, tc.want)
+	}
+	// Non-loopback, non-wildcard hosts and non-loopback origins stay rejected.
+	_, badHost := readT3ServerRuntime(mk("10.0.0.5", "http://127.0.0.1:3773"))
+	_, badOrigin := readT3ServerRuntime(mk("0.0.0.0", "http://10.0.0.5:3773"))
+	check(t, !badHost && !badOrigin, "badHost=%v badOrigin=%v", badHost, badOrigin)
+
+	// CLI fallback succeeds on macOS-style hosts where dirs only has HOME (no --project match).
+	var sawProjectFlag bool
+	be := NewObserveBackendWithOptions(ObserveOptions{
+		RunT3Command: func(_ context.Context, _ string, args []string, _ string) ([]byte, error) {
+			for _, a := range args {
+				if a == "--project" {
+					sawProjectFlag = true
+					return nil, fmt.Errorf("No T3 Code project matches")
+				}
+			}
+			return json.Marshal([]t3ThreadEntry{{ThreadID: "th-mac24", Title: "DSL 意图编译与可验证性", Status: "running", ProviderInstanceID: "agy", Model: "gemini-4-neon"}})
+		},
+	})
+	rows, ok := be.listT3ThreadsCached(context.Background(), "/fake/t3", "/Users/flora/.t3", []string{"/Users/flora"})
+	check(t, ok && len(rows) == 1 && rows[0].Title == "DSL 意图编译与可验证性" && !sawProjectFlag, "cli fallback ok=%v rows=%+v sawProject=%v", ok, rows, sawProjectFlag)
+}

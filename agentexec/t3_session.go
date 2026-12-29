@@ -87,6 +87,13 @@ func t3HostLoopback(host string) bool {
 	ip := net.ParseIP(h)
 	return h == "localhost" || (ip != nil && ip.IsLoopback())
 }
+func t3HostLocalBind(host string) bool {
+	if t3HostLoopback(host) {
+		return true
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	return ip != nil && ip.IsUnspecified()
+}
 func t3DefaultFileOwnerUID(fi os.FileInfo) (uint32, bool) {
 	if fi == nil {
 		return 0, false
@@ -192,7 +199,7 @@ func t3ReadServerRuntimeSecure(t3Home string) (t3ServerRuntime, error) {
 			return fail("t3 server origin is not loopback")
 		}
 	}
-	if (rt.Host != "" && !t3HostLoopback(rt.Host)) || (rt.PID > 0 && !t3ProcessAlive(rt.PID)) {
+	if (rt.Host != "" && !t3HostLocalBind(rt.Host)) || (rt.PID > 0 && !t3ProcessAlive(rt.PID)) {
 		return fail("t3 server host/pid unsafe")
 	}
 	if rt.PID > 0 && rt.StartedAt != "" {
@@ -218,7 +225,7 @@ func t3WSAddrForRuntime(rt t3ServerRuntime) (string, error) {
 		}
 		return u.Host, nil
 	}
-	if rt.Host != "" && !t3HostLoopback(rt.Host) {
+	if rt.Host != "" && !t3HostLocalBind(rt.Host) {
 		return "", fmt.Errorf("refusing non-loopback T3 server host %q", rt.Host)
 	}
 	return net.JoinHostPort("127.0.0.1", strconv.Itoa(rt.Port)), nil
