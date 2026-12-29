@@ -128,10 +128,8 @@ op close_stream(s: CreditState) -> CreditState
 {
   return CreditState {
     window: 0i64,
-    max_window: s.max_window,
-    total_sent: s.total_sent,
-    total_credited: s.total_credited,
-    closed: true
+    closed: true,
+    ..s
   };
 }
 
