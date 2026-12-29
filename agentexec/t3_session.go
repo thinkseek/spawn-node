@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	mathrand "math/rand/v2"
 	"net"
 	"net/http"
@@ -133,35 +134,51 @@ func t3ProcessAlive(pid int) bool {
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
 }
-func t3SafeLstat(path string, wantDir bool) (os.FileInfo, error) {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 || (wantDir && !fi.IsDir()) || (!wantDir && !fi.Mode().IsRegular()) {
-		return nil, errors.New("t3 runtime path unsafe")
-	}
-	if err := t3CheckRuntimeOwner(fi); err != nil {
-		return nil, err
-	}
-	return fi, nil
-}
+
+const t3ServerRuntimeMaxBytes = 64 << 10
+
 func t3ReadServerRuntimeSecure(t3Home string) (t3ServerRuntime, error) {
 	var rt t3ServerRuntime
 	if !filepath.IsAbs(t3Home) {
 		return rt, errors.New("t3 home is not absolute")
 	}
-	dir := filepath.Join(filepath.Clean(t3Home), "userdata")
-	if _, err := t3SafeLstat(dir, true); err != nil {
-		return rt, err
-	}
-	path := filepath.Join(dir, "server-runtime.json")
-	if _, err := t3SafeLstat(path, false); err != nil {
-		return rt, err
-	}
-	raw, err := os.ReadFile(path)
+	dirPath := filepath.Join(filepath.Clean(t3Home), "userdata")
+	dir, err := os.OpenFile(dirPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return rt, err
+	}
+	defer dir.Close()
+	dfi, err := dir.Stat()
+	if err != nil {
+		return rt, err
+	}
+	if !dfi.IsDir() {
+		return rt, errors.New("t3 runtime path unsafe")
+	}
+	if err := t3CheckRuntimeOwner(dfi); err != nil {
+		return rt, err
+	}
+	f, err := openAt(dir, "server-runtime.json", syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK)
+	if err != nil {
+		return rt, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return rt, err
+	}
+	if !fi.Mode().IsRegular() {
+		return rt, errors.New("t3 runtime path unsafe")
+	}
+	if err := t3CheckRuntimeOwner(fi); err != nil {
+		return rt, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, t3ServerRuntimeMaxBytes+1))
+	if err != nil {
+		return rt, err
+	}
+	if len(raw) > t3ServerRuntimeMaxBytes {
+		return rt, errors.New("t3 server-runtime.json is too large")
 	}
 	if err := json.Unmarshal(raw, &rt); err != nil {
 		return rt, err

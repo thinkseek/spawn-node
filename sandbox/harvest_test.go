@@ -105,3 +105,47 @@ func TestReadHarvestDir(t *testing.T) {
 		t.Errorf("harvested from nothing: %q", got)
 	}
 }
+
+// Audit 188 P2-12: directory reads are batched and bounded, stopping at the
+// entry limit instead of reading an unbounded directory whole.
+func TestReadHarvestDirBoundedEntries(t *testing.T) {
+	dir := t.TempDir()
+	const total = 100
+	for i := range total {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("entry%03d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ents, err := readSorted(f, 5)
+	if err != nil || len(ents) != 5 {
+		f.Close()
+		t.Fatalf("readSorted(5) = %d entries, %v; want 5", len(ents), err)
+	}
+	// The rest of the directory was not consumed by the bounded read.
+	if rest, err := f.ReadDir(1); len(rest) != 1 || err != nil {
+		f.Close()
+		t.Fatalf("bounded read consumed the directory: rest=%d err=%v", len(rest), err)
+	}
+	f.Close()
+
+	// More entries than the cap: ReadHarvestDir stops at MaxHarvestRoots
+	// after reading a bounded prefix of the directory.
+	root := filepath.Join(t.TempDir(), "harvest")
+	for i := range maxHarvestDirEntries + 100 {
+		sub := filepath.Join(root, fmt.Sprintf("%040x", i))
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "f"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := ReadHarvestDir(root)
+	if len(got) != MaxHarvestRoots {
+		t.Fatalf("ReadHarvestDir with excess entries: %d files, want %d", len(got), MaxHarvestRoots)
+	}
+}

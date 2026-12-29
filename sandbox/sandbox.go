@@ -378,10 +378,11 @@ func CheckZeroDatabaseEnv(env []string) error {
 }
 
 // readVerdict reads at most MaxVerdict+1 bytes from a plain regular verdict file
-// without following symlinks or blocking on special files; one byte over the
-// cap marks the verdict as over the cap and is rejected.
-func readVerdict(path string) ([]byte, bool) {
-	f, err := openVerdictRegular(path)
+// at rel below root without following symlinks at any component or blocking on
+// special files; one byte over the cap marks the verdict as over the cap and is
+// rejected.
+func readVerdict(root, rel string) ([]byte, bool) {
+	f, err := openVerdictRegular(root, rel)
 	if err != nil {
 		return nil, false
 	}
@@ -462,7 +463,7 @@ func (Direct) Start(ctx context.Context, plan *Plan, stdout, stderr io.Writer) (
 	go func() {
 		err := cmd.Wait()
 		o := waitOutcome(cmd, err)
-		o.Verdict, o.HasVerdict = readVerdict(plan.at(plan.Verdict))
+		o.Verdict, o.HasVerdict = readVerdict(plan.Slot, plan.Verdict)
 		p.finish(o)
 	}()
 	return p, nil
