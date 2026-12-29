@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 )
 
 const (
@@ -20,26 +19,6 @@ const (
 
 // GitOid is a 20-byte SHA-1 Git object identifier formatted as 40 lowercase hex chars.
 type GitOid [sha1.Size]byte
-
-// ParseGitOid parses a 40-character lowercase hex SHA-1 Git OID.
-func ParseGitOid(hexStr string) (GitOid, error) {
-	if len(hexStr) != sha1.Size*2 {
-		return GitOid{}, fmt.Errorf("%w: expected 40 hex chars, got %d", ErrBadGitOid, len(hexStr))
-	}
-	for i := 0; i < len(hexStr); i++ {
-		c := hexStr[i]
-		isDigit := c >= '0' && c <= '9'
-		isLowerHex := c >= 'a' && c <= 'f'
-		if !isDigit && !isLowerHex {
-			return GitOid{}, fmt.Errorf("%w: invalid lowercase hex %q", ErrBadGitOid, hexStr)
-		}
-	}
-	var out GitOid
-	if _, err := hex.Decode(out[:], []byte(hexStr)); err != nil {
-		return GitOid{}, fmt.Errorf("%w: %v", ErrBadGitOid, err)
-	}
-	return out, nil
-}
 
 // Hex returns the 40-character lowercase hex SHA-1 digest.
 func (o GitOid) Hex() string { return hex.EncodeToString(o[:]) }
@@ -62,35 +41,6 @@ func NewGitOidCache() *GitOidCache {
 // larger than GitPointerThreshold.
 func GitPointerBytes(d Digest, size uint64) []byte {
 	return []byte(pointerMagic + d.String() + "\nsize " + strconv.FormatUint(size, 10) + "\n")
-}
-
-// ParsePointerBytes parses and validates a spawn-pointer-v1 payload.
-func ParsePointerBytes(raw []byte) (Digest, uint64, error) {
-	rest, ok := bytes.CutPrefix(raw, []byte(pointerMagic))
-	if !ok {
-		return Digest{}, 0, fmt.Errorf("%w: missing spawn-pointer-v1 header", ErrBadFormat)
-	}
-	digestLine, after, found := bytes.Cut(rest, []byte{'\n'})
-	if !found {
-		return Digest{}, 0, fmt.Errorf("%w: missing pointer digest line", ErrBadFormat)
-	}
-	d, err := ParseDigest(string(digestLine))
-	if err != nil {
-		return Digest{}, 0, fmt.Errorf("%w: invalid pointer digest: %v", ErrBadFormat, err)
-	}
-	sizeLine, trailing, found := bytes.Cut(after, []byte{'\n'})
-	if !found || len(trailing) != 0 {
-		return Digest{}, 0, fmt.Errorf("%w: invalid pointer size line", ErrBadFormat)
-	}
-	sizeStr, ok := strings.CutPrefix(string(sizeLine), "size ")
-	if !ok {
-		return Digest{}, 0, fmt.Errorf("%w: expected size line in pointer", ErrBadFormat)
-	}
-	sz, err := parseStrictUint64(sizeStr)
-	if err != nil {
-		return Digest{}, 0, err
-	}
-	return d, sz, nil
 }
 
 // GitBlobOIDOfBytes returns the Git SHA-1 blob OID of raw data.
@@ -237,38 +187,5 @@ func (s *Store) ProjectTreeOID(treeDigest Digest, cache *GitOidCache) (GitOid, e
 		}
 		cache.Trees[treeDigest] = out
 	}
-	return out, nil
-}
-
-// ProjectSnapshotOID projects a canonical spawn-snapshot-v1 commit envelope into
-// its exact SHA-1 Git commit OID using the projected parentOIDs in first-parent order.
-func (s *Store) ProjectSnapshotOID(snap *Snapshot, parentOIDs []GitOid, cache *GitOidCache) (GitOid, error) {
-	if snap == nil {
-		return GitOid{}, fmt.Errorf("%w: nil snapshot", ErrBadFormat)
-	}
-	if len(parentOIDs) != len(snap.Parents) {
-		return GitOid{}, fmt.Errorf("%w: parent OID count %d != snapshot parents count %d", ErrBadFormat, len(parentOIDs), len(snap.Parents))
-	}
-	treeOID, err := s.ProjectTreeOID(snap.Tree, cache)
-	if err != nil {
-		return GitOid{}, err
-	}
-	var payload bytes.Buffer
-	payload.Grow(64 + len(parentOIDs)*48 + len(snap.CommitBody))
-	payload.WriteString("tree ")
-	payload.WriteString(treeOID.Hex())
-	payload.WriteByte('\n')
-	for _, p := range parentOIDs {
-		payload.WriteString("parent ")
-		payload.WriteString(p.Hex())
-		payload.WriteByte('\n')
-	}
-	payload.Write(snap.CommitBody)
-
-	h := sha1.New()
-	_, _ = h.Write([]byte("commit " + strconv.Itoa(payload.Len()) + "\x00"))
-	_, _ = h.Write(payload.Bytes())
-	var out GitOid
-	h.Sum(out[:0])
 	return out, nil
 }

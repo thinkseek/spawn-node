@@ -136,7 +136,9 @@ func (u *usageCollector) tick(ctx context.Context) {
 		return
 	}
 	changed := u.scanPass(ctx, now)
-	u.pruneBuckets(now.UnixMilli())
+	if u.pruneBuckets(now.UnixMilli()) {
+		changed = true
+	}
 	if changed {
 		u.saveState()
 	}
@@ -169,11 +171,7 @@ func (u *usageCollector) canonicalExcludes() []string {
 	return out
 }
 
-func isUnderAny(path string, roots []string) bool {
-	clean := filepath.Clean(path)
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-		clean = filepath.Clean(resolved)
-	}
+func isCleanUnderAny(clean string, roots []string) bool {
 	for _, root := range roots {
 		rel, err := filepath.Rel(root, clean)
 		if err == nil && (rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")) {
@@ -181,6 +179,17 @@ func isUnderAny(path string, roots []string) bool {
 		}
 	}
 	return false
+}
+
+func isUnderAny(path string, roots []string) bool {
+	if len(roots) == 0 {
+		return false
+	}
+	clean := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		clean = filepath.Clean(resolved)
+	}
+	return isCleanUnderAny(clean, roots)
 }
 
 type usageCandidate struct {
@@ -200,10 +209,7 @@ func (u *usageCollector) discoverCandidates(excludes []string) []usageCandidate 
 	}
 	var out []usageCandidate
 	seen := map[string]struct{}{}
-	add := func(source, path string) {
-		if isUnderAny(path, excludes) {
-			return
-		}
+	record := func(source, path string) {
 		key := source + "\x00" + path
 		if _, dup := seen[key]; dup {
 			return
@@ -211,11 +217,32 @@ func (u *usageCollector) discoverCandidates(excludes []string) []usageCandidate 
 		seen[key] = struct{}{}
 		out = append(out, usageCandidate{source: source, path: path})
 	}
-	walkJSONL := func(source, root string) {
-		if isUnderAny(root, excludes) {
+	add := func(source, path string) {
+		if isUnderAny(path, excludes) {
 			return
 		}
-		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		record(source, path)
+	}
+	walkJSONL := func(source, root string) {
+		canonRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return
+		}
+		canonRoot = filepath.Clean(canonRoot)
+		if isCleanUnderAny(canonRoot, excludes) {
+			return
+		}
+		// Check whether any exclude root lies strictly inside canonRoot.
+		// WalkDir never follows symlinks, so non-symlink descendants under
+		// root need zero per-file EvalSymlinks calls.
+		var nestedExcludes []string
+		for _, ex := range excludes {
+			if isCleanUnderAny(ex, []string{canonRoot}) {
+				nestedExcludes = append(nestedExcludes, ex)
+			}
+		}
+		cleanRoot := filepath.Clean(root)
+		_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return nil
 			}
@@ -225,8 +252,19 @@ func (u *usageCollector) discoverCandidates(excludes []string) []usageCandidate 
 				}
 				return nil
 			}
+			if len(nestedExcludes) > 0 {
+				if rel, rerr := filepath.Rel(cleanRoot, path); rerr == nil {
+					canonPath := filepath.Join(canonRoot, rel)
+					if isCleanUnderAny(canonPath, nestedExcludes) {
+						if d.IsDir() {
+							return filepath.SkipDir
+						}
+						return nil
+					}
+				}
+			}
 			if !d.IsDir() && strings.HasSuffix(d.Name(), ".jsonl") {
-				add(source, path)
+				record(source, path)
 			}
 			return nil
 		})
@@ -287,10 +325,14 @@ func (u *usageCollector) scanPass(ctx context.Context, now time.Time) bool {
 	deadline := u.now().Add(usagePassMaxTime)
 	cutoff := now.Add(-time.Duration(usageKeepWindowMs) * time.Millisecond)
 	changed := false
+	seen := make(map[string]struct{}, len(candidates))
+	completed := true
 	for _, c := range candidates {
 		if ctx.Err() != nil || budget <= 0 || u.now().After(deadline) {
+			completed = false
 			break
 		}
+		seen[c.path] = struct{}{}
 		fi, err := os.Lstat(c.path)
 		if err != nil || !fi.Mode().IsRegular() || fi.ModTime().Before(cutoff) {
 			continue
@@ -299,6 +341,17 @@ func (u *usageCollector) scanPass(ctx context.Context, now time.Time) bool {
 		budget -= n
 		if didChange {
 			changed = true
+		}
+	}
+	if completed {
+		for path := range u.state.Files {
+			if _, ok := seen[path]; ok {
+				continue
+			}
+			if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+				delete(u.state.Files, path)
+				changed = true
+			}
 		}
 	}
 	return changed
@@ -480,14 +533,35 @@ func (u *usageCollector) addBucket(mark *usageFileMark, source string, ul agento
 	}
 }
 
-func (u *usageCollector) pruneBuckets(nowMs int64) {
+func (u *usageCollector) pruneBuckets(nowMs int64) bool {
 	cutoff := nowMs - usageKeepWindowMs
+	cutoffNs := time.UnixMilli(cutoff).UnixNano()
+	changed := false
 	for rawKey := range u.state.Buckets {
 		var k usageBucketKey
 		if json.Unmarshal([]byte(rawKey), &k) != nil || k.BucketMs < cutoff {
 			delete(u.state.Buckets, rawKey)
+			changed = true
 		}
 	}
+	for path, mark := range u.state.Files {
+		markChanged := false
+		for rawKey := range mark.Contrib {
+			var k usageBucketKey
+			if json.Unmarshal([]byte(rawKey), &k) != nil || k.BucketMs < cutoff {
+				delete(mark.Contrib, rawKey)
+				markChanged = true
+			}
+		}
+		if mark.ModTime > 0 && mark.ModTime < cutoffNs && len(mark.Contrib) == 0 {
+			delete(u.state.Files, path)
+			changed = true
+		} else if markChanged {
+			u.state.Files[path] = mark
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (u *usageCollector) upload(ctx context.Context, nowMs int64) error {

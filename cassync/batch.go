@@ -22,123 +22,141 @@ import (
 // stage wave; it is the proto contract constant re-exported for callers.
 const batchWaveParallel = proto.CASBatchParallelRequests
 
-// getObjects downloads raw object bytes for ids. The returned map contains
-// one entry per requested digest that the gateway reported found. Wire
+// getObjects downloads raw object bytes for ids and streams each found
+// payload to handle as soon as its request/group completes (serialized
+// across concurrent workers so callers need not synchronize handle). Wire
 // framing and digest-echo invariants are checked by the proto decoder;
 // content hash / structural validation stays with each pull caller because
 // chunk-index records are addressed by their named FileID rather than by
 // the hash of their encoded index.
-func (c *Client) getObjects(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest, sizes map[cas.Digest]uint64) (map[cas.Digest][]byte, error) {
+func (c *Client) getObjects(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest, sizes map[cas.Digest]uint64, handle func(id cas.Digest, raw []byte) error) error {
 	if len(ids) == 0 {
-		return map[cas.Digest][]byte{}, nil
+		return nil
 	}
 	if !c.batchUnsupported.Load() {
-		raws, err := c.batchGetAll(ctx, lease, ids, sizes)
+		err := c.batchGetAll(ctx, lease, ids, sizes, handle)
 		if err == nil {
-			return raws, nil
+			return nil
 		}
 		if !c.batchUnsupported.Load() {
-			return nil, err
+			return err
 		}
 		// A 400/404 latched the fallback: re-fetch every id through the
 		// single-object pool. Batch GETs are idempotent.
 	}
-	return c.getObjectPool(ctx, lease, ids)
+	return c.getObjectPool(ctx, lease, ids, handle)
 }
 
 // batchGetAll runs the truncated_retry continuation loop. Each round groups
-// the unresolved digests into SCB1 requests and runs up to four in
-// parallel. A round in which no digest resolves (every entry is
-// truncated_retry) is an infinite-loop condition and fails immediately.
-func (c *Client) batchGetAll(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest, sizes map[cas.Digest]uint64) (map[cas.Digest][]byte, error) {
-	out := make(map[cas.Digest][]byte, len(ids))
+// the unresolved digests into SCB1 requests, runs up to batchWaveParallel in
+// parallel, and streams each found object to handle as its group finishes. A
+// round in which no digest resolves (every entry is truncated_retry) is an
+// infinite-loop condition and fails immediately.
+func (c *Client) batchGetAll(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest, sizes map[cas.Digest]uint64, handle func(id cas.Digest, raw []byte) error) error {
 	pending := append([]cas.Digest(nil), ids...)
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		groups := groupGetDigests(pending, sizes)
-		groupEntries, err := c.runBatchGetGroups(ctx, lease, groups)
+		retry, progress, err := c.runBatchGetGroups(ctx, lease, groups, handle)
 		if err != nil {
-			return nil, err
-		}
-		var retry []cas.Digest
-		progress := false
-		for gi, group := range groups {
-			for i, entry := range groupEntries[gi] {
-				id := group[i] // the decoder proved entry.Digest == raw(id)
-				switch entry.Status {
-				case proto.CASBatchStatusFound:
-					out[id] = entry.Data
-					progress = true
-				case proto.CASBatchStatusNotFound:
-					// The preceding /cas/have probe established presence; a
-					// not_found here is a fencing/consistency failure.
-					return nil, fmt.Errorf("cassync: hub is missing %s", id)
-				case proto.CASBatchStatusTruncatedRetry:
-					retry = append(retry, id)
-				default:
-					return nil, fmt.Errorf("cassync: batch-get %s: unknown status %d", id, entry.Status)
-				}
-			}
+			return err
 		}
 		if len(retry) == 0 {
-			return out, nil
+			return nil
 		}
 		if !progress {
-			return nil, errors.New("cassync: cas batch-get truncated_retry repeated with zero progress")
+			return errors.New("cassync: cas batch-get truncated_retry repeated with zero progress")
 		}
 		pending = retry
 	}
 }
 
 // runBatchGetGroups sends one batch-get per group with at most
-// batchWaveParallel requests in flight.
-func (c *Client) runBatchGetGroups(ctx context.Context, lease proto.JobEpoch, groups [][]cas.Digest) ([][]proto.CASBatchGetEntry, error) {
-	results := make([][]proto.CASBatchGetEntry, len(groups))
+// batchWaveParallel requests in flight, streaming each completed group's
+// found entries directly to handle and canceling sibling groups immediately
+// on the first error.
+func (c *Client) runBatchGetGroups(ctx context.Context, lease proto.JobEpoch, groups [][]cas.Digest, handle func(id cas.Digest, raw []byte) error) ([]cas.Digest, bool, error) {
+	waveCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var (
 		wg       sync.WaitGroup
 		mu       sync.Mutex
+		retry    []cas.Digest
+		progress bool
+		errMu    sync.Mutex
 		firstErr error
 		errOnce  sync.Once
 		sem      = make(chan struct{}, batchWaveParallel)
 	)
 	setErr := func(err error) {
 		errOnce.Do(func() {
-			mu.Lock()
+			errMu.Lock()
 			firstErr = err
-			mu.Unlock()
+			errMu.Unlock()
+			cancel()
 		})
 	}
-	for gi, group := range groups {
+waveLoop:
+	for _, group := range groups {
+		select {
+		case sem <- struct{}{}:
+		case <-waveCtx.Done():
+			setErr(waveCtx.Err())
+			break waveLoop
+		}
+		if err := waveCtx.Err(); err != nil {
+			<-sem
+			setErr(err)
+			break waveLoop
+		}
 		wg.Add(1)
-		go func(gi int, group []cas.Digest) {
+		go func(group []cas.Digest) {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				setErr(ctx.Err())
-				return
-			}
 			defer func() { <-sem }()
-			entries, err := c.batchGetOne(ctx, lease, group)
+			entries, err := c.batchGetOne(waveCtx, lease, group)
 			if err != nil {
 				c.noteBatchHTTPError(err)
 				setErr(err)
 				return
 			}
 			mu.Lock()
-			results[gi] = entries
-			mu.Unlock()
-		}(gi, group)
+			defer mu.Unlock()
+			for i, entry := range entries {
+				if err := waveCtx.Err(); err != nil {
+					setErr(err)
+					return
+				}
+				id := group[i] // the decoder proved entry.Digest == raw(id)
+				switch entry.Status {
+				case proto.CASBatchStatusFound:
+					if err := handle(id, entry.Data); err != nil {
+						setErr(err)
+						return
+					}
+					progress = true
+				case proto.CASBatchStatusNotFound:
+					// The preceding /cas/have probe established presence; a
+					// not_found here is a fencing/consistency failure.
+					setErr(fmt.Errorf("cassync: hub is missing %s", id))
+					return
+				case proto.CASBatchStatusTruncatedRetry:
+					retry = append(retry, id)
+				default:
+					setErr(fmt.Errorf("cassync: batch-get %s: unknown status %d", id, entry.Status))
+					return
+				}
+			}
+		}(group)
 	}
 	wg.Wait()
-	mu.Lock()
-	defer mu.Unlock()
+	errMu.Lock()
+	defer errMu.Unlock()
 	if firstErr != nil {
-		return nil, firstErr
+		return nil, false, firstErr
 	}
-	return results, nil
+	return retry, progress, nil
 }
 
 // batchGetOne performs a single SCB1 batch-get request and strictly decodes
@@ -210,15 +228,14 @@ func groupGetDigests(ids []cas.Digest, sizes map[cas.Digest]uint64) [][]cas.Dige
 }
 
 // getObjectPool fetches ids with a bounded worker pool of single-object
-// GETs. The pool size is Config.Concurrency (default 16, clamped 1..64).
-func (c *Client) getObjectPool(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest) (map[cas.Digest][]byte, error) {
-	out := make(map[cas.Digest][]byte, len(ids))
+// GETs, streaming each payload to handle as it arrives. The pool size is
+// Config.Concurrency (default 16, clamped 1..64).
+func (c *Client) getObjectPool(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest, handle func(id cas.Digest, raw []byte) error) error {
 	var (
 		wg       sync.WaitGroup
 		mu       sync.Mutex
 		errMu    sync.Mutex
 		firstErr error
-		cancel   context.CancelFunc
 	)
 	poolCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -237,6 +254,7 @@ func (c *Client) getObjectPool(ctx context.Context, lease proto.JobEpoch, ids []
 			defer wg.Done()
 			for id := range jobs {
 				if err := poolCtx.Err(); err != nil {
+					setErr(err)
 					return
 				}
 				raw, err := c.get(poolCtx, lease, id, cas.ChunkMax)
@@ -245,25 +263,29 @@ func (c *Client) getObjectPool(ctx context.Context, lease proto.JobEpoch, ids []
 					return
 				}
 				mu.Lock()
-				out[id] = raw
+				if err := poolCtx.Err(); err != nil {
+					setErr(err)
+				} else if err := handle(id, raw); err != nil {
+					setErr(err)
+				}
 				mu.Unlock()
 			}
 		}()
 	}
+sendLoop:
 	for _, id := range ids {
 		select {
 		case jobs <- id:
 		case <-poolCtx.Done():
+			setErr(poolCtx.Err())
+			break sendLoop
 		}
 	}
 	close(jobs)
 	wg.Wait()
 	errMu.Lock()
 	defer errMu.Unlock()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return out, nil
+	return firstErr
 }
 
 // putObjects uploads one dependency stage's objects. The caller must invoke
@@ -284,37 +306,33 @@ func (c *Client) putObjects(ctx context.Context, lease proto.JobEpoch, objs []up
 	return c.putObjectPool(ctx, lease, objs)
 }
 
-// preparedPut is one object readied for a SCB1 batch-put entry.
-type preparedPut struct {
-	obj   uploadObject
-	entry proto.CASBatchPutEntry
+// preparePutEntry reads one upload object from the local CAS and packages it
+// as an SCB1 batch-put entry.
+func (c *Client) preparePutEntry(obj uploadObject) (proto.CASBatchPutEntry, error) {
+	raw, err := c.objectRaw(obj)
+	if err != nil {
+		return proto.CASBatchPutEntry{}, err
+	}
+	rawDigest, err := proto.CASBatchRawDigest(obj.id.String())
+	if err != nil {
+		return proto.CASBatchPutEntry{}, err
+	}
+	kind, err := proto.CASBatchKindFor(obj.kind)
+	if err != nil {
+		return proto.CASBatchPutEntry{}, err
+	}
+	return proto.CASBatchPutEntry{Digest: rawDigest, Kind: kind, Data: raw}, nil
 }
 
-// batchPutAll groups the stage's objects into SCB1 PUT bodies (at most 256
-// entries and CASBatchClientPutPayload payload bytes per request) and runs
-// up to four batch requests per wave. Each batch ack is signed JSON and is
-// verified by c.do when a primary key is configured.
+// batchPutAll lazily stream-builds SCB1 PUT bodies (at most 256 entries and
+// CASBatchClientPutPayload payload bytes per request) bounded by
+// batchWaveParallel slots so at most ~batchWaveParallel*8 MiB of object
+// bytes stay in RAM at once, and cancels sibling in-flight PUTs immediately
+// on the first error. Each batch ack is signed JSON and is verified by c.do
+// when a primary key is configured.
 func (c *Client) batchPutAll(ctx context.Context, lease proto.JobEpoch, objs []uploadObject) error {
-	prepared := make([]preparedPut, 0, len(objs))
-	for _, obj := range objs {
-		raw, err := c.objectRaw(obj)
-		if err != nil {
-			return err
-		}
-		rawDigest, err := proto.CASBatchRawDigest(obj.id.String())
-		if err != nil {
-			return err
-		}
-		kind, err := proto.CASBatchKindFor(obj.kind)
-		if err != nil {
-			return err
-		}
-		prepared = append(prepared, preparedPut{
-			obj:   obj,
-			entry: proto.CASBatchPutEntry{Digest: rawDigest, Kind: kind, Data: raw},
-		})
-	}
-	groups := groupPutEntries(prepared)
+	waveCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var (
 		wg       sync.WaitGroup
 		errMu    sync.Mutex
@@ -327,24 +345,81 @@ func (c *Client) batchPutAll(ctx context.Context, lease proto.JobEpoch, objs []u
 			errMu.Lock()
 			firstErr = err
 			errMu.Unlock()
+			cancel()
 		})
 	}
-	for _, group := range groups {
-		wg.Add(1)
-		go func(group []preparedPut) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				setErr(ctx.Err())
-				return
+	acquire := func() bool {
+		select {
+		case sem <- struct{}{}:
+			if err := waveCtx.Err(); err != nil {
+				<-sem
+				setErr(err)
+				return false
 			}
+			return true
+		case <-waveCtx.Done():
+			setErr(waveCtx.Err())
+			return false
+		}
+	}
+	launch := func(entries []proto.CASBatchPutEntry) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
 			defer func() { <-sem }()
-			if err := c.batchPutOne(ctx, lease, group); err != nil {
+			if err := c.batchPutOne(waveCtx, lease, entries); err != nil {
 				c.noteBatchHTTPError(err)
 				setErr(err)
 			}
-		}(group)
+		}()
+	}
+
+	batchCap := min(proto.MaxCASBatchObjects, len(objs))
+	var cur []proto.CASBatchPutEntry
+	payload := 0
+	slotHeld := false
+	for _, obj := range objs {
+		if !slotHeld {
+			if !acquire() {
+				break
+			}
+			slotHeld = true
+		}
+		if err := waveCtx.Err(); err != nil {
+			setErr(err)
+			break
+		}
+		entry, err := c.preparePutEntry(obj)
+		if err != nil {
+			setErr(err)
+			break
+		}
+		n := len(entry.Data)
+		if len(cur) >= proto.MaxCASBatchObjects || (len(cur) > 0 && payload+n > proto.CASBatchClientPutPayload) {
+			launch(cur)
+			slotHeld = false
+			cur = make([]proto.CASBatchPutEntry, 0, batchCap)
+			cur = append(cur, entry)
+			payload = n
+			continue
+		}
+		if cur == nil {
+			cur = make([]proto.CASBatchPutEntry, 0, batchCap)
+		}
+		cur = append(cur, entry)
+		payload += n
+	}
+	if len(cur) > 0 && waveCtx.Err() == nil {
+		if !slotHeld {
+			slotHeld = acquire()
+		}
+		if slotHeld && waveCtx.Err() == nil {
+			launch(cur)
+			slotHeld = false
+		}
+	}
+	if slotHeld {
+		<-sem
 	}
 	wg.Wait()
 	errMu.Lock()
@@ -352,38 +427,9 @@ func (c *Client) batchPutAll(ctx context.Context, lease proto.JobEpoch, objs []u
 	return firstErr
 }
 
-// groupPutEntries partitions prepared objects into PUT batches respecting
-// the 256-entry count and the node's 8 MiB per-PUT payload budget.
-func groupPutEntries(prepared []preparedPut) [][]preparedPut {
-	var groups [][]preparedPut
-	cur := make([]preparedPut, 0, proto.MaxCASBatchObjects)
-	payload := 0
-	flush := func() {
-		if len(cur) > 0 {
-			groups = append(groups, cur)
-			cur = make([]preparedPut, 0, proto.MaxCASBatchObjects)
-			payload = 0
-		}
-	}
-	for _, p := range prepared {
-		n := len(p.entry.Data)
-		if len(cur) >= proto.MaxCASBatchObjects || (len(cur) > 0 && payload+n > proto.CASBatchClientPutPayload) {
-			flush()
-		}
-		cur = append(cur, p)
-		payload += n
-	}
-	flush()
-	return groups
-}
-
 // batchPutOne encodes and sends one SCB1 batch-put and validates the signed
 // aggregate ack.
-func (c *Client) batchPutOne(ctx context.Context, lease proto.JobEpoch, group []preparedPut) error {
-	entries := make([]proto.CASBatchPutEntry, len(group))
-	for i, p := range group {
-		entries[i] = p.entry
-	}
+func (c *Client) batchPutOne(ctx context.Context, lease proto.JobEpoch, entries []proto.CASBatchPutEntry) error {
 	body, err := proto.EncodeCASBatchPut(entries)
 	if err != nil {
 		return err

@@ -38,20 +38,6 @@ func (c RefusalClass) IsGatewayTransientHTTP() bool {
 	return c == RefusalGatewayBadGateway || c == RefusalGatewayUnavailable
 }
 
-// IsTransient reports whether c should apply bounded exponential backoff + jitter.
-func (c RefusalClass) IsTransient() bool {
-	switch c {
-	case RefusalGatewayBadGateway,
-		RefusalGatewayUnavailable,
-		RefusalTransport,
-		RefusalUnsignedAnswer,
-		RefusalSignedBackoff:
-		return true
-	default:
-		return false
-	}
-}
-
 func classifyUnsignedHTTPStatus(status int) RefusalClass {
 	switch status {
 	case http.StatusBadGateway:

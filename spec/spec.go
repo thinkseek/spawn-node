@@ -334,25 +334,6 @@ func (s *Spec) DerivedPlatformHolds() map[string]string {
 	return out
 }
 
-// EffectiveHoldsMap returns the spec's explicit HoldsMap with the
-// label-derived platform holds ("os", "arch") filled in only for keys the
-// explicit holds do not contain. Key presence, not a non-empty value,
-// decides precedence: an explicit holds.os/holds.arch present with an empty
-// value is preserved as "" and suppresses label derivation, matching the
-// gateway's `not (spec.holds ? 'os')` and the Rust `holds.os.is_none()`.
-// Explicit non-empty holds likewise win, exactly as the gateway's
-// effective_holds merges them. The result is a fresh map; the spec's
-// ordered Holds and the map returned by HoldsMap are never modified.
-func (s *Spec) EffectiveHoldsMap() map[string]string {
-	m := s.HoldsMap()
-	for key, value := range s.DerivedPlatformHolds() {
-		if _, exists := m[key]; !exists {
-			m[key] = value
-		}
-	}
-	return m
-}
-
 // Marshal is the spec's exact bytes: compact, no HTML escaping, the key
 // order of section 3.3, versions omitted when empty, at most 64 KiB.
 func (s *Spec) Marshal() ([]byte, error) {

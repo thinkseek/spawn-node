@@ -384,3 +384,79 @@ func TestUsageCollectorUploadValidatesAndVerifiesSignedAnswer(t *testing.T) {
 		t.Fatal("invalid NodeUsagePush reached the network")
 	}
 }
+
+func TestUsageCollectorPrunesVanishedAndExpiredFilesAndNestedExcludes(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "user")
+	projDir := filepath.Join(home, ".claude", "projects", "proj-a")
+	exclSub := filepath.Join(projDir, "excluded-sub")
+	for _, d := range []string{projDir, exclSub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now().UTC().Truncate(time.Hour)
+	ts := now.Add(5 * time.Minute).Format(time.RFC3339)
+	line := `{"type":"assistant","timestamp":"` + ts + `","message":{"id":"m1","model":"deepseek-v4-1-flash-261214","usage":{"input_tokens":50,"output_tokens":10}}}` + "\n"
+
+	liveFile := filepath.Join(projDir, "live.jsonl")
+	vanishFile := filepath.Join(projDir, "vanish.jsonl")
+	exclFile := filepath.Join(exclSub, "skip.jsonl")
+	for _, p := range []string{liveFile, vanishFile, exclFile} {
+		if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	uc := newUsageCollector(
+		filepath.Join(tmp, "state"),
+		nil,
+		nil,
+		func() string { return "c0" },
+		func() []string { return []string{home} },
+		func() []string { return []string{exclSub} },
+		nil,
+	)
+	curNow := now.Add(10 * time.Minute)
+	uc.now = func() time.Time { return curNow }
+	if !uc.scanPass(context.Background(), curNow) {
+		t.Fatal("expected initial scanPass change")
+	}
+	if _, ok := uc.state.Files[exclFile]; ok {
+		t.Fatalf("nested excluded file %s was scanned", exclFile)
+	}
+	if _, ok := uc.state.Files[liveFile]; !ok {
+		t.Fatalf("liveFile missing from state.Files")
+	}
+	if _, ok := uc.state.Files[vanishFile]; !ok {
+		t.Fatalf("vanishFile missing from state.Files")
+	}
+
+	// Delete vanishFile: next completed sweep prunes it from state.Files
+	// while keeping liveFile and historical buckets intact.
+	if err := os.Remove(vanishFile); err != nil {
+		t.Fatal(err)
+	}
+	if !uc.scanPass(context.Background(), curNow) {
+		t.Fatal("expected scanPass to report pruning vanished file")
+	}
+	if _, still := uc.state.Files[vanishFile]; still {
+		t.Fatalf("vanished file %s was not pruned from state.Files", vanishFile)
+	}
+	if _, ok := uc.state.Files[liveFile]; !ok {
+		t.Fatalf("liveFile unexpectedly pruned")
+	}
+
+	// Advance clock past usageKeepWindowMs: pruneBuckets expires buckets and
+	// prunes the expired liveFile entry from state.Files.
+	future := curNow.Add(time.Duration(usageKeepWindowMs)*time.Millisecond + time.Hour)
+	if !uc.pruneBuckets(future.UnixMilli()) {
+		t.Fatal("expected pruneBuckets to report expired entries")
+	}
+	if len(uc.state.Buckets) != 0 {
+		t.Fatalf("expired buckets remained: %+v", uc.state.Buckets)
+	}
+	if len(uc.state.Files) != 0 {
+		t.Fatalf("expired file marks remained: %+v", uc.state.Files)
+	}
+}

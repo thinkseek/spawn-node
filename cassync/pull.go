@@ -90,8 +90,8 @@ func (c *Client) PullSnapshot(ctx context.Context, lease proto.JobEpoch, snapsho
 // pullObjects fetches absent objects for one logical level. It first asks
 // /cas/have in bounded chunks (preserving the existing probe batching), then
 // downloads the confirmed-present objects through SCB1 batch-get or the
-// concurrent single-object pool and hands each verified-by-class raw payload
-// to handle in request order.
+// concurrent single-object pool and streams each raw payload to handle as
+// each group/object completes.
 func (c *Client) pullObjects(ctx context.Context, lease proto.JobEpoch, ids []cas.Digest,
 	has func(cas.Digest) bool, sizes map[cas.Digest]uint64,
 	handle func(id cas.Digest, raw []byte) error) error {
@@ -114,18 +114,13 @@ func (c *Client) pullObjects(ctx context.Context, lease proto.JobEpoch, ids []ca
 				return fmt.Errorf("cassync: hub is missing %s", id)
 			}
 		}
-		raws, err := c.getObjects(ctx, lease, batch, sizes)
-		if err != nil {
-			return err
-		}
-		for _, id := range batch {
-			raw, ok := raws[id]
-			if !ok {
-				return fmt.Errorf("cassync: fetch returned no object for %s", id)
-			}
+		if err := c.getObjects(ctx, lease, batch, sizes, func(id cas.Digest, raw []byte) error {
 			if err := handle(id, raw); err != nil {
 				return fmt.Errorf("cassync: pull %s: %w", id, err)
 			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	return nil

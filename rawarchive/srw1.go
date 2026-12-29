@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 )
 
 const (
@@ -40,6 +41,16 @@ const (
 	hkdfInfo = "spawn-raw-session-v1"
 	gcmTag   = 16
 )
+
+var srw1GzipWriterPool = sync.Pool{
+	New: func() any {
+		w, err := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
+		if err != nil {
+			panic(err)
+		}
+		return w
+	},
+}
 
 // PublicKey is a non-secret 32-byte X25519 recipient sealing key.
 type PublicKey struct {
@@ -97,11 +108,11 @@ func GenerateKey() (*SecretKey, error) {
 	if _, err := rand.Read(raw[:]); err != nil {
 		return nil, err
 	}
-	return NewSecretKey(raw)
+	return newSecretKey(raw)
 }
 
-// NewSecretKey constructs a SecretKey from 32 raw bytes.
-func NewSecretKey(raw [32]byte) (*SecretKey, error) {
+// newSecretKey constructs a SecretKey from 32 raw bytes.
+func newSecretKey(raw [32]byte) (*SecretKey, error) {
 	k, err := ecdh.X25519().NewPrivateKey(raw[:])
 	if err != nil {
 		return nil, err
@@ -121,16 +132,16 @@ func (sk *SecretKey) PublicKey() *PublicKey {
 // RFC 1952 gzip (SRW1FlagGzip) only when it strictly shrinks the payload.
 func Seal(recipient *PublicKey, plaintext []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	gz, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
-	if err != nil {
-		return nil, err
-	}
+	gz := srw1GzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(&buf)
 	if _, err := gz.Write(plaintext); err != nil {
 		return nil, err
 	}
 	if err := gz.Close(); err != nil {
 		return nil, err
 	}
+	gz.Reset(io.Discard)
+	srw1GzipWriterPool.Put(gz)
 	if buf.Len() < len(plaintext) {
 		return sealWithFlags(recipient, buf.Bytes(), SRW1FlagGzip)
 	}
@@ -147,17 +158,13 @@ func sealWithFlags(recipient *PublicKey, payload []byte, flags byte) ([]byte, er
 		return nil, err
 	}
 	defer clear(ephPriv[:])
-	return SealWithFlagsDeterministic(recipient, payload, flags, ephPriv, noncePrefix)
+	return sealWithFlagsDeterministic(recipient, payload, flags, ephPriv, noncePrefix)
 }
 
-// SealDeterministic seals uncompressed plaintext using explicit ephemeral key and nonce prefix
-// (byte-for-byte compatible with Rust spawn-node-proto::raw_archive::seal_deterministic).
-func SealDeterministic(recipient *PublicKey, plaintext []byte, ephemeralPriv [32]byte, noncePrefix [4]byte) ([]byte, error) {
-	return SealWithFlagsDeterministic(recipient, plaintext, 0, ephemeralPriv, noncePrefix)
-}
-
-// SealWithFlagsDeterministic seals payload with explicit SRW1 header flags (for golden tests).
-func SealWithFlagsDeterministic(recipient *PublicKey, payload []byte, flags byte, ephemeralPriv [32]byte, noncePrefix [4]byte) ([]byte, error) {
+// sealWithFlagsDeterministic seals payload with explicit ephemeral key, nonce
+// prefix, and SRW1 header flags (byte-for-byte compatible with Rust
+// spawn-node-proto::raw_archive::seal_deterministic).
+func sealWithFlagsDeterministic(recipient *PublicKey, payload []byte, flags byte, ephemeralPriv [32]byte, noncePrefix [4]byte) ([]byte, error) {
 	if (flags & ^SRW1KnownFlags) != 0 {
 		return nil, errors.New("unsupported SRW1 flags")
 	}
@@ -219,10 +226,9 @@ func SealWithFlagsDeterministic(recipient *PublicKey, payload []byte, flags byte
 		binary.BigEndian.PutUint64(nonce[4:12], uint64(idx))
 		binary.BigEndian.PutUint64(aad[SRW1HeaderLen:SRW1HeaderLen+8], uint64(idx))
 		aad[SRW1HeaderLen+8] = isFinal
-		ct := gcm.Seal(nil, nonce[:], payload[start:end], aad[:])
-		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ct)))
+		binary.BigEndian.PutUint32(lenBuf[:], uint32((end-start)+gcmTag))
 		out = append(out, lenBuf[:]...)
-		out = append(out, ct...)
+		out = gcm.Seal(out, nonce[:], payload[start:end], aad[:])
 	}
 	return out, nil
 }

@@ -105,13 +105,26 @@ func rawSign(priv ed25519.PrivateKey, method, target, nodeID, bootID, seq, ts st
 	return proto.B64U(ed25519.Sign(priv, []byte(in)))
 }
 
+func renderRawRequest(r *proto.RawRequest) []byte {
+	var b bytes.Buffer
+	b.WriteString(r.Method + " " + r.Target + "\n")
+	for _, name := range []string{proto.HeaderNodeID, proto.HeaderNodeBoot, proto.HeaderNodeSeq, proto.HeaderNodeTs, proto.HeaderNodeSig} {
+		for _, v := range r.Header.Values(name) {
+			b.WriteString(name + ": " + v + "\n")
+		}
+	}
+	b.WriteString("\n")
+	b.Write(r.Body)
+	return b.Bytes()
+}
+
 func rawReq(method, target string, hdr [5]string, body []byte) []byte {
 	r := &proto.RawRequest{Method: method, Target: target, Body: body, Header: map[string][]string{}}
 	names := []string{proto.HeaderNodeID, proto.HeaderNodeBoot, proto.HeaderNodeSeq, proto.HeaderNodeTs, proto.HeaderNodeSig}
 	for i, n := range names {
 		r.Header.Set(n, hdr[i])
 	}
-	return r.Render()
+	return renderRawRequest(r)
 }
 
 // refusalCase is one row of section 2.4 as a signed answer.

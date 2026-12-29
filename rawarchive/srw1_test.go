@@ -73,13 +73,13 @@ func TestSRW1DeterministicCrossLanguageGoldenVector(t *testing.T) {
 	recipientPriv := mustHex32(t, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
 	ephPriv := mustHex32(t, "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
 	noncePrefix := [4]byte{0x11, 0x22, 0x33, 0x44}
-	sk, err := NewSecretKey(recipientPriv)
+	sk, err := newSecretKey(recipientPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pk := sk.PublicKey()
 	msg := []byte("{\"role\":\"user\",\"content\":\"secret-token-sk-12345 verbatim\"}\n")
-	sealed, err := SealDeterministic(pk, msg, ephPriv, noncePrefix)
+	sealed, err := sealWithFlagsDeterministic(pk, msg, 0, ephPriv, noncePrefix)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,13 +178,13 @@ func TestSRW1GzipDeterministicCrossLanguageGoldenVector(t *testing.T) {
 	recipientPriv := mustHex32(t, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
 	ephPriv := mustHex32(t, "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
 	noncePrefix := [4]byte{0x11, 0x22, 0x33, 0x44}
-	sk, err := NewSecretKey(recipientPriv)
+	sk, err := newSecretKey(recipientPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pk := sk.PublicKey()
 	gzBytes, _ := hex.DecodeString("1f8b08000000000000ffab562acacf4955b2524a2c2ece2c2e49cc2b51d2514acecf2b4905b2ac948a520b52134b74d3f28b74d3ab320b74d3f3735252f374cb52934b8042068646c626a666e616964ab55cd5a3268d9ac4050025c292c050020000")
-	sealed, err := SealWithFlagsDeterministic(pk, gzBytes, SRW1FlagGzip, ephPriv, noncePrefix)
+	sealed, err := sealWithFlagsDeterministic(pk, gzBytes, SRW1FlagGzip, ephPriv, noncePrefix)
 	if err != nil {
 		t.Fatal(err)
 	}

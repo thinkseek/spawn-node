@@ -114,6 +114,7 @@ type Archiver struct {
 	pinnedPub     *PublicKey
 	gatewayPub    *PublicKey
 	spoolCapBytes int64
+	spoolBytes    atomic.Int64
 	seq           atomic.Uint64
 
 	wakeCh chan struct{}
@@ -167,6 +168,7 @@ func NewArchiver(opts UploaderOptions) (*Archiver, error) {
 	if err := os.MkdirAll(a.spoolDir, 0o700); err != nil {
 		return nil, err
 	}
+	a.spoolBytes.Store(a.scanSpoolUsedBytes())
 	a.loadCursors()
 	return a, nil
 }
@@ -256,8 +258,15 @@ func (a *Archiver) EnqueuePlaintext(in SegmentInput, plaintext []byte) error {
 	if len(plaintext) > DefaultSegmentPlainBytes {
 		return fmt.Errorf("rawarchive: segment %d bytes exceeds %d", len(plaintext), DefaultSegmentPlainBytes)
 	}
-	if a.spoolUsedBytes() >= a.spoolCapBytes {
-		return errors.New("rawarchive: encrypted spool at capacity")
+	if a.spoolBytes.Load() >= a.spoolCapBytes {
+		before := a.seq.Load()
+		used := a.scanSpoolUsedBytes()
+		if a.seq.Load() == before {
+			a.spoolBytes.Store(used)
+		}
+		if used >= a.spoolCapBytes {
+			return errors.New("rawarchive: encrypted spool at capacity")
+		}
 	}
 	ct, err := Seal(pk, plaintext)
 	if err != nil {
@@ -311,6 +320,7 @@ func (a *Archiver) EnqueuePlaintext(in SegmentInput, plaintext []byte) error {
 		_ = os.Remove(ctPath)
 		return err
 	}
+	a.spoolBytes.Add(int64(len(ct)) + int64(len(metaLine)))
 	a.notify()
 	return nil
 }
@@ -439,8 +449,8 @@ func (a *Archiver) DrainSpoolOnce(ctx context.Context) int {
 			// Remove ciphertext before metadata: a crash between the two
 			// leaves metadata that the next drain can clean up, never an
 			// orphaned ciphertext file.
-			_ = os.Remove(ctPath)
-			_ = os.Remove(metaPath)
+			a.removeSpoolFile(ctPath)
+			a.removeSpoolFile(metaPath)
 			uploaded++
 		}
 		if stop {
@@ -453,23 +463,30 @@ func (a *Archiver) DrainSpoolOnce(ctx context.Context) int {
 // reapSpool removes stale interrupted temp files and orphan .srw1 files
 // (no matching .meta.json) older than spoolOrphanGrace.
 func (a *Archiver) reapSpool(now time.Time, entries []os.DirEntry) {
-	names := make(map[string]bool, len(entries))
+	names := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
-		names[e.Name()] = true
+		names[e.Name()] = struct{}{}
 	}
 	for _, e := range entries {
 		name := e.Name()
+		isTmp := strings.Contains(name, ".tmp.")
+		isOrphan := false
+		if !isTmp {
+			if id, ok := strings.CutSuffix(name, ".srw1"); ok {
+				_, hasMeta := names[id+".meta.json"]
+				isOrphan = !hasMeta
+			}
+		}
+		if !isTmp && !isOrphan {
+			continue
+		}
 		p := filepath.Join(a.spoolDir, name)
 		fi, err := os.Lstat(p)
 		if err != nil || !fi.Mode().IsRegular() || now.Sub(fi.ModTime()) < spoolOrphanGrace {
 			continue
 		}
-		if strings.Contains(name, ".tmp.") {
-			_ = os.Remove(p)
-			continue
-		}
-		if id, ok := strings.CutSuffix(name, ".srw1"); ok && !names[id+".meta.json"] {
-			_ = os.Remove(p)
+		if os.Remove(p) == nil {
+			a.subSpoolBytes(fi.Size())
 		}
 	}
 }
@@ -555,7 +572,30 @@ func (a *Archiver) uploadSpoolItem(ctx context.Context, metaPath, ctPath string)
 	return false, true
 }
 
-func (a *Archiver) spoolUsedBytes() int64 {
+func (a *Archiver) subSpoolBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	for {
+		cur := a.spoolBytes.Load()
+		next := cur - n
+		if next < 0 {
+			next = 0
+		}
+		if a.spoolBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+func (a *Archiver) removeSpoolFile(path string) {
+	fi, serr := os.Lstat(path)
+	if os.Remove(path) == nil && serr == nil {
+		a.subSpoolBytes(fi.Size())
+	}
+}
+
+func (a *Archiver) scanSpoolUsedBytes() int64 {
 	ents, err := os.ReadDir(a.spoolDir)
 	if err != nil {
 		return 0

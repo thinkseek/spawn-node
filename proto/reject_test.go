@@ -56,7 +56,7 @@ func TestRejectFixturesNeverProduced(t *testing.T) {
 		if err != nil {
 			continue // the builder refuses: never produced
 		}
-		emitted := (&proto.RawRequest{Method: raw.Method, Target: raw.Target, Header: r.Headers(), Body: r.Body}).Render()
+		emitted := renderRawRequest(&proto.RawRequest{Method: raw.Method, Target: raw.Target, Header: r.Headers(), Body: r.Body})
 		if bytes.Equal(emitted, b) {
 			t.Errorf("%s: the node's builder produced the reject fixture", filepath.Base(f))
 		}

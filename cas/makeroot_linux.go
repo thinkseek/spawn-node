@@ -97,11 +97,13 @@ func makeReadOnlyTree(rootFD int) error {
 			}
 			return err
 		}
-		subdirs, err := scanDir(dfd, fr.rel)
+		subdirs, needChmod, err := scanDir(dfd, fr.rel)
 		if err != nil {
 			return err
 		}
-		stack = append(stack, readOnlyFrame{rel: fr.rel, leave: true})
+		if needChmod {
+			stack = append(stack, readOnlyFrame{rel: fr.rel, leave: true})
+		}
 		for i := len(subdirs) - 1; i >= 0; i-- {
 			stack = append(stack, readOnlyFrame{rel: subdirs[i]})
 		}
@@ -110,15 +112,23 @@ func makeReadOnlyTree(rootFD int) error {
 }
 
 // scanDir lists the entries of the open directory dfd (closing it), chmods
-// its regular files through their pinned O_PATH descriptors, and returns
-// the relative paths of its subdirectories to process before dfd's own
-// directory is set to 0555.
-func scanDir(dfd int, rel string) ([]string, error) {
+// its regular files through their pinned O_PATH descriptors when their mode
+// differs from the target, and returns the relative paths of its
+// subdirectories plus whether dfd itself still needs a post-order 0555
+// chmod. Leaf directories are fchmod'd directly before dfd closes, and
+// directories already at 0555 (with no SUID/SGID/sticky bits) skip the
+// post-order leave frame entirely.
+func scanDir(dfd int, rel string) ([]string, bool, error) {
 	f := os.NewFile(uintptr(dfd), rel)
+	var dirSt syscall.Stat_t
+	if err := syscall.Fstat(dfd, &dirSt); err != nil {
+		f.Close()
+		return nil, false, err
+	}
 	ents, err := f.ReadDir(-1)
 	if err != nil {
 		f.Close()
-		return nil, err
+		return nil, false, err
 	}
 	var subdirs []string
 	for _, ent := range ents {
@@ -132,13 +142,13 @@ func scanDir(dfd int, rel string) ([]string, error) {
 		}
 		if err != nil {
 			f.Close()
-			return nil, err
+			return nil, false, err
 		}
 		var st syscall.Stat_t
 		if err := syscall.Fstat(efd, &st); err != nil {
 			syscall.Close(efd)
 			f.Close()
-			return nil, err
+			return nil, false, err
 		}
 		switch st.Mode & syscall.S_IFMT {
 		case syscall.S_IFDIR:
@@ -149,20 +159,31 @@ func scanDir(dfd int, rel string) ([]string, error) {
 			if st.Mode&0o111 != 0 {
 				mode = 0o555
 			}
-			cerr := chmodRegularAt(dfd, name, efd, mode)
+			var cerr error
+			if st.Mode&0o7777 != mode {
+				cerr = chmodRegularAt(dfd, name, efd, mode)
+			}
 			syscall.Close(efd)
 			if cerr != nil {
 				f.Close()
-				return nil, cerr
+				return nil, false, cerr
 			}
 		default:
 			syscall.Close(efd) // symlink (O_PATH|O_NOFOLLOW) or other: left alone
 		}
 	}
-	if err := f.Close(); err != nil {
-		return nil, err
+	needChmod := dirSt.Mode&0o7777 != 0o555
+	if len(subdirs) == 0 && needChmod {
+		if err := syscall.Fchmod(dfd, 0o555); err != nil {
+			f.Close()
+			return nil, false, err
+		}
+		needChmod = false
 	}
-	return subdirs, nil
+	if err := f.Close(); err != nil {
+		return nil, false, err
+	}
+	return subdirs, needChmod, nil
 }
 
 // openDirRel opens rel ("" for the root itself) below the pinned rootFD,
