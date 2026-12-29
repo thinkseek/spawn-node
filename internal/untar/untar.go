@@ -104,8 +104,25 @@ func Extract(r io.Reader, dst string, opt Options) error {
 		if err := checkNotSparse(h); err != nil {
 			return err
 		}
+		// Every header, whatever its type, is charged against MaxBytes before
+		// any payload can be skipped or extracted; compared before adding
+		// since total+h.Size may overflow.
+		if h.Size < 0 || h.Size > opt.MaxBytes-total {
+			return errors.New("untar: over the size cap")
+		}
+		total += h.Size
 		if name == "" {
+			if h.Size != 0 {
+				return errors.New("untar: unnamed entry carries a payload")
+			}
 			continue // "./"
+		}
+		switch h.Typeflag {
+		case tar.TypeReg, tar.TypeRegA, tar.TypeXHeader, tar.TypeXGlobalHeader:
+		default:
+			if h.Size != 0 {
+				return fmt.Errorf("untar: %s: non-regular entry %q carries %d bytes", h.Name, h.Typeflag, h.Size)
+			}
 		}
 		target := filepath.Join(dst, filepath.FromSlash(name))
 		if err := checkParents(dst, target); err != nil {
@@ -117,11 +134,6 @@ func Extract(r io.Reader, dst string, opt Options) error {
 				return err
 			}
 		case tar.TypeReg, tar.TypeRegA:
-			// Compared before adding: total+h.Size may overflow.
-			if h.Size < 0 || h.Size > opt.MaxBytes-total {
-				return errors.New("untar: over the size cap")
-			}
-			total += h.Size
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}

@@ -616,23 +616,26 @@ func (n *Node) rejailAfterReconcile(ctx context.Context, c *Config, homes map[st
 // commit): the spec encoded first, then the jail, engines and agent
 // capacities in the agent executor, the base and the spec published. A
 // spec that does not encode changes nothing. Serialized with reloads
-// (reloadMu); a node without a jail builder, an agent executor or engine
-// homes has none to rebuild.
+// (reloadOpMu), while reloadMu guards only the in-memory generation fields
+// and is never held across blocking probes or Loop.Between; a node without
+// a jail builder, an agent executor or engine homes has none to rebuild.
 func (n *Node) rejailAfterRelease(ctx context.Context) {
+	n.reloadOpMu.Lock()
+	defer n.reloadOpMu.Unlock()
 	n.reloadMu.Lock()
-	defer n.reloadMu.Unlock()
 	c := n.cfg
+	homes := maps.Clone(n.canonHomes)
 	// A released L1 root changes the former-root masks on every node,
 	// including gate-only ones with no engine homes/routes or agent
 	// executor: sync the gate executor before any early return.
 	n.syncExecutorFormerRoots(c)
+	n.reloadMu.Unlock()
 	if n.buildJail == nil || n.reprobe == nil || n.AgentExecutor == nil {
 		return
 	}
 	if c == nil || (len(c.AgentEngineHomes) == 0 && len(c.KeepRoutes) == 0) {
 		return
 	}
-	homes := n.canonHomes
 	jail, version := n.buildJail(ctx, withHomes(c, homes))
 	base := n.specBase
 	if base == nil {
@@ -671,9 +674,15 @@ func (n *Node) rejailAfterRelease(ctx context.Context) {
 		return nil
 	}
 	if n.Loop != nil {
-		n.Loop.Between(func() { err = commit() })
+		n.Loop.Between(func() {
+			n.reloadMu.Lock()
+			defer n.reloadMu.Unlock()
+			err = commit()
+		})
 	} else {
+		n.reloadMu.Lock()
 		err = commit()
+		n.reloadMu.Unlock()
 	}
 	if err != nil {
 		n.logf("agent jail: after a released L1 root: the spec does not encode, nothing changed: %v", err)

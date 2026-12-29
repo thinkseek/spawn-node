@@ -59,3 +59,61 @@ func (n *Node) agentKeepProtected(workRoot string) func() []string {
 		return out
 	}
 }
+
+// gcKeep is every directory a GC sweep must never touch: the node's own
+// boot directories, every Guardian workdir seen since boot (active or
+// retired across reloads), every engine home seen (configured and resolved,
+// active or retired), and the active/reloaded homes and Guardian workdir now
+// in force, instead of a boot-time snapshot.
+func (n *Node) gcKeep() []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		p = filepath.Clean(p)
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	n.reloadMu.Lock()
+	cfg := n.cfg
+	canon := maps.Clone(n.canonHomes)
+	n.reloadMu.Unlock()
+	for _, p := range n.keep {
+		add(p)
+	}
+	for _, p := range n.guardianWorkdirsSeen() {
+		add(p)
+	}
+	for _, p := range n.engineHomesSeen() {
+		add(p)
+	}
+	for _, p := range canon {
+		add(p)
+	}
+	if cfg != nil {
+		for _, p := range cfg.AgentEngineHomes {
+			add(p)
+		}
+		if cfg.Guardian != nil {
+			add(cfg.Guardian.Workdir)
+		}
+	}
+	return out
+}
+
+func mergeEngineMaps(configured, resolved map[string]string) map[string]string {
+	out := make(map[string]string, len(configured)+len(resolved))
+	maps.Copy(out, configured)
+	for k, v := range resolved {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}

@@ -822,12 +822,21 @@ func ListenAndServe(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("front: listen %s: %w", cfg.ListenAddr, err)
 	}
-	srv := &http.Server{
+	srv := newEdgeHTTPServer(handler)
+	return serveGracefully(ctx, "edge", srv, ln, cfg.ShutdownTimeout, handler.DrainStreams)
+}
+
+// newEdgeHTTPServer builds the edge HTTP server: ReadHeaderTimeout bounds
+// slow header tricks and ReadTimeout bounds request-body drains (Slowloris);
+// bodyless SSE GET /api/stream streams keep running under Go net/http since
+// ReadTimeout only bounds reads of the request, never handler writes.
+func newEdgeHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	return serveGracefully(ctx, "edge", srv, ln, cfg.ShutdownTimeout, handler.DrainStreams)
 }
 
 func listenTCPWithRetry(ctx context.Context, addr string, timeout time.Duration) (net.Listener, error) {

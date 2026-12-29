@@ -621,6 +621,18 @@ func (s *Store) PutBytes(namespace string, data []byte) (Digest, error) {
 	return d, nil
 }
 
+// existingObjectValid re-hashes the stored object at d without following
+// symlinks and reports whether its bytes still match d.
+func (s *Store) existingObjectValid(d Digest) bool {
+	f, err := s.OpenObject(d)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	got, _, err := SHA256Reader(f)
+	return err == nil && got == d
+}
+
 // Put streams r, verifies that its SHA-256 equals want, stores it in objects/
 // mode 0444, and records access in namespace.
 func (s *Store) Put(namespace string, r io.Reader, want Digest) (string, error) {
@@ -631,7 +643,7 @@ func (s *Store) Put(namespace string, r io.Reader, want Digest) (string, error) 
 		return "", err
 	}
 	target := s.ObjectPath(want)
-	if s.Has(want) {
+	if s.Has(want) && s.existingObjectValid(want) {
 		if err := s.Touch(namespace, want); err != nil {
 			return "", err
 		}
@@ -670,7 +682,7 @@ func (s *Store) Put(namespace string, r io.Reader, want Digest) (string, error) 
 	if _, err := s.objectShardDir(want); err != nil {
 		return "", err
 	}
-	if err := publishFile(staged, target); err != nil {
+	if err := publishFile(staged, target, &want); err != nil {
 		return "", err
 	}
 	cleanup = false
@@ -689,13 +701,13 @@ func (s *Store) putHashedBytes(namespace string, data []byte, d Digest) (string,
 		return "", err
 	}
 	target := s.ObjectPath(d)
-	if s.Has(d) {
+	if s.Has(d) && s.existingObjectValid(d) {
 		if err := s.Touch(namespace, d); err != nil {
 			return "", err
 		}
 		return target, nil
 	}
-	if err := s.stageAndPublish("obj", data, target, func() error {
+	if err := s.stageAndPublish("obj", data, target, &d, func() error {
 		_, err := s.objectShardDir(d)
 		return err
 	}); err != nil {
@@ -718,7 +730,7 @@ func (s *Store) putChunkIndex(fileID Digest, encoded []byte) (string, error) {
 	if s.HasChunkIndex(fileID) {
 		return target, nil
 	}
-	if err := s.stageAndPublish("idx", encoded, target, func() error {
+	if err := s.stageAndPublish("idx", encoded, target, nil, func() error {
 		_, err := s.chunkIndexShardDir(fileID)
 		return err
 	}); err != nil {
@@ -727,7 +739,7 @@ func (s *Store) putChunkIndex(fileID Digest, encoded []byte) (string, error) {
 	return target, nil
 }
 
-func (s *Store) stageAndPublish(prefix string, data []byte, target string, ensureDir func() error) error {
+func (s *Store) stageAndPublish(prefix string, data []byte, target string, want *Digest, ensureDir func() error) error {
 	f, staged, err := s.tempFile(prefix)
 	if err != nil {
 		return err
@@ -750,23 +762,51 @@ func (s *Store) stageAndPublish(prefix string, data []byte, target string, ensur
 	if err := ensureDir(); err != nil {
 		return err
 	}
-	return publishFile(staged, target)
+	return publishFile(staged, target, want)
 }
 
-func publishFile(staged, target string) error {
+// publishFile installs staged at target atomically. When want is non-nil
+// (objects), an existing plain regular target is re-hashed first: only a
+// matching object is deduped, while a corrupt same-digest object is
+// atomically replaced by renamed staged bytes. Symlink or non-regular targets
+// are refused. want is nil for chunk indexes, which keep plain dedupe.
+func publishFile(staged, target string, want *Digest) error {
 	err := os.Link(staged, target)
 	if err == nil {
 		return nil
 	}
-	if os.IsExist(err) {
-		return ensureExistingRegular(target)
+	if !os.IsExist(err) {
+		// Fallback when the underlying filesystem does not support hard links.
+		if _, lerr := os.Lstat(target); lerr == nil {
+			// Target exists: handle as an existing object below.
+		} else if os.IsNotExist(lerr) {
+			return os.Rename(staged, target)
+		} else {
+			return lerr
+		}
 	}
-	// Fallback when the underlying filesystem does not support hard links.
-	if _, lerr := os.Lstat(target); lerr == nil {
-		return ensureExistingRegular(target)
-	} else if !os.IsNotExist(lerr) {
-		return lerr
+	if err := ensureExistingRegular(target); err != nil {
+		return err
 	}
+	if want == nil {
+		return nil
+	}
+	f, oerr := openRegularNoFollowReadOnly(target)
+	if oerr != nil {
+		if errors.Is(oerr, os.ErrNotExist) {
+			if lerr := os.Link(staged, target); lerr == nil {
+				return nil
+			}
+			return os.Rename(staged, target)
+		}
+		return oerr
+	}
+	got, _, verr := SHA256Reader(f)
+	_ = f.Close()
+	if verr == nil && got == *want {
+		return nil
+	}
+	// Corrupt existing object: atomically replace it with the verified bytes.
 	return os.Rename(staged, target)
 }
 

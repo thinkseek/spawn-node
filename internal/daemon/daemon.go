@@ -189,7 +189,11 @@ type Node struct {
 	syncMu          sync.Mutex
 	syncing         bool
 
-	// Config reload (reload.go); reloadMu guards cfg and agentRouted.
+	// Config reload (reload.go); reloadOpMu serializes whole reload/rejail
+	// transactions (including blocking staging I/O), while reloadMu guards
+	// only the in-memory cfg/canonHomes/jailVersion/agentRouted fields and is
+	// never held across blocking I/O or Loop.Between.
+	reloadOpMu  sync.Mutex
 	reloadMu    sync.Mutex
 	cfg         *Config
 	enrolled    []byte
@@ -1473,17 +1477,6 @@ func copyMap(m map[string]string) map[string]string {
 	return out
 }
 
-func mergeEngineMaps(configured, resolved map[string]string) map[string]string {
-	out := make(map[string]string, len(configured)+len(resolved))
-	maps.Copy(out, configured)
-	for k, v := range resolved {
-		if v != "" {
-			out[k] = v
-		}
-	}
-	return out
-}
-
 // storageTelemetry is the beat's memory, disks (at most proto.MaxBeatDisks
 // that a beat can carry) and root-disk advisory.
 func (n *Node) storageTelemetry() heartbeat.Storage {
@@ -1666,7 +1659,7 @@ func (n *Node) GCOnce(p readiness.Pressure, logf func(string, ...any)) {
 	for _, je := range pending {
 		held[fmt.Sprintf("%s.%d", je.JobID, je.LeaseEpoch)] = true
 	}
-	cfg := nodegc.Config{Targets: n.gcTargets(p), Keep: n.keep, UID: os.Getuid()}
+	cfg := nodegc.Config{Targets: n.gcTargets(p), Keep: n.gcKeep(), UID: os.Getuid()}
 	for name := range held {
 		cfg.Leases = append(cfg.Leases, name)
 	}
