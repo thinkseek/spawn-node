@@ -44,6 +44,9 @@ const (
 	// edgeWriteTimeout bounds non-SSE edge handler writes so a stalled client
 	// cannot pin a handler goroutine. SSE streams set their own per-write deadlines.
 	edgeWriteTimeout = 30 * time.Second
+	// edgeSendfileChunkBytes bounds each io.ReaderFrom slice so sendfile(2)
+	// stays zero-copy while the rolling write deadline refreshes between chunks.
+	edgeSendfileChunkBytes = 1 << 20
 )
 
 // Config configures `spawn-node front --serve edge`.
@@ -378,9 +381,89 @@ func (w *writeDeadlineWriter) refresh() {
 	_ = w.rc.SetWriteDeadline(time.Now().Add(w.timeout))
 }
 
+func (w *writeDeadlineWriter) WriteHeader(code int) {
+	w.refresh()
+	w.ResponseWriter.WriteHeader(code)
+}
+
 func (w *writeDeadlineWriter) Write(p []byte) (int, error) {
 	w.refresh()
 	return w.ResponseWriter.Write(p)
+}
+
+// writeOnlyWriter hides any io.ReaderFrom from io.CopyBuffer so the chunked
+// fallback below cannot recurse into this ReadFrom.
+type writeOnlyWriter struct{ w io.Writer }
+
+func (o writeOnlyWriter) Write(p []byte) (int, error) { return o.w.Write(p) }
+
+// ReadFrom copies in bounded chunks, refreshing the idle write deadline before
+// each slice. Passing *io.LimitedReader slices to the underlying
+// io.ReaderFrom preserves net/http's zero-copy sendfile(2) path for *os.File
+// sources while keeping a rolling 30s deadline on large transfers.
+func (w *writeDeadlineWriter) ReadFrom(r io.Reader) (written int64, err error) {
+	var origLR *io.LimitedReader
+	remaining := int64(-1)
+	if lr, ok := r.(*io.LimitedReader); ok {
+		origLR = lr
+		remaining = lr.N
+		r = lr.R
+	}
+	defer func() {
+		if origLR != nil && written > 0 {
+			origLR.N -= written
+		}
+	}()
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		for {
+			if remaining == 0 {
+				return written, nil
+			}
+			chunk := int64(edgeSendfileChunkBytes)
+			if remaining >= 0 && remaining < chunk {
+				chunk = remaining
+			}
+			slice := &io.LimitedReader{R: r, N: chunk}
+			w.refresh()
+			n, rerr := rf.ReadFrom(slice)
+			written += n
+			if remaining >= 0 {
+				remaining -= n
+			}
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) {
+					return written, nil
+				}
+				return written, rerr
+			}
+			if slice.N > 0 {
+				return written, nil
+			}
+		}
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		if remaining == 0 {
+			return written, nil
+		}
+		chunk := int64(edgeSendfileChunkBytes)
+		if remaining >= 0 && remaining < chunk {
+			chunk = remaining
+		}
+		slice := &io.LimitedReader{R: r, N: chunk}
+		w.refresh()
+		n, cerr := io.CopyBuffer(writeOnlyWriter{w}, slice, buf)
+		written += n
+		if remaining >= 0 {
+			remaining -= n
+		}
+		if cerr != nil {
+			return written, cerr
+		}
+		if slice.N > 0 {
+			return written, nil
+		}
+	}
 }
 
 func (w *writeDeadlineWriter) Flush() {

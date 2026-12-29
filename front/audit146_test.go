@@ -237,13 +237,14 @@ func TestEdgeNonSSEHandlersSetWriteDeadlineAudit146(t *testing.T) {
 	h := &EdgeHandler{serveToken: "secret"}
 	checkDeadline := func(t *testing.T, w *audit146DeadlineWriter) {
 		t.Helper()
-		if len(w.deadlines) != 1 {
-			t.Fatalf("SetWriteDeadline calls = %d, want 1", len(w.deadlines))
+		if len(w.deadlines) < 1 {
+			t.Fatal("SetWriteDeadline was not called")
 		}
-		d := w.deadlines[0]
 		now := time.Now()
-		if d.Before(now.Add(edgeWriteTimeout-time.Minute)) || d.After(now.Add(edgeWriteTimeout+time.Minute)) {
-			t.Fatalf("write deadline %v is not ~%v from now", d, edgeWriteTimeout)
+		for i, d := range w.deadlines {
+			if d.Before(now.Add(edgeWriteTimeout-time.Minute)) || d.After(now.Add(edgeWriteTimeout+time.Minute)) {
+				t.Fatalf("write deadline[%d] %v is not ~%v from now", i, d, edgeWriteTimeout)
+			}
 		}
 	}
 

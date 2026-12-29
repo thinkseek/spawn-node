@@ -2,7 +2,9 @@ package cassync
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"slices"
 
 	"github.com/thinkseek/spawn-node/internal/cas"
@@ -159,7 +161,7 @@ func (c *Client) pullIndexes(ctx context.Context, lease proto.JobEpoch, ids []ca
 			return false
 		}
 		idx, err := c.store.ReadChunkIndex(id)
-		if err != nil {
+		if err != nil || idx.FileID != id {
 			return false
 		}
 		wantSize, ok := sizes[id]
@@ -169,48 +171,224 @@ func (c *Client) pullIndexes(ctx context.Context, lease proto.JobEpoch, ids []ca
 		func(id cas.Digest, raw []byte) error {
 			// Chunk-index wire digests are the named FileID, not the hash
 			// of the encoded index; structural validation happens below.
-			fetched[id] = raw
+			fetched[id] = append([]byte(nil), raw...)
 			return nil
 		}); err != nil {
 		return err
 	}
 
-	var chunks objectSizes
-	for _, id := range ids {
-		var idx *cas.ChunkIndex
-		var err error
-		if raw, ok := fetched[id]; ok {
-			idx, err = cas.DecodeChunkIndex(raw)
-		} else {
-			idx, err = c.store.ReadChunkIndex(id)
-		}
+	type resolvedIndex struct {
+		idx   *cas.ChunkIndex
+		raw   []byte
+		fresh bool
+	}
+	validateDecoded := func(id cas.Digest, raw []byte) (*cas.ChunkIndex, error) {
+		idx, err := cas.DecodeChunkIndex(raw)
 		if err != nil {
-			return fmt.Errorf("cassync: index %s: %w", id, err)
+			return nil, err
 		}
 		if idx.FileID != id || idx.FileSize != sizes[id] {
-			return fmt.Errorf("%w: chunk index for %s (%d bytes) names %s (%d bytes)", cas.ErrCorruptIndex, id, sizes[id], idx.FileID, idx.FileSize)
+			return nil, fmt.Errorf("%w: chunk index for %s (%d bytes) names %s (%d bytes)", cas.ErrCorruptIndex, id, sizes[id], idx.FileID, idx.FileSize)
 		}
-		for _, chunk := range idx.Chunks {
-			if err := chunks.add(chunk.ID, uint64(chunk.Len)); err != nil {
-				return err
+		return idx, nil
+	}
+	resolved := make(map[cas.Digest]*resolvedIndex, len(ids))
+	for _, id := range ids {
+		if _, ok := sizes[id]; !ok {
+			return fmt.Errorf("cassync: index %s: missing expected size", id)
+		}
+		if raw, ok := fetched[id]; ok {
+			idx, err := validateDecoded(id, raw)
+			if err != nil {
+				return fmt.Errorf("cassync: index %s: %w", id, err)
+			}
+			resolved[id] = &resolvedIndex{idx: idx, raw: raw, fresh: true}
+			continue
+		}
+		idx, err := c.store.ReadChunkIndex(id)
+		if err != nil || idx.FileID != id || idx.FileSize != sizes[id] {
+			raw, ferr := c.fetchIndexRaw(ctx, lease, id)
+			if ferr != nil {
+				return fmt.Errorf("cassync: index %s: %w", id, ferr)
+			}
+			idx, derr := validateDecoded(id, raw)
+			if derr != nil {
+				return fmt.Errorf("cassync: index %s: %w", id, derr)
+			}
+			fetched[id] = raw
+			resolved[id] = &resolvedIndex{idx: idx, raw: raw, fresh: true}
+			continue
+		}
+		resolved[id] = &resolvedIndex{idx: idx}
+	}
+
+	var chunks objectSizes
+	for _, id := range ids {
+		r := resolved[id]
+		var local objectSizes
+		addLocal := func(idx *cas.ChunkIndex) error {
+			local = objectSizes{}
+			for _, chunk := range idx.Chunks {
+				if err := local.add(chunk.ID, uint64(chunk.Len)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if err := addLocal(r.idx); err != nil {
+			if r.fresh {
+				return fmt.Errorf("cassync: index %s: %w", id, err)
+			}
+			raw, ferr := c.fetchIndexRaw(ctx, lease, id)
+			if ferr != nil {
+				return fmt.Errorf("cassync: index %s: %w", id, ferr)
+			}
+			idx, derr := validateDecoded(id, raw)
+			if derr != nil {
+				return fmt.Errorf("cassync: index %s: %w", id, derr)
+			}
+			fetched[id] = raw
+			r.idx, r.raw, r.fresh = idx, raw, true
+			if err := addLocal(idx); err != nil {
+				return fmt.Errorf("cassync: index %s: %w", id, err)
+			}
+		}
+		for _, cid := range local.ids {
+			if err := chunks.add(cid, local.sizes[cid]); err != nil {
+				return fmt.Errorf("cassync: index %s: %w", id, err)
+			}
+		}
+	}
+	refreshIndex := func(id cas.Digest, r *resolvedIndex) error {
+		raw, err := c.fetchIndexRaw(ctx, lease, id)
+		if err != nil {
+			return err
+		}
+		idx, err := validateDecoded(id, raw)
+		if err != nil {
+			return err
+		}
+		r.idx, r.raw, r.fresh = idx, raw, true
+		return nil
+	}
+
+	// A cached index may be decodable yet reference a chunk absent locally
+	// and absent from the hub (a corrupted index digest). Probe only the
+	// locally absent chunks so a genuinely missing but hub-present chunk is
+	// still fetched with no index round-trip, while a hub-missing chunk
+	// triggers a one-time re-fetch/replacement of the cached index.
+	var absentChunks []cas.Digest
+	for _, cid := range chunks.ids {
+		if !c.store.Has(cid) {
+			absentChunks = append(absentChunks, cid)
+		}
+	}
+	if len(absentChunks) > 0 {
+		hubMissing, err := c.missing(ctx, lease, absentChunks)
+		if err != nil {
+			return err
+		}
+		if len(hubMissing) > 0 {
+			repaired := false
+			for _, id := range ids {
+				r := resolved[id]
+				for _, chunk := range r.idx.Chunks {
+					if !hubMissing[chunk.ID] {
+						continue
+					}
+					if r.fresh {
+						return fmt.Errorf("cassync: hub is missing %s", chunk.ID)
+					}
+					if err := refreshIndex(id, r); err != nil {
+						return fmt.Errorf("cassync: index %s: %w", id, err)
+					}
+					repaired = true
+					break
+				}
+			}
+			if repaired {
+				chunks = objectSizes{}
+				for _, id := range ids {
+					for _, chunk := range resolved[id].idx.Chunks {
+						if err := chunks.add(chunk.ID, uint64(chunk.Len)); err != nil {
+							return fmt.Errorf("cassync: index %s: %w", id, err)
+						}
+					}
+				}
 			}
 		}
 	}
 	if err := c.pullChunks(ctx, lease, chunks); err != nil {
 		return err
 	}
-	for _, id := range ids {
-		var err error
-		if raw, ok := fetched[id]; ok {
-			err = c.store.PutChunkIndex(id, raw)
-		} else {
-			err = c.store.VerifyChunkIndex(id)
-		}
+
+	repair := func(id cas.Digest, r *resolvedIndex) error {
+		raw, err := c.fetchIndexRaw(ctx, lease, id)
 		if err != nil {
+			return err
+		}
+		idx, err := validateDecoded(id, raw)
+		if err != nil {
+			return err
+		}
+		var need objectSizes
+		for _, chunk := range idx.Chunks {
+			if !c.store.Has(chunk.ID) {
+				if err := need.add(chunk.ID, uint64(chunk.Len)); err != nil {
+					return err
+				}
+			}
+		}
+		if len(need.ids) > 0 {
+			if err := c.pullChunks(ctx, lease, need); err != nil {
+				return err
+			}
+		}
+		if err := c.store.PutChunkIndex(id, raw); err != nil {
+			return err
+		}
+		r.idx, r.raw, r.fresh = idx, raw, true
+		return nil
+	}
+	for _, id := range ids {
+		r := resolved[id]
+		if r.fresh {
+			if err := c.store.PutChunkIndex(id, r.raw); err != nil {
+				return fmt.Errorf("cassync: index %s: %w", id, err)
+			}
+			continue
+		}
+		err := c.store.VerifyChunkIndex(id)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, cas.ErrMismatch) && !errors.Is(err, cas.ErrCorruptIndex) && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("cassync: index %s: %w", id, err)
+		}
+		if rerr := repair(id, r); rerr != nil {
+			return fmt.Errorf("cassync: index %s: %w", id, rerr)
 		}
 	}
 	return nil
+}
+
+// fetchIndexRaw fetches one chunk-index payload directly from the hub,
+// bypassing the local-presence check so a decodable-but-wrong cached index
+// can be replaced with the hub's authoritative copy.
+func (c *Client) fetchIndexRaw(ctx context.Context, lease proto.JobEpoch, id cas.Digest) ([]byte, error) {
+	var raw []byte
+	if err := c.pullObjects(ctx, lease, []cas.Digest{id},
+		func(cas.Digest) bool { return false }, nil,
+		func(_ cas.Digest, body []byte) error {
+			raw = append([]byte(nil), body...)
+			return nil
+		}); err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		return nil, fmt.Errorf("cassync: hub returned no chunk index for %s", id)
+	}
+	return raw, nil
 }
 
 func (c *Client) pullChunks(ctx context.Context, lease proto.JobEpoch, chunks objectSizes) error {

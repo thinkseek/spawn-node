@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentexec"
+	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/rawarchive"
 	"github.com/thinkseek/spawn-node/spec"
 )
@@ -55,7 +56,7 @@ func TestReloadUpdatesRawArchiverScanConfigAudit124(t *testing.T) {
 		return fmt.Sprintf(`{"sandbox":"direct-unsafe","holds":{"pg":"16"},"agent_engine_homes":{"claude":%q},"raw_archive":{"public_key":%q,"include_user_homes":false}}`,
 			home, sk.PublicKey().Encode())
 	}
-	_, d, path := reloadNode(t, cfg(oldHome))
+	n, d, path := reloadNode(t, cfg(oldHome))
 	if d.RawArchiver == nil {
 		t.Fatal("raw archiver not initialized")
 	}
@@ -73,16 +74,32 @@ func TestReloadUpdatesRawArchiverScanConfigAudit124(t *testing.T) {
 	}
 	spoolDir := filepath.Join(d.stateDir, "raw-archive", "spool")
 	wantPath := []byte("engine-homes/claude/session.jsonl")
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	// The archiver's background Run drains the spool immediately after
+	// ScanOnce enqueues a segment, uploading it and removing the transient
+	// .meta.json. Treat either the pending spool metadata or the accepted
+	// gateway upload (whose signed metadata carries the logical path) as
+	// proof that the reloaded engine home was scanned.
+	scanned := func() bool {
 		entries, _ := os.ReadDir(spoolDir)
 		for _, e := range entries {
 			if !strings.HasSuffix(e.Name(), ".meta.json") {
 				continue
 			}
 			if b, rerr := os.ReadFile(filepath.Join(spoolDir, e.Name())); rerr == nil && bytes.Contains(b, wantPath) {
-				return
+				return true
 			}
+		}
+		for _, seen := range n.gw.Seen() {
+			if seen.Env.Path == proto.RawSessionSegmentsPath && bytes.Contains(seen.Body, wantPath) {
+				return true
+			}
+		}
+		return false
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if scanned() {
+			return
 		}
 		if n := d.RawArchiver.ScanOnce(context.Background()); n > 0 {
 			continue

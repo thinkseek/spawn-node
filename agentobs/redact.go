@@ -960,6 +960,32 @@ func credentialHeader(name string) bool {
 	return false
 }
 
+// obsFoldEnd extends a header line end across RFC 7230 obs-fold continuation
+// lines (\r?\n followed by one or more spaces/tabs).
+func obsFoldEnd(text string, lineEnd int) int {
+	n := len(text)
+	end := lineEnd
+	for end < n {
+		next := -1
+		switch {
+		case text[end] == '\r':
+			if end+1 < n && text[end+1] == '\n' {
+				next = end + 2
+			}
+		case text[end] == '\n':
+			next = end + 1
+		}
+		if next < 0 || next >= n || (text[next] != ' ' && text[next] != '\t') {
+			break
+		}
+		end = next
+		for end < n && text[end] != '\r' && text[end] != '\n' {
+			end++
+		}
+	}
+	return end
+}
+
 func headers(text string) string {
 	n := len(text)
 	out := make([]byte, 0, n)
@@ -980,20 +1006,27 @@ func headers(text string) string {
 			if start < n {
 				sep = text[start]
 			}
-			spaced := start+1 < n && strings.IndexByte(" \t\"'", text[start+1]) >= 0
-			if sep == '=' || (sep == ':' && spaced) {
+			if sep == '=' || sep == ':' {
 				start++
 				for start < n && strings.IndexByte(" \t\"'", text[start]) >= 0 {
 					start++
 				}
 				lowerName := strings.ToLower(text[at : at+nameLen])
+				foldable := lowerName == "authorization" || lowerName == "proxy-authorization" ||
+					lowerName == "cookie" || lowerName == "set-cookie"
 				if lowerName == "cookie" || lowerName == "set-cookie" {
 					end := start
 					for end < n && text[end] != '\n' && text[end] != '\r' && strings.IndexByte("\"'}", text[end]) < 0 {
 						end++
 					}
+					rawEnd := end
 					for end > start && (text[end-1] == ' ' || text[end-1] == '\t') {
 						end--
+					}
+					if foldable && rawEnd > start && rawEnd < n && (text[rawEnd] == '\r' || text[rawEnd] == '\n') {
+						if folded := obsFoldEnd(text, rawEnd); folded > rawEnd {
+							end = folded
+						}
 					}
 					if end > start && text[start:end] != Redacted {
 						out = append(out, text[at:start]...)
@@ -1008,12 +1041,21 @@ func headers(text string) string {
 						for start+word < n && isASCIIAlpha(text[start+word]) {
 							word++
 						}
-						if word > 0 && start+word+1 < n && text[start+word] == ' ' &&
-							!isASCIISpace(text[start+word+1]) && strings.IndexByte("\"'", text[start+word+1]) < 0 {
-							start += word + 1
+						spaces := 0
+						for start+word+spaces < n && (text[start+word+spaces] == ' ' || text[start+word+spaces] == '\t') {
+							spaces++
+						}
+						if word > 0 && spaces > 0 && start+word+spaces < n &&
+							!isASCIISpace(text[start+word+spaces]) && strings.IndexByte("\"'", text[start+word+spaces]) < 0 {
+							start += word + spaces
 						}
 					}
 					end := valueEnd(text, start, "\"',;}&")
+					if foldable && end > start && end < n && (text[end] == '\r' || text[end] == '\n') {
+						if folded := obsFoldEnd(text, end); folded > end {
+							end = folded
+						}
+					}
 					if end > start && text[start:end] != Redacted {
 						out = append(out, text[at:start]...)
 						out = append(out, Redacted...)
@@ -1038,8 +1080,15 @@ func userinfo(text string) string {
 	out := make([]byte, 0, n)
 	at := 0
 	for at < n {
-		if strings.HasPrefix(text[at:], "://") {
-			start := at + 3
+		sepLen := 0
+		switch {
+		case strings.HasPrefix(text[at:], "://"):
+			sepLen = 3
+		case at+1 < n && text[at] == '/' && text[at+1] == '/' && (at == 0 || !wordByte(text[at-1])):
+			sepLen = 2
+		}
+		if sepLen > 0 {
+			start := at + sepLen
 			end := start
 			for end < n && !isASCIISpace(text[end]) && strings.IndexByte("?#\"'<>`", text[end]) < 0 {
 				end++
@@ -1088,6 +1137,92 @@ func secretName(name string) bool {
 	return false
 }
 
+// balancedJSONValueEnd returns the index just past the balanced JSON array or
+// object starting at start, skipping string literals and escapes. ok is false
+// when the delimiter is unbalanced or the string is unterminated.
+func balancedJSONValueEnd(text string, start int) (int, bool) {
+	stack := make([]byte, 0, 8)
+	for i := start; i < len(text); i++ {
+		switch text[i] {
+		case '"':
+			j := i + 1
+			for j < len(text) {
+				if text[j] == '\\' {
+					j += 2
+					continue
+				}
+				if text[j] == '"' {
+					break
+				}
+				j++
+			}
+			if j >= len(text) {
+				return 0, false
+			}
+			i = j
+		case '[', '{':
+			stack = append(stack, text[i])
+		case ']', '}':
+			if len(stack) == 0 {
+				return 0, false
+			}
+			open := stack[len(stack)-1]
+			if (open == '[' && text[i] != ']') || (open == '{' && text[i] != '}') {
+				return 0, false
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// redactJSONContainerStrings replaces every string value inside a JSON array
+// or object with Redacted while preserving keys, structure, and validity.
+func redactJSONContainerStrings(segment string) string {
+	var b strings.Builder
+	b.Grow(len(segment))
+	for i := 0; i < len(segment); {
+		if segment[i] != '"' {
+			b.WriteByte(segment[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(segment) {
+			if segment[j] == '\\' {
+				j += 2
+				continue
+			}
+			if segment[j] == '"' {
+				break
+			}
+			j++
+		}
+		if j >= len(segment) {
+			b.WriteString(segment[i:])
+			break
+		}
+		content := segment[i+1 : j]
+		next := j + 1
+		for next < len(segment) && isASCIISpace(segment[next]) {
+			next++
+		}
+		isKey := next < len(segment) && segment[next] == ':'
+		if isKey || content == "" || content == Redacted {
+			b.WriteString(segment[i : j+1])
+		} else {
+			b.WriteByte('"')
+			b.WriteString(Redacted)
+			b.WriteByte('"')
+		}
+		i = j + 1
+	}
+	return b.String()
+}
+
 func jsonKeys(text string) string {
 	n := len(text)
 	out := make([]byte, 0, n)
@@ -1101,12 +1236,12 @@ func jsonKeys(text string) string {
 			closeQ := at + 1 + nameLen
 			if nameLen > 0 && closeQ < n && text[closeQ] == '"' && secretName(text[at+1:closeQ]) {
 				start := closeQ + 1
-				for start < n && (text[start] == ' ' || text[start] == '\t') {
+				for start < n && isASCIISpace(text[start]) {
 					start++
 				}
 				if start < n && text[start] == ':' {
 					start++
-					for start < n && (text[start] == ' ' || text[start] == '\t') {
+					for start < n && isASCIISpace(text[start]) {
 						start++
 					}
 					if start < n && text[start] == '"' {
@@ -1127,6 +1262,16 @@ func jsonKeys(text string) string {
 							out = append(out, Redacted...)
 							at = end
 							continue
+						}
+					} else if start < n && (text[start] == '[' || text[start] == '{') {
+						if end, ok := balancedJSONValueEnd(text, start); ok {
+							segment := text[start:end]
+							if clean := redactJSONContainerStrings(segment); clean != segment {
+								out = append(out, text[at:start]...)
+								out = append(out, clean...)
+								at = end
+								continue
+							}
 						}
 					}
 				}
@@ -1272,10 +1417,7 @@ func assignments(text string) string {
 
 func isSensitiveKey(k string) bool {
 	upper := strings.ToUpper(k)
-	return secretName(upper) ||
-		strings.Contains(upper, "DATABASE_URL") ||
-		upper == "AUTHORIZATION" ||
-		upper == "PROXY-AUTHORIZATION"
+	return secretName(upper) || strings.Contains(upper, "DATABASE_URL")
 }
 
 func scrubAny(v any, keyHint string) any {
