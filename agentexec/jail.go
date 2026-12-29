@@ -535,7 +535,8 @@ type MaskSet struct {
 // the node user's credentials, own engine logins and private state
 // (CredentialMaskPaths: ~/.cargo credentials and environment-named stores,
 // the gateway front's spawn-rsi and pa stores, <root>/guardian and
-// agy-homes, the runtime dir's spawn/credentials).
+// agy-homes, <root>/cargo-homes/<R> credentials, the runtime dir's
+// spawn/credentials).
 func (s MaskSet) Masks() []string {
 	spawnEnv := s.Environ
 	if spawnEnv == nil {
@@ -594,6 +595,7 @@ func (s MaskSet) Masks() []string {
 	}
 	if root != "" {
 		add(filepath.Join(root, "guardian"), filepath.Join(root, "agy-homes"))
+		add(cargoHomesCredentialMaskPaths(root)...)
 	}
 	// The runtime directory's node sockets and credential files.
 	runUser := filepath.Join("/run/user", strconv.Itoa(os.Getuid()))
@@ -605,6 +607,26 @@ func (s MaskSet) Masks() []string {
 	if validDir(xdgRuntime) {
 		xdgRuntime = filepath.Clean(xdgRuntime)
 		add(filepath.Join(xdgRuntime, "spawn"), filepath.Join(xdgRuntime, "credentials"))
+	}
+	return out
+}
+
+// cargoHomesCredentialMaskPaths are the credential files of every
+// <root>/cargo-homes/<R> registry home (Syncer.RegistryDir): cargo-homes
+// itself stays readable for gates, its credentials never do.
+func cargoHomesCredentialMaskPaths(root string) []string {
+	homesDir := filepath.Join(filepath.Clean(root), "cargo-homes")
+	ents, err := os.ReadDir(homesDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range ents {
+		if !e.IsDir() && e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		home := filepath.Join(homesDir, e.Name())
+		out = append(out, filepath.Join(home, "credentials"), filepath.Join(home, "credentials.toml"))
 	}
 	return out
 }

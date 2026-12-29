@@ -109,14 +109,42 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	}
 	defer st.Close()
 
+	// Pure operator CLI/env value validation and the enrollment check run
+	// before trial bookkeeping: a stray flag typo or an un-enrolled --root
+	// invocation must never burn MaxStarts or roll back a healthy trial
+	// binary.
+	preDrain, err := resolvePositiveDuration("drain-timeout", *drainTimeoutFlag, flagWasSet(fs, "drain-timeout"), "SPAWN_NODE_DRAIN_TIMEOUT", 0)
+	if err != nil {
+		fmt.Fprintln(stderr, "spawn-node run:", err)
+		return exitUsage
+	}
+	g, err := transport.ParseGateway(*gateway, nil)
+	if err != nil {
+		return fail(err)
+	}
+	if !st.HasPrimary() || !st.HasKey() {
+		// An un-enrolled root never starts the daemon or touches trial
+		// state; still surface an invalid config as a usage error so the
+		// config diagnostics do not depend on enrollment.
+		if _, cfgErr := daemon.LoadConfig(configPath); cfgErr != nil {
+			if errors.Is(cfgErr, daemon.ErrInvalidConfig) {
+				fmt.Fprintln(stderr, "spawn-node run:", cfgErr)
+				return exitUsage
+			}
+			return fail(cfgErr)
+		}
+		return fail(errors.New("not enrolled: run spawn-node enroll first"))
+	}
+
 	// Auto-upgrade trial bookkeeping runs only for a real daemon start:
-	// flags parsed and the identity lock held, so --help, invalid flags, or a
-	// duplicate daemon never burn MaxStarts and trigger a false crash_loop
-	// rollback (spawn-node#26 §4). With no trial file this is a cheap no-op
-	// and leaves the daemon untouched. It runs before config load and the
-	// post-config validations so a regressed trial binary that fails any of
-	// them still counts its start and rolls back through AfterRun below
-	// instead of crash-looping forever.
+	// flags parsed, the identity lock held, operator CLI/env values valid
+	// and the identity enrolled, so --help, invalid flags/values, an
+	// un-enrolled root, or a duplicate daemon never burn MaxStarts and
+	// trigger a false crash_loop rollback (spawn-node#26 §4). With no trial
+	// file this is a cheap no-op and leaves the daemon untouched. It runs
+	// before config load and the post-config validations so a regressed
+	// trial binary that fails any of them still counts its start and rolls
+	// back through AfterRun below instead of crash-looping forever.
 	upgLog := log.New(stderr, "spawn-node: ", log.LstdFlags|log.Lmsgprefix)
 	upgCfg := upgrade.Config{
 		CurrentSHA: buildinfo.SHA(),
@@ -155,13 +183,9 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 		}
 		return earlyFail(err)
 	}
-	drainTimeout, err := resolvePositiveDuration("drain-timeout", *drainTimeoutFlag, flagWasSet(fs, "drain-timeout"), "SPAWN_NODE_DRAIN_TIMEOUT", cfg.ParsedDrainTimeout())
-	if err != nil {
-		return earlyUsage(err)
-	}
-	g, err := transport.ParseGateway(*gateway, nil)
-	if err != nil {
-		return earlyFail(err)
+	drainTimeout := preDrain
+	if drainTimeout <= 0 {
+		drainTimeout = cfg.ParsedDrainTimeout()
 	}
 	baseSpec := loadEffectiveBaseSpec(filepath.Join(dir, "state"), cfg)
 	keepAgentSocket, keepRoutes, zeroKeep := daemon.EffectiveKeep(*keepAgentSocketFlag, os.Getenv("SPAWN_KEEP_AGENT_SOCKET"), cfg, baseSpec)
@@ -170,9 +194,6 @@ func cmdRun(args []string, _ io.Reader, stdout, stderr io.Writer) int {
 	}
 	if err := agentexec.ValidateGuardianConfigForNode(cfg.Guardian, zeroKeep); err != nil {
 		return earlyUsage(err)
-	}
-	if !st.HasPrimary() || !st.HasKey() {
-		return earlyFail(errors.New("not enrolled: run spawn-node enroll first"))
 	}
 
 	drainCh := make(chan struct{})

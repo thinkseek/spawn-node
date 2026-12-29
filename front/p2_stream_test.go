@@ -127,6 +127,98 @@ func TestStreamHubGlobalQueuedBytesBudget(t *testing.T) {
 	}
 }
 
+// Audit 76 P2-2: hub-wide queued-bytes exhaustion must evict the heavy
+// subscriber holding queued bytes, never an innocent healthy 0-byte
+// subscriber that happens to be visited first in map iteration.
+func TestStreamHubHubBudgetEvictsHeavyConsumerNotHealthySubscriber(t *testing.T) {
+	hub := NewStreamHub(nil, nil)
+	msg := func(id uint64, rec int64) upstreamMsg {
+		return upstreamMsg{
+			Type: "event", ID: id, EventName: "e",
+			Detail: json.RawMessage(`{"pad":"x"}`), RecordedAtMs: rec,
+		}
+	}
+	hub.IngestMessage(upstreamMsg{Type: "ready", LatestID: 0, RecordedAtMs: 1000})
+	frameLen := int64(len(formatSSEEvent(msg(1, 1010))))
+	if frameLen == 0 {
+		t.Fatal("empty formatted frame")
+	}
+	// The heavy subscriber fills to just under maxSubBytes; the tight hub
+	// cap fits its two queued frames but not a third frame for the healthy
+	// subscriber on top of them.
+	hub.maxSubBytes = 2*frameLen + frameLen/2
+	hub.maxHubQueuedBytes = 2*frameLen + frameLen/2
+	heavy := &sseSubscriber{ch: make(chan []byte, 8)}
+	hub.mu.Lock()
+	hub.subscribers[heavy] = struct{}{}
+	hub.mu.Unlock()
+	hub.IngestMessage(msg(1, 1010))
+	hub.IngestMessage(msg(2, 1020))
+	if got := heavy.queuedBytes.Load(); got != 2*frameLen {
+		t.Fatalf("heavy queued bytes = %d, want %d", got, 2*frameLen)
+	}
+	healthy := &sseSubscriber{ch: make(chan []byte, 8)}
+	hub.mu.Lock()
+	hub.subscribers[healthy] = struct{}{}
+	hub.mu.Unlock()
+
+	hub.IngestMessage(msg(3, 1030))
+	hub.mu.Lock()
+	_, heavyPresent := hub.subscribers[heavy]
+	_, healthyPresent := hub.subscribers[healthy]
+	heavyClosed := heavy.closed
+	hub.mu.Unlock()
+	if heavyPresent || !heavyClosed {
+		t.Fatalf("heavy consumer not evicted/closed: present=%v closed=%v", heavyPresent, heavyClosed)
+	}
+	if !healthyPresent {
+		t.Fatal("healthy 0-byte subscriber dropped on hub-wide budget exhaustion")
+	}
+	if got := healthy.queuedBytes.Load(); got != frameLen {
+		t.Fatalf("healthy queued bytes = %d, want %d", got, frameLen)
+	}
+	if got := hub.QueuedBytes(); got != frameLen {
+		t.Fatalf("hub queued bytes = %d, want %d", got, frameLen)
+	}
+}
+
+// Audit 76 P2-2: when the hub cap cannot fit a frame even with no
+// consumer to evict, the healthy subscriber is skipped, not closed.
+func TestStreamHubHubBudgetDefersWithoutDroppingHealthySubscriber(t *testing.T) {
+	hub := NewStreamHub(nil, nil)
+	msg := func(id uint64, rec int64) upstreamMsg {
+		return upstreamMsg{
+			Type: "event", ID: id, EventName: "e",
+			Detail: json.RawMessage(`{"pad":"x"}`), RecordedAtMs: rec,
+		}
+	}
+	hub.IngestMessage(upstreamMsg{Type: "ready", LatestID: 0, RecordedAtMs: 1000})
+	frameLen := int64(len(formatSSEEvent(msg(1, 1010))))
+	if frameLen <= 1 {
+		t.Fatalf("unexpected frame length %d", frameLen)
+	}
+	hub.maxHubQueuedBytes = frameLen - 1
+	sub := &sseSubscriber{ch: make(chan []byte, 8)}
+	hub.mu.Lock()
+	hub.subscribers[sub] = struct{}{}
+	hub.mu.Unlock()
+
+	hub.IngestMessage(msg(1, 1010))
+	hub.mu.Lock()
+	_, present := hub.subscribers[sub]
+	closed := sub.closed
+	hub.mu.Unlock()
+	if !present || closed {
+		t.Fatalf("healthy subscriber dropped when no consumer evictable: present=%v closed=%v", present, closed)
+	}
+	if got := sub.queuedBytes.Load(); got != 0 {
+		t.Fatalf("deferred subscriber queued bytes = %d, want 0", got)
+	}
+	if got := hub.QueuedBytes(); got != 0 {
+		t.Fatalf("hub queued bytes after defer = %d, want 0", got)
+	}
+}
+
 func TestStreamHubConcurrentSubscriberCap(t *testing.T) {
 	hub := NewStreamHub(nil, nil)
 	hub.maxSubscribers = 2

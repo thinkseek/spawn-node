@@ -132,12 +132,14 @@ func homeSpawnDir(home string) string {
 }
 
 // gateSensitiveMasksFor is gateSensitiveMasks plus the node root's own
-// subdirectories, the Keep-agent socket directories, and the
+// subdirectories, the Keep-agent socket directories, the custom
+// CARGO_HOME's credential files (cargoHome is normalized with
+// filepath.Abs so a relative path is not dropped by maskForms), and the
 // ~/.spawn-node rule: when ~/.spawn-node is the node root (the shipped
 // default) or holds the slot, it is not masked whole (that would hide the
 // slot, mirror and other kept paths); its sensitive subdirectories are
 // masked instead.
-func gateSensitiveMasksFor(cfg Config, slotDir, mirror, seedSrc, timesSrc, webNM string, extra []string) []string {
+func gateSensitiveMasksFor(cfg Config, slotDir, mirror, seedSrc, timesSrc, webNM, cargoHome string, extra []string) []string {
 	env := os.Environ()
 	base := gateSensitiveMasks(cfg.Home, env, cfg.HerdrSocket, extra)
 	hs := homeSpawnDir(cfg.Home)
@@ -178,6 +180,21 @@ func gateSensitiveMasksFor(cfg Config, slotDir, mirror, seedSrc, timesSrc, webNM
 		}
 	}
 	add(base)
+	if cargoHome != "" {
+		if abs, err := filepath.Abs(cargoHome); err == nil {
+			cargoHome = abs
+		}
+		cands := []string{
+			filepath.Join(cargoHome, "credentials"),
+			filepath.Join(cargoHome, "credentials.toml"),
+		}
+		if real := resolved(cargoHome); real != "" && real != cargoHome {
+			cands = append(cands,
+				filepath.Join(real, "credentials"),
+				filepath.Join(real, "credentials.toml"))
+		}
+		add(maskForms(cands))
+	}
 	add(expandRootMasks(cfg.Root, protects))
 	add(agentexec.KeepMaskDirs(cfg.KeepAgentSocket, cfg.Home, env))
 	return out

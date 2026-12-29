@@ -873,12 +873,23 @@ func TestGateKeepCargoAndPGPrefix(t *testing.T) {
 		}
 	}
 
-	// Cargo outside the home: whole.
+	// Cargo outside the home (custom CARGO_HOME / --root outside $HOME):
+	// only its needed subpaths, never cargoHome whole or its credentials.
 	other := filepath.Join(base, "cargo-homes", "r1")
-	mk(other)
-	has(gateKeep(plan, home, "", other, "", "", "", roots), other)
+	mk(filepath.Join(other, "bin"), filepath.Join(other, "registry"), filepath.Join(other, "git"))
+	if err := os.WriteFile(filepath.Join(other, "config.toml"), []byte("[net]\noffline = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"credentials", "credentials.toml"} {
+		if err := os.WriteFile(filepath.Join(other, name), []byte("token = \"canary\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k := gateKeep(plan, home, "", other, "", "", "", roots)
+	has(k, filepath.Join(other, "bin"), filepath.Join(other, "registry"), filepath.Join(other, "git"), filepath.Join(other, "config.toml"))
+	lacks(k, other, filepath.Join(other, "credentials"), filepath.Join(other, "credentials.toml"))
 	// In the home: bin, registry, git, never ~/.cargo.
-	k := gateKeep(plan, home, "", cargo, "", "", "", roots)
+	k = gateKeep(plan, home, "", cargo, "", "", "", roots)
 	has(k, filepath.Join(cargo, "bin"), filepath.Join(cargo, "registry"), filepath.Join(cargo, "git"))
 	lacks(k, cargo, home)
 	// A subdirectory aliased to ~/.cargo, the home or above: not kept.
