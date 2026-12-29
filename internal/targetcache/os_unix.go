@@ -54,12 +54,21 @@ func walkStageDirRoot(base string, comps []string, stageDir string) error {
 		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
 			return fmt.Errorf("targetcache: stage path %q is not a real directory", stageDir)
 		}
-		next, err := cur.OpenRoot(c)
+		// Trailing "/." forces Go 1.26's rootOpenDir to open c with
+		// O_NOFOLLOW|O_CLOEXEC|O_DIRECTORY, rejecting a FIFO swapped in after
+		// Lstat immediately with ENOTDIR instead of blocking; the terminal "."
+		// then opens the already-opened directory FD.
+		next, err := cur.OpenRoot(c + "/.")
 		if err != nil {
 			return fmt.Errorf("targetcache: unsafe stage path %q: %w", stageDir, err)
 		}
 		nfi, err := next.Stat(".")
 		if err != nil || !nfi.IsDir() || !os.SameFile(lfi, nfi) {
+			next.Close()
+			return fmt.Errorf("targetcache: stage path %q is not a real directory", stageDir)
+		}
+		lfi2, err := cur.Lstat(c)
+		if err != nil || lfi2.Mode()&os.ModeSymlink != 0 || !lfi2.IsDir() || !os.SameFile(lfi, lfi2) {
 			next.Close()
 			return fmt.Errorf("targetcache: stage path %q is not a real directory", stageDir)
 		}

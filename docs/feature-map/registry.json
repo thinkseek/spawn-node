@@ -809,6 +809,7 @@
         "internal/targetcache/open_dir_unix_other.go",
         "internal/targetcache/os_other.go",
         "internal/targetcache/os_unix.go",
+        "internal/targetcache/os_unix_test.go",
         "internal/targetcache/targetcache.go",
         "internal/targetcache/targetcache_test.go",
         "internal/testrepo/testrepo.go",
