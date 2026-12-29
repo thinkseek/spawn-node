@@ -446,3 +446,28 @@ func TestT3WildcardHostAndProjectFreeCLIFallback(t *testing.T) {
 	rows, ok := be.listT3ThreadsCached(context.Background(), "/fake/t3", "/Users/flora/.t3", []string{"/Users/flora"})
 	check(t, ok && len(rows) == 1 && rows[0].Title == "DSL 意图编译与可验证性" && !sawProjectFlag, "cli fallback ok=%v rows=%+v sawProject=%v", ok, rows, sawProjectFlag)
 }
+
+func TestT3ProjectWorkspaceRootCwdAndModelAgentFallback(t *testing.T) {
+	// 1. Custom provider instance IDs fall back to model prefix when resolving agent.
+	check(t, t3ResolveAgent("kw", "gemini-4-neon") == "agy", "kw/gemini -> agy")
+	check(t, t3ResolveAgent("custom-ark", "passthrough/deepseek-v4-1-flash-261214") == "claude", "custom/deepseek -> claude")
+	check(t, t3ResolveAgent("corp-openai", "gpt-5.4") == "codex", "corp/gpt -> codex")
+	check(t, t3ResolveAgent("agy", "gpt-5.4") == "agy", "explicit provider wins over model")
+	check(t, t3ResolveAgent("", "") == "t3_code", "empty falls back to t3_code")
+
+	// 2. Non-worktree threads inherit shellProjects[projectId].WorkspaceRoot while explicit worktreePath wins.
+	wt := "/data01/wt/feature-x"
+	client := &t3WSClient{
+		shellProjects: map[string]t3ProjectEntry{
+			"proj-1": {ID: "proj-1", Title: "tiger", WorkspaceRoot: "/home/tiger"},
+		},
+		threads: map[string]t3ThreadEntry{
+			"th-root": {ThreadID: "th-root", ProjectID: "proj-1", Title: "Root thread", Status: "idle"},
+			"th-wt":   {ThreadID: "th-wt", ProjectID: "proj-1", Title: "Worktree thread", Status: "idle", WorktreePath: wt},
+		},
+	}
+	rootEnt, ok1 := client.cachedThread("th-root")
+	wtEnt, ok2 := client.cachedThread("th-wt")
+	check(t, ok1 && rootEnt.WorktreePath == "/home/tiger", "root thread cwd=%q want /home/tiger", rootEnt.WorktreePath)
+	check(t, ok2 && wtEnt.WorktreePath == wt, "wt thread cwd=%q want %q", wtEnt.WorktreePath, wt)
+}

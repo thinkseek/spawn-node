@@ -409,7 +409,7 @@ func applyT3ThreadPatch(cur *t3ThreadEntry, patch map[string]json.RawMessage, lo
 		key      string
 		dst      *string
 		nilClear bool
-	}{{"title", &cur.Title, false}, {"status", &cur.Status, false}, {"providerInstanceId", &cur.ProviderInstanceID, false}, {"runtimeMode", &cur.RuntimeMode, true}, {"interactionMode", &cur.InteractionMode, true}, {"branch", &cur.Branch, true}, {"worktreePath", &cur.WorktreePath, true}, {"activeRunId", &cur.ActiveRunID, true}, {"activityRunStartedAt", &cur.ActiveRunStartedAt, true}, {"activityRunStatus", &cur.ActivityRunStatus, true}, {"lastError", &cur.LastError, true}, {"updatedAt", &cur.UpdatedAt, false}} {
+	}{{"title", &cur.Title, false}, {"projectId", &cur.ProjectID, false}, {"status", &cur.Status, false}, {"providerInstanceId", &cur.ProviderInstanceID, false}, {"runtimeMode", &cur.RuntimeMode, true}, {"interactionMode", &cur.InteractionMode, true}, {"branch", &cur.Branch, true}, {"worktreePath", &cur.WorktreePath, true}, {"activeRunId", &cur.ActiveRunID, true}, {"activityRunStartedAt", &cur.ActiveRunStartedAt, true}, {"activityRunStatus", &cur.ActivityRunStatus, true}, {"lastError", &cur.LastError, true}, {"updatedAt", &cur.UpdatedAt, false}} {
 		patchStr(patch, f.key, f.dst, f.nilClear)
 	}
 	if cur.ActiveRunStartedAt == "" && cur.ActiveRunID != "" {
@@ -604,6 +604,13 @@ func (c *t3WSClient) call(ctx context.Context, tag string, payload any) (json.Ra
 		return frame.Exit.Value, nil
 	}
 }
+func (c *t3WSClient) resolveThreadCwdLocked(th *t3ThreadEntry) {
+	if th.WorktreePath == "" && th.ProjectID != "" {
+		if proj, ok := c.shellProjects[th.ProjectID]; ok && proj.WorkspaceRoot != "" {
+			th.WorktreePath = proj.WorkspaceRoot
+		}
+	}
+}
 func (c *t3WSClient) ListThreads(ctx context.Context) ([]t3ThreadEntry, error) {
 	_, ready, err := c.ensureConnected(ctx)
 	if err != nil {
@@ -621,6 +628,7 @@ func (c *t3WSClient) ListThreads(ctx context.Context) ([]t3ThreadEntry, error) {
 	c.mu.Lock()
 	out := make([]t3ThreadEntry, 0, len(c.threads))
 	for _, th := range c.threads {
+		c.resolveThreadCwdLocked(&th)
 		out = append(out, th)
 	}
 	c.mu.Unlock()
