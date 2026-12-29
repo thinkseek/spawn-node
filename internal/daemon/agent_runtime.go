@@ -171,8 +171,12 @@ func engineHomeConflict(homes map[string]string, node, forbidden, credentials []
 			return fmt.Errorf("agent_engine_homes[%s] is /", h.name)
 		}
 		agyDesc := agyHomeDescendant(nodeRoot, h.path)
+		homeForms := []string{h.path}
+		if resolved := resolvePath(h.path); resolved != "" && resolved != h.path {
+			homeForms = append(homeForms, resolved)
+		}
 		for _, p := range node {
-			if p == "" || !overlap(h.path, p) {
+			if p == "" || !slices.ContainsFunc(homeForms, func(hp string) bool { return overlap(hp, p) }) {
 				continue
 			}
 			// Only the designated node <root>/agy-homes protected path is
@@ -267,11 +271,16 @@ func isAllowedAgyProtected(root, p string, agyCount int) bool {
 	if root == "" || p == "" || !filepath.IsAbs(root) || filepath.Clean(root) == "/" {
 		return false
 	}
-	agy := filepath.Join(filepath.Clean(root), "agy-homes")
+	root = filepath.Clean(root)
+	rootReal := resolvePath(root)
+	agy := filepath.Join(root, "agy-homes")
 	agyReal := resolvePath(agy)
 	p = filepath.Clean(p)
 	if p == agy {
-		return agyCount == 1
+		if agyCount != 1 {
+			return false
+		}
+		return !agyRealInOtherNodePrivateSubdir(root, rootReal, agyReal)
 	}
 	pReal := resolvePath(p)
 	if p == agyReal || pReal == agy || (agyReal != "" && pReal == agyReal) {
@@ -284,8 +293,33 @@ func isAllowedAgyProtected(root, p string, agyCount int) bool {
 		if pf != agy && withinPath(pf, agy) {
 			return true
 		}
-		if agyReal != "" && pf != agyReal && withinPath(pf, agyReal) {
+		// An ancestor of the resolved agy-homes is skipped only when it is
+		// also an ancestor of the resolved node root (such as work_root ==
+		// root): a protected node subtree like <root>/state is never
+		// skipped because <root>/agy-homes was symlinked into it.
+		if agyReal != "" && pf != agyReal && withinPath(pf, agyReal) && withinPath(pf, rootReal) {
 			return true
+		}
+	}
+	return false
+}
+
+// agyRealInOtherNodePrivateSubdir reports resolvedAgy (<root>/agy-homes
+// resolved) lands inside one of the node root's other private subtrees,
+// such as <root>/state when <root>/agy-homes is a symlink into protected
+// node state.
+func agyRealInOtherNodePrivateSubdir(root, rootReal, resolvedAgy string) bool {
+	if resolvedAgy == "" {
+		return false
+	}
+	for _, sub := range agentexec.NodeRootPrivateSubdirs {
+		if sub == "agy-homes" {
+			continue
+		}
+		for _, base := range []string{root, rootReal} {
+			if base != "" && withinPath(filepath.Join(base, sub), resolvedAgy) {
+				return true
+			}
 		}
 	}
 	return false

@@ -605,6 +605,15 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 				return fmt.Errorf("path %s aliases a keep mask root", p)
 			}
 		}
+		// A /proc-independent supplement: a bind mount of a Keep root's
+		// ancestor at p has p's inode on an ancestor of a Keep root.
+		for _, q := range keepRoots {
+			for _, qf := range forms(q) {
+				if sameFileOrAncestor(p, qf) {
+					return fmt.Errorf("path %s aliases a keep mask root", p)
+				}
+			}
+		}
 		return nil
 	}
 	// Validate lease.Dir before building leaseForms: when it lies under a
@@ -662,6 +671,12 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 					return fmt.Errorf("keep lease %s: dir %q resolves under a keep mask root", lease.LeaseID, leaseDir)
 				}
 			}
+		}
+		// lease.Dir itself is never checked by checkLeaseAliases (which
+		// walks components strictly below it): a bind mount of a Keep root
+		// or its ancestor at lease.Dir is refused here.
+		if err := checkNoKeepRootAlias(leaseDir); err != nil {
+			return fmt.Errorf("keep lease %s: dir %q: %w", lease.LeaseID, leaseDir, err)
 		}
 	}
 	withinLeaseDir := func(pf string) bool {
@@ -767,42 +782,21 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 			return fmt.Errorf("keep lease %s: %s %q: %w", lease.LeaseID, tc.field, p, err)
 		}
 	}
-	return nil
-}
-
-// checkNoSymlinkBelowKeepRoot rejects any symlink (or non-directory) at a
-// component of rel below the KeepMaskDirs root q. Symlinks above q (a
-// symlinked /var or XDG_RUNTIME_DIR) are allowed.
-func checkNoSymlinkBelowKeepRoot(q, rel string) error {
-	cur := q
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		if part == "" || part == "." {
-			continue
+	// On Linux, reject any component below lease.Dir on another mount
+	// (nested bind mounts and overlayfs aliases of a Keep root) and
+	// lease.Dir itself being a mount point.
+	if leaseDir != "" && filepath.IsAbs(leaseDir) && filepath.Clean(leaseDir) == leaseDir && leaseDir != "/" {
+		var leasePaths []string
+		for _, p := range []string{strings.TrimSpace(lease.Home), lease.APIKeyFile} {
+			if p != "" && filepath.IsAbs(p) && filepath.Clean(p) == p && p != "/" {
+				leasePaths = append(leasePaths, p)
+			}
 		}
-		cur = filepath.Join(cur, part)
-		fi, err := os.Lstat(cur)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink %s below keep mask root %s", cur, q)
-		}
-		if !fi.IsDir() {
-			return fmt.Errorf("%s below keep mask root %s is not a directory", cur, q)
+		if err := checkKeepLeaseMounts(leaseDir, leaseForms, leasePaths); err != nil {
+			return fmt.Errorf("keep lease %s: %w", lease.LeaseID, err)
 		}
 	}
 	return nil
-}
-
-func pathForms(p string) []string {
-	clean := filepath.Clean(p)
-	if real, err := filepath.EvalSymlinks(clean); err == nil && real != clean {
-		return []string{clean, real}
-	}
-	return []string{clean}
 }
 
 // xdgConfigHerdrDirs are the XDG config directory's herdr store(s), the
