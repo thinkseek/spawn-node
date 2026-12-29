@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentbackend"
 	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/artifacts"
@@ -237,6 +238,7 @@ type Node struct {
 	beforeRelease func()
 	jailVersion   string // versions["agent-jail"] of the jail in force (reloadMu)
 	reloads       reloadCounters
+	Backends      *agentbackend.Registry
 	logf          func(format string, a ...any)
 }
 
@@ -999,6 +1001,7 @@ func Run(ctx context.Context, o Options) error {
 	if obs, ok := obsBackend.(*agentexec.ObserveBackend); ok && obs != nil {
 		obs.SetOnInventoryChange(n.TerminalBridge.RefreshInventory)
 	}
+	n.initBackends(obsBackend)
 	if err := n.initRawArchiver(o, c, st.Dir, initCell, canon, primary, logf); err != nil {
 		return err
 	}

@@ -680,3 +680,16 @@ func TestDoctorGuardianPoolReport(t *testing.T) {
 		t.Fatalf("doctor with --keep-agent-socket override rep=%+v err=%v", repBadWithKeep, err)
 	}
 }
+
+func TestCertifiedBackendDescriptors(t *testing.T) {
+	descs := certifiedBackendDescriptors()
+	if len(descs) != 5 {
+		t.Fatalf("expected 5 built-in backend descriptors, got %d: %+v", len(descs), descs)
+	}
+	want := []string{"acp", "claude", "codex", "pty", "t3"}
+	for i, id := range want {
+		if string(descs[i].ID) != id {
+			t.Fatalf("backend[%d] = %q, want %q", i, descs[i].ID, id)
+		}
+	}
+}

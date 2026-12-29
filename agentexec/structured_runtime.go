@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thinkseek/spawn-node/agentbackend"
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
@@ -192,11 +193,28 @@ func (j *Job) startStructuredSession(stream engineStream, pid int, r *jobRuntime
 		go serveMCP(ctx, r.mcp, d.tools(s.Call))
 		go forwardCommands(ctx, s, d)
 		for e := range d.Events() {
-			if e.Item.Kind == "assistant_message" || e.Item.Kind == "failed" {
+			switch e.Item.Kind {
+			case "blocked":
+				s.SetPhase(string(agentbackend.PhaseWaitingApproval), cmp.Or(e.Item.Text, "等待确认"))
+			case "failed":
 				j.appendLog(e.Item.Text)
-			}
-			if e.Item.Kind == "failed" {
 				r.failed = true
+				ph := agentbackend.PhaseError
+				if isRateLimitText(e.Item.Text) {
+					ph = agentbackend.PhaseRateLimited
+				}
+				s.SetPhase(string(ph), e.Item.Text)
+			case "assistant_message":
+				j.appendLog(e.Item.Text)
+				s.SetPhase(string(agentbackend.PhaseWorking), "")
+			case "tool_call":
+				act := ""
+				if e.Item.ToolName != "" {
+					act = "工具: " + e.Item.ToolName
+				}
+				s.SetPhase(string(agentbackend.PhaseWorking), act)
+			case "delta", "reasoning":
+				s.SetPhase(string(agentbackend.PhaseWorking), "")
 			}
 			if err := s.Item(e); err != nil {
 				j.logf("turn.item: %v", err)
