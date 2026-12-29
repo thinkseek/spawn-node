@@ -5,21 +5,29 @@ package cas
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 )
+
+// oPath is Linux O_PATH (the same value on amd64, arm64 and 386): a handle
+// that pins an entry without opening it for read or write.
+const oPath = 0x200000
 
 // MakeReadOnly sets every directory under root to 0555 and every regular
 // file to 0444 (0555 when it was executable). Symlinks are left alone.
 //
 // The root is opened with O_NOFOLLOW|O_DIRECTORY and its inode checked
-// before and after the chmod pass. Every child is opened relative to its
-// parent directory descriptor with openat(O_NOFOLLOW), and every mode
-// change uses fchmod on that descriptor: a subdirectory or file swapped
-// for a symlink (or another entry) mid-walk can never chmod anything
-// outside the pinned tree.
+// before and after the chmod pass. Children are walked iteratively with a
+// stack of relative paths: each entry is opened with O_PATH|O_NOFOLLOW and
+// dispatched on fstat's mode (never on d_type), and each directory is
+// reopened from the pinned root descriptor with openat(O_NOFOLLOW|
+// O_DIRECTORY), closing intermediates, so only O(1) descriptors are live
+// at once whatever the tree depth. A subdirectory or file swapped for a
+// symlink (or another entry) mid-walk can never chmod anything outside the
+// pinned tree.
 func MakeReadOnly(root string) error {
 	root = filepath.Clean(root)
 	if root == "/" {
@@ -44,7 +52,7 @@ func MakeReadOnly(root string) error {
 	if !os.SameFile(lfi, rfi) {
 		return fmt.Errorf("cas: %s changed while opening", root)
 	}
-	if err := makeReadOnlyDir(rf); err != nil {
+	if err := makeReadOnlyTree(int(rf.Fd())); err != nil {
 		return err
 	}
 	aft, err := rf.Stat()
@@ -64,106 +72,178 @@ func MakeReadOnly(root string) error {
 	return nil
 }
 
-// makeReadOnlyDir freezes one directory's contents relative to dir, then
-// sets dir itself to 0555 through its own descriptor.
-func makeReadOnlyDir(dir *os.File) error {
-	ents, err := dir.ReadDir(-1)
-	if err != nil {
-		return err
-	}
-	for _, ent := range ents {
-		name, typ := ent.Name(), ent.Type()
-		if typ == ^fs.FileMode(0) { // d_type unknown (not all bits set as a type)
-			if err := freezeUnknownAt(dir, name); err != nil {
+type readOnlyFrame struct {
+	rel   string
+	leave bool
+}
+
+// makeReadOnlyTree freezes every directory under the pinned rootFD,
+// children before parents, with an explicit stack of relative paths.
+func makeReadOnlyTree(rootFD int) error {
+	stack := []readOnlyFrame{{rel: ""}}
+	for len(stack) > 0 {
+		fr := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if fr.leave {
+			if err := chmodDirRel(rootFD, fr.rel, 0o555); err != nil {
 				return err
 			}
 			continue
 		}
-		switch {
-		case typ&os.ModeSymlink != 0:
-			continue // symlinks are left alone
-		case typ.IsDir():
-			if err := freezeDirAt(dir, name); err != nil {
-				return err
+		dfd, err := openDirRel(rootFD, fr.rel)
+		if err != nil {
+			if fr.rel != "" && skippedEntryErr(err) {
+				continue // swapped for a symlink or gone: never follow it
 			}
-		case typ.IsRegular():
-			if err := freezeFileAt(dir, name); err != nil {
-				return err
-			}
+			return err
+		}
+		subdirs, err := scanDir(dfd, fr.rel)
+		if err != nil {
+			return err
+		}
+		stack = append(stack, readOnlyFrame{rel: fr.rel, leave: true})
+		for i := len(subdirs) - 1; i >= 0; i-- {
+			stack = append(stack, readOnlyFrame{rel: subdirs[i]})
 		}
 	}
-	return syscall.Fchmod(int(dir.Fd()), 0o555)
+	return nil
 }
 
-// freezeDirAt opens name (a directory entry) below parent without
-// following a symlink, freezes its subtree, then sets it to 0555.
-func freezeDirAt(parent *os.File, name string) error {
-	fd, err := syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENOENT) {
-		return nil // swapped for a symlink or gone: never follow it
-	}
+// scanDir lists the entries of the open directory dfd (closing it), chmods
+// its regular files through their pinned O_PATH descriptors, and returns
+// the relative paths of its subdirectories to process before dfd's own
+// directory is set to 0555.
+func scanDir(dfd int, rel string) ([]string, error) {
+	f := os.NewFile(uintptr(dfd), rel)
+	ents, err := f.ReadDir(-1)
 	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	var subdirs []string
+	for _, ent := range ents {
+		name := ent.Name()
+		if name == "" || name == "." || name == ".." {
+			continue
+		}
+		efd, err := syscall.Openat(dfd, name, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOENT) {
+			continue // swapped for a symlink or gone: never follow it
+		}
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		var st syscall.Stat_t
+		if err := syscall.Fstat(efd, &st); err != nil {
+			syscall.Close(efd)
+			f.Close()
+			return nil, err
+		}
+		switch st.Mode & syscall.S_IFMT {
+		case syscall.S_IFDIR:
+			syscall.Close(efd)
+			subdirs = append(subdirs, joinRel(rel, name))
+		case syscall.S_IFREG:
+			mode := uint32(0o444)
+			if st.Mode&0o111 != 0 {
+				mode = 0o555
+			}
+			cerr := chmodRegularAt(dfd, name, efd, mode)
+			syscall.Close(efd)
+			if cerr != nil {
+				f.Close()
+				return nil, cerr
+			}
+		default:
+			syscall.Close(efd) // symlink (O_PATH|O_NOFOLLOW) or other: left alone
+		}
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	return subdirs, nil
+}
+
+// openDirRel opens rel ("" for the root itself) below the pinned rootFD,
+// walking each component with openat(O_NOFOLLOW|O_DIRECTORY) and closing
+// every intermediate descriptor, and returns a new descriptor the caller
+// closes.
+func openDirRel(rootFD int, rel string) (int, error) {
+	const flags = syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+	if rel == "" {
+		return syscall.Openat(rootFD, ".", flags, 0)
+	}
+	cur, owned := rootFD, false
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." || part == ".." {
+			if owned {
+				syscall.Close(cur)
+			}
+			return -1, syscall.EINVAL
+		}
+		fd, err := syscall.Openat(cur, part, flags, 0)
+		if owned {
+			syscall.Close(cur)
+		}
+		if err != nil {
+			return -1, err
+		}
+		cur, owned = fd, true
+	}
+	return cur, nil
+}
+
+func chmodDirRel(rootFD int, rel string, mode uint32) error {
+	if rel == "" {
+		return syscall.Fchmod(rootFD, mode)
+	}
+	dfd, err := openDirRel(rootFD, rel)
+	if err != nil {
+		if skippedEntryErr(err) {
+			return nil // swapped for a symlink or gone: never follow it
+		}
 		return err
 	}
-	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return err
+	return errors.Join(syscall.Fchmod(dfd, mode), syscall.Close(dfd))
+}
+
+// chmodRegularAt changes the mode of the regular file opened as the O_PATH
+// descriptor efd, through its /proc/self/fd magic link: opening the link
+// O_RDONLY plus fchmod is the direct path, and a file whose mode lacks the
+// read bit (0200, 0000) is still chmod'ed through the same pinned link
+// without needing read permission. When /proc is absent, a fresh descriptor
+// is opened relative to the pinned parent directory instead.
+func chmodRegularAt(dfd int, name string, efd int, mode uint32) error {
+	proc := "/proc/self/fd/" + strconv.Itoa(efd)
+	if f, err := os.OpenFile(proc, os.O_RDONLY|syscall.O_CLOEXEC, 0); err == nil {
+		return errors.Join(syscall.Fchmod(int(f.Fd()), mode), f.Close())
 	}
-	if !fi.IsDir() {
+	if err := syscall.Chmod(proc, mode); err == nil {
 		return nil
+	} else if !errors.Is(err, syscall.ENOENT) {
+		return err
 	}
-	return makeReadOnlyDir(f)
-}
-
-// freezeFileAt opens name below parent without following a symlink and
-// sets a regular file to 0444 (0555 if it was executable) through its fd.
-func freezeFileAt(parent *os.File, name string) error {
-	fd, err := syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.ENOENT) {
+	fd, err := syscall.Openat(dfd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if errors.Is(err, syscall.EACCES) {
+		fd, err = syscall.Openat(dfd, name, syscall.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	}
+	if skippedEntryErr(err) || errors.Is(err, syscall.EISDIR) {
 		return nil // now a symlink/directory or gone: never follow it
 	}
 	if err != nil {
 		return err
 	}
-	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !fi.Mode().IsRegular() {
-		return nil
-	}
-	mode := uint32(0o444)
-	if fi.Mode()&0o111 != 0 {
-		mode = 0o555
-	}
-	return syscall.Fchmod(fd, mode)
+	return errors.Join(syscall.Fchmod(fd, mode), syscall.Close(fd))
 }
 
-// freezeUnknownAt handles a filesystem entry whose d_type was unknown: try
-// it as a directory first, then as a regular file, never following links.
-func freezeUnknownAt(parent *os.File, name string) error {
-	fd, err := syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	switch {
-	case err == nil:
-		f := os.NewFile(uintptr(fd), name)
-		defer f.Close()
-		fi, err := f.Stat()
-		if err != nil {
-			return err
-		}
-		if !fi.IsDir() {
-			return nil
-		}
-		return makeReadOnlyDir(f)
-	case errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOENT):
-		return nil
-	case errors.Is(err, syscall.ENOTDIR):
-		return freezeFileAt(parent, name)
-	default:
-		return err
+func skippedEntryErr(err error) bool {
+	return errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ENOENT)
+}
+
+func joinRel(dir, name string) string {
+	if dir == "" {
+		return name
 	}
+	return dir + "/" + name
 }

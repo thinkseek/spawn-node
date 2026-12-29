@@ -142,6 +142,15 @@ func New(cfg Config) (*Syncer, error) {
 	if cfg.Store == nil || cfg.Fetcher == nil {
 		return nil, errors.New("nodesync: store and fetcher are required")
 	}
+	// Canonicalize the trusted root once: a symlinked data mount (or macOS
+	// /var) would otherwise make every path below it carry a symlink
+	// ancestor and fail the no-follow readers. Symlinks at or below the
+	// syncer's own directories (toolchains/<v>, ...) are still rejected.
+	canonRoot, err := canonicalSyncRoot(cfg.Root)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Root = canonRoot
 	if cfg.WebInstall == nil {
 		cfg.WebInstall = DefaultWebInstall
 	}
@@ -180,6 +189,35 @@ func New(cfg Config) (*Syncer, error) {
 		}
 	}
 	return &Syncer{cfg: cfg, derived: derived, activeStaging: make(map[string]map[string]int)}, nil
+}
+
+// canonicalSyncRoot resolves root's existing symlink ancestors (and root
+// itself when it exists) once, keeping any missing trailing components.
+func canonicalSyncRoot(root string) (string, error) {
+	if root == "" || !filepath.IsAbs(root) {
+		return "", fmt.Errorf("nodesync: root %q must be an absolute path", root)
+	}
+	root = filepath.Clean(root)
+	if root == "/" {
+		return "", errors.New("nodesync: root must not be /")
+	}
+	dir, tail := root, ""
+	for {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			if tail == "" {
+				return real, nil
+			}
+			return filepath.Join(real, tail), nil
+		} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return "", err
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", fmt.Errorf("resolve %s: no existing ancestor", root)
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		dir = parent
+	}
 }
 
 // envAllowlist is the complete set of host variables inherited by sync
@@ -868,6 +906,11 @@ func writeToolchainHomeStampWith(chDir, rustupHome string, syncDir func(string) 
 		_ = f.Close()
 		return err
 	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
@@ -877,10 +920,26 @@ func writeToolchainHomeStampWith(chDir, rustupHome string, syncDir func(string) 
 	}
 	committed = true
 	if err := syncDir(chDir); err != nil {
-		_ = os.Remove(stamp)
-		return err
+		return removeStampIfSame(stamp, fi, err)
 	}
 	return nil
+}
+
+// removeStampIfSame rolls back a just-renamed stamp only while path still
+// names fi (never a file swapped into its place), joining any removal error
+// with cause instead of discarding it.
+func removeStampIfSame(path string, fi os.FileInfo, cause error) error {
+	cur, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return cause
+	}
+	if err != nil {
+		return errors.Join(cause, err)
+	}
+	if fi == nil || !os.SameFile(fi, cur) {
+		return cause
+	}
+	return errors.Join(cause, os.Remove(path))
 }
 
 func syncParentDir(dir string) error {

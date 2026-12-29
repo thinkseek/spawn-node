@@ -249,7 +249,7 @@ func createPrimaryKeyFileWith(path string, syncDir func(string) error) error {
 	if err != nil {
 		return fmt.Errorf("node-gw: create %s: %w", path, err)
 	}
-	werr := verifyPrimaryKeyStat(path, f, nil)
+	fi, werr := verifyPrimaryKeyStat(path, f, nil)
 	if werr == nil {
 		_, werr = f.Write(der)
 		if werr == nil {
@@ -258,16 +258,33 @@ func createPrimaryKeyFileWith(path string, syncDir func(string) error) error {
 	}
 	cerr := f.Close()
 	if err := errors.Join(werr, cerr); err != nil {
-		_ = os.Remove(path)
+		err = removeIfSame(path, fi, err)
 		return fmt.Errorf("node-gw: write %s: %w", path, err)
 	}
 	if parent != "" && parent != "." {
 		if err := syncDir(parent); err != nil {
-			_ = os.Remove(path)
+			err = removeIfSame(path, fi, err)
 			return fmt.Errorf("node-gw: sync %s: %w", parent, err)
 		}
 	}
 	return nil
+}
+
+// removeIfSame removes path to roll back a just-created key only while it
+// still names fi (never a file swapped into its place), joining any removal
+// error with cause instead of discarding it.
+func removeIfSame(path string, fi os.FileInfo, cause error) error {
+	cur, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return cause
+	}
+	if err != nil {
+		return errors.Join(cause, err)
+	}
+	if fi == nil || !os.SameFile(fi, cur) {
+		return cause
+	}
+	return errors.Join(cause, os.Remove(path))
 }
 
 // syncParentDir fsyncs the directory holding a just-renamed or created
@@ -283,28 +300,28 @@ func syncParentDir(dir string) error {
 // verifyPrimaryKeyStat checks the opened key file itself: a regular file
 // owned by this user, mode 0600, and (when lstat is given) the very file
 // lstat reported (no swap between lstat and open).
-func verifyPrimaryKeyStat(path string, f *os.File, lstat os.FileInfo) error {
+func verifyPrimaryKeyStat(path string, f *os.File, lstat os.FileInfo) (os.FileInfo, error) {
 	ffi, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("node-gw: stat %s: %w", path, err)
+		return nil, fmt.Errorf("node-gw: stat %s: %w", path, err)
 	}
 	if !ffi.Mode().IsRegular() {
-		return fmt.Errorf("node-gw: %s is not a regular file", path)
+		return ffi, fmt.Errorf("node-gw: %s is not a regular file", path)
 	}
 	st, ok := ffi.Sys().(*syscall.Stat_t)
 	if !ok {
-		return fmt.Errorf("node-gw: cannot determine owner of %s", path)
+		return ffi, fmt.Errorf("node-gw: cannot determine owner of %s", path)
 	}
 	if st.Uid != uint32(os.Geteuid()) {
-		return fmt.Errorf("node-gw: %s is not owned by uid %d", path, os.Geteuid())
+		return ffi, fmt.Errorf("node-gw: %s is not owned by uid %d", path, os.Geteuid())
 	}
 	if perm := ffi.Mode().Perm(); perm&0o077 != 0 {
-		return fmt.Errorf("node-gw: %s has mode %04o; primary key must be 0600", path, perm)
+		return ffi, fmt.Errorf("node-gw: %s has mode %04o; primary key must be 0600", path, perm)
 	}
 	if lstat != nil && !os.SameFile(lstat, ffi) {
-		return fmt.Errorf("node-gw: %s changed while opening", path)
+		return ffi, fmt.Errorf("node-gw: %s changed while opening", path)
 	}
-	return nil
+	return ffi, nil
 }
 
 func loadPrimaryKeyFile(path string) (ed25519.PrivateKey, error) {
@@ -323,7 +340,7 @@ func loadPrimaryKeyFile(path string) (ed25519.PrivateKey, error) {
 		return nil, fmt.Errorf("node-gw: open %s: %w", path, err)
 	}
 	defer f.Close()
-	if err := verifyPrimaryKeyStat(path, f, fi); err != nil {
+	if _, err := verifyPrimaryKeyStat(path, f, fi); err != nil {
 		return nil, err
 	}
 	der, err := io.ReadAll(io.LimitReader(f, 4097))

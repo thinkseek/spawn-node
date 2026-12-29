@@ -557,15 +557,55 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 		}
 		return pathForms(p)
 	}
-	underKeepRoot := func(pf string) bool {
+	lexicallyUnderKeepRoot := func(pf string) bool {
 		for _, q := range keepRoots {
 			for _, qf := range forms(q) {
-				if withinDir(qf, pf) || sameFileOrAncestor(qf, pf) {
+				if withinDir(qf, pf) {
 					return true
 				}
 			}
 		}
 		return false
+	}
+	underKeepRoot := func(pf string) bool {
+		if lexicallyUnderKeepRoot(pf) {
+			return true
+		}
+		for _, q := range keepRoots {
+			for _, qf := range forms(q) {
+				if sameFileOrAncestor(qf, pf) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	type keepRootInfo struct{ fi os.FileInfo }
+	var keepRootInfos []keepRootInfo
+	for _, q := range keepRoots {
+		if fi, err := os.Stat(q); err == nil {
+			keepRootInfos = append(keepRootInfos, keepRootInfo{fi: fi})
+		}
+	}
+	// checkNoKeepRootAlias rejects a component whose inode equals a Keep
+	// mask root inode, unless its path is that root itself: a bind mount
+	// (or symlink) of the root inside the lease tree is never a real lease
+	// directory, even when its lexical path sits below a keep root.
+	checkNoKeepRootAlias := func(p string) error {
+		p = filepath.Clean(p)
+		if keepMaskForms[p] {
+			return nil
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			return nil
+		}
+		for _, kr := range keepRootInfos {
+			if os.SameFile(fi, kr.fi) {
+				return fmt.Errorf("path %s aliases a keep mask root", p)
+			}
+		}
+		return nil
 	}
 	// Validate lease.Dir before building leaseForms: when it lies under a
 	// KeepMaskDirs root, no symlink may sit below that root (canonical
@@ -592,6 +632,16 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 			}
 			if err := checkNoSymlinkBelowKeepRoot(q, rel); err != nil {
 				return fmt.Errorf("keep lease %s: dir %q: %w", lease.LeaseID, leaseDir, err)
+			}
+			cur := q
+			for _, part := range strings.Split(rel, string(filepath.Separator)) {
+				if part == "" || part == "." {
+					continue
+				}
+				cur = filepath.Join(cur, part)
+				if err := checkNoKeepRootAlias(cur); err != nil {
+					return fmt.Errorf("keep lease %s: dir %q: %w", lease.LeaseID, leaseDir, err)
+				}
 			}
 			canonRoot := q
 			if real, err := filepath.EvalSymlinks(q); err == nil {
@@ -625,6 +675,32 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 	isKeepMaskRoot := func(q string, qf string) bool {
 		return keepMaskForms[filepath.Clean(qf)] || keepMaskForms[filepath.Clean(q)]
 	}
+	// checkLeaseAliases rejects any component below lease.Dir whose inode
+	// equals a keep-root inode unless its path is that root itself.
+	checkLeaseAliases := func(pForms []string) error {
+		for _, pf := range pForms {
+			for _, ld := range leaseForms {
+				if !withinDir(ld, pf) {
+					continue
+				}
+				rel, err := filepath.Rel(ld, pf)
+				if err != nil || rel == "." {
+					continue
+				}
+				cur := ld
+				for _, part := range strings.Split(rel, string(filepath.Separator)) {
+					if part == "" || part == "." {
+						continue
+					}
+					cur = filepath.Join(cur, part)
+					if err := checkNoKeepRootAlias(cur); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
 	overlaps := func(p string) (string, bool) {
 		pForms := forms(p)
 		if len(pForms) == 0 {
@@ -637,18 +713,20 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 			qForms := pathForms(q)
 			if slices.ContainsFunc(qForms, func(qf string) bool { return isKeepMaskRoot(q, qf) }) {
 				for _, pf := range pForms {
-					// A path under any KeepMaskDirs form (lexical, resolved
-					// or same inode) is permitted only inside this lease's
-					// validated own directory; the root itself, ancestors,
-					// sibling leases and aliases outside it are refused.
-					if underKeepRoot(pf) {
+					// A path lexically under a KeepMaskDirs root form is
+					// permitted only inside this lease's validated own
+					// directory; the root itself, ancestors, sibling leases
+					// and every inode alias (a bind mount at lease.Dir/home)
+					// run the full symmetric checks below and are refused.
+					if lexicallyUnderKeepRoot(pf) {
 						if !withinLeaseDir(pf) {
 							return q, true
 						}
 						continue
 					}
 					for _, qf := range qForms {
-						if withinDir(pf, qf) || sameFileOrAncestor(pf, qf) {
+						if withinDir(pf, qf) || withinDir(qf, pf) ||
+							sameFileOrAncestor(pf, qf) || sameFileOrAncestor(qf, pf) {
 							return q, true
 						}
 					}
@@ -684,6 +762,9 @@ func (e *Executor) validateKeepLeaseHome(lease *KeepLease) error {
 		}
 		if q, bad := overlaps(p); bad {
 			return fmt.Errorf("keep lease %s: %s %q overlaps %s", lease.LeaseID, tc.field, p, q)
+		}
+		if err := checkLeaseAliases(forms(p)); err != nil {
+			return fmt.Errorf("keep lease %s: %s %q: %w", lease.LeaseID, tc.field, p, err)
 		}
 	}
 	return nil
