@@ -165,6 +165,7 @@ func engineHomeConflict(homes map[string]string, node, forbidden, credentials []
 	if nodeRoot == "" {
 		nodeRoot = inferNodeRoot(node)
 	}
+	agyCount := agyHomesCount(nodeRoot, node)
 	for i, h := range hs {
 		if h.path == "/" {
 			return fmt.Errorf("agent_engine_homes[%s] is /", h.name)
@@ -174,11 +175,11 @@ func engineHomeConflict(homes map[string]string, node, forbidden, credentials []
 			if p == "" || !overlap(h.path, p) {
 				continue
 			}
-			// Only the exact node <root>/agy-homes protected path (clean or
-			// resolved) is skipped for an agy profile home below it; any
-			// other protected path (guardian workdir, sockets, work roots,
-			// ...) that happens to overlap still refuses the home.
-			if agyDesc && isAllowedAgyProtected(nodeRoot, p) {
+			// Only the designated node <root>/agy-homes protected path is
+			// skipped for an agy profile home below it; any other protected
+			// path (guardian workdir, sockets, work roots, ...) that happens
+			// to equal or overlap it still refuses the home.
+			if agyDesc && isAllowedAgyProtected(nodeRoot, p, agyCount) {
 				continue
 			}
 			return fmt.Errorf("agent_engine_homes[%s] overlaps node data", h.name)
@@ -237,27 +238,53 @@ func inferNodeRoot(node []string) string {
 	return ""
 }
 
-// isAllowedAgyProtected reports p is the exact node <root>/agy-homes path
-// (clean or resolved), or a pure ancestor of it (such as work_root ==
-// root, whose overlap is only the contained allowed subtree). A path
-// inside or equal to agy-homes other than agy-homes itself (a guardian
-// workdir, a socket directory, a work root) is not allowed.
-func isAllowedAgyProtected(root, p string) bool {
+// agyHomesCount counts the protected entries naming the exact node
+// <root>/agy-homes path. NodeRootPrivatePaths(root) contributes it once;
+// any additional entry (a guardian workdir, socket directory or work root
+// with the same path) means a non-agy protected path equals it and no
+// entry may be skipped as the designated one.
+func agyHomesCount(root string, node []string) int {
+	if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) == "/" {
+		return 0
+	}
+	agy := filepath.Join(filepath.Clean(root), "agy-homes")
+	n := 0
+	for _, p := range node {
+		if p != "" && filepath.Clean(p) == agy {
+			n++
+		}
+	}
+	return n
+}
+
+// isAllowedAgyProtected reports p is the designated node <root>/agy-homes
+// protected path (the single entry contributed by NodeRootPrivatePaths, so
+// agyCount == 1), or a strict pure ancestor of it (such as work_root ==
+// root, whose overlap is only the contained allowed subtree). A non-agy
+// protected path equal to agy-homes (including via a resolved alias, or a
+// duplicate of that path), or any path inside agy-homes, is not allowed.
+func isAllowedAgyProtected(root, p string, agyCount int) bool {
 	if root == "" || p == "" || !filepath.IsAbs(root) || filepath.Clean(root) == "/" {
 		return false
 	}
 	agy := filepath.Join(filepath.Clean(root), "agy-homes")
 	agyReal := resolvePath(agy)
 	p = filepath.Clean(p)
+	if p == agy {
+		return agyCount == 1
+	}
 	pReal := resolvePath(p)
+	if p == agyReal || pReal == agy || (agyReal != "" && pReal == agyReal) {
+		return false // an alias equal to agy-homes is not the designated entry
+	}
 	for _, pf := range []string{p, pReal} {
 		if pf == "" || pf == "." {
 			continue
 		}
-		if pf == agy || (agyReal != "" && pf == agyReal) {
+		if pf != agy && withinPath(pf, agy) {
 			return true
 		}
-		if withinPath(pf, agy) || (agyReal != "" && withinPath(pf, agyReal)) {
+		if agyReal != "" && pf != agyReal && withinPath(pf, agyReal) {
 			return true
 		}
 	}
@@ -592,12 +619,16 @@ func (n *Node) rejailAfterReconcile(ctx context.Context, c *Config, homes map[st
 // (reloadMu); a node without a jail builder, an agent executor or engine
 // homes has none to rebuild.
 func (n *Node) rejailAfterRelease(ctx context.Context) {
-	if n.buildJail == nil || n.reprobe == nil || n.AgentExecutor == nil {
-		return
-	}
 	n.reloadMu.Lock()
 	defer n.reloadMu.Unlock()
 	c := n.cfg
+	// A released L1 root changes the former-root masks on every node,
+	// including gate-only ones with no engine homes/routes or agent
+	// executor: sync the gate executor before any early return.
+	n.syncExecutorFormerRoots(c)
+	if n.buildJail == nil || n.reprobe == nil || n.AgentExecutor == nil {
+		return
+	}
 	if c == nil || (len(c.AgentEngineHomes) == 0 && len(c.KeepRoutes) == 0) {
 		return
 	}
