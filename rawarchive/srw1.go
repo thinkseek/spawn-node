@@ -4,6 +4,8 @@
 package rawarchive
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
@@ -15,6 +17,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -23,6 +26,12 @@ const (
 	SRW1Magic = "SRW1"
 	// SRW1HeaderLen is the fixed header length: magic[4]||flags[1]||reserved[3]||key_id[8]||eph_pub[32]||nonce_prefix[4].
 	SRW1HeaderLen = 52
+	// SRW1FlagGzip indicates the decrypted payload is RFC 1952 gzip-compressed plaintext.
+	SRW1FlagGzip byte = 0x01
+	// SRW1KnownFlags is the bitmask of all SRW1 header flags understood by this build.
+	SRW1KnownFlags byte = SRW1FlagGzip
+	// MaxSRW1DecompressedBytes caps decompressed plaintext length (16 MiB).
+	MaxSRW1DecompressedBytes = 16 * 1024 * 1024
 	// SRW1ChunkPlainBytes is the plaintext chunk size (64 KiB).
 	SRW1ChunkPlainBytes = 64 * 1024
 	// PubKeyPrefix prefixes base64url-encoded 32-byte X25519 public keys.
@@ -108,8 +117,27 @@ func (sk *SecretKey) PublicKey() *PublicKey {
 	return pk
 }
 
-// Seal encrypts plaintext verbatim into an SRW1 container for recipient.
+// Seal encrypts plaintext into an SRW1 container for recipient, applying
+// RFC 1952 gzip (SRW1FlagGzip) only when it strictly shrinks the payload.
 func Seal(recipient *PublicKey, plaintext []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := gz.Write(plaintext); err != nil {
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	if buf.Len() < len(plaintext) {
+		return sealWithFlags(recipient, buf.Bytes(), SRW1FlagGzip)
+	}
+	return sealWithFlags(recipient, plaintext, 0)
+}
+
+func sealWithFlags(recipient *PublicKey, payload []byte, flags byte) ([]byte, error) {
 	var ephPriv [32]byte
 	var noncePrefix [4]byte
 	if _, err := rand.Read(ephPriv[:]); err != nil {
@@ -119,12 +147,20 @@ func Seal(recipient *PublicKey, plaintext []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer clear(ephPriv[:])
-	return SealDeterministic(recipient, plaintext, ephPriv, noncePrefix)
+	return SealWithFlagsDeterministic(recipient, payload, flags, ephPriv, noncePrefix)
 }
 
-// SealDeterministic seals plaintext using explicit ephemeral key and nonce prefix
+// SealDeterministic seals uncompressed plaintext using explicit ephemeral key and nonce prefix
 // (byte-for-byte compatible with Rust spawn-node-proto::raw_archive::seal_deterministic).
 func SealDeterministic(recipient *PublicKey, plaintext []byte, ephemeralPriv [32]byte, noncePrefix [4]byte) ([]byte, error) {
+	return SealWithFlagsDeterministic(recipient, plaintext, 0, ephemeralPriv, noncePrefix)
+}
+
+// SealWithFlagsDeterministic seals payload with explicit SRW1 header flags (for golden tests).
+func SealWithFlagsDeterministic(recipient *PublicKey, payload []byte, flags byte, ephemeralPriv [32]byte, noncePrefix [4]byte) ([]byte, error) {
+	if (flags & ^SRW1KnownFlags) != 0 {
+		return nil, errors.New("unsupported SRW1 flags")
+	}
 	if recipient == nil || recipient.key == nil {
 		return nil, errors.New("nil recipient public key")
 	}
@@ -154,16 +190,17 @@ func SealDeterministic(recipient *PublicKey, plaintext []byte, ephemeralPriv [32
 
 	var header [SRW1HeaderLen]byte
 	copy(header[0:4], SRW1Magic)
+	header[4] = flags
 	id := recipient.KeyIDBytes()
 	copy(header[8:16], id[:])
 	copy(header[16:48], ephPub)
 	copy(header[48:52], noncePrefix[:])
 
-	chunks := (len(plaintext) + SRW1ChunkPlainBytes - 1) / SRW1ChunkPlainBytes
+	chunks := (len(payload) + SRW1ChunkPlainBytes - 1) / SRW1ChunkPlainBytes
 	if chunks == 0 {
 		chunks = 1
 	}
-	out := make([]byte, 0, SRW1HeaderLen+len(plaintext)+chunks*(4+gcmTag))
+	out := make([]byte, 0, SRW1HeaderLen+len(payload)+chunks*(4+gcmTag))
 	out = append(out, header[:]...)
 
 	var nonce [12]byte
@@ -174,7 +211,7 @@ func SealDeterministic(recipient *PublicKey, plaintext []byte, ephemeralPriv [32
 
 	for idx := 0; idx < chunks; idx++ {
 		start := idx * SRW1ChunkPlainBytes
-		end := min(start+SRW1ChunkPlainBytes, len(plaintext))
+		end := min(start+SRW1ChunkPlainBytes, len(payload))
 		var isFinal byte
 		if idx+1 == chunks {
 			isFinal = 1
@@ -182,7 +219,7 @@ func SealDeterministic(recipient *PublicKey, plaintext []byte, ephemeralPriv [32
 		binary.BigEndian.PutUint64(nonce[4:12], uint64(idx))
 		binary.BigEndian.PutUint64(aad[SRW1HeaderLen:SRW1HeaderLen+8], uint64(idx))
 		aad[SRW1HeaderLen+8] = isFinal
-		ct := gcm.Seal(nil, nonce[:], plaintext[start:end], aad[:])
+		ct := gcm.Seal(nil, nonce[:], payload[start:end], aad[:])
 		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ct)))
 		out = append(out, lenBuf[:]...)
 		out = append(out, ct...)
@@ -202,7 +239,7 @@ func Open(secret *SecretKey, ciphertext []byte) ([]byte, error) {
 	if string(header[0:4]) != SRW1Magic {
 		return nil, errors.New("bad SRW1 magic")
 	}
-	if header[4] != 0 || header[5] != 0 || header[6] != 0 || header[7] != 0 {
+	if (header[4] & ^SRW1KnownFlags) != 0 || header[5] != 0 || header[6] != 0 || header[7] != 0 {
 		return nil, errors.New("unsupported SRW1 flags")
 	}
 	recipientPub := secret.PublicKey()
@@ -265,6 +302,30 @@ func Open(secret *SecretKey, ciphertext []byte) ([]byte, error) {
 		}
 		plain = append(plain, chunk...)
 		pos += ctLen
+	}
+	if (header[4] & SRW1FlagGzip) != 0 {
+		br := bytes.NewReader(plain)
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, fmt.Errorf("SRW1 gzip header: %w", err)
+		}
+		gz.Multistream(false)
+		decoded, err := io.ReadAll(io.LimitReader(gz, MaxSRW1DecompressedBytes+1))
+		if err != nil {
+			_ = gz.Close()
+			return nil, fmt.Errorf("SRW1 gzip decompress: %w", err)
+		}
+		if len(decoded) > MaxSRW1DecompressedBytes {
+			_ = gz.Close()
+			return nil, errors.New("SRW1 decompressed payload exceeds limit")
+		}
+		if err := gz.Close(); err != nil {
+			return nil, fmt.Errorf("SRW1 gzip close: %w", err)
+		}
+		if br.Len() != 0 {
+			return nil, errors.New("SRW1 trailing bytes after gzip stream")
+		}
+		return decoded, nil
 	}
 	return plain, nil
 }
