@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -250,13 +249,7 @@ func (h *Handler) Close() {
 }
 
 func (h *Handler) sweepLoop() {
-	interval := h.cfg.EnvelopeTTL / 2
-	if interval < 50*time.Millisecond {
-		interval = 50 * time.Millisecond
-	}
-	if interval > 5*time.Second {
-		interval = 5 * time.Second
-	}
+	interval := time.Duration(SpawnCoordLimitsClampTtlSweepNs(int64(h.cfg.EnvelopeTTL)))
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -576,21 +569,10 @@ func (h *Handler) handleSend(w http.ResponseWriter, r *http.Request, channelID s
 	}
 	q := h.expireQueueLocked(ch, meta.To, now)
 	if !deliveredSSE {
-		if len(q) >= h.cfg.MaxQueuePerPeer {
-			h.mu.Unlock()
-			writeJSONError(w, http.StatusTooManyRequests, "queue_full", "recipient queue full")
-			return
-		}
-		if _, queued := ch.queues[meta.To]; !queued && len(ch.queues) >= h.cfg.MaxQueuedPeersPerChannel {
-			h.mu.Unlock()
-			writeJSONError(w, http.StatusTooManyRequests, "queue_full", "channel queued peer limit reached")
-			return
-		}
 		n := int64(len(rawCopy))
-		if h.offlineQueuedBytes+n > h.maxOfflineQueuedBytes ||
-			h.sseQueuedBytes+h.offlineQueuedBytes+n > h.maxHubQueuedBytes {
+		if status, code, msg := h.offlineQueueAdmissionLocked(ch, meta.To, len(q), n); status != 0 {
 			h.mu.Unlock()
-			writeJSONError(w, http.StatusTooManyRequests, "queue_full", "offline queue byte budget exceeded")
+			writeJSONError(w, status, code, msg)
 			return
 		}
 		q = append(q, queuedEnvelope{raw: json.RawMessage(rawCopy), expiresAt: expiresAt})
@@ -631,14 +613,10 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "valid 64-hex peer query param required")
 		return
 	}
-	waitMs := int64(0)
-	if ws := r.URL.Query().Get("wait_ms"); ws != "" {
-		v, err := strconv.ParseInt(ws, 10, 64)
-		if err != nil || v < 0 || v > 30000 {
-			writeJSONError(w, http.StatusBadRequest, "bad_request", "wait_ms must be 0..=30000")
-			return
-		}
-		waitMs = v
+	waitMs, ok := parseWaitMs(r.URL.Query().Get("wait_ms"))
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "wait_ms must be 0..=30000")
+		return
 	}
 
 	now := h.clock()
@@ -717,7 +695,7 @@ func (h *Handler) handleRecv(w http.ResponseWriter, r *http.Request, channelID s
 			})
 			return
 		}
-		if len(ch.waiters[peer]) >= h.cfg.MaxWaitersPerPeer || h.waitersTotal >= h.cfg.MaxWaitersTotal {
+		if SpawnCoordLimitsDecideWaiterAdmission(int64(h.waitersTotal), int64(h.cfg.MaxWaitersTotal), int64(len(ch.waiters[peer])), int64(h.cfg.MaxWaitersPerPeer)) != SpawnCoordLimitsWaiterAdmissionAllow {
 			h.mu.Unlock()
 			writeJSONError(w, http.StatusTooManyRequests, "busy", "too many long-poll waiters")
 			return
@@ -809,12 +787,12 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, channelID
 		writeJSONError(w, http.StatusTooManyRequests, "rate_limited", "relay rate limit exceeded")
 		return
 	}
-	if len(ch.sseSubs[peer]) >= h.cfg.MaxSSESubsPerPeer {
+	switch SpawnCoordLimitsDecideWaiterAdmission(int64(h.sseTotal), int64(h.cfg.MaxSSESubsTotal), int64(len(ch.sseSubs[peer])), int64(h.cfg.MaxSSESubsPerPeer)) {
+	case SpawnCoordLimitsWaiterAdmissionRejectTargetCap:
 		h.mu.Unlock()
 		writeJSONError(w, http.StatusTooManyRequests, "busy", "too many SSE subscribers for peer")
 		return
-	}
-	if h.sseTotal >= h.cfg.MaxSSESubsTotal {
+	case SpawnCoordLimitsWaiterAdmissionRejectGlobalCap:
 		h.mu.Unlock()
 		writeJSONError(w, http.StatusTooManyRequests, "busy", "too many SSE subscribers")
 		return
@@ -917,16 +895,16 @@ func (h *Handler) enqueueSSELocked(ch *channelState, peer string, sub *sseSubscr
 		return false
 	}
 	n := int64(len(data))
-	if sub.queuedBytes+n > h.maxSubQueueBytes {
+	if !byteBudgetAllows(sub.queuedBytes, n, h.maxSubQueueBytes) {
 		h.dropSSESubLocked(ch, peer, sub)
 		return false
 	}
-	if h.sseQueuedBytes+h.offlineQueuedBytes+n > h.maxHubQueuedBytes {
+	if !hubBudgetAllows(h.offlineQueuedBytes, h.sseQueuedBytes, n, h.maxHubQueuedBytes) {
 		h.evictSSEForHubBudgetLocked(sub, n)
 		if sub.closed {
 			return false
 		}
-		if h.sseQueuedBytes+h.offlineQueuedBytes+n > h.maxHubQueuedBytes {
+		if !hubBudgetAllows(h.offlineQueuedBytes, h.sseQueuedBytes, n, h.maxHubQueuedBytes) {
 			return false
 		}
 	}
@@ -945,7 +923,7 @@ func (h *Handler) enqueueSSELocked(ch *channelState, peer string, sub *sseSubscr
 // largest first, until need more bytes fit under the hub-wide budget. Caller
 // holds h.mu.
 func (h *Handler) evictSSEForHubBudgetLocked(current *sseSubscriber, need int64) {
-	for h.sseQueuedBytes+h.offlineQueuedBytes+need > h.maxHubQueuedBytes {
+	for !hubBudgetAllows(h.offlineQueuedBytes, h.sseQueuedBytes, need, h.maxHubQueuedBytes) {
 		var victim *sseSubscriber
 		var victimCh *channelState
 		var victimPeer string
@@ -979,10 +957,7 @@ func (h *Handler) dropSSESubLocked(ch *channelState, peer string, sub *sseSubscr
 	sub.closed = true
 	close(sub.ch)
 	if sub.queuedBytes > 0 {
-		h.sseQueuedBytes -= sub.queuedBytes
-		if h.sseQueuedBytes < 0 {
-			h.sseQueuedBytes = 0
-		}
+		h.sseQueuedBytes = SpawnCoordLimitsClampQueuedBytes(h.sseQueuedBytes - sub.queuedBytes)
 		sub.queuedBytes = 0
 	}
 	if ch != nil && ch.sseSubs != nil {
@@ -1005,10 +980,7 @@ func (h *Handler) releaseSSEQueued(sub *sseSubscriber, n int64) {
 	defer h.mu.Unlock()
 	if !sub.closed && sub.queuedBytes >= n {
 		sub.queuedBytes -= n
-		h.sseQueuedBytes -= n
-		if h.sseQueuedBytes < 0 {
-			h.sseQueuedBytes = 0
-		}
+		h.sseQueuedBytes = SpawnCoordLimitsClampQueuedBytes(h.sseQueuedBytes - n)
 	}
 }
 

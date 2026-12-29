@@ -1,0 +1,21 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "clang-llvm",
+  "compiler": "clang version 18.1.8",
+  "sources": [
+    {"path": "coord_limits.ca", "sha256": "3ae600e1d1b8618f27ab99a00bc0ad15e12a51c6ea85504153743046c2552004"}
+  ],
+  "canonical_ir_sha256": "529f53b284f70c4d5bc4851333cfa5fec303f04f116d295561c6329a0a7496db",
+  "verify_llvm_ir_sha256": "662b76444661d58607cf6a3f6a868ac753c73923330781981078406d6069a8c6",
+  "release_llvm_ir_sha256": "13bf272dc349f0d1e8c44c0041ad80f9e5466cf1769d00f4e514497ed4d7a7ff",
+  "header_sha256": "1f65c0a16b52c70b84759fa979d352c5c4eb4e9799be48f3b8f99660e013777e",
+  "emitted_targets": ["go"],
+  "go_package": "coord",
+  "go_sha256": "3b4f1b0b8e8f62e4c6ec0f452e0168f13dd8ac9f22500ba61281dc5999eebde4",
+  "native_archive_sha256": "e4a03d9c442d56ab9c58a55a435c225f5c239dd917723bc3b262ebf491fe96f2",
+  "verified_cases": 48825,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_inputs": [],
+  "extern_bindings": []
+}
