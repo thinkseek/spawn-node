@@ -303,6 +303,12 @@ func TestPackageJSONFromPnpmLockSecurityRejections(t *testing.T) {
 		{"bitbucket scheme", replaceSpec("        specifier: bitbucket:user/repo"), "non-registry scheme"},
 		{"https scheme", replaceSpec("        specifier: https://example.com/pkg.tgz"), "non-registry scheme"},
 		{"npm alias scheme", replaceSpec("        specifier: npm:real-pkg@1.0.0"), "non-registry scheme"},
+		{"smuggled npm alias inside engines line", strings.Replace(pnpmMinimalValid,
+			"    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}",
+			"    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    engines: {node: '>=18.0.0', npm: 'npm:evil@1.0.0'}", 1), "non-registry scheme"},
+		{"smuggled url inside engines line", strings.Replace(pnpmMinimalValid,
+			"    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}",
+			"    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    engines: {node: '>=18.0.0', npm: 'https://evil.example/x.tgz'}", 1), "non-registry scheme"},
 		{"non-integrity resolution tarball", strings.Replace(pnpmMinimalValid,
 			"    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}",
 			"    resolution: {tarball: https://example.com/ok.tgz}", 1), "resolution"},
@@ -325,6 +331,15 @@ func TestPackageJSONFromPnpmLockSecurityRejections(t *testing.T) {
 				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestPackageJSONFromPnpmLockAllowsCanonicalEnginesNpmKey(t *testing.T) {
+	lock := strings.Replace(pnpmMinimalValid,
+		"    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}",
+		"    resolution: {integrity: sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=}\n    engines: {node: '>=18.0.0', npm: '>=8.0.0'}", 1)
+	if _, err := PackageJSONFromPnpmLock([]byte(lock)); err != nil {
+		t.Fatalf("canonical engines line with npm key should be accepted, got: %v", err)
 	}
 }
 
