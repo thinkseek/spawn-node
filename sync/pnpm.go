@@ -119,6 +119,15 @@ var (
 	// is the closing quote.
 	pnpmYAMLTokenRE = regexp.MustCompile(`(^|[ :,\[{-])[&*!][A-Za-z!]`)
 
+	// pnpmCanonicalEnginesLineRE recognizes a standalone pnpm v9 `engines:`
+	// metadata line inside `packages:`, e.g.
+	// `    engines: {node: '>=18.0.0', npm: '>=8.0.0'}` (written by rollup 4.x
+	// and other registry packages). Every value is restricted to plain semver
+	// range characters (no ':', '/' or URLs), so skipping pnpmSchemeRE on this
+	// exact line avoids false-positiving on the `npm:` engine key while staying
+	// fail-closed against `npm:<pkg>` dependency aliases and injected schemes.
+	pnpmCanonicalEnginesLineRE = regexp.MustCompile(`^ +engines: \{[a-z][a-z0-9_-]*: '?[0-9A-Za-z.^~<>=|* +-]+'?(?:, [a-z][a-z0-9_-]*: '?[0-9A-Za-z.^~<>=|* +-]+'?)*\}$`)
+
 	// pnpmSchemeRE flags non-registry dependency schemes in mapping keys and
 	// scalar values. The scheme must start the scalar or follow a
 	// non-alphanumeric boundary, so the substring `file:` inside
@@ -228,8 +237,11 @@ func validatePnpmLockSecurity(lock []byte) error {
 		// Scan every line — mapping keys, scalar values and block sequence
 		// items alike — for a non-registry scheme. The boundary before the
 		// scheme name keeps a substring such as `file:` inside `Lockfile:`
-		// from matching; `git+` is matched as a literal token.
-		if pnpmSchemeRE.MatchString(line) {
+		// from matching; `git+` is matched as a literal token. Canonical
+		// `engines:` metadata lines (e.g. `engines: {node: '>=18', npm: '>=8'}`)
+		// restrict values to plain semver ranges with no ':' or '/', so their
+		// `npm:` key cannot smuggle an `npm:<pkg>` dependency alias.
+		if !pnpmCanonicalEnginesLineRE.MatchString(line) && pnpmSchemeRE.MatchString(line) {
 			return fmt.Errorf("pnpm-lock.yaml:%d: non-registry scheme in lockfile (file/link/portal/workspace/git/gitlab/bitbucket/url/npm) refused: %.120q", lineno, line)
 		}
 	}
