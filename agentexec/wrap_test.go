@@ -429,3 +429,64 @@ func TestWrapModifiedTrackedReportAtBaseKept(t *testing.T) {
 		t.Fatalf("report %q, want FRESH-REPORT", r)
 	}
 }
+
+// A repository whose .gitignore ignores .spawn/ must still hand back cleanly
+// without git add rejecting the :(top,exclude).spawn negative pathspec.
+func TestWrapHandsBackWhenDotSpawnGitignored(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Fatal("no git")
+	}
+	src := t.TempDir()
+	mustGit := func(args ...string) {
+		t.Helper()
+		if o, err := exec.Command("git", append([]string{"-C", src}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, o)
+		}
+	}
+	mustGit("init", "-q")
+	mustGit("config", "user.name", "t")
+	mustGit("config", "user.email", "t@t")
+	mustOK(t, os.WriteFile(filepath.Join(src, ".gitignore"), []byte(".spawn/\n!.spawn/keep.txt\n"), 0o644))
+	mustGit("add", ".gitignore")
+	mustGit("commit", "-q", "-m", "base ignoring .spawn")
+	mirror := filepath.Join(t.TempDir(), "m.git")
+	if o, err := exec.Command("git", "clone", "-q", "--bare", src, mirror).CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v %s", err, o)
+	}
+	baseOut, err := exec.Command("git", "-C", mirror, "rev-parse", "HEAD").Output()
+	mustOK(t, err)
+	base := strings.TrimSpace(string(baseOut))
+
+	t.Setenv("GIT_AUTHOR_NAME", "a")
+	t.Setenv("GIT_AUTHOR_EMAIL", "a@a")
+	t.Setenv("GIT_COMMITTER_NAME", "a")
+	t.Setenv("GIT_COMMITTER_EMAIL", "a@a")
+	dir, out := t.TempDir(), t.TempDir()
+	script := `mkdir -p .spawn && printf 'REPORT\n' > .spawn/report.md && printf 'keep\n' > .spawn/keep.txt && printf 'work\n' > work.txt`
+	var stderr bytes.Buffer
+	code := Wrap(WrapOptions{
+		Dir: dir, Out: out, Mirror: mirror, Base: base,
+		Engine: []string{"/bin/sh", "-c", script},
+		Stdin:  strings.NewReader(""), Stdout: &bytes.Buffer{}, Stderr: &stderr,
+	})
+	if code != 0 {
+		t.Fatalf("code %d stderr=%s", code, stderr.String())
+	}
+	hb, err := os.ReadFile(filepath.Join(out, HandoffFile))
+	mustOK(t, err)
+	var h Handoff
+	mustOK(t, json.Unmarshal(hb, &h))
+	if h.Head == base {
+		t.Fatalf("expected uncommitted work.txt to be committed, head stayed at base %s", base)
+	}
+	tree, err := exec.Command("git", "-C", filepath.Join(dir, "ws"), "ls-tree", "-r", "--name-only", h.Head).Output()
+	mustOK(t, err)
+	if !strings.Contains(string(tree), "work.txt") || strings.Contains(string(tree), ".spawn") {
+		t.Fatalf("committed tree %q: want work.txt and no .spawn entries", tree)
+	}
+	r, err := os.ReadFile(filepath.Join(out, ReportFile))
+	mustOK(t, err)
+	if string(r) != "REPORT\n" {
+		t.Fatalf("report %q, want REPORT\\n", r)
+	}
+}
