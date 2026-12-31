@@ -367,7 +367,16 @@ func (o WrapOptions) handBack(ctx context.Context, exit, sig *int, ws *workspace
 	if err := ws.check(git, ""); err != nil {
 		return fmt.Errorf("workspace: %w", err)
 	}
-	if _, err := o.gitIn(ctx, ws, "add", "-A", "--", ":(top)", ":(top,exclude).spawn"); err != nil {
+	// Git's `add` treats a negative pathspec naming an ignored directory
+	// (e.g. `.spawn/` in `.gitignore`) as an explicit ignored-file error.
+	// When `.spawn` is already ignored, `git add -A -- :(top)` skips
+	// untracked `.spawn/` entries on its own and the reset below restores
+	// any tracked or un-ignored `.spawn/` paths to HEAD.
+	addArgs := []string{"add", "-A", "--", ":(top)", ":(top,exclude).spawn"}
+	if _, err := o.gitIn(ctx, ws, "check-ignore", "-q", "--", ":(top).spawn"); err == nil {
+		addArgs = []string{"add", "-A", "--", ":(top)"}
+	}
+	if _, err := o.gitIn(ctx, ws, addArgs...); err != nil {
 		return err
 	}
 	// What the engine itself staged under .spawn goes back to HEAD's
