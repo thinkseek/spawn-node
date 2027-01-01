@@ -115,6 +115,13 @@ func (j *Job) usageFault(exitCode *int, wrapErr string, sampledAtMs int64) (stri
 	var retryS int64
 	trusted := false
 	switch {
+	case wrapErr == result.WrapRateLimited:
+		out = proto.FaultRateLimited
+		if quotaS != "" {
+			retryS, trusted = atoi64(quotaS), st.quotaTrusted
+		}
+	case wrapErr == result.WrapAuthFailure:
+		out = proto.FaultAuthFailure
 	case quotaS != "":
 		out = proto.FaultQuotaExhausted
 		retryS, trusted = atoi64(quotaS), st.quotaTrusted
