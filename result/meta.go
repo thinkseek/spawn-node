@@ -40,6 +40,10 @@ const (
 	// WrapQuotaExhausted: every Keep entry of the job's route was exhausted,
 	// cooling, broken or disabled, so no engine ran (a verdict, not a fault).
 	WrapQuotaExhausted = "quota_exhausted"
+	// WrapRateLimited: direct engine run refused with HTTP 429 / rate limit and zero commits.
+	WrapRateLimited = "rate_limited"
+	// WrapAuthFailure: direct engine run refused with auth/401 error and zero commits.
+	WrapAuthFailure = "auth_failure"
 )
 
 // Inputs are the five input fields the primary compares (shadow.rs

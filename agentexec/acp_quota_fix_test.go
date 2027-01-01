@@ -317,7 +317,7 @@ func TestACPFailedExitPreservedDespiteHandoffZero(t *testing.T) {
 
 	g := newKeepOneshotGrant("acp-exit", "agy")
 	j := &Job{
-		e: ex, g: g, in: proto.AgentGrantInputs{Engine: "agy"}, ctx: context.Background(),
+		e: ex, g: g, in: proto.AgentGrantInputs{Engine: "agy", Workspace: &proto.AgentWorkspace{Base: base}}, ctx: context.Background(),
 		dir: resultDir, r2: &r2{dir: jobDir, unattended: true},
 		logBuf: boundedTailBuffer{max: 16 << 10}, agentReturnReady: true,
 	}
@@ -330,5 +330,72 @@ func TestACPFailedExitPreservedDespiteHandoffZero(t *testing.T) {
 	mustOK(t, json.Unmarshal(raw, &m))
 	if m.ExitCode == nil || *m.ExitCode != 1 {
 		t.Fatalf("meta exit %v, want 1 (handoff engine_exit 0 must not overwrite)", m.ExitCode)
+	}
+	if m.WrapperError != result.WrapQuotaExhausted || m.Env.QuotaRetryAfterS != "86400" {
+		t.Fatalf("direct quota log should classify as quota_exhausted/86400, got wrap=%q retry=%q", m.WrapperError, m.Env.QuotaRetryAfterS)
+	}
+}
+
+// Direct non-Keep engines (e.g. local agy OAuth home) must emit typed wrapper
+// errors when refusing with quota/rate-limit/auth errors and zero commits,
+// while leaving committed work and normal build failures untouched.
+func TestDirectEngineQuotaRateLimitAndAuthClassification(t *testing.T) {
+	srv := startFakeKeepServer(t)
+	ex := newKeepExec(t, srv, &scriptHerdr{}, "agy", "", nil)
+	base := strings.Repeat("a", 40)
+	head := strings.Repeat("b", 40)
+
+	runCase := func(name, logLine string, committed bool) result.Meta {
+		t.Helper()
+		jobDir, resultDir := t.TempDir(), t.TempDir()
+		outDir := OutDir(jobDir)
+		mustOK(t, os.MkdirAll(outDir, 0o700))
+		one := 1
+		h := Handoff{Base: base, Head: base, BundleSHA256: proto.EmptySHA256Hex, EngineExit: &one}
+		if committed {
+			h.Head = head
+			bundle := []byte("bundle-bytes")
+			mustOK(t, os.WriteFile(filepath.Join(outDir, BundleFile), bundle, 0o600))
+			h.BundleBytes = int64(len(bundle))
+			h.BundleSHA256 = proto.SHA256Hex(bundle)
+		}
+		hb, err := json.Marshal(h)
+		mustOK(t, err)
+		mustOK(t, os.WriteFile(filepath.Join(outDir, HandoffFile), hb, 0o600))
+		j := &Job{
+			e: ex, g: newKeepOneshotGrant("direct-"+name, "agy"),
+			in: proto.AgentGrantInputs{Engine: "agy", Workspace: &proto.AgentWorkspace{Base: base}}, ctx: context.Background(),
+			dir: resultDir, r2: &r2{dir: jobDir, unattended: true},
+			logBuf: boundedTailBuffer{max: 16 << 10}, agentReturnReady: true,
+		}
+		j.appendLog(logLine)
+		code := 1
+		j.finishResult(&code, "", nil)
+		raw, err := os.ReadFile(filepath.Join(resultDir, "meta.json"))
+		mustOK(t, err)
+		var m result.Meta
+		mustOK(t, json.Unmarshal(raw, &m))
+		return m
+	}
+
+	mQuota := runCase("quota", "⚠ Individual quota reached. Resets in 104h25m16s.", false)
+	if mQuota.WrapperError != result.WrapQuotaExhausted || mQuota.Env.QuotaRetryAfterS != "86400" || mQuota.AgentReturn != nil {
+		t.Fatalf("quota case: wrap=%q retry=%q ret=%+v", mQuota.WrapperError, mQuota.Env.QuotaRetryAfterS, mQuota.AgentReturn)
+	}
+	mRate := runCase("rate", "HTTP 429 too many requests Retry-After: 90", false)
+	if mRate.WrapperError != result.WrapRateLimited || mRate.Env.QuotaRetryAfterS != "90" {
+		t.Fatalf("rate case: wrap=%q retry=%q", mRate.WrapperError, mRate.Env.QuotaRetryAfterS)
+	}
+	mAuth := runCase("auth", "HTTP 401 unauthorized: please sign in", false)
+	if mAuth.WrapperError != result.WrapAuthFailure {
+		t.Fatalf("auth case: wrap=%q", mAuth.WrapperError)
+	}
+	mCommitted := runCase("committed", "⚠ Individual quota reached. Resets in 2m30s.", true)
+	if mCommitted.WrapperError != "" || mCommitted.AgentReturn == nil || mCommitted.AgentReturn.Head != head {
+		t.Fatalf("committed work must not be discarded as quota_exhausted: wrap=%q ret=%+v", mCommitted.WrapperError, mCommitted.AgentReturn)
+	}
+	mBenign := runCase("benign", "cargo test failed: assertion error", false)
+	if mBenign.WrapperError != "" || mBenign.ExitCode == nil || *mBenign.ExitCode != 1 {
+		t.Fatalf("benign error must remain plain exit 1: wrap=%q exit=%v", mBenign.WrapperError, mBenign.ExitCode)
 	}
 }

@@ -1630,6 +1630,26 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		// No outcome at all (the gateway refuses such a result).
 		wrapErr, ret = result.WrapSandboxFailed, nil
 	}
+	if j.r2 != nil && j.r2.keep == nil && !j.r2.keepRetried && reason == "" && wrapErr == "" && sig == nil &&
+		exitCode != nil && *exitCode != 0 && (ret == nil || (ret.Head == ret.Base && ret.BundleBytes == 0)) {
+		switch out, retryAfter, retryTrusted := classifyKeepError(logText, j.e.cfg.Now); out {
+		case "quota_exhausted":
+			if retryAfter <= 0 {
+				retryAfter = keepQuotaRetryDefault
+			}
+			j.r2.quotaS = strconv.FormatInt(retryAfter, 10)
+			j.r2.quotaTrusted = retryTrusted
+			wrapErr, ret = result.WrapQuotaExhausted, nil
+		case "rate_limited":
+			if retryAfter > 0 {
+				j.r2.quotaS = strconv.FormatInt(retryAfter, 10)
+				j.r2.quotaTrusted = retryTrusted
+			}
+			wrapErr, ret = result.WrapRateLimited, nil
+		case "auth_broken":
+			wrapErr, ret = result.WrapAuthFailure, nil
+		}
+	}
 	j.noteKeepOutcome(exitCode, reason != "" || wrapErr != "" || sig != nil, logText)
 	// The execution's usage-source report, beside the six-field usage
 	// events and only when the gateway advertised the extension. The Keep
