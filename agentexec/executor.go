@@ -1737,6 +1737,7 @@ func (j *Job) resetAttempt() {
 			j.logf("keep failover: remove %s: %v", p, err)
 		}
 	}
+	j.clearAssistantReport()
 	j.mu.Lock()
 	j.herdrAddr, j.herdrPID, j.herdrStartID = "", 0, ""
 	j.herdrExited, j.herdrStruck = false, false

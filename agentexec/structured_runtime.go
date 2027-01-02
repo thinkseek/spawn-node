@@ -221,6 +221,7 @@ func (j *Job) startStructuredSession(stream engineStream, pid int, r *jobRuntime
 			}
 		}
 		d.Wait() // run errors are also emitted as failed items
+		j.setAssistantReport(d.FinalReport())
 	}()
 	return r.done
 }
@@ -541,6 +542,12 @@ loop:
 	case <-time.After(2 * time.Second):
 	}
 	_ = errR.Close()
+	j.setAssistantReport(driver.FinalReport())
+	if rep := j.assistantReport(); rep != "" && j.r2 != nil {
+		if err := persistAssistantReport(j.r2.dir, rep); err != nil {
+			j.logf("persist assistant report: %v", err)
+		}
+	}
 
 	if gotWait && wrapErr == "" {
 		if waited.signal != nil {
