@@ -1,0 +1,141 @@
+// Formally verified Cairn usage fault classification & overflow-safe quota reset
+// timestamp kernel for `thinkseek/spawn-node` (`agentexec/usage_report.go`).
+//
+// Proves the precedence order across direct non-Keep engine refusals, Keep pool
+// outcomes, and unexplained non-zero exits, and guarantees `reset_at_ms` is
+// strictly greater than `sampled_at_ms` without signed 64-bit overflow.
+
+unit spawn.usage_fault v1
+
+type WrapFaultKind = WrapNone | WrapRateLimited | WrapAuthFailure | WrapQuotaExhausted
+type KeepFaultKind = KeepNone | KeepRateLimited | KeepQuotaExhausted | KeepAuthBroken
+type UsageFaultKind = FaultNone | FaultRateLimited | FaultQuotaExhausted | FaultAuthFailure | FaultUnknownExit
+
+type UsageFaultOut = {
+  fault: UsageFaultKind,
+  reset_at_ms: i64
+}
+
+op decide_usage_fault(
+  wrap_fault: WrapFaultKind,
+  has_quota_s: bool,
+  quota_retry_s: i64,
+  quota_trusted: bool,
+  has_keep: bool,
+  keep_fault: KeepFaultKind,
+  keep_retry_s: i64,
+  keep_trusted: bool,
+  has_cancel_reason: bool,
+  nonzero_exit_or_signal: bool,
+  sampled_at_ms: i64
+) -> UsageFaultOut
+  budget mem <= 32B, steps <= 48
+  trace  forbid io
+  rule   when wrap_fault == WrapFaultKind.WrapRateLimited
+           => out.fault == UsageFaultKind.FaultRateLimited && out.reset_at_ms == 0i64
+  rule   when wrap_fault == WrapFaultKind.WrapAuthFailure
+           => out.fault == UsageFaultKind.FaultAuthFailure && out.reset_at_ms == 0i64
+  rule   when wrap_fault != WrapFaultKind.WrapRateLimited
+              && wrap_fault != WrapFaultKind.WrapAuthFailure
+              && has_quota_s
+              && (!quota_trusted || quota_retry_s <= 0i64)
+           => out.fault == UsageFaultKind.FaultQuotaExhausted && out.reset_at_ms == 0i64
+  rule   when wrap_fault != WrapFaultKind.WrapRateLimited
+              && wrap_fault != WrapFaultKind.WrapAuthFailure
+              && has_quota_s
+              && quota_trusted && quota_retry_s > 0i64
+           => out.fault == UsageFaultKind.FaultQuotaExhausted && (out.reset_at_ms == 0i64 || out.reset_at_ms > sampled_at_ms)
+  rule   when wrap_fault != WrapFaultKind.WrapRateLimited
+              && wrap_fault != WrapFaultKind.WrapAuthFailure
+              && !has_quota_s
+              && has_keep && keep_fault != KeepFaultKind.KeepNone
+           => (keep_fault == KeepFaultKind.KeepRateLimited && out.fault == UsageFaultKind.FaultRateLimited && out.reset_at_ms == 0i64)
+              || (keep_fault == KeepFaultKind.KeepAuthBroken && out.fault == UsageFaultKind.FaultAuthFailure && out.reset_at_ms == 0i64)
+              || (keep_fault == KeepFaultKind.KeepQuotaExhausted && out.fault == UsageFaultKind.FaultQuotaExhausted && (out.reset_at_ms == 0i64 || out.reset_at_ms > sampled_at_ms))
+  rule   when wrap_fault == WrapFaultKind.WrapQuotaExhausted
+              && !has_quota_s
+              && !has_keep
+           => out.fault == UsageFaultKind.FaultQuotaExhausted && out.reset_at_ms == 0i64
+  rule   when wrap_fault == WrapFaultKind.WrapQuotaExhausted
+              && !has_quota_s
+              && has_keep && keep_fault == KeepFaultKind.KeepNone
+           => out.fault == UsageFaultKind.FaultNone && out.reset_at_ms == 0i64
+  rule   when wrap_fault == WrapFaultKind.WrapNone
+              && !has_quota_s
+              && (!has_keep || keep_fault == KeepFaultKind.KeepNone)
+              && !has_cancel_reason
+              && nonzero_exit_or_signal
+           => out.fault == UsageFaultKind.FaultUnknownExit && out.reset_at_ms == 0i64
+  rule   when wrap_fault == WrapFaultKind.WrapNone
+              && !has_quota_s
+              && (!has_keep || keep_fault == KeepFaultKind.KeepNone)
+              && (has_cancel_reason || !nonzero_exit_or_signal)
+           => out.fault == UsageFaultKind.FaultNone && out.reset_at_ms == 0i64
+  rule   when out.fault != UsageFaultKind.FaultQuotaExhausted
+           => out.reset_at_ms == 0i64
+  rule   when out.reset_at_ms > 0i64
+           => out.fault == UsageFaultKind.FaultQuotaExhausted && out.reset_at_ms > sampled_at_ms
+{
+  let fault: UsageFaultKind = UsageFaultKind.FaultNone;
+  let retry_s: i64 = 0i64;
+  let trusted: bool = false;
+
+  if wrap_fault == WrapFaultKind.WrapRateLimited {
+    fault = UsageFaultKind.FaultRateLimited;
+    if has_quota_s {
+      retry_s = quota_retry_s;
+      trusted = quota_trusted;
+    }
+  } else if wrap_fault == WrapFaultKind.WrapAuthFailure {
+    fault = UsageFaultKind.FaultAuthFailure;
+  } else if has_quota_s {
+    fault = UsageFaultKind.FaultQuotaExhausted;
+    retry_s = quota_retry_s;
+    trusted = quota_trusted;
+  } else if has_keep {
+    match keep_fault {
+      KeepFaultKind.KeepRateLimited => {
+        fault = UsageFaultKind.FaultRateLimited;
+      }
+      KeepFaultKind.KeepQuotaExhausted => {
+        fault = UsageFaultKind.FaultQuotaExhausted;
+      }
+      KeepFaultKind.KeepAuthBroken => {
+        fault = UsageFaultKind.FaultAuthFailure;
+      }
+      KeepFaultKind.KeepNone => {
+        fault = UsageFaultKind.FaultNone;
+      }
+    }
+    retry_s = keep_retry_s;
+    trusted = keep_trusted;
+  } else if wrap_fault == WrapFaultKind.WrapQuotaExhausted {
+    fault = UsageFaultKind.FaultQuotaExhausted;
+  }
+
+  if fault == UsageFaultKind.FaultNone
+     && wrap_fault == WrapFaultKind.WrapNone
+     && !has_cancel_reason
+     && nonzero_exit_or_signal {
+    fault = UsageFaultKind.FaultUnknownExit;
+  }
+
+  if fault != UsageFaultKind.FaultQuotaExhausted || !trusted || retry_s <= 0i64 {
+    return UsageFaultOut { fault: fault, reset_at_ms: 0i64 };
+  }
+
+  if sampled_at_ms < 0i64 {
+    return UsageFaultOut { fault: fault, reset_at_ms: 0i64 };
+  }
+
+  let max_delta_s: i64 = (9_223_372_036_854_775_807i64 - sampled_at_ms) / 1_000i64;
+  if retry_s > max_delta_s {
+    return UsageFaultOut { fault: fault, reset_at_ms: 0i64 };
+  }
+
+  let reset: i64 = sampled_at_ms + retry_s * 1_000i64;
+  if reset <= sampled_at_ms {
+    return UsageFaultOut { fault: fault, reset_at_ms: 0i64 };
+  }
+  return UsageFaultOut { fault: fault, reset_at_ms: reset };
+}
