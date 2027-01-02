@@ -1,0 +1,241 @@
+// Formally verified Cairn v2.0 zero-FFI tmpfs budget, slot accounting, and
+// watchdog eviction policy kernel for `thinkseek/spawn-node`
+// (`watchdog/watchdog.go`, `watchdog/tiers.go`).
+//
+// Proves via Cairn's SMT backend (Z3) + exhaustive emitted-Go equivalence:
+//   1. Budget clamp to [0, MaxTmpfsBudgetMB] (`(1<<43)-1` = 8_796_093_022_207).
+//   2. Reservation admission (`Allow | OutOfBounds | AlreadyHeld | Insufficient`)
+//      with zero signed 64-bit overflow across full 2^64 inputs.
+//   3. Non-negative saturating byte/MB addition (`add_bytes_sat`) and free-MB
+//      accounting (`budget_free_mb`).
+//   4. Overflow-safe peak MiB ceiling (`peak_used_mb`) capped at MaxTmpfsBudgetMB.
+//   5. Overflow-safe 128-bit slot fill percentage (`slot_pct`) and >95% check
+//      (`slot_over_95`) matching Go `math/bits` Mul64/Div64 bit-for-bit.
+//   6. Shmem watchdog anti-cascade one-victim and idle-rebaseline invariants.
+//   7. Storage-tier eviction strict precedence `W3 (L0) > D2 (L1)` and
+//      per-tier anti-cascade invariants.
+
+unit spawn.watchdog_policy v1
+
+type ReserveVerdict = Allow | OutOfBounds | AlreadyHeld | Insufficient
+type ShmemAction = Rebaseline | NoKill | KillNewest
+type TierAction = KillL0PreOOM | KillL1Scratch | NoKill
+
+// Clamp a tmpfs budget or hold in MB into [0, MaxTmpfsBudgetMB].
+op clamp_budget_mb(mb: i64) -> i64
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when mb < 0i64 => out == 0i64
+  rule   when mb > 8_796_093_022_207i64 => out == 8_796_093_022_207i64
+  rule   when mb >= 0i64 && mb <= 8_796_093_022_207i64 => out == mb
+  rule   when true => out >= 0i64 && out <= 8_796_093_022_207i64
+{
+  return i64_clamp(mb, 0i64, 8_796_093_022_207i64);
+}
+
+// Decide whether a tmpfs reservation fits without signed 64-bit overflow.
+// Precedence matches `Budget.Reserve`: OutOfBounds -> AlreadyHeld -> Insufficient -> Allow.
+op decide_reserve(
+  total_mb: i64,
+  used_mb: i64,
+  req_mb: i64,
+  already_held: bool
+) -> ReserveVerdict
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when req_mb < 0i64 || req_mb > 8_796_093_022_207i64
+           => out == ReserveVerdict.OutOfBounds
+  rule   when req_mb >= 0i64 && req_mb <= 8_796_093_022_207i64 && already_held
+           => out == ReserveVerdict.AlreadyHeld
+  rule   when req_mb >= 0i64 && req_mb <= 8_796_093_022_207i64 && !already_held
+              && (total_mb < 0i64 || used_mb < 0i64 || used_mb > total_mb || used_mb > 8_796_093_022_207i64)
+           => out == ReserveVerdict.Insufficient
+  rule   when req_mb >= 0i64 && req_mb <= 8_796_093_022_207i64 && !already_held
+              && total_mb >= 0i64 && used_mb >= 0i64 && used_mb <= total_mb && used_mb <= 8_796_093_022_207i64
+              && (req_mb > total_mb - used_mb || req_mb > 8_796_093_022_207i64 - used_mb)
+           => out == ReserveVerdict.Insufficient
+  rule   when req_mb >= 0i64 && req_mb <= 8_796_093_022_207i64 && !already_held
+              && total_mb >= 0i64 && used_mb >= 0i64 && used_mb <= total_mb && used_mb <= 8_796_093_022_207i64
+              && req_mb <= total_mb - used_mb && req_mb <= 8_796_093_022_207i64 - used_mb
+           => out == ReserveVerdict.Allow
+  rule   when out == ReserveVerdict.Allow
+           => req_mb >= 0i64 && req_mb <= 8_796_093_022_207i64 && !already_held
+              && total_mb >= 0i64 && used_mb >= 0i64 && used_mb <= total_mb && used_mb <= 8_796_093_022_207i64
+              && used_mb + req_mb <= total_mb && used_mb + req_mb <= 8_796_093_022_207i64
+{
+  if req_mb < 0i64 || req_mb > 8_796_093_022_207i64 {
+    return ReserveVerdict.OutOfBounds;
+  }
+  if already_held {
+    return ReserveVerdict.AlreadyHeld;
+  }
+  if total_mb < 0i64 || used_mb < 0i64 || used_mb > total_mb || used_mb > 8_796_093_022_207i64 {
+    return ReserveVerdict.Insufficient;
+  }
+  if req_mb > total_mb - used_mb || req_mb > 8_796_093_022_207i64 - used_mb {
+    return ReserveVerdict.Insufficient;
+  }
+  return ReserveVerdict.Allow;
+}
+
+// Saturating non-negative addition for byte and MB charges, saturating at MaxInt64.
+op add_bytes_sat(a: i64, b: i64) -> i64
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when a < 0i64 && b < 0i64 => out == 0i64
+  rule   when a < 0i64 && b >= 0i64 => out == b
+  rule   when a >= 0i64 && b < 0i64 => out == a
+  rule   when a >= 0i64 && b >= 0i64 && b <= 9_223_372_036_854_775_807i64 - a => out == a + b
+  rule   when a >= 0i64 && b >= 0i64 && b > 9_223_372_036_854_775_807i64 - a => out == 9_223_372_036_854_775_807i64
+  rule   when true => out >= 0i64
+{
+  let na: i64 = i64_max(a, 0i64);
+  let nb: i64 = i64_max(b, 0i64);
+  return i64_add_sat(na, nb);
+}
+
+// Free tmpfs budget in MB, floored at zero when used >= total or total <= 0.
+op budget_free_mb(total_mb: i64, used_mb: i64) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when total_mb <= 0i64 || used_mb >= total_mb => out == 0i64
+  rule   when total_mb > 0i64 && used_mb <= 0i64 => out == total_mb
+  rule   when total_mb > 0i64 && used_mb > 0i64 && used_mb < total_mb => out == total_mb - used_mb
+  rule   when true => out >= 0i64
+  rule   when used_mb >= total_mb => out == 0i64
+{
+  let tot: i64 = i64_max(total_mb, 0i64);
+  let used: i64 = i64_max(used_mb, 0i64);
+  if used >= tot {
+    return 0i64;
+  }
+  return tot - used;
+}
+
+// Round peak slot usage in bytes up to MiB, capped at MaxTmpfsBudgetMB (`MaxInt64 >> 20`).
+op peak_used_mb(peak_bytes: i64) -> i64
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when peak_bytes <= 0i64 => out == 0i64
+  rule   when peak_bytes > 9_223_372_036_853_727_232i64 => out == 8_796_093_022_207i64
+  rule   when peak_bytes > 0i64 && peak_bytes <= 9_223_372_036_853_727_232i64
+           => out == i64_mul_div_ceil(peak_bytes, 1i64, 1_048_576i64)
+              && out >= 1i64 && out <= 8_796_093_022_207i64
+  rule   when true => out >= 0i64 && out <= 8_796_093_022_207i64
+{
+  if peak_bytes <= 0i64 {
+    return 0i64;
+  }
+  if peak_bytes > 9_223_372_036_853_727_232i64 {
+    return 8_796_093_022_207i64;
+  }
+  return i64_mul_div_ceil(peak_bytes, 1i64, 1_048_576i64);
+}
+
+// Slot fill percentage in [0, 100], using exact 128-bit floor(used * 100 / size).
+op slot_pct(used: i64, size: i64) -> i32
+  budget mem <= 0B, steps <= 24
+  trace  forbid io
+  rule   when used <= 0i64 || size <= 0i64 => out == 0
+  rule   when used > 0i64 && size > 0i64 && used >= size => out == 100
+  rule   when used > 0i64 && size > 0i64 && used < size
+           => out >= 0 && out <= 99 && i64(out) == i64_mul_div_floor(used, 100i64, size)
+  rule   when true => out >= 0 && out <= 100
+{
+  if used <= 0i64 || size <= 0i64 {
+    return 0;
+  }
+  if used >= size {
+    return 100;
+  }
+  let pct: i64 = i64_clamp(i64_mul_div_floor(used, 100i64, size), 0i64, 100i64);
+  return i32(pct);
+}
+
+// Report whether slot usage strictly exceeds floor(95% of size).
+op slot_over_95(used: i64, size: i64) -> bool
+  budget mem <= 0B, steps <= 12
+  trace  forbid io
+  rule   when used <= 0i64 || size <= 0i64 => !out
+  rule   when used > 0i64 && size > 0i64 && used > i64_mul_div_floor(size, 95i64, 100i64) => out
+  rule   when used > 0i64 && size > 0i64 && used <= i64_mul_div_floor(size, 95i64, 100i64) => !out
+{
+  if used <= 0i64 || size <= 0i64 {
+    return false;
+  }
+  return used > i64_mul_div_floor(size, 95i64, 100i64);
+}
+
+// Decide host Shmem watchdog action: rebaseline only when uninitialized or fully
+// idle past all grace windows; kill the newest job at most one victim at a time.
+op decide_shmem_action(
+  have_base: bool,
+  active_jobs: i32,
+  grace_exits: i32,
+  killers: i32,
+  growth: i64,
+  allowed: i64,
+  has_newest: bool,
+  dying: bool
+) -> ShmemAction
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when !have_base || (active_jobs == 0 && grace_exits == 0 && killers == 0)
+           => out == ShmemAction.Rebaseline
+  rule   when have_base && !(active_jobs == 0 && grace_exits == 0 && killers == 0)
+              && growth > allowed && has_newest && !dying
+           => out == ShmemAction.KillNewest
+  rule   when have_base && !(active_jobs == 0 && grace_exits == 0 && killers == 0)
+              && (growth <= allowed || !has_newest || dying)
+           => out == ShmemAction.NoKill
+  rule   when dying => out != ShmemAction.KillNewest
+  rule   when out == ShmemAction.Rebaseline
+           => !have_base || (active_jobs == 0 && grace_exits == 0 && killers == 0)
+  rule   when out == ShmemAction.KillNewest
+           => have_base && !dying && has_newest && growth > allowed
+{
+  if !have_base || (active_jobs == 0 && grace_exits == 0 && killers == 0) {
+    return ShmemAction.Rebaseline;
+  }
+  if growth > allowed && has_newest && !dying {
+    return ShmemAction.KillNewest;
+  }
+  return ShmemAction.NoKill;
+}
+
+// Decide storage-tier eviction action: strict W3 (L0 pre-OOM) > D2 (L1 scratch)
+// precedence with per-tier anti-cascade (never pick a second victim while one dies).
+op decide_tier_action(
+  pre_oom: bool,
+  l0_dying: bool,
+  has_l0_victim: bool,
+  has_l1_pressured: bool,
+  l1_dying: bool,
+  has_l1_victim: bool
+) -> TierAction
+  budget mem <= 0B, steps <= 16
+  trace  forbid io
+  rule   when pre_oom && !l0_dying && has_l0_victim
+           => out == TierAction.KillL0PreOOM
+  rule   when (!pre_oom || l0_dying || !has_l0_victim)
+              && has_l1_pressured && !l1_dying && has_l1_victim
+           => out == TierAction.KillL1Scratch
+  rule   when (!pre_oom || l0_dying || !has_l0_victim)
+              && (!has_l1_pressured || l1_dying || !has_l1_victim)
+           => out == TierAction.NoKill
+  rule   when l0_dying => out != TierAction.KillL0PreOOM
+  rule   when l1_dying => out != TierAction.KillL1Scratch
+  rule   when out == TierAction.KillL0PreOOM
+           => pre_oom && !l0_dying && has_l0_victim
+  rule   when out == TierAction.KillL1Scratch
+           => (!pre_oom || l0_dying || !has_l0_victim)
+              && has_l1_pressured && !l1_dying && has_l1_victim
+{
+  if pre_oom && !l0_dying && has_l0_victim {
+    return TierAction.KillL0PreOOM;
+  }
+  if has_l1_pressured && !l1_dying && has_l1_victim {
+    return TierAction.KillL1Scratch;
+  }
+  return TierAction.NoKill;
+}

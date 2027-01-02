@@ -31,7 +31,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/bits"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,22 +52,22 @@ type Budget struct {
 // NewBudget makes a budget of totalMB, held within [0, MaxTmpfsBudgetMB]
 // (callers validate it first; this only keeps a direct caller in range).
 func NewBudget(totalMB int64) *Budget {
-	return &Budget{total: min(max(totalMB, 0), proto.MaxTmpfsBudgetMB), used: map[string]int64{}}
+	return &Budget{total: SpawnWatchdogPolicyClampBudgetMb(totalMB), used: map[string]int64{}}
 }
 
 // Reserve charges mb to id, or refuses with ErrInsufficient.
 func (b *Budget) Reserve(id string, mb int64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if mb < 0 || mb > proto.MaxTmpfsBudgetMB {
-		return fmt.Errorf("tmpfs budget: charge %d MB out of bounds (0 to %d)", mb, int64(proto.MaxTmpfsBudgetMB))
-	}
-	if _, ok := b.used[id]; ok {
-		return fmt.Errorf("tmpfs budget: %s already holds a reservation", id)
-	}
+	_, alreadyHeld := b.used[id]
 	sum := b.usedLocked()
-	if sum > b.total || mb > b.total-sum || sum > proto.MaxTmpfsBudgetMB || mb > proto.MaxTmpfsBudgetMB-sum {
-		return fmt.Errorf("%w: %d MB asked, %d of %d free", ErrInsufficient, mb, max(b.total-sum, 0), b.total)
+	switch SpawnWatchdogPolicyDecideReserve(b.total, sum, mb, alreadyHeld) {
+	case SpawnWatchdogPolicyReserveVerdictOutOfBounds:
+		return fmt.Errorf("tmpfs budget: charge %d MB out of bounds (0 to %d)", mb, int64(proto.MaxTmpfsBudgetMB))
+	case SpawnWatchdogPolicyReserveVerdictAlreadyHeld:
+		return fmt.Errorf("tmpfs budget: %s already holds a reservation", id)
+	case SpawnWatchdogPolicyReserveVerdictInsufficient:
+		return fmt.Errorf("%w: %d MB asked, %d of %d free", ErrInsufficient, mb, SpawnWatchdogPolicyBudgetFreeMb(b.total, sum), b.total)
 	}
 	b.used[id] = mb
 	return nil
@@ -79,7 +78,7 @@ func (b *Budget) Reserve(id string, mb int64) error {
 // may still be in use, restored at startup. Used may then exceed Total
 // (Free is 0). A charge id already holds is raised to mb, never lowered.
 func (b *Budget) Hold(id string, mb int64) {
-	mb = min(max(mb, 0), proto.MaxTmpfsBudgetMB)
+	mb = SpawnWatchdogPolicyClampBudgetMb(mb)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.used[id] = max(b.used[id], mb)
@@ -97,7 +96,7 @@ func (b *Budget) Release(id string) {
 // total: no running job is refunded or killed, and new reservations fit
 // only once enough of them are released. A negative total is refused.
 func (b *Budget) SetTotal(totalMB int64) error {
-	if totalMB < 0 || totalMB > proto.MaxTmpfsBudgetMB {
+	if SpawnWatchdogPolicyClampBudgetMb(totalMB) != totalMB {
 		return fmt.Errorf("tmpfs budget: total %d MB out of bounds (0 to %d)", totalMB, int64(proto.MaxTmpfsBudgetMB))
 	}
 	b.mu.Lock()
@@ -134,15 +133,12 @@ func (b *Budget) usedLocked() int64 {
 func (b *Budget) Free() int64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return max(b.total-b.usedLocked(), 0)
+	return SpawnWatchdogPolicyBudgetFreeMb(b.total, b.usedLocked())
 }
 
 // addBytes sums non-negative sizes, saturating at MaxInt64.
 func addBytes(a, b int64) int64 {
-	if b > math.MaxInt64-a {
-		return math.MaxInt64
-	}
-	return a + b
+	return SpawnWatchdogPolicyAddBytesSat(a, b)
 }
 
 // Probe reads the host.
@@ -264,12 +260,8 @@ func (w *Watchdog) Fill(id string) int {
 func (w *Watchdog) PeakUsedMB(id string) int64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if e, ok := w.jobs[id]; ok && e.peakUsed > 0 {
-		const mib = int64(1) << 20
-		if e.peakUsed > math.MaxInt64-(mib-1) {
-			return math.MaxInt64 >> 20
-		}
-		return (e.peakUsed + mib - 1) >> 20
+	if e, ok := w.jobs[id]; ok {
+		return SpawnWatchdogPolicyPeakUsedMb(e.peakUsed)
 	}
 	return 0
 }
@@ -295,25 +287,21 @@ func (w *Watchdog) Tick() string {
 }
 
 func slotPct(used, size int64) int {
-	if used <= 0 || size <= 0 {
-		return 0
-	}
-	if used >= size {
-		return 100
-	}
-	hi, lo := bits.Mul64(uint64(used), 100)
-	pct, _ := bits.Div64(hi, lo, uint64(size))
-	return int(pct)
+	return int(SpawnWatchdogPolicySlotPct(used, size))
 }
 
 func slotOver95(used, size int64) bool {
-	if used <= 0 || size <= 0 {
-		return false
+	return SpawnWatchdogPolicySlotOver95(used, size)
+}
+
+func clampCountI32(n int) int32 {
+	if n <= 0 {
+		return 0
 	}
-	// Compare bytes against floor(95% of size) so a single byte over counts.
-	hi, lo := bits.Mul64(uint64(size), 95)
-	limit, _ := bits.Div64(hi, lo, 100)
-	return uint64(used) > limit
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(n)
 }
 
 func (w *Watchdog) shmemTick() string {
@@ -328,13 +316,6 @@ func (w *Watchdog) shmemTick() string {
 	}
 	w.exits = kept
 	if err != nil {
-		w.mu.Unlock()
-		return ""
-	}
-	if len(w.jobs) == 0 && len(w.exits) == 0 && len(w.killers) == 0 || !w.haveBase {
-		// Idle (and past every grace): the host's own Shmem, whatever it
-		// is now, is the baseline.
-		w.baseline, w.haveBase = shmem, true
 		w.mu.Unlock()
 		return ""
 	}
@@ -356,12 +337,29 @@ func (w *Watchdog) shmemTick() string {
 		allowed = addBytes(allowed, k.charge) // an agent's own tmpfs
 	}
 	growth := shmem - w.baseline
+	action := SpawnWatchdogPolicyDecideShmemAction(
+		w.haveBase,
+		clampCountI32(len(w.jobs)),
+		clampCountI32(len(w.exits)),
+		clampCountI32(len(w.killers)),
+		growth,
+		allowed,
+		newest != nil,
+		dying,
+	)
+	if action == SpawnWatchdogPolicyShmemActionRebaseline {
+		// Idle (and past every grace): the host's own Shmem, whatever it
+		// is now, is the baseline.
+		w.baseline, w.haveBase = shmem, true
+		w.mu.Unlock()
+		return ""
+	}
 	jobs := make([]*entry, 0, len(w.jobs))
 	for _, e := range w.jobs {
 		jobs = append(jobs, e)
 	}
 	var victim *entry
-	if growth > allowed && newest != nil && !dying {
+	if action == SpawnWatchdogPolicyShmemActionKillNewest && newest != nil {
 		victim = newest
 		victim.killed = true
 	}

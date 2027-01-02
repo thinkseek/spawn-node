@@ -1,0 +1,37 @@
+{
+  "schema": "cairn.manifest.v1",
+  "entries": [
+    {
+      "name": "coord_limits",
+      "proof": "spec/cairn/coord_limits.proof.json",
+      "source_root": "spec/cairn",
+      "go": "coord/coord_limits_verified.go",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "pty_credit",
+      "proof": "spec/cairn/pty_credit.proof.json",
+      "source_root": "spec/cairn",
+      "go": "agentexec/pty_credit_verified.go",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "usage_fault",
+      "proof": "spec/cairn/usage_fault.proof.json",
+      "source_root": "spec/cairn",
+      "go": "agentexec/usage_fault_verified.go",
+      "strict_targets": true,
+      "require_real_externs": true
+    },
+    {
+      "name": "watchdog_policy",
+      "proof": "spec/cairn/watchdog_policy.proof.json",
+      "source_root": "spec/cairn",
+      "go": "watchdog/watchdog_policy_verified.go",
+      "strict_targets": true,
+      "require_real_externs": true
+    }
+  ]
+}

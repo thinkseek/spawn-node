@@ -51,6 +51,12 @@ func (w *Watchdog) Unwatch(id string) {
 	delete(w.victims, id)
 }
 
+type tierVictim struct {
+	id   string
+	kill func(string)
+	job  *entry
+}
+
 // tierTick applies W3 then D2: the newest job of the tier (for D2, on a
 // pressured root only) that can be killed is, one victim at a time per
 // rule (none while that job, an earlier victim, still dies). A reservation
@@ -59,57 +65,70 @@ func (w *Watchdog) tierTick() string {
 	if w.Tiers == nil {
 		return ""
 	}
-	if w.Tiers.PreOOM() {
-		if id := w.killTier(w.Tiers.L0ByAge(), Reason, "W3 pre-OOM: available memory under max(2 GiB, T/32)"); id != "" {
-			return id
-		}
+	preOOM := w.Tiers.PreOOM()
+	var l0IDs []string
+	if preOOM {
+		l0IDs = w.Tiers.L0ByAge()
 	}
-	if roots := w.Tiers.L1Pressured(); len(roots) > 0 {
-		if id := w.killTier(w.Tiers.L1ByAgeOn(roots), ReasonScratch, "D2: its L1 data mount is under half its floor"); id != "" {
-			return id
-		}
+	roots := w.Tiers.L1Pressured()
+	var l1IDs []string
+	if len(roots) > 0 {
+		l1IDs = w.Tiers.L1ByAgeOn(roots)
 	}
-	return ""
-}
 
-// killTier kills the first of ids (newest first) with a kill registered,
-// unless a victim anywhere in ids is still dying.
-func (w *Watchdog) killTier(ids []string, reason, what string) string {
 	w.mu.Lock()
-	for _, c := range ids {
-		if e, ok := w.jobs[c]; w.victims[c] || (ok && e.killed) {
-			w.mu.Unlock()
-			return ""
-		}
+	l0Dying, l0Victim := w.pickTierVictimLocked(l0IDs)
+	l1Dying, l1Victim := w.pickTierVictimLocked(l1IDs)
+	action := SpawnWatchdogPolicyDecideTierAction(
+		preOOM, l0Dying, l0Victim.kill != nil,
+		len(roots) > 0, l1Dying, l1Victim.kill != nil,
+	)
+	var (
+		chosen tierVictim
+		reason string
+		what   string
+	)
+	switch action {
+	case SpawnWatchdogPolicyTierActionKillL0PreOOM:
+		chosen = l0Victim
+		reason = Reason
+		what = "W3 pre-OOM: available memory under max(2 GiB, T/32)"
+	case SpawnWatchdogPolicyTierActionKillL1Scratch:
+		chosen = l1Victim
+		reason = ReasonScratch
+		what = "D2: its L1 data mount is under half its floor"
+	default:
+		w.mu.Unlock()
+		return ""
 	}
 	if w.victims == nil {
 		w.victims = map[string]bool{}
 	}
-	var (
-		id   string
-		kill func(string)
-		job  *entry
-	)
-	for _, c := range ids {
-		if k, ok := w.killers[c]; ok && k.kill != nil {
-			id, kill = c, k.kill
-		} else if e, ok := w.jobs[c]; ok && e.Kill != nil {
-			id, kill, job = c, e.Kill, e
-		} else {
-			continue // no kill (yet, or ever: a recovered charge): not this one
-		}
-		break
-	}
-	if kill == nil {
-		w.mu.Unlock()
-		return ""
-	}
-	w.victims[id] = true
-	if job != nil {
-		job.killed = true
+	w.victims[chosen.id] = true
+	if chosen.job != nil {
+		chosen.job.killed = true
 	}
 	w.mu.Unlock()
-	w.Logf("watchdog: %s: killing the newest job of the tier, %s", what, id)
-	kill(reason)
-	return id
+	w.Logf("watchdog: %s: killing the newest job of the tier, %s", what, chosen.id)
+	chosen.kill(reason)
+	return chosen.id
+}
+
+// pickTierVictimLocked reports whether any candidate in ids is already dying
+// and, if not, returns the newest candidate with a kill callback registered.
+func (w *Watchdog) pickTierVictimLocked(ids []string) (bool, tierVictim) {
+	for _, c := range ids {
+		if e, ok := w.jobs[c]; w.victims[c] || (ok && e.killed) {
+			return true, tierVictim{}
+		}
+	}
+	for _, c := range ids {
+		if k, ok := w.killers[c]; ok && k.kill != nil {
+			return false, tierVictim{id: c, kill: k.kill}
+		}
+		if e, ok := w.jobs[c]; ok && e.Kill != nil {
+			return false, tierVictim{id: c, kill: e.Kill, job: e}
+		}
+	}
+	return false, tierVictim{}
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Code-health watch, script risk hygiene, Go ratchets, go.mod dep gate, and optional cairnc lint (stdlib only)."""
+"""Code-health watch, script risk hygiene, Go ratchets, go.mod dep gate, and optional cairnc lint/manifest proof verify (stdlib only)."""
 from __future__ import annotations
 import argparse, ast, json, os, re, shutil, subprocess, sys
 from pathlib import Path
@@ -106,6 +106,33 @@ def cairn_lint(root: Path, ca_files: list[str]) -> tuple[dict, list[tuple[str, s
         else:
             issues.append((p, "unexpected non-JSON output from cairnc lint"))
     return {"status": "failed" if issues else "ok", "files": len(ca_files), "warnings": len(issues)}, issues
+def cairn_manifest(root: Path) -> tuple[dict, list[tuple[str, str]]]:
+    mf = root / "cairn.manifest.json"
+    if not mf.is_file(): return {"status": "none", "entries": 0, "verified": 0, "verified_cases": 0}, []
+    cairnc = shutil.which("cairnc")
+    if cairnc is None: return {"status": "skipped", "entries": 0, "verified": 0, "verified_cases": 0, "reason": "cairnc not in PATH"}, []
+    cp = subprocess.run([cairnc, "proof", "verify", "--manifest", str(mf), "--strict-targets", "--json"], capture_output=True, text=True, check=False)
+    try: data = json.loads(cp.stdout) if cp.stdout.strip() else None
+    except json.JSONDecodeError: data = None
+    issues: list[tuple[str, str]] = []
+    total = verified = cases = 0
+    if isinstance(data, dict):
+        rs = data.get("results")
+        if isinstance(rs, list):
+            for r in rs:
+                if isinstance(r, dict) and not r.get("ok", False):
+                    name, st, msg = r.get("name", "?"), r.get("status", "failed"), r.get("message", "")
+                    issues.append(("cairn.manifest.json", f"{name}: {st}: {msg}" if msg else f"{name}: {st}"))
+        total = data.get("total", len(rs) if isinstance(rs, list) else 0)
+        verified, cases = data.get("verified", 0), data.get("verified_cases", 0)
+        if not issues and (cp.returncode != 0 or not data.get("ok", False)):
+            msg = data.get("message") or data.get("error") or cp.stderr.strip() or f"exit {cp.returncode}"
+            issues.append(("cairn.manifest.json", str(msg)[:160]))
+    elif cp.returncode != 0:
+        issues.append(("cairn.manifest.json", (cp.stderr or cp.stdout or f"exit {cp.returncode}").strip()[:160]))
+    else:
+        issues.append(("cairn.manifest.json", "unexpected non-JSON output from cairnc proof verify"))
+    return {"status": "failed" if issues else "ok", "entries": total, "verified": verified, "verified_cases": cases}, issues
 def analyze(root: Path, diff_base: str | None = None, max_net_loc: int = 1500) -> dict:
     if max_net_loc < 0: raise ValueError("max-net-loc must be >= 0")
     cfg, ok_int = json.loads((root / "scripts" / "code-health-watch.json").read_text("utf-8")), lambda x: type(x) is int and x >= 0
@@ -168,6 +195,8 @@ def analyze(root: Path, diff_base: str | None = None, max_net_loc: int = 1500) -
     ca_files = sorted(p for p in tracked if p.startswith("spec/cairn/") and p.endswith(".ca") and (root / p).is_file())
     cl, ca_issues = cairn_lint(root, ca_files)
     for p, detail in ca_issues: flag(p, 0, "cairn-lint", detail, False)
+    cm, cm_issues = cairn_manifest(root)
+    for p, detail in cm_issues: flag(p, 0, "cairn-manifest", detail, False)
     db = None
     if diff_base is not None:
         add, rem, net = diff_bloat(root, diff_base)
@@ -175,7 +204,7 @@ def analyze(root: Path, diff_base: str | None = None, max_net_loc: int = 1500) -
         if net > max_net_loc: flag(".", 0, "diff-net-bloat", f"{diff_base}..HEAD net={net} > {max_net_loc}", False)
     rows.sort(key=lambda r: (-r["lines"], r["path"]))
     res = {"ok": not blocking, "headroom_lines": hr, "large_files_watched": len(watch), "large_files": rows, "scripts_scanned": {"sh": sh_n, "py": py_n},
-           "acknowledged": ack, "go_ratchets": {s: {"actual": go_totals[s], "cap": caps.get(s)} for s in GO_SIGNALS}, "cairn_lint": cl, "findings": blocking}
+           "acknowledged": ack, "go_ratchets": {s: {"actual": go_totals[s], "cap": caps.get(s)} for s in GO_SIGNALS}, "cairn_lint": cl, "cairn_manifest": cm, "findings": blocking}
     if db is not None: res["diff_bloat"] = db
     return res
 
@@ -210,6 +239,9 @@ def main(argv: list[str] | None = None) -> int:
         if (cl := res.get("cairn_lint")) and cl["status"] != "none":
             extra = f" ({cl['reason']}; {cl['files']} spec(s))" if cl["status"] == "skipped" else f" ({cl['files']} spec(s))"
             print(f"  cairn-lint: {cl['status']}{extra}")
+        if (cm := res.get("cairn_manifest")) and cm["status"] != "none":
+            extra = f" ({cm['reason']})" if cm["status"] == "skipped" else f" ({cm['verified']}/{cm['entries']} entries, {cm['verified_cases']} cases)"
+            print(f"  cairn-manifest: {cm['status']}{extra}")
         if db := res.get("diff_bloat"):
             print(f"  diff-bloat({db['base']}..HEAD): +{db['added']}/-{db['deleted']} net={db['net']}")
             if db["warn"]: print(f"  WARN .:0 [diff-net-warn] {db['base']}..HEAD net={db['net']} > 500")
