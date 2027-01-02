@@ -33,7 +33,7 @@ func (s *Sampler) refreshDarwin(ctx context.Context) {
 	}
 	now := s.nowTime()
 	s.mu.Lock()
-	s.hasLast = true
+	s.state = samplerReady
 	s.lastTenths = tenths
 	s.lastAt = now
 	s.mu.Unlock()
@@ -64,7 +64,7 @@ func (s *Sampler) ReadTenths() (int64, error) {
 	now := s.nowTime()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.hasLast || now.Sub(s.lastAt) > darwinStaleLimit {
+	if s.state != samplerReady || now.Sub(s.lastAt) > darwinStaleLimit {
 		return 0, ErrWarmup
 	}
 	return s.lastTenths, nil

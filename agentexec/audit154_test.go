@@ -21,7 +21,7 @@ func TestT3ApplyThreadChunksRejectsStaleReqAndConnGenAudit154(t *testing.T) {
 	c := newT3WSClient(nil, "", "")
 	sub := &t3ThreadSub{
 		threadID: "th", reqID: "new-req", connGen: 2,
-		want: true, ready: true,
+		want: true, state: t3SubReady,
 		resp: t3ThreadShowResponse{Thread: t3ThreadEntry{ThreadID: "th", Title: "Current"}},
 	}
 	c.threadSubs["th"] = sub
@@ -55,8 +55,8 @@ func TestT3ApplyThreadChunksRejectsStaleReqAndConnGenAudit154(t *testing.T) {
 			t.Fatalf("%s mutated subscription state: title=%q hasSeq=%v lastSeq=%d",
 				tc.name, sub.resp.Thread.Title, sub.hasSeq, sub.lastSeq)
 		}
-		if sub.dirty || sub.needsResync {
-			t.Fatalf("%s set dirty/resync flags", tc.name)
+		if sub.state != t3SubReady {
+			t.Fatalf("%s changed subscription state to %d", tc.name, sub.state)
 		}
 	}
 	if err := c.applyThreadChunks(sub, "new-req", 2, []json.RawMessage{snapshot("Fresh")}); err != nil {

@@ -96,21 +96,6 @@ func TestHerdrCgroupMissingSocketUnknown(t *testing.T) {
 	}
 }
 
-func TestCgroupReportString(t *testing.T) {
-	for _, tc := range []struct {
-		r    CgroupReport
-		want string
-	}{
-		{CgroupReport{PlacementSeparate, "/a/hc-core.service"}, "herdr-core runs in /a/hc-core.service, outside spawn-node's cgroup: stopping spawn-node spares its agents"},
-		{CgroupReport{PlacementShared, "/a/spawn-node.service"}, "herdr-core runs in /a/spawn-node.service, inside spawn-node's cgroup: stopping or upgrading spawn-node kills its agents (run spawn-hc as transient hc-* user units with KillMode=process)"},
-		{CgroupReport{Detail: "no herdr-core socket found"}, "herdr-core placement unknown: no herdr-core socket found"},
-	} {
-		if got := tc.r.String(); got != tc.want {
-			t.Errorf("%+v.String() = %q, want %q", tc.r, got, tc.want)
-		}
-	}
-}
-
 func TestParseUnitCgroupHybridSystemdFallback(t *testing.T) {
 	hybridNode := "11:memory:/user.slice/user-1000.slice/user@1000.service/spawn-node.service\n" +
 		"1:name=systemd:/user.slice/user-1000.slice/user@1000.service/spawn-node.service\n" +

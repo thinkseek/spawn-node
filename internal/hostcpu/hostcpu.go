@@ -118,16 +118,23 @@ func ParseDarwinIostat(raw string) (int64, bool) {
 	return lastBusy, true
 }
 
+type samplerState uint8
+
+const (
+	samplerInit     samplerState = iota // no sample yet
+	samplerBaseline                     // Linux /proc/stat baseline captured, awaiting first delta
+	samplerReady                        // valid lastTenths cached
+)
+
 // Sampler maintains non-blocking true CPU utilization readings across beats.
 type Sampler struct {
-	mu          sync.Mutex
-	hasBaseline bool
-	prevTotal   uint64
-	prevIdle    uint64
-	prevAt      time.Time
-	hasLast     bool
-	lastTenths  int64
-	lastAt      time.Time
+	mu         sync.Mutex
+	state      samplerState
+	prevTotal  uint64
+	prevIdle   uint64
+	prevAt     time.Time
+	lastTenths int64
+	lastAt     time.Time
 
 	readProcStat func() (string, error)
 	now          func() time.Time
@@ -159,14 +166,14 @@ func (s *Sampler) sampleProcStat() (int64, error) {
 	now := s.nowTime()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.hasBaseline {
-		s.hasBaseline = true
+	if s.state == samplerInit {
+		s.state = samplerBaseline
 		s.prevTotal = total
 		s.prevIdle = idle
 		s.prevAt = now
 		return 0, ErrWarmup
 	}
-	if s.hasLast && now.Sub(s.prevAt) < minLinuxInterval {
+	if s.state == samplerReady && now.Sub(s.prevAt) < minLinuxInterval {
 		return s.lastTenths, nil
 	}
 	tenths, ok := DeltaTenths(s.prevTotal, s.prevIdle, total, idle)
@@ -174,12 +181,12 @@ func (s *Sampler) sampleProcStat() (int64, error) {
 	s.prevIdle = idle
 	s.prevAt = now
 	if !ok {
-		if s.hasLast {
+		if s.state == samplerReady {
 			return s.lastTenths, nil
 		}
 		return 0, ErrWarmup
 	}
-	s.hasLast = true
+	s.state = samplerReady
 	s.lastTenths = tenths
 	s.lastAt = now
 	return tenths, nil

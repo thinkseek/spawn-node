@@ -24,11 +24,18 @@ const MaxBlindWindow = 30 * time.Second
 // sample strikes, and only a real answer resets the outage. A first failed
 // call that itself took the whole window was never tolerated: it is a
 // real, unclamped sample and strikes.
+type blindState uint8
+
+const (
+	blindIdle   blindState = iota // answering or no outage yet
+	blindActive                   // outage currently tolerated within window
+	blindSpent                    // outage past tolerance: every failure strikes
+)
+
 type blindGuard struct {
 	window time.Duration
 	since  time.Time // start of the outage's first failed call (zero: answering)
-	spent  bool      // this outage is past tolerance: every failure strikes
-	blind  bool      // the last failure was tolerated
+	state  blindState
 }
 
 // failure is what one failed sample does to the outage.
@@ -48,30 +55,30 @@ func (b *blindGuard) fail(start, now time.Time, tolerable bool) failure {
 		b.since = start
 	}
 	switch {
-	case b.spent:
+	case b.state == blindSpent:
 		return struck
 	case !tolerable:
-		b.spent, b.blind = true, false
+		b.state = blindSpent
 		return struck
 	case !now.Before(b.since.Add(b.window)):
-		wasBlind := b.blind
-		b.spent, b.blind = true, false
+		wasBlind := b.state == blindActive
+		b.state = blindSpent
 		if !wasBlind {
 			return struck // never blind: this failure is the whole outage
 		}
 		return expired
 	}
-	b.blind = true
+	b.state = blindActive
 	return tolerated
 }
 
 // expire ends a tolerated outage at its deadline (no strike); it reports
 // whether one was in progress.
 func (b *blindGuard) expire() bool {
-	if !b.blind {
+	if b.state != blindActive {
 		return false
 	}
-	b.spent, b.blind = true, false
+	b.state = blindSpent
 	return true
 }
 
@@ -83,7 +90,7 @@ func (b *blindGuard) due(now time.Time) bool {
 
 // deadline is the end of the tolerated outage in progress (ok false: none).
 func (b *blindGuard) deadline() (time.Time, bool) {
-	if !b.blind {
+	if b.state != blindActive {
 		return time.Time{}, false
 	}
 	return b.since.Add(b.window), true
@@ -92,7 +99,7 @@ func (b *blindGuard) deadline() (time.Time, bool) {
 // ok records a successful terminal.get; it reports whether the job was
 // blind and how long the outage lasted.
 func (b *blindGuard) ok(now time.Time) (wasBlind bool, outage time.Duration) {
-	wasBlind = b.blind
+	wasBlind = b.state == blindActive
 	if !b.since.IsZero() {
 		outage = now.Sub(b.since)
 	}
@@ -155,7 +162,7 @@ func (j *Job) localProcess() (alive bool, why string) {
 // ErrHerdrUnavailable may be tolerated; a tolerated outage reaching its
 // deadline ends with no strike (blindExpired).
 func (j *Job) herdrOutage(b *blindGuard, start time.Time, err error) (strike bool) {
-	wasBlind := b.blind
+	wasBlind := b.state == blindActive
 	alive, why := false, "spawn-hc answered with a definite error"
 	if errors.Is(err, ErrHerdrUnavailable) {
 		alive, why = j.localProcess()
