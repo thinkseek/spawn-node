@@ -128,7 +128,8 @@ op decide_usage_fault(
     return UsageFaultOut { fault: fault, reset_at_ms: 0i64 };
   }
 
-  let max_delta_s: i64 = (9_223_372_036_854_775_807i64 - sampled_at_ms) / 1_000i64;
+  let headroom: i64 = 9_223_372_036_854_775_807i64 - sampled_at_ms;
+  let max_delta_s: i64 = headroom / 1_000i64;
   if retry_s > max_delta_s {
     return UsageFaultOut { fault: fault, reset_at_ms: 0i64 };
   }

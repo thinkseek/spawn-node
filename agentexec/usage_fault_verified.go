@@ -134,7 +134,8 @@ func SpawnUsageFaultDecideUsageFault(wrap_fault SpawnUsageFaultWrapFaultKind, ha
 	if sampled_at_ms < int64(0) {
 		return SpawnUsageFaultUsageFaultOut{Fault: fault, ResetAtMs: int64(0)}
 	}
-	var max_delta_s int64 = cairnI64Div(int64(9223372036854775807) - sampled_at_ms, int64(1000))
+	var headroom int64 = int64(9223372036854775807) - sampled_at_ms
+	var max_delta_s int64 = cairnI64Div(headroom, int64(1000))
 	if retry_s > max_delta_s {
 		return SpawnUsageFaultUsageFaultOut{Fault: fault, ResetAtMs: int64(0)}
 	}

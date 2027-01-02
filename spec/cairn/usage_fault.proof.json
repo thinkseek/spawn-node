@@ -3,15 +3,15 @@
   "backend": "clang-llvm",
   "compiler": "clang version 18.1.8",
   "sources": [
-    {"path": "usage_fault.ca", "sha256": "08788b9ee9f61608825c203fda913bcf128d45c32b54c8ae85302efa9798f95d"}
+    {"path": "usage_fault.ca", "sha256": "dfe361dd4726cf3d86684f0259c1116f13b521d6b30dec4c13d1741a63f455d7"}
   ],
-  "canonical_ir_sha256": "ff1824eeead1ddfa0e50f5731562e5ae32b7d1ff8352d8a06cfeacd5be4b3e92",
-  "verify_llvm_ir_sha256": "77cfd5d1c0c46a3880f1fb0ec145361477237fc16b97cc96b402bf052d490a21",
-  "release_llvm_ir_sha256": "73662e1d48083e03fa36bb98d3f03f815d4282d93b93856859caf5329f3e48fc",
+  "canonical_ir_sha256": "22cbb8ba80bd205298541d083dc4a1616144ede1d23491a78a9be16d44066426",
+  "verify_llvm_ir_sha256": "73b806c5172b2bed5757cafe92320f2d7ac48552e7db1434ebe49521c425849e",
+  "release_llvm_ir_sha256": "eac7667bdd795ce7afc7dc0dfdf0c0081793e3b30b8f66bf1f44350e69257311",
   "header_sha256": "b90279f19a9bc0171ac270c765c62b91e2d5be57fda8deaa76abc927a3e8ad78",
   "emitted_targets": ["go"],
   "go_package": "agentexec",
-  "go_sha256": "c6fbbc58a21d01677c4d11282a9bef6549496b4532212142f2c6c7739ce68717",
+  "go_sha256": "e710cd88f5cfe2545494e7ccc2a2a11f08677b8770c2785ccc109b03181a3215",
   "native_archive_sha256": "6b38136939761bb112dd21062252f54454aea033d4ae547b0fcf94319c2724cb",
   "verified_cases": 746496,
   "extern_policy": "require_real",
