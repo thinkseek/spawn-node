@@ -596,9 +596,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	n.telemetryNotify = make(chan struct{}, 1)
 	pushGW := o.Gateway.CloneTransport()
-	if pushGW != nil && pushGW.Client != nil {
-		defer pushGW.Client.CloseIdleConnections()
-	}
+	defer pushGW.ResetIdleConnections()
 	n.Submitter = &result.Submitter{
 		Gateway:     pushGW,
 		Primary:     primary,
