@@ -77,6 +77,7 @@ op grant_credit(s: CreditState, delta: i64) -> CreditState
   trace  forbid io
   rule   when s.closed => out.window == s.window && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited && out.closed
   rule   when delta <= 0i64 => out.window == s.window && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited && out.closed == s.closed
+  rule   when !s.closed && delta > 0i64 && !(s.window >= 0i64 && s.max_window >= 1i64 && s.max_window <= 1048576i64 && s.window <= s.max_window && s.total_credited >= 0i64 && s.total_credited <= 4611686018426339327i64) => out.window == s.window && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited && out.closed == s.closed
   rule   when !s.closed && delta > 0i64 && s.window >= 0i64 && s.max_window >= 1i64 && s.max_window <= 1048576i64 && s.window <= s.max_window && s.total_credited >= 0i64 && s.total_credited <= 4611686018426339327i64 => out.window >= s.window && out.window <= s.max_window && out.total_credited >= s.total_credited && out.total_credited <= 4611686018427387903i64 && (out.window - s.window) == (out.total_credited - s.total_credited) && !out.closed
 {
   if s.closed || delta <= 0i64 || s.window < 0i64 || s.max_window <= 0i64 || s.max_window > 1048576i64 || s.window >= s.max_window || s.total_credited < 0i64 || s.total_credited > 4611686018426339327i64 {
@@ -102,6 +103,7 @@ op consume_send(s: CreditState, sent: i64) -> CreditState
   trace  forbid io
   rule   when s.closed => out.window == s.window && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited && out.closed
   rule   when sent <= 0i64 => out.window == s.window && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited && out.closed == s.closed
+  rule   when !s.closed && sent > 0i64 && !(s.window >= 0i64 && s.max_window >= 1i64 && s.max_window <= 1048576i64 && s.window <= s.max_window && s.total_sent >= 0i64 && s.total_sent <= 4611686018426601471i64) => out.window == s.window && out.max_window == s.max_window && out.total_sent == s.total_sent && out.total_credited == s.total_credited && out.closed == s.closed
   rule   when !s.closed && sent > 0i64 && s.window >= 0i64 && s.max_window >= 1i64 && s.max_window <= 1048576i64 && s.window <= s.max_window && s.total_sent >= 0i64 && s.total_sent <= 4611686018426601471i64 => out.window >= 0i64 && out.window <= s.window && out.total_sent >= s.total_sent && out.total_sent <= 4611686018427650047i64 && (s.window - out.window) == (out.total_sent - s.total_sent) && !out.closed
 {
   if s.closed || sent <= 0i64 || s.window <= 0i64 || s.max_window <= 0i64 || s.max_window > 1048576i64 || s.window > s.max_window || s.total_sent < 0i64 || s.total_sent > 4611686018426601471i64 {

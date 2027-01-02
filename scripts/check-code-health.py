@@ -86,8 +86,12 @@ def cairn_lint(root: Path, ca_files: list[str]) -> tuple[dict, list[tuple[str, s
     cairnc = shutil.which("cairnc")
     if cairnc is None: return {"status": "skipped", "files": len(ca_files), "warnings": 0, "reason": "cairnc not in PATH"}, []
     issues: list[tuple[str, str]] = []
-    for p in ca_files:
-        cp = subprocess.run([cairnc, "lint", str(root / p), "--json"], capture_output=True, text=True, check=False)
+    mf = root / "cairn.manifest.json"
+    jobs = [(p, [cairnc, "lint", str(root / p), "--json"]) for p in ca_files]
+    if mf.is_file():
+        jobs = [("cairn.manifest.json", [cairnc, "lint", "--manifest", str(mf), "--require-total-rules", "--json"])]
+    for p, cmd in jobs:
+        cp = subprocess.run(cmd, capture_output=True, text=True, check=False)
         try: data = json.loads(cp.stdout) if cp.stdout.strip() else None
         except json.JSONDecodeError: data = None
         if isinstance(data, dict):
