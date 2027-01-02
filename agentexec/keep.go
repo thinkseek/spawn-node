@@ -31,10 +31,10 @@ const DefaultKeepLeaseTTL = 5 * time.Minute
 var (
 	keepOutcomeAliases = map[string]string{"ok": "ok", "rate_limited": "rate_limited", "quota_exhausted": "quota_exhausted", "auth_broken": "auth_broken", "endpoint_5xx": "endpoint_5xx", "429": "rate_limited", "401": "auth_broken", "5xx": "endpoint_5xx"}
 	keepModelEnv       = map[string]string{"default": "ANTHROPIC_MODEL", "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL", "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL", "haiku": "ANTHROPIC_DEFAULT_HAIKU_MODEL"}
-	keepRateLimitRE    = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+429|status(?:\s+code|_code)?[:=\s]+429|error[:\s]+429|429\s+(?:too\s+many\s+requests|rate[\s_-]?limit)|too\s+many\s+requests|resource_exhausted|error_code["\s:=]+429|rate_limit_error|rate_limit_exceeded|rate\s+limit\s+exceeded)\b`)
+	keepRateLimitRE    = regexp.MustCompile(`(?i)(?:\b(?:http(?:/[12](?:\.[01])?)?\s+429|status(?:\s+code|_code)?[:=\s]+429|error[:\s]+429|429\s+(?:too\s+many\s+requests|rate[\s_-]?limit)|too\s+many\s+requests|resource_exhausted|error_code["\s:=]+429|rate_limit_error|rate_limit_exceeded|rate\s+limit\s+exceeded)\b|request\s+rejected\s*\(\s*429\s*\))`)
 	keepAuthErrorRE    = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+401|status(?:\s+code|_code)?[:=\s]+401|error[:\s]+401|401\s+(?:unauthorized|authentication)|invalid_api_key|invalid\s+api\s+key|invalid\s+x-api-key|authentication_error|unauthenticated|invalid_grant|please\s+sign\s+in)\b`)
-	keepQuotaRE        = regexp.MustCompile(`(?i)\b(?:quota\s+reached|quota_exhausted|insufficient_quota|reached\s+your\b.{0,40}\bquota)\b`)
-	keepResetsInRE     = regexp.MustCompile(`(?i)\bresets\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?`)
+	keepQuotaRE        = regexp.MustCompile(`(?i)\b(?:quota\s+reached|quota_exhausted|insufficient_quota|reached\s+your\b.{0,40}\bquota|quota\s+(?:usage\s+)?limit\s+(?:has\s+been\s+)?reached)\b`)
+	keepResetsInRE     = regexp.MustCompile(`(?i)(?:\bresets\s+in\s+|\bavailable\s+again\b[^()\n]{0,40}\(\s*in\s+)(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?`)
 	keepEndpoint5xxRE  = regexp.MustCompile(`(?i)\b(?:http(?:/[12](?:\.[01])?)?\s+5[0-9]{2}|status(?:\s+code|_code)?[:=\s]+5[0-9]{2}|error[:\s]+5[0-9]{2}|500\s+internal\s+server\s+error|502\s+bad\s+gateway|503\s+service\s+unavailable|504\s+gateway\s+timeout|529\s+(?:overloaded|service\s+overloaded))\b`)
 	keepRetryAfterRE   = regexp.MustCompile(`(?i)\bretry[-_\s]?after["\s:=]+([0-9]{1,5})\b`)
 	keepCoolingUntilRE = regexp.MustCompile(`(?i)\bcooling\s+until\s+([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2}))`)
@@ -968,7 +968,7 @@ func classifyKeepError(logText string, nowf func() time.Time) (out string, retry
 	switch {
 	case keepAuthErrorRE.MatchString(logText):
 		return "auth_broken", 0, false
-	case keepQuotaRE.MatchString(logText):
+	case keepQuotaRE.MatchString(logText) || hasQuotaAPIError(strings.ToLower(logText)):
 		n, trusted := keepRetryWindowTrusted(logText, nowf, keepQuotaOutcomeDefault)
 		return "quota_exhausted", n, trusted
 	case keepRateLimitRE.MatchString(logText):

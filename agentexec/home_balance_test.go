@@ -150,4 +150,15 @@ func TestDirectEngineZeroExitQuotaClassifiedAndCoolsHome(t *testing.T) {
 	if hk != "agy" {
 		t.Fatalf("claude_gpt on same account should stay uncooled, got %q", hk)
 	}
+	t.Run("upstream_429_available_again", func(t *testing.T) {
+		msg := "API Error: Request rejected (429) · upstream account quota usage limit has been reached; an account becomes available again at 12:48 UTC (in 3h56m)"
+		out, retryS, trusted := classifyKeepError(msg, nil)
+		if out != "quota_exhausted" || retryS != 3*3600+56*60 || !trusted {
+			t.Fatalf("classifyKeepError = (%q, %d, %v), want (quota_exhausted, %d, true)", out, retryS, trusted, 3*3600+56*60)
+		}
+		out2, _, _ := classifyKeepError("API Error: Request rejected (429)", nil)
+		if out2 != "rate_limited" {
+			t.Fatalf("bare Request rejected (429) = %q, want rate_limited", out2)
+		}
+	})
 }
