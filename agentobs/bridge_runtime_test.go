@@ -243,3 +243,33 @@ func TestStructuredSessionLivePhaseAndRPCRouting(t *testing.T) {
 		expectTextFrame(t, rw.Reader, "rpc_resp invalid", `"kind":"rpc_resp"`, `"id":"r2"`, `"status":400`)
 	}, func(b *TerminalBridge) { bridge = b })
 }
+
+func TestTurnSessionSetPhaseRedactsANSISplitSecrets(t *testing.T) {
+	s := &TurnSession{}
+	for _, tc := range []struct {
+		name   string
+		raw    string
+		secret string
+	}{
+		{
+			name:   "ansi inside prefixed api key",
+			raw:    "auth error: sk-\x1b[31mant-secret1234567890\x1b[0m",
+			secret: "secret1234567890",
+		},
+		{
+			name:   "ansi before assignment secret",
+			raw:    "failed token=\x1b[33msupersecretvalue1234\x1b[0m",
+			secret: "supersecretvalue1234",
+		},
+	} {
+		s.SetPhase("error", tc.raw)
+		snap := s.SummarySnapshot()
+		if snap.CurrentActivity == nil {
+			t.Fatalf("%s: CurrentActivity is nil", tc.name)
+		}
+		got := *snap.CurrentActivity
+		if strings.Contains(got, tc.secret) || strings.ContainsRune(got, '\x1b') || !strings.Contains(got, Redacted) {
+			t.Fatalf("%s: CurrentActivity = %q, want redacted without secret or ANSI escapes", tc.name, got)
+		}
+	}
+}

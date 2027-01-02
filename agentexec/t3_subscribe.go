@@ -368,7 +368,7 @@ func (c *t3WSClient) resyncThreadSub(threadID string, gen uint64) {
 	resp, err := c.GetThreadProjection(ctx, threadID)
 	c.mu.Lock()
 	sub := c.threadSubs[threadID]
-	if sub == nil || !sub.want || sub.connGen != gen {
+	if sub == nil || !sub.want || sub.connGen != gen || sub.state != t3SubResyncing {
 		if sub != nil && sub.connGen == gen && sub.state == t3SubResyncing {
 			sub.state = t3SubPending
 		}
