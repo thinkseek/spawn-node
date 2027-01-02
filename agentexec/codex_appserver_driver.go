@@ -161,7 +161,9 @@ func (c *codexCodec) handle(d *streamDriver, m object) (turnOutcome, error) {
 		switch typ := str(item, "type"); typ {
 		case "agentMessage":
 			if method == "item/completed" {
-				d.emit(TurnItem{Kind: "assistant_message", Text: str(item, "text")})
+				txt := str(item, "text")
+				d.noteReport(txt)
+				d.emit(TurnItem{Kind: "assistant_message", Text: txt})
 			}
 		case "commandExecution", "mcpToolCall", "dynamicToolCall", "collabAgentToolCall", "fileChange", "webSearch":
 			kind := "tool_call"

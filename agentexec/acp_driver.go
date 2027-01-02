@@ -16,8 +16,9 @@ const acpTextMax = 512 << 10
 // acpCodec implements the Agent Client Protocol wire dialect. It owns the
 // per-turn accumulation state; the streamDriver owns the turn lifecycle.
 type acpCodec struct {
-	text  strings.Builder
-	tools bool
+	text   strings.Builder
+	report acpReportBuf
+	tools  bool
 }
 
 func (c *acpCodec) needsInit() bool { return true }
@@ -48,10 +49,18 @@ func (c *acpCodec) init(d *streamDriver, rpc callRPC, server object) error {
 
 func (c *acpCodec) begin(d *streamDriver, text string) error {
 	c.text.Reset()
+	c.report.reset()
 	c.tools = false
 	id, err := d.request("session/prompt", object{"sessionId": d.thread, "prompt": textInput(text)})
 	d.promptID = id
 	return err
+}
+
+func (c *acpCodec) partialReport() string {
+	if !c.tools {
+		return ""
+	}
+	return c.report.final()
 }
 
 // ACP has no live steer: a new prompt is queued and starts after the turn.
@@ -78,6 +87,9 @@ func (c *acpCodec) handle(d *streamDriver, m object) (turnOutcome, error) {
 		stopReason := str(result, "stopReason")
 		text := strings.TrimSpace(c.text.String())
 		if stopReason != "end_turn" {
+			if stopReason == "max_tokens" && (c.tools || !isRefusalText(text)) {
+				d.noteReport(c.report.final())
+			}
 			msg := fmt.Sprintf("agent turn ended with stopReason %q", stopReason)
 			if text != "" {
 				msg += ": " + text
@@ -96,6 +108,7 @@ func (c *acpCodec) handle(d *streamDriver, m object) (turnOutcome, error) {
 			// The runtime records the final message in the job log.
 			d.emit(TurnItem{Kind: "assistant_message", Text: text})
 		}
+		d.noteReport(c.report.final())
 		return turnOutcome{status: turnCompleted}, nil
 	}
 	p := child(m, "params")
@@ -153,11 +166,13 @@ func (c *acpCodec) handle(d *streamDriver, m object) (turnOutcome, error) {
 		case "agent_message_chunk":
 			txt := str(child(u, "content"), "text")
 			c.appendText(txt)
+			c.report.appendChunk(txt)
 			d.emit(TurnItem{Kind: "assistant_delta", Text: txt})
 		case "agent_thought_chunk":
 			d.emit(TurnItem{Kind: "reasoning", Text: str(child(u, "content"), "text")})
 		case "tool_call", "tool_call_update":
 			c.tools = true
+			c.report.toolBoundary()
 			kind := "tool_call"
 			if u["status"] == "completed" || u["status"] == "failed" {
 				kind = "tool_result"

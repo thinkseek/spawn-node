@@ -14,13 +14,17 @@ import (
 // outstanding.
 type claudeCodec struct {
 	awaitingSteer string
+	delta         strings.Builder
 }
+
+func (c *claudeCodec) partialReport() string { return c.delta.String() }
 
 func (c *claudeCodec) needsInit() bool                           { return false }
 func (c *claudeCodec) init(*streamDriver, callRPC, object) error { return nil }
 
 func (c *claudeCodec) begin(d *streamDriver, text string) error {
 	c.awaitingSteer = ""
+	c.delta.Reset()
 	return d.writeUser(text)
 }
 
@@ -45,17 +49,31 @@ func (c *claudeCodec) interrupt(d *streamDriver, sub submission) error {
 func (c *claudeCodec) handle(d *streamDriver, m object) (turnOutcome, error) {
 	switch str(m, "type") {
 	case "stream_event":
-		delta := child(child(m, "event"), "delta")
+		ev := child(m, "event")
+		if str(ev, "type") == "message_start" {
+			c.delta.Reset()
+		}
+		delta := child(ev, "delta")
 		if text := str(delta, "text"); text != "" {
+			if dt := str(delta, "type"); dt == "" || dt == "text_delta" {
+				appendBoundedUTF8(&c.delta, text, reportBufCap)
+			}
 			d.emit(TurnItem{Kind: "assistant_delta", Text: text})
 		}
 	case "assistant", "user":
 		// Claude may coalesce consecutive input and replay it only after
 		// the previous result. The last steer must reach the engine first.
-		if m["isReplay"] == true && strings.HasSuffix(str(child(m, "message"), "content"), c.awaitingSteer) {
+		msg := child(m, "message")
+		if m["isReplay"] == true && strings.HasSuffix(str(msg, "content"), c.awaitingSteer) {
 			c.awaitingSteer = ""
 		}
-		blocks, _ := child(m, "message")["content"].([]any)
+		if m["type"] == "assistant" {
+			if joined := extractClaudeMessageText(msg); joined != "" {
+				d.noteReport(joined)
+				c.delta.Reset()
+			}
+		}
+		blocks, _ := msg["content"].([]any)
 		for _, v := range blocks {
 			b, _ := v.(object)
 			switch str(b, "type") {
@@ -128,6 +146,10 @@ func (c *claudeCodec) handle(d *streamDriver, m object) (turnOutcome, error) {
 		if m["is_error"] == true || m["subtype"] != "success" {
 			c.awaitingSteer = ""
 			return classifyOutcome(claudeResultError(m)), nil
+		}
+		if res := strings.TrimSpace(str(m, "result")); res != "" {
+			d.noteReport(res)
+			c.delta.Reset()
 		}
 		if c.awaitingSteer != "" {
 			return turnOutcome{status: turnRunning}, nil

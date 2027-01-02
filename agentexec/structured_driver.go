@@ -224,6 +224,8 @@ type streamDriver struct {
 	approvalHistory map[string]approvalState
 	writeTimeout    time.Duration
 	wireMu          sync.Mutex
+	reportMu        sync.Mutex
+	finalReport     string
 }
 
 var _ StructuredDriver = (*streamDriver)(nil)
@@ -254,6 +256,11 @@ func (d *streamDriver) Start(ctx context.Context, s Spec) error {
 			defer d.RawWireLog.Close()
 		}
 		d.err = d.run()
+		if d.FinalReport() == "" {
+			if pr, ok := d.codec.(partialReporter); ok {
+				d.noteReport(pr.partialReport())
+			}
+		}
 		if d.err != nil && d.ctx.Err() == nil {
 			if d.turn == "" {
 				d.seq, d.turn = 0, rand.Text()
@@ -265,6 +272,20 @@ func (d *streamDriver) Start(ctx context.Context, s Spec) error {
 }
 func (d *streamDriver) Events() <-chan TurnItemEvent { return d.events }
 func (d *streamDriver) Wait() error                  { <-d.done; return d.err }
+func (d *streamDriver) noteReport(text string) {
+	rep := sanitizeReport(text)
+	if rep == "" {
+		return
+	}
+	d.reportMu.Lock()
+	d.finalReport = rep
+	d.reportMu.Unlock()
+}
+func (d *streamDriver) FinalReport() string {
+	d.reportMu.Lock()
+	defer d.reportMu.Unlock()
+	return d.finalReport
+}
 func (d *streamDriver) Close() error {
 	if d.cancel != nil {
 		d.cancel()

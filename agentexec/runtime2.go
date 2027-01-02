@@ -198,11 +198,9 @@ type r2 struct {
 	keepRetried bool
 	// quotaS: the wait the result asks for after the route exhausted ("")
 	// (env.quota_retry_after_s).
-	quotaS string
-	// quotaTrusted: quotaS came from a source that named the wait
-	// explicitly (a reset time, a Retry-After, Keep's cooling-until), so it
-	// is a recovery time the usage report may carry.
-	quotaTrusted bool
+	quotaS          string
+	quotaTrusted    bool
+	assistantReport string
 }
 
 func refuse(format string, a ...any) error {
@@ -845,6 +843,9 @@ func (j *Job) agentReturn() (*result.AgentReturn, *int, error) {
 		base = j.in.Workspace.Base
 	}
 	ret, _, sig, err := handBack(j.r2.dir, j.dir, base)
+	if err == nil {
+		j.resolveFallbackReport(ret)
+	}
 	return ret, sig, err
 }
 
@@ -894,6 +895,7 @@ func handBack(jobDir, resultDir, base string) (*result.AgentReturn, *int, *int, 
 	// bundle: dropped here (out/ is agent-writable), so the strict wire
 	// contract (no NUL in the report) still holds.
 	report = bytes.ReplaceAll(report, []byte{0}, nil)
+	report = fallbackReportIfEmpty(jobDir, h.Base, h.Head, report)
 	ret := &result.AgentReturn{Base: h.Base, Head: h.Head, BundleBytes: h.BundleBytes, BundleSHA256: h.BundleSHA256, Report: string(report)}
 	if err := ret.Validate(); err != nil {
 		return nil, nil, nil, err
