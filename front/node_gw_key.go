@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/e2e"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 )
 
 const (
@@ -219,7 +220,7 @@ func checkPrimaryKeyParents(path string, requireParent bool) error {
 }
 
 func createPrimaryKeyFile(path string) error {
-	return createPrimaryKeyFileWith(path, syncParentDir)
+	return createPrimaryKeyFileWith(path, safedir.SyncDir)
 }
 
 // createPrimaryKeyFileWith is createPrimaryKeyFile with the parent-directory
@@ -285,16 +286,6 @@ func removeIfSame(path string, fi os.FileInfo, cause error) error {
 		return cause
 	}
 	return errors.Join(cause, os.Remove(path))
-}
-
-// syncParentDir fsyncs the directory holding a just-renamed or created
-// file so its entry is durable.
-func syncParentDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
 }
 
 // verifyPrimaryKeyStat checks the opened key file itself: a regular file

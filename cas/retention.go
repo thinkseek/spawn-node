@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/thinkseek/spawn-node/internal/safedir"
 )
 
 // Result retention (section 10.3).
@@ -106,15 +108,7 @@ func PushVersion(dir, v string) error {
 	if err := os.Rename(f.Name(), filepath.Join(dir, VersionsFile)); err != nil {
 		return err
 	}
-	return syncParentDir(dir)
-}
-
-func syncParentDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
+	return safedir.SyncDir(dir)
 }
 
 // GCVersionsKeep keeps the newest keep versions listed in .versions (none

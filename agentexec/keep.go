@@ -330,10 +330,6 @@ type keepRunState struct {
 	renewWG      sync.WaitGroup
 }
 
-func (e *Executor) acquireKeepForJob(g *proto.Grant, in proto.AgentGrantInputs, route, jobDir string) (*keepRunState, string, error) {
-	return e.acquireKeepForJobCtx(e.ctx, g, in, route, jobDir)
-}
-
 func (e *Executor) acquireKeepForJobCtx(parent context.Context, g *proto.Grant, in proto.AgentGrantInputs, route, jobDir string) (*keepRunState, string, error) {
 	ttl := cmp.Or(e.cfg.KeepLeaseTTL, DefaultKeepLeaseTTL)
 	if parent == nil {

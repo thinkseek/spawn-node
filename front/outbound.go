@@ -56,7 +56,6 @@ type OutboundHandler struct {
 	jevURL    *url.URL
 	allowlist []*url.URL
 	apiKey    string
-	timeout   time.Duration
 	client    *http.Client
 }
 
@@ -266,7 +265,6 @@ func NewOutboundHandler(cfg OutboundConfig) (*OutboundHandler, error) {
 		jevURL:    targetURL,
 		allowlist: parsedAllow,
 		apiKey:    apiKey,
-		timeout:   timeout,
 		client:    client,
 	}, nil
 }

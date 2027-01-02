@@ -394,7 +394,7 @@ func TestDirectPipeACPQuotaRefusalFailover(t *testing.T) {
 	h := startE2EBridge(t)
 	j, ex, g, _ := runDirectStructuredE2E(t, h, "quota", srv.sock, map[string]string{"agy": "agy-main"})
 	in := j.in
-	ks, _, err := ex.acquireKeepForJob(g, in, "agy-main", j.r2.dir)
+	ks, _, err := ex.acquireKeepForJobCtx(context.Background(), g, in, "agy-main", j.r2.dir)
 	mustOK(t, err)
 	j.r2.keep = ks
 	t.Cleanup(func() { j.finishKeepLease() })

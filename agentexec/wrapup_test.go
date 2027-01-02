@@ -137,13 +137,6 @@ func TestWrapUpLongJobArmsAndSendsOnceAtDeadlineMinusGrace(t *testing.T) {
 	if j.wrap.snapshot() != wrapUpArmed {
 		t.Fatalf("state = %d, want armed", j.wrap.snapshot())
 	}
-	wantFireAt := e.cfg.Now().Add(3600*time.Second - 120*time.Second)
-	j.wrap.mu.Lock()
-	gotFireAt := j.wrap.fireAt
-	j.wrap.mu.Unlock()
-	if !gotFireAt.Equal(wantFireAt) {
-		t.Fatalf("fireAt = %v, want %v", gotFireAt, wantFireAt)
-	}
 
 	// The timer fires: the loop would call the send handler.
 	ft.C <- time.Now()
@@ -342,7 +335,7 @@ func TestWrapUpStructuredSkipsFinishingJob(t *testing.T) {
 }
 
 func TestWrapUpReloadChangesFutureJobs(t *testing.T) {
-	e, _, _, _ := newWrapTestExecutor(t, 120*time.Second)
+	e, _, _, delay := newWrapTestExecutor(t, 120*time.Second)
 	if got := e.WrapUpGrace(); got != 120*time.Second {
 		t.Fatalf("initial grace = %v", got)
 	}
@@ -371,10 +364,11 @@ func TestWrapUpReloadChangesFutureJobs(t *testing.T) {
 	if ch2 == nil {
 		t.Fatal("job started after re-enable must arm")
 	}
-	enabled.wrap.mu.Lock()
-	defer enabled.wrap.mu.Unlock()
-	if enabled.wrap.fireAt.IsZero() {
-		t.Fatal("fireAt not recorded after reload")
+	if enabled.wrap.snapshot() != wrapUpArmed {
+		t.Fatalf("state after reload = %d, want armed", enabled.wrap.snapshot())
+	}
+	if got := *delay; got != 3600*time.Second-60*time.Second {
+		t.Fatalf("timer delay after reload = %v, want %v", got, 3600*time.Second-60*time.Second)
 	}
 }
 

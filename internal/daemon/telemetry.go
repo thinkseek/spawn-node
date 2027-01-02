@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -170,7 +171,7 @@ func (n *Node) PersistTelemetry() error {
 		return err
 	}
 	cleanup = false
-	if err := syncParentDir(n.stateDir); err != nil {
+	if err := safedir.SyncDir(n.stateDir); err != nil {
 		return err
 	}
 	n.telemetryWrites.Add(1)

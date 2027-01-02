@@ -35,13 +35,14 @@ E2E peers     ──TCP────▶ spawn-node coord (127.0.0.1:8792, ciphert
 | `front --serve <roles>` | 主机前端，可用逗号组合 `edge`（HTTP/SSE `/api/*` 代理、读缓存、可选 `--web` 静态文件；支持读取 `$CREDENTIALS_DIRECTORY/spawn-serve.token` 或过渡回退 `SPAWN_SERVE_TOKEN`，可配 `--require-serve-token-credential`）、`node`（签名 `/node/v1/*` 网关与 CAS 制品）和 `outbound`（`out.sock` 上的 `/out/v1/health`、`/out/v1/jev/call`） |
 | `coord` | `spawn-e2e-v2` 加密信封的盲中继（`--listen`，默认 `127.0.0.1:8792`）；从不解密，从不接触数据库 |
 | `status`、`doctor` | 只读节点诊断：输出 `buildinfo` 版本与 SHA、Go 运行时信息、零 DB 环境边界检查、命名空间 / `bwrap` 能力探测、`d6-cas-v1` 存储状态、存储（内存、磁盘、根盘放置建议、就绪下限），以及可选 `--config <file>` M2 门禁就绪度检查（`--root`、`--cas`、`--config`、`--keep-agent-socket`、`--json`；`doctor --strict` 在不健康时退出码 `1`）；`doctor --live-probe` 是发版后按需运行的可选诊断：在进程内启动仅监听 `127.0.0.1` 的临时抓包代理（不落盘、不留存凭据），校验引擎可执行文件与 tool-schema 契约，对意外外部主机 / 外部 MCP 端点或请求头 / 请求体中的密钥泄露 fail-closed，输出结构化 `live_probe` 字段（`pass`/`fail`/`skipped`），并在 `--strict` 下检测到失败时退出码 `1`；该探针绝不接入 `run`、心跳或派单热路径；严禁读取或打印凭据 |
+| `toolchain <sync\|doctor>` | 管理 `gate_toolchain` 配置的 SHA-256 校验可重定位 Gate 工具链包（`sync` 执行拉取、校验、探针验证与原子切换；`doctor` 执行只读检查与实时 `bwrap`/PG16 健康探针）；参数：`--config`、`--root`、`--json` |
 | `protect` | 写入（`--undo` 撤销）`systemd --user` drop-in `50-spawn-oom.conf`，为 `spawn-node.service` 与 `spawn-hc.service` 固定 `OOMScoreAdjust=-500`；先预览并询问（`--dry-run` 不落盘，`--yes` 跳过确认），拒绝改动非本命令写入的 drop-in，绝不重启单元。另外，每个命名空间沙箱门禁都会把自身 `oom_score_adj` 抬到 500，即使非特权 user manager 忽略负分，内核也先杀门禁再杀守护进程；`doctor` 以 `oom_protection`（`protected`、`exposed` 或 `unsupported_platform`；仅提示，不影响 healthy）报告实际梯度 |
 | `trace summary` | 零外部依赖的热点汇总：从文件或 stdin 读取 JSON 行 span `{"ts","op","dur_ms","status"}`，按 op 输出次数、失败、中断、p50/p95/max/total 毫秒并按总耗时降序（`--since 30m`、`--limit 25`、`--json`）；容忍 `{` 前的日志前缀与半截行 |
 | `cas <subcommand>` | 只读 `d6-cas-v1` CAS 工具（`inspect`、`verify [--digest <sha256:...> \| --all]`、`project-oid --tree <sha256:...>`、`materialize --tree <sha256:...> --dest <empty-dir>`）；支持 `--cas`、`--root`、`--json`；严格以只读方式打开 CAS |
 | `selftest` | 离线回环确定性自检核心 Network Agent Runtime 不变量（CAS singleflight 去重、批量下载与心跳传输隔离、`*artifacts.Error` 错误包装保留、多仓库 `warm_bases`）；支持 `--json`、`--timeout <dur>`；全通过退出 `0`，失败退出 `1` |
 | `version`、`help` | `version` 输出 `spawn-node <版本> <构建 SHA>`；`help` 输出用法 |
 
-另有 `sandbox-init` 与 `agent-wrap`：守护进程在任务命名空间或 agent jail 内重新执行的内部辅助命令，不要直接调用。
+另有 `sandbox-init`、`agent-wrap` 与 `agent-mcp`：守护进程在任务命名空间、agent jail 或结构化 MCP stdio 桥接中重新执行的内部辅助命令，不要直接调用。
 
 ## 快速开始
 
@@ -106,9 +107,9 @@ SIGHUP（`systemctl --user reload spawn-node`）把 `--config` 作为一个事�
 | --- | --- |
 | 入口 | `cmd/spawn-node`、`internal/daemon` |
 | 协议与身份 | `proto`、`identity`、`enroll`、`heartbeat`、`power`、`internal/buildinfo`、`internal/transport` |
-| 任务与 Agent 运行时 | `leases`、`spec`、`executor`、`sandbox`、`watchdog`、`result`、`agentexec`、`agentobs`、`tiers`、`internal/hotreload`、`internal/upgrade` |
+| 任务与 Agent 运行时 | `leases`、`spec`、`executor`、`sandbox`、`watchdog`、`result`、`agentexec`、`agentobs`、`agentbackend`、`agentbackend/builtins`、`agentbackend/conformance`、`rawarchive`、`tiers`、`internal/hotreload`、`internal/upgrade` |
 | 主机存储与就绪 | `internal/hostcpu`、`internal/hostdisk`、`internal/hostload`、`internal/hostmem`、`internal/readiness`、`internal/nodegc`、`internal/safedir` |
-| 缓存与同步 | `cas`、`internal/cas`、`cassync`、`artifacts`、`mirror`、`sync`、`internal/untar` |
+| 缓存与同步 | `cas`、`internal/cas`、`cassync`、`artifacts`、`mirror`、`sync`、`internal/untar`、`internal/gatetoolchain`、`internal/targetcache` |
 | 前端与加密中继 | `front`、`coord`、`e2e` |
 | 设备操控 | `device`（`android_gui` 协议 v1） |
 | 测试与守卫 | `internal/guard`、`internal/fakegw`、`internal/fakehost`、`internal/testrepo`、`cmd/gwstub` |
@@ -222,7 +223,7 @@ SIGUSR2 流程有 `cmd/spawn-node` 端到端测试（向测试进程发真实信
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # 42 个 Go 包，39 个含测试（v0.1.30，2d99ba31）
+CGO_ENABLED=0 go test -count=1 ./...     # 49 个 Go 包，46 个含测试
 python3 -I scripts/check-docs.py
 python3 -I scripts/check-code-health.py --enforce --diff-base origin/main
 ```

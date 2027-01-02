@@ -106,6 +106,9 @@ func TestCurrentActivityAndGuardianBeatWire(t *testing.T) {
 	if got := *dec.Terminals[0].CurrentActivity; got != "运行: 测" {
 		t.Fatalf("sanitized activity = %q, want %q", got, "运行: 测")
 	}
+	if got := SanitizeActivity("\x1b[32m运行中\x1b[0m \x1b]0;title\x07ok"); got != "运行中 ok" {
+		t.Fatalf("SanitizeActivity ANSI = %q, want %q", got, "运行中 ok")
+	}
 	if n := len([]rune(*dec.Terminals[1].CurrentActivity)); n != MaxGuardianActivityChars {
 		t.Fatalf("truncated rune count = %d, want %d", n, MaxGuardianActivityChars)
 	}

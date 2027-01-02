@@ -575,11 +575,10 @@ const (
 )
 
 type outcome struct {
-	kind   outcomeKind
-	code   int // exit code for exitNow
-	class  RefusalClass
-	status int
-	err    error
+	kind  outcomeKind
+	code  int // exit code for exitNow
+	class RefusalClass
+	err   error
 }
 
 // ExitError is Run's error for an exit the protocol demands.
@@ -974,7 +973,7 @@ func (l *Loop) send(ctx context.Context, method, target string, body []byte) (*p
 	}
 	if res.Truncated {
 		l.recordRefusal(RefusalUnsignedAnswer)
-		return nil, nil, nil, &outcome{kind: failure, class: RefusalUnsignedAnswer, status: res.Status, err: fmt.Errorf("%s: answer over cap; believed nothing", target)}
+		return nil, nil, nil, &outcome{kind: failure, class: RefusalUnsignedAnswer, err: fmt.Errorf("%s: answer over cap; believed nothing", target)}
 	}
 	st, err := proto.VerifyResponse(l.cfg.Primary, req.Envelope, res.Status, res.Header, res.Body)
 	if err != nil {
@@ -982,12 +981,12 @@ func (l *Loop) send(ctx context.Context, method, target string, body []byte) (*p
 		// HTTP 502/503 status only classifies transient gateway backoff and telemetry.
 		class := classifyUnsignedHTTPStatus(res.Status)
 		l.recordRefusal(class)
-		return nil, nil, nil, &outcome{kind: failure, class: class, status: res.Status, err: fmt.Errorf("%s: status %d, %v; believed nothing", target, res.Status, err)}
+		return nil, nil, nil, &outcome{kind: failure, class: class, err: fmt.Errorf("%s: status %d, %v; believed nothing", target, res.Status, err)}
 	}
 	var ack proto.Ack
 	if err := json.Unmarshal(res.Body, &ack); err != nil {
 		l.recordRefusal(RefusalUnsignedAnswer)
-		return nil, nil, nil, &outcome{kind: failure, class: RefusalUnsignedAnswer, status: res.Status, err: fmt.Errorf("%s: signed answer does not parse: %v", target, err)}
+		return nil, nil, nil, &outcome{kind: failure, class: RefusalUnsignedAnswer, err: fmt.Errorf("%s: signed answer does not parse: %v", target, err)}
 	}
 	ack.ServerTimeMs = st
 	l.mu.Lock()
@@ -1025,7 +1024,7 @@ func (l *Loop) refusal(target string, status int, ack *proto.Ack, rawBody []byte
 	}
 	class := classifySignedFailureHTTPStatus(status)
 	l.recordRefusal(class)
-	return outcome{kind: failure, class: class, status: status, err: fmt.Errorf("%s: signed refusal %d %s", target, status, ack.Error)}
+	return outcome{kind: failure, class: class, err: fmt.Errorf("%s: signed refusal %d %s", target, status, ack.Error)}
 }
 
 // beat sends one heartbeat and applies a signed answer.

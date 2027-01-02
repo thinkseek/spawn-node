@@ -302,7 +302,6 @@ func TestT3AttachStreamCtrlCInvokesStopThread(t *testing.T) {
 	var emitted strings.Builder
 	stream := &t3AttachStream{
 		b:           be,
-		local:       "proc-t3-ctrlc",
 		target:      t3ControlTarget{bin: "/fake/t3", home: home, threadID: "t3-active-1"},
 		interactive: true,
 		emit: func(_ byte, data []byte) bool {

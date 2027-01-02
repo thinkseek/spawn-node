@@ -60,7 +60,6 @@ type PublicKey struct {
 
 // SecretKey is an Owner-only 32-byte X25519 decryption key (used in tests/tools).
 type SecretKey struct {
-	raw [32]byte
 	key *ecdh.PrivateKey
 }
 
@@ -117,7 +116,7 @@ func newSecretKey(raw [32]byte) (*SecretKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SecretKey{raw: raw, key: k}, nil
+	return &SecretKey{key: k}, nil
 }
 
 // PublicKey derives the corresponding recipient PublicKey.

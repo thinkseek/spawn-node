@@ -117,7 +117,6 @@ type queuedEnvelope struct {
 }
 
 type channelState struct {
-	id         string
 	peers      map[string]struct{}
 	queues     map[string][]queuedEnvelope
 	waiters    map[string][]chan struct{}
@@ -441,7 +440,6 @@ func (h *Handler) handlePair(w http.ResponseWriter, r *http.Request, channelID s
 			return
 		}
 		ch = &channelState{
-			id:      channelID,
 			peers:   make(map[string]struct{}),
 			queues:  make(map[string][]queuedEnvelope),
 			waiters: make(map[string][]chan struct{}),

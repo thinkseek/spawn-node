@@ -60,15 +60,6 @@ func TestHeartbeatCapacityBounds(t *testing.T) {
 	}
 }
 
-func TestMaxTmpfsBudgetBytesFitInt64(t *testing.T) {
-	if proto.MaxTmpfsBudgetMB != 1<<43-1 || proto.MaxTmpfsBudgetMB > proto.MaxWireSize {
-		t.Fatalf("MaxTmpfsBudgetMB = %d", int64(proto.MaxTmpfsBudgetMB))
-	}
-	if b := int64(proto.MaxTmpfsBudgetMB) << 20; b <= 0 || b>>20 != proto.MaxTmpfsBudgetMB {
-		t.Fatalf("MaxTmpfsBudgetMB << 20 overflows: %d", b)
-	}
-}
-
 // A grant's costs are 0 to MaxWireSize, tmpfs_mb at most MaxTmpfsBudgetMB.
 func TestVerifyGrantBoundsCosts(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(nil)

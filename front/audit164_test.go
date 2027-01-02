@@ -179,7 +179,7 @@ func TestArtifactAndManifestNoFollowTOCTOUAudit164(t *testing.T) {
 		t.Fatalf("served artifact body = %q, want original-artifact", got)
 	}
 
-	// A symlinked intermediate component is refused by ServeArtifactFile.
+	// A symlinked intermediate component is refused by openArtifactFile.
 	outside := t.TempDir()
 	outDir := filepath.Join(outside, "sha256", shard)
 	if err := os.MkdirAll(outDir, 0o700); err != nil {
@@ -195,12 +195,8 @@ func TestArtifactAndManifestNoFollowTOCTOUAudit164(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outside, "sha256"), filepath.Join(linkRoot, "objects", "sha256")); err != nil {
 		t.Fatal(err)
 	}
-	rec = httptest.NewRecorder()
-	if ServeArtifactFile(rec, httptest.NewRequest(http.MethodGet, "/artifact", nil),
-		filepath.Join(linkRoot, "objects", "sha256", shard, hexStr)) {
-		t.Fatal("ServeArtifactFile accepted symlinked intermediate directory")
-	}
-	if _, ok := openArtifactFile(linkRoot, "", hexStr); ok {
+	if f, ok := openArtifactFile(linkRoot, "", hexStr); ok {
+		f.Close()
 		t.Fatal("openArtifactFile accepted symlinked intermediate directory")
 	}
 

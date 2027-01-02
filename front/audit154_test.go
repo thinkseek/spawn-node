@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -156,25 +157,36 @@ func TestStreamHubNormalizesEmptyEventNameAudit154(t *testing.T) {
 	}
 }
 
-// Audit 154 P2-10: ServeArtifactFile serves from an O_NOFOLLOW-opened fd and
-// refuses symlinks without reading the target.
+// Audit 154 P2-10: openArtifactFile + serveArtifactFileFD serves from an
+// O_NOFOLLOW-opened fd and refuses symlinks without reading the target.
 func TestServeArtifactFileNoFollowAudit154(t *testing.T) {
 	dir := t.TempDir()
-	target := filepath.Join(dir, "real.bin")
+	realHex := strings.Repeat("aa", 32)
+	linkHex := "aa" + strings.Repeat("bb", 31)
+	shardDir := filepath.Join(dir, "objects", "sha256", realHex[:2])
+	if err := os.MkdirAll(shardDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(shardDir, realHex)
 	if err := os.WriteFile(target, []byte("artifact-bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(dir, "link.bin")
+	link := filepath.Join(shardDir, linkHex)
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	rec := httptest.NewRecorder()
-	if ServeArtifactFile(rec, httptest.NewRequest(http.MethodGet, "/artifact", nil), link) {
-		t.Fatal("ServeArtifactFile followed symlink")
+	if f, ok := openArtifactFile(dir, "", linkHex); ok {
+		f.Close()
+		t.Fatal("openArtifactFile followed symlink")
 	}
-	rec = httptest.NewRecorder()
-	if !ServeArtifactFile(rec, httptest.NewRequest(http.MethodGet, "/artifact", nil), target) {
-		t.Fatal("ServeArtifactFile refused regular file")
+	f, ok := openArtifactFile(dir, "", realHex)
+	if !ok {
+		t.Fatal("openArtifactFile refused regular file")
+	}
+	defer f.Close()
+	rec := httptest.NewRecorder()
+	if !serveArtifactFileFD(rec, httptest.NewRequest(http.MethodGet, "/artifact", nil), f) {
+		t.Fatal("serveArtifactFileFD refused regular file")
 	}
 	body, _ := io.ReadAll(rec.Body)
 	if string(body) != "artifact-bytes" {

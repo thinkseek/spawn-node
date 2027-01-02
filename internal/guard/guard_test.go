@@ -161,57 +161,40 @@ func TestNoListenerOutsideTests(t *testing.T) {
 	t.Logf("%d non-test files scanned: no network listener", files)
 }
 
-// TestWorkerPackagesDoNotImportListeners enforces Issue #113 Safeguard #7:
-// worker packages never import front/ or coord/ listener packages directly or
-// transitively.
-func TestWorkerPackagesDoNotImportListeners(t *testing.T) {
-	TestWorkerPackagesDoNotImportFrontOrCoord(t)
-}
-
-// TestWorkerPackagesDoNotImportFrontOrCoord enforces Defense #7 via `go list -deps`
-// across all 24 worker packages: zero direct or transitive dependency on front/,
-// coord/, database/*, or test packages (`testing`, `net/http/httptest`).
+// TestWorkerPackagesDoNotImportFrontOrCoord enforces Defense #7 via `go list`
+// dynamically across every non-front/coord/entrypoint/test-helper package in
+// the module: zero direct or transitive dependency on front/, coord/,
+// database/*, test packages (`testing`, `net/http/httptest`), or test helpers.
 func TestWorkerPackagesDoNotImportFrontOrCoord(t *testing.T) {
 	root := repoRoot(t)
 	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
-	workerPkgs := []string{
-		"./agentexec",
-		"./agentobs",
-		"./artifacts",
-		"./cas",
-		"./device",
-		"./enroll",
-		"./executor",
-		"./heartbeat",
-		"./identity",
-		"./leases",
-		"./mirror",
-		"./power",
-		"./proto",
-		"./result",
-		"./sandbox",
-		"./spec",
-		"./sync",
-		"./watchdog",
-		"./internal/daemon",
-		"./internal/hostdisk",
-		"./internal/hostmem",
-		"./internal/nodegc",
-		"./internal/readiness",
-		"./internal/transport",
+	cmd := exec.Command(goBin, "list", "-f", `{{.ImportPath}} {{join .Deps " "}}`, "./...")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=-mod=mod")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list ./...: %v\n%s", err, out)
 	}
-	for _, pkg := range workerPkgs {
-		cmd := exec.Command(goBin, "list", "-deps", pkg)
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=-mod=mod")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("go list -deps %s: %v\n%s", pkg, err, out)
+	isExempt := func(pkg string) bool {
+		switch pkg {
+		case module + "/front", module + "/coord",
+			module + "/cmd/spawn-node", module + "/cmd/gwstub",
+			module + "/internal/fakegw", module + "/internal/fakehost", module + "/internal/testrepo":
+			return true
 		}
-		deps := strings.Split(strings.TrimSpace(string(out)), "\n")
-		if len(deps) == 0 || (len(deps) == 1 && deps[0] == "") {
-			t.Fatalf("go list -deps %s returned empty output", pkg)
+		return strings.HasPrefix(pkg, module+"/front/") || strings.HasPrefix(pkg, module+"/coord/")
+	}
+	checked := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
 		}
+		pkg, deps := fields[0], fields[1:]
+		if isExempt(pkg) {
+			continue
+		}
+		checked++
 		for _, dep := range deps {
 			switch {
 			case dep == module+"/front" || strings.HasPrefix(dep, module+"/front/"):
@@ -227,6 +210,10 @@ func TestWorkerPackagesDoNotImportFrontOrCoord(t *testing.T) {
 			}
 		}
 	}
+	if checked < 24 {
+		t.Fatalf("scanned only %d worker packages, want >= 24", checked)
+	}
+	t.Logf("%d worker packages verified free of listener/database/test imports", checked)
 }
 
 // TestFrontZeroDatabaseBoundary verifies that front (edge, node, outbound) and
@@ -260,12 +247,6 @@ func TestFrontZeroDatabaseBoundary(t *testing.T) {
 			t.Fatalf("coord.NewHandler allowed %s", bad)
 		}
 	}
-}
-
-// TestSystemdUnitsNoSpawnEnv verifies reference systemd templates never reference
-// spawn.env or DATABASE_URL.
-func TestSystemdUnitsNoSpawnEnv(t *testing.T) {
-	TestSystemdUnitsInvariants(t)
 }
 
 // TestSystemdUnitsInvariants audits all deploy/systemd/*.service units for Defense #11

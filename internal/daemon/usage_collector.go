@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -965,5 +966,5 @@ func (u *usageCollector) saveState() {
 		return
 	}
 	cleanup = false
-	_ = syncParentDir(filepath.Dir(u.statePath))
+	_ = safedir.SyncDir(filepath.Dir(u.statePath))
 }

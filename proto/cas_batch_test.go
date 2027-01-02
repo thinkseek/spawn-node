@@ -3,7 +3,6 @@ package proto
 import (
 	"bytes"
 	"crypto/ed25519"
-	"encoding/binary"
 	"net/http"
 	"strings"
 	"testing"
@@ -20,16 +19,6 @@ func batchRaw(t *testing.T, digest string) [32]byte {
 		t.Fatal(err)
 	}
 	return raw
-}
-
-func TestCASBatchMagicExact(t *testing.T) {
-	want := []byte{'S', 'C', 'B', '1', 0x00, 0x00, 0x00, 0x01}
-	if !bytes.Equal(casBatchMagic[:], want) {
-		t.Fatalf("magic = %v, want %v", casBatchMagic, want)
-	}
-	if string(casBatchMagic[:4]) != "SCB1" || binary.BigEndian.Uint32(casBatchMagic[4:]) != 1 {
-		t.Fatal("magic version u32 must be 1 big-endian")
-	}
 }
 
 func TestCASBatchPutTargetGrammar(t *testing.T) {

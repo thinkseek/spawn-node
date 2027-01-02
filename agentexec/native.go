@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/proto"
 	"github.com/thinkseek/spawn-node/result"
 )
@@ -257,7 +258,7 @@ func writeAtomic0600(path string, data []byte) error {
 		return err
 	}
 	cleanup = false
-	return syncParentDir(filepath.Dir(path))
+	return safedir.SyncDir(filepath.Dir(path))
 }
 
 func readRegularAt(dir *os.File, name string, maxBytes int64) ([]byte, error) {

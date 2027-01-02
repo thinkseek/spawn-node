@@ -35,13 +35,14 @@ Only the Rust core (`spawn serve --ipc`) connects to PostgreSQL. Every Go role r
 | `front --serve <roles>` | Host fronts, any comma-separated mix of `edge` (HTTP/SSE `/api/*` proxy, read cache, optional `--web` static files; reads bearer token from `$CREDENTIALS_DIRECTORY/spawn-serve.token` or transitions via `SPAWN_SERVE_TOKEN`, `--require-serve-token-credential`), `node` (signed `/node/v1/*` gateway and CAS artifacts) and `outbound` (`/out/v1/health`, `/out/v1/jev/call` on `out.sock`) |
 | `coord` | Blind relay for `spawn-e2e-v2` encrypted envelopes (`--listen`, default `127.0.0.1:8792`); never decrypts, never touches a database |
 | `status`, `doctor` | Read-only node diagnostics (`doctor` adds the Linux OOM order, `oom_protection`) reporting `buildinfo` version/SHA, Go runtime info, zero-DB env audit, namespace/`bwrap` probe, `d6-cas-v1` state, storage (memory, disks, root-disk advisory, readiness floors), and optional `--config <file>` M2 gate readiness (`--root`, `--cas`, `--config`, `--keep-agent-socket`, `--json`; `doctor --strict` exits `1` when unhealthy); `doctor --live-probe` is an opt-in post-release loopback-only diagnostic that starts an in-process `127.0.0.1` capture proxy (no disk or credential retention), checks engine executable/tool-schema compliance, fails closed on unexpected external hosts/MCP endpoints or secret headers/bodies, reports the structured `live_probe` field (`pass`/`fail`/`skipped`), and exits `1` under `--strict` on failure; it is never wired into `run`, heartbeat, or dispatch; never reads or prints credentials |
+| `toolchain <sync\|doctor>` | Manages the SHA-256-verified relocatable Gate Toolchain bundle configured by `gate_toolchain` (`sync` ensures, verifies, probes, and atomically activates; `doctor` runs read-only inspection and live `bwrap`/PG16 health probes); flags `--config`, `--root`, `--json` |
 | `protect` | Writes (`--undo` removes) a `systemd --user` drop-in `50-spawn-oom.conf` pinning `OOMScoreAdjust=-500` on `spawn-node.service` and `spawn-hc.service`; previews and asks first (`--dry-run` writes nothing, `--yes` skips the prompt), refuses to touch a drop-in it did not write, and never restarts units. Independently, every namespace-sandboxed gate raises itself to `oom_score_adj` 500, so the kernel kills a gate before the daemon even where an unprivileged user manager ignores the negative score; `doctor` reports the effective order as `oom_protection` (`protected`, `exposed` or `unsupported_platform`; advisory, never unhealthy) |
 | `trace summary` | Zero-dependency hotspot summary of JSON-lines spans `{"ts","op","dur_ms","status"}` from files or stdin: per-op count, errors, interruptions, p50/p95/max/total ms sorted by total (`--since 30m`, `--limit 25`, `--json`); log prefixes before `{` and truncated lines are tolerated |
 | `cas <subcommand>` | Read-only `d6-cas-v1` CAS tooling (`inspect`, `verify [--digest <sha256:...> \| --all]`, `project-oid --tree <sha256:...>`, `materialize --tree <sha256:...> --dest <empty-dir>`); flags `--cas`, `--root`, `--json`; opens CAS strictly read-only |
 | `selftest` | Deterministic offline loopback verification of core Network Agent Runtime invariants (CAS singleflight dedup, bulk/heartbeat transport isolation, `*artifacts.Error` wrapping fidelity, multi-repo `warm_bases`); flags `--json`, `--timeout <dur>`; exits `0` when all pass or `1` on failure |
 | `version`, `help` | `version` prints `spawn-node <version> <build SHA>`; `help` prints usage |
 
-`sandbox-init` and `agent-wrap` also exist as internal helpers re-executed inside the job namespace or agent jail. Do not call them directly.
+`sandbox-init`, `agent-wrap`, and `agent-mcp` also exist as internal helpers re-executed inside the job namespace, agent jail, or structured MCP stdio bridge. Do not call them directly.
 
 ## Quick start
 
@@ -106,9 +107,9 @@ Each rule is enforced by a test in `internal/guard` or the package that owns it.
 | --- | --- |
 | Entry point | `cmd/spawn-node`, `internal/daemon` |
 | Protocol & identity | `proto`, `identity`, `enroll`, `heartbeat`, `power`, `internal/buildinfo`, `internal/transport` |
-| Jobs & agent runtime | `leases`, `spec`, `executor`, `sandbox`, `watchdog`, `result`, `agentexec`, `agentobs`, `tiers`, `internal/hotreload`, `internal/upgrade` |
+| Jobs & agent runtime | `leases`, `spec`, `executor`, `sandbox`, `watchdog`, `result`, `agentexec`, `agentobs`, `agentbackend`, `agentbackend/builtins`, `agentbackend/conformance`, `rawarchive`, `tiers`, `internal/hotreload`, `internal/upgrade` |
 | Host storage & readiness | `internal/hostcpu`, `internal/hostdisk`, `internal/hostload`, `internal/hostmem`, `internal/readiness`, `internal/nodegc`, `internal/safedir` |
-| Caches & sync | `cas`, `internal/cas`, `cassync`, `artifacts`, `mirror`, `sync`, `internal/untar` |
+| Caches & sync | `cas`, `internal/cas`, `cassync`, `artifacts`, `mirror`, `sync`, `internal/untar`, `internal/gatetoolchain`, `internal/targetcache` |
 | Fronts & encrypted relay | `front`, `coord`, `e2e` |
 | Device tool-use | `device` (`android_gui` protocol v1) |
 | Tests & guards | `internal/guard`, `internal/fakegw`, `internal/fakehost`, `internal/testrepo`, `cmd/gwstub` |
@@ -222,7 +223,7 @@ Grant and child-process environment names — the `AGENT_GRANT_ENV` allowlist an
 
 ```bash
 CGO_ENABLED=0 go vet ./...
-CGO_ENABLED=0 go test -count=1 ./...     # 42 Go packages, 39 with tests (v0.1.30, 2d99ba31)
+CGO_ENABLED=0 go test -count=1 ./...     # 49 Go packages, 46 with tests
 python3 -I scripts/check-docs.py
 python3 -I scripts/check-code-health.py --enforce --diff-base origin/main
 ```

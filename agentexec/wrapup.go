@@ -44,9 +44,8 @@ const (
 // wrapUpGate owns the per-job prompt state. It is safe for concurrent use;
 // the supervision loop is the only scheduler, but claim guards every send.
 type wrapUpGate struct {
-	mu     sync.Mutex
-	state  wrapUpState
-	fireAt time.Time
+	mu    sync.Mutex
+	state wrapUpState
 }
 
 func newWrapUpGate() *wrapUpGate { return &wrapUpGate{} }
@@ -60,14 +59,13 @@ func (g *wrapUpGate) snapshot() wrapUpState {
 // arm records the schedule for one supervision attempt. A job that was
 // already sent the prompt (also across a keep failover attempt) is never
 // re-armed.
-func (g *wrapUpGate) arm(fireAt time.Time) bool {
+func (g *wrapUpGate) arm() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.state == wrapUpSent {
 		return false
 	}
 	g.state = wrapUpArmed
-	g.fireAt = fireAt
 	return true
 }
 
@@ -77,7 +75,6 @@ func (g *wrapUpGate) disarm() {
 	if g.state == wrapUpArmed {
 		g.state = wrapUpNotArmed
 	}
-	g.fireAt = time.Time{}
 }
 
 // claim performs the armed -> sent transition. Exactly one caller wins.
@@ -146,13 +143,12 @@ func (j *Job) armWrapUp(timeout time.Duration) (<-chan time.Time, func()) {
 		j.wrap.disarm()
 		return nil, noop
 	}
-	now := j.e.cfg.Now()
 	delay := timeout - lead
 	if delay <= 0 {
 		j.wrap.disarm()
 		return nil, noop
 	}
-	if !j.wrap.arm(now.Add(delay)) {
+	if !j.wrap.arm() {
 		return nil, noop
 	}
 	var t *wrapTimer

@@ -97,7 +97,7 @@ func TestBlindCallClampedToDeadline(t *testing.T) {
 	now = now.Add(6 * time.Second) // the deadline itself
 	ctx, cancel = j.blindCall(&b)
 	defer cancel()
-	if _, has := ctx.Deadline(); has || b.blind || !b.spent || j.Blind() {
+	if _, has := ctx.Deadline(); has || b.state != blindSpent || j.Blind() {
 		t.Fatal("at the deadline: Blind must end (spent, no deadline) before a real, unclamped call")
 	}
 }
@@ -161,8 +161,8 @@ func TestBlindGuardSlowFirstFailureStrikes(t *testing.T) {
 		if got := b.fail(t0, t0.Add(end), true); got != struck {
 			t.Fatalf("first failure ending at +%s: %v, want struck", end, got)
 		}
-		if _, ok := b.deadline(); ok || b.blind || !b.spent || b.expire() {
-			t.Fatalf("after a slow first failure: blind %v spent %v", b.blind, b.spent)
+		if _, ok := b.deadline(); ok || b.state != blindSpent || b.expire() {
+			t.Fatalf("after a slow first failure: state %d, want blindSpent", b.state)
 		}
 		if got := b.fail(t0.Add(end), t0.Add(end), true); got != struck {
 			t.Fatalf("the next failure: %v, want struck", got)

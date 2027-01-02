@@ -12,13 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/thinkseek/spawn-node/agentbackend"
 	"github.com/thinkseek/spawn-node/agentexec"
 	"github.com/thinkseek/spawn-node/agentobs"
 	"github.com/thinkseek/spawn-node/artifacts"
@@ -238,7 +236,6 @@ type Node struct {
 	beforeRelease func()
 	jailVersion   string // versions["agent-jail"] of the jail in force (reloadMu)
 	reloads       reloadCounters
-	Backends      *agentbackend.Registry
 	logf          func(format string, a ...any)
 }
 
@@ -258,23 +255,7 @@ func tierOf(s *spec.Spec, c *Config) string {
 // environ that carry database URLs or PostgreSQL credentials (*DATABASE_URL*,
 // PGPASSWORD, PGPASSFILE). Values are never inspected or returned.
 func ForbiddenDatabaseEnvVars(environ []string) []string {
-	var found []string
-	seen := map[string]bool{}
-	for _, entry := range environ {
-		k, _, ok := strings.Cut(entry, "=")
-		if !ok || k == "" {
-			continue
-		}
-		upper := strings.ToUpper(k)
-		if strings.Contains(upper, "DATABASE_URL") || upper == "PGPASSWORD" || upper == "PGPASSFILE" {
-			if !seen[k] {
-				seen[k] = true
-				found = append(found, k)
-			}
-		}
-	}
-	sort.Strings(found)
-	return found
+	return agentexec.ForbiddenDatabaseEnvVars(environ)
 }
 
 // CheckZeroDatabaseEnv enforces that worker processes hold zero database
@@ -1003,7 +984,6 @@ func Run(ctx context.Context, o Options) error {
 	if obs, ok := obsBackend.(*agentexec.ObserveBackend); ok && obs != nil {
 		obs.SetOnInventoryChange(n.TerminalBridge.RefreshInventory)
 	}
-	n.initBackends(obsBackend)
 	if err := n.initRawArchiver(o, c, st.Dir, initCell, canon, primary, logf); err != nil {
 		return err
 	}

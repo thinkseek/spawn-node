@@ -175,17 +175,18 @@ func TestEdgeHTTPServerReadTimeoutAudit124(t *testing.T) {
 	}
 }
 
-// Audit 124 P2-3: WriteCASObject verifies the bytes of an existing same-size
+// Audit 124 P2-3: writeCASObject verifies the bytes of an existing same-size
 // object before deduping and atomically replaces it when corrupt.
 func TestWriteCASObjectReplacesSameSizeCorruptObjectAudit124(t *testing.T) {
 	casDir := t.TempDir()
 	payload := []byte("front-cas-payload-1234")
 	sum := sha256.Sum256(payload)
 	hexStr := hex.EncodeToString(sum[:])
-	if _, err := cas.Open(casDir); err != nil {
+	store, err := cas.Open(casDir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	dstDir := filepath.Join(casDir, "objects", "sha256", hexStr[:2])
+	dstDir := filepath.Join(store.Root, "objects", "sha256", hexStr[:2])
 	if err := os.MkdirAll(dstDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -194,9 +195,9 @@ func TestWriteCASObjectReplacesSameSizeCorruptObjectAudit124(t *testing.T) {
 	if err := os.WriteFile(dst, corrupt, 0o444); err != nil {
 		t.Fatal(err)
 	}
-	n, err := WriteCASObject(casDir, hexStr, uint64(len(payload)), 1<<20, bytes.NewReader(payload))
+	n, err := writeCASObject(store.Root, hexStr, uint64(len(payload)), 1<<20, bytes.NewReader(payload))
 	if err != nil || n != int64(len(payload)) {
-		t.Fatalf("WriteCASObject over corrupt same-size object = (%d, %v)", n, err)
+		t.Fatalf("writeCASObject over corrupt same-size object = (%d, %v)", n, err)
 	}
 	got, err := os.ReadFile(dst)
 	if err != nil || !bytes.Equal(got, payload) {
@@ -206,7 +207,7 @@ func TestWriteCASObjectReplacesSameSizeCorruptObjectAudit124(t *testing.T) {
 		t.Fatalf("stored object mode = %v (%v), want 0444", fi, err)
 	}
 	// Valid duplicate upload still dedupes cleanly.
-	if n, err := WriteCASObject(casDir, hexStr, uint64(len(payload)), 1<<20, bytes.NewReader(payload)); err != nil || n != int64(len(payload)) {
-		t.Fatalf("WriteCASObject valid duplicate = (%d, %v)", n, err)
+	if n, err := writeCASObject(store.Root, hexStr, uint64(len(payload)), 1<<20, bytes.NewReader(payload)); err != nil || n != int64(len(payload)) {
+		t.Fatalf("writeCASObject valid duplicate = (%d, %v)", n, err)
 	}
 }

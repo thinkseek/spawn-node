@@ -202,7 +202,7 @@ func (s *TurnSession) SetPhase(phase, activity string) {
 	}
 	status := proto.AgentPhaseCompatStatus(phase)
 	var actPtr *string
-	if clean := proto.SanitizeActivity(RedactString(activity)); clean != "" {
+	if clean := proto.SanitizeActivity(RedactString(proto.StripANSI(activity))); clean != "" {
 		actPtr = &clean
 	}
 	s.ringMu.Lock()

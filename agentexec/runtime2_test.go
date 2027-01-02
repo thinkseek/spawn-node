@@ -482,7 +482,7 @@ func TestRuntime2UnsupportedEngineOneshotRefused(t *testing.T) {
 	for _, eng := range []string{"gemini", "ccr"} {
 		in := proto.AgentGrantInputs{Engine: eng, PromptMode: "oneshot", InitialPrompt: "hi"}
 		g := &proto.Grant{V: 1, JobID: "job-" + eng, LeaseEpoch: 1, Kind: proto.JobKindAgent}
-		if _, err := e.startRuntime2(g, in, filepath.Join(root, "result-"+eng)); err == nil ||
+		if _, err := e.startRuntime2Ctx(context.Background(), g, in, filepath.Join(root, "result-"+eng)); err == nil ||
 			!strings.Contains(err.Error(), "runs attended only") {
 			t.Fatalf("%s oneshot: want attended-only refusal, got %v", eng, err)
 		}

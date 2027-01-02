@@ -247,7 +247,7 @@ func formatArgvSummary(argv []string) string {
 }
 
 func sanitizeActivity(s string) string {
-	return proto.SanitizeActivity(agentobs.RedactString(stripANSI(s)))
+	return proto.SanitizeActivity(agentobs.RedactString(proto.StripANSI(s)))
 }
 
 func activityPtr(s string) *string {
@@ -346,7 +346,7 @@ func deriveTerminalPhaseAndActivity(in statusInput) (*string, agentbackend.Agent
 	screenTail := ""
 	if in.ScreenText != "" {
 		var nonEmpty []string
-		for _, ln := range strings.Split(stripANSI(in.ScreenText), "\n") {
+		for _, ln := range strings.Split(proto.StripANSI(in.ScreenText), "\n") {
 			if t := strings.TrimSpace(ln); t != "" {
 				nonEmpty = append(nonEmpty, t)
 			}

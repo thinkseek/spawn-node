@@ -20,11 +20,20 @@ type t3ProjectEntry struct {
 	Title         string `json:"title"`
 	WorkspaceRoot string `json:"workspaceRoot"`
 }
+type t3SubState uint8
+
+const (
+	t3SubPending     t3SubState = iota // disconnected or awaiting initial snapshot
+	t3SubReady                         // synchronized snapshot/delta stream is hot
+	t3SubNeedsResync                   // drift or cap exceeded; needs projection resync
+	t3SubResyncing                     // resync RPC in flight
+)
+
 type t3ThreadSub struct {
 	threadID, reqID            string
 	connGen                    uint64
-	want, ready, dirty         bool
-	needsResync, resyncing     bool
+	want                       bool
+	state                      t3SubState
 	hasSeq                     bool
 	lastSeq                    uint64
 	pendingBytes, pendingCount int
@@ -90,9 +99,9 @@ func (c *t3WSClient) EnsureThreadSubscription(ctx context.Context, threadID stri
 	sub.want = true
 	if sub.reqID != "" && sub.connGen == conn.gen {
 		gen := sub.connGen
-		retry := sub.needsResync && !sub.resyncing
+		retry := sub.state == t3SubNeedsResync
 		if retry {
-			sub.resyncing = true
+			sub.state = t3SubResyncing
 		}
 		c.mu.Unlock()
 		if retry {
@@ -118,7 +127,7 @@ func (c *t3WSClient) EnsureThreadSubscription(ctx context.Context, threadID stri
 	if err := writer.EnqueueRequest(ctx, raw); err != nil {
 		c.mu.Lock()
 		if sub.reqID == reqID {
-			sub.dirty, sub.ready, sub.reqID = true, false, ""
+			sub.state, sub.reqID = t3SubPending, ""
 			delete(c.threadReqIndex, reqID)
 			sub.notifyLocked()
 		}
@@ -131,7 +140,7 @@ func (c *t3WSClient) HotThreadProjection(threadID string) (t3ThreadShowResponse,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sub := c.threadSubs[threadID]
-	if sub == nil || !sub.ready || sub.dirty || sub.needsResync || sub.resyncing {
+	if sub == nil || sub.state != t3SubReady {
 		return t3ThreadShowResponse{}, false
 	}
 	return sub.resp, true
@@ -149,14 +158,14 @@ func (c *t3WSClient) ThreadSubscriptionReady(threadID string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sub := c.threadSubs[threadID]
-	return sub != nil && sub.ready && !sub.dirty && !sub.needsResync && !sub.resyncing
+	return sub != nil && sub.state == t3SubReady
 }
 func (c *t3WSClient) resetThreadSubLocked(sub *t3ThreadSub) {
 	if sub.reqID != "" {
 		delete(c.threadReqIndex, sub.reqID)
 	}
 	sub.reqID = ""
-	sub.ready, sub.dirty, sub.resyncing, sub.needsResync, sub.hasSeq = false, true, false, false, false
+	sub.state, sub.hasSeq = t3SubPending, false
 	sub.notifyLocked()
 }
 func (c *t3WSClient) markThreadSubsDisconnectedLocked(gen uint64) {
@@ -200,9 +209,9 @@ func (c *t3WSClient) handleThreadChunk(reqID string, conn *t3WSConn, f t3RPCFram
 			_ = conn.writer.EnqueueAck(reqID)
 		}
 		c.mu.Lock()
-		need := sub.needsResync && !sub.resyncing && sub.want && sub.reqID == reqID && sub.connGen == conn.gen
+		need := sub.state == t3SubNeedsResync && sub.want && sub.reqID == reqID && sub.connGen == conn.gen
 		if need {
-			sub.resyncing = true
+			sub.state = t3SubResyncing
 		}
 		gen := sub.connGen
 		c.mu.Unlock()
@@ -213,7 +222,7 @@ func (c *t3WSClient) handleThreadChunk(reqID string, conn *t3WSConn, f t3RPCFram
 		c.mu.Lock()
 		if sub.reqID == reqID && sub.connGen == conn.gen {
 			delete(c.threadReqIndex, reqID)
-			sub.reqID, sub.ready, sub.dirty = "", false, true
+			sub.reqID, sub.state = "", t3SubPending
 			sub.notifyLocked()
 		}
 		c.mu.Unlock()
@@ -223,12 +232,12 @@ func (c *t3WSClient) handleThreadChunk(reqID string, conn *t3WSConn, f t3RPCFram
 func (c *t3WSClient) applyThreadChunks(sub *t3ThreadSub, reqID string, connGen uint64, values []json.RawMessage) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if sub == nil || !sub.want || sub.needsResync || sub.resyncing || sub.reqID != reqID || sub.connGen != connGen {
+	if sub == nil || !sub.want || sub.state == t3SubNeedsResync || sub.state == t3SubResyncing || sub.reqID != reqID || sub.connGen != connGen {
 		return nil
 	}
 	resp, changed := sub.resp, false
 	resync := func() {
-		sub.dirty, sub.needsResync, sub.pendingBytes, sub.pendingCount = true, true, 0, 0
+		sub.state, sub.pendingBytes, sub.pendingCount = t3SubNeedsResync, 0, 0
 		changed = true
 	}
 	for _, raw := range values {
@@ -256,7 +265,7 @@ func (c *t3WSClient) applyThreadChunks(sub *t3ThreadSub, reqID string, connGen u
 				return err
 			}
 			resp, sub.resp, sub.lastSeq, sub.hasSeq = parsed, parsed, it.SnapshotSequence, it.SnapshotSequence > 0
-			sub.ready, sub.dirty, sub.needsResync, sub.pendingBytes, sub.pendingCount = true, false, false, 0, 0
+			sub.state, sub.pendingBytes, sub.pendingCount = t3SubReady, 0, 0
 			changed = true
 		case "synchronized":
 		case "event":
@@ -291,7 +300,7 @@ func (c *t3WSClient) applyThreadChunks(sub *t3ThreadSub, reqID string, connGen u
 		default:
 			continue
 		}
-		if sub.needsResync {
+		if sub.state == t3SubNeedsResync {
 			break
 		}
 		if sub.pendingBytes > c.maxSubBytes || sub.pendingCount > c.maxSubItems {
@@ -300,7 +309,7 @@ func (c *t3WSClient) applyThreadChunks(sub *t3ThreadSub, reqID string, connGen u
 		}
 	}
 	sub.resp = resp
-	if sub.needsResync || changed {
+	if sub.state == t3SubNeedsResync || changed {
 		sub.notifyLocked()
 	}
 	return nil
@@ -359,24 +368,24 @@ func (c *t3WSClient) resyncThreadSub(threadID string, gen uint64) {
 	resp, err := c.GetThreadProjection(ctx, threadID)
 	c.mu.Lock()
 	sub := c.threadSubs[threadID]
-	if sub == nil || !sub.want || sub.connGen != gen {
-		if sub != nil {
-			sub.resyncing = false
+	if sub == nil || !sub.want || sub.connGen != gen || sub.state != t3SubResyncing {
+		if sub != nil && sub.connGen == gen && sub.state == t3SubResyncing {
+			sub.state = t3SubPending
 		}
 		c.mu.Unlock()
 		return
 	}
 	if err != nil {
-		sub.resyncing, sub.dirty = false, true
+		sub.state = t3SubNeedsResync
 		sub.notifyLocked()
 		c.mu.Unlock()
 		return
 	}
-	sub.resp, sub.ready, sub.dirty, sub.needsResync, sub.resyncing = resp, true, false, false, false
+	sub.resp, sub.state = resp, t3SubReady
 	sub.hasSeq, sub.lastSeq, sub.pendingBytes, sub.pendingCount = false, 0, 0, 0
 	conn := c.conn
 	if conn == nil || conn.gen != sub.connGen {
-		sub.ready, sub.dirty = false, true
+		sub.state = t3SubPending
 		sub.notifyLocked()
 		c.mu.Unlock()
 		return
@@ -395,7 +404,7 @@ func (c *t3WSClient) resyncThreadSub(threadID string, gen uint64) {
 		c.mu.Lock()
 		if sub.reqID == reqID {
 			delete(c.threadReqIndex, reqID)
-			sub.reqID, sub.ready, sub.dirty, sub.needsResync, sub.resyncing = "", false, true, false, false
+			sub.reqID, sub.state = "", t3SubPending
 			sub.notifyLocked()
 		}
 		c.mu.Unlock()

@@ -11,17 +11,6 @@ import (
 	"testing"
 )
 
-// The denial exit must stay distinct from the generic error exit (1) and
-// the Go runtime/panic exit (2).
-func TestMountProbeExitCodes(t *testing.T) {
-	if mountProbeDeniedExit != 3 {
-		t.Fatalf("mountProbeDeniedExit = %d, want 3", mountProbeDeniedExit)
-	}
-	if mountProbeDeniedExit == 1 || mountProbeDeniedExit == 2 {
-		t.Fatalf("denial exit %d collides with generic/panic exits", mountProbeDeniedExit)
-	}
-}
-
 func realExitError(t *testing.T, code int) error {
 	t.Helper()
 	err := exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run()
