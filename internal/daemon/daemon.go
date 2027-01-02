@@ -1095,6 +1095,7 @@ func Run(ctx context.Context, o Options) error {
 		SnapshotMaterializer: snapMaterializer,
 		CheckpointPusher:     checkpointPusher,
 		WrapUpGrace:          c.WrapUpGrace(),
+		LocalQuotas:          n.localQuota.Beat,
 		OnFinished: func(proto.JobEpoch) {
 			n.MarkTelemetryDirty()
 			n.Submitter.Notify()

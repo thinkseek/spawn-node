@@ -149,6 +149,7 @@ type r2 struct {
 	reserved     bool    // the tier lease is held
 	root         string  // the L1 root the job directory is under ("": none)
 	dir          string  // the job directory
+	homeKey      string  // selected engine-home key (e.g. "agy" or "agy:t3-ac0a3dfd")
 	home         string  // the engine home
 	pin          HomePin // its directory as staged (zero: no check)
 	jail         *Jail   // the jail in force at admission (nil: none)
@@ -271,10 +272,7 @@ func resolveEngineHome(homes map[string]string, pins map[string]HomePin, engine,
 // startRuntime2Ctx admits a runtime-2 grant: the engine home, the jail when
 // unattended, the tier, the slots; the job directory is made now.
 func (e *Executor) startRuntime2Ctx(ctx context.Context, g *proto.Grant, in proto.AgentGrantInputs, resultDir string) (*Job, error) {
-	e.mu.Lock()
-	homeKey, home, pin := resolveEngineHome(e.homes, e.pins, in.Engine, in.ExecutionProfile)
-	jail := e.jail // one generation
-	e.mu.Unlock()
+	homeKey, home, pin, jail := e.selectEngineHome(in.Engine, in.Model, in.ExecutionProfile)
 	keepRoute := e.keepRouteFor(in.Engine, in.Model)
 	if in.ExecutionProfile != "" {
 		// Named execution profiles pin an explicit local subscription HOME and never
@@ -328,7 +326,10 @@ func (e *Executor) startRuntime2Ctx(ctx context.Context, g *proto.Grant, in prot
 		return nil, err
 	}
 	id := g.JobID + "." + strconv.FormatUint(g.LeaseEpoch, 10)
-	st := &r2{ask: ask, home: home, pin: pin, jail: jail, unattended: unattended}
+	st := &r2{ask: ask, homeKey: homeKey, home: home, pin: pin, jail: jail, unattended: unattended}
+	if keepRoute == "" && in.ExecutionProfile == "" && homeKey != "" && homeKey != in.Engine {
+		e.cfg.Logf("agent %s@%d: balanced home=%s engine=%s model=%s", g.JobID, g.LeaseEpoch, homeKey, in.Engine, in.Model)
+	}
 	undo := func() {
 		if st.keep != nil {
 			st.keep.pin.Close()

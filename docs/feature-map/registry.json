@@ -320,6 +320,8 @@
         "agentexec/herdr_unix_test.go",
         "agentexec/homepin.go",
         "agentexec/homepin_test.go",
+        "agentexec/home_balance.go",
+        "agentexec/home_balance_test.go",
         "agentexec/hotreload.go",
         "agentexec/hotreload_adopt_live_test.go",
         "agentexec/hotreload_internal_test.go",

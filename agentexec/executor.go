@@ -209,6 +209,10 @@ type Config struct {
 	// CheckpointPusher captures and pushes a workspace delta at a job /
 	// turn boundary (cassync.CaptureAndPushDelta). Nil: no checkpoint push.
 	CheckpointPusher CheckpointPusher
+	// LocalQuotas reports zero-secret per-profile/family remaining quotas
+	// probed locally, used to balance multi-account engine homes when no
+	// execution_profile is pinned.
+	LocalQuotas func() []proto.LocalQuotaBeat
 	// OnFault is told when a job's exit could not be confirmed and its
 	// charges are withheld until restart (Faults lists them).
 	OnFault    func()
@@ -224,15 +228,16 @@ type Executor struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu         sync.Mutex
-	capacities map[string]int64
-	used       map[string]int64
-	engines    map[string]string
-	homes      map[string]string
-	homesSeen  map[string]bool    // every engine home seen since boot (active or retired)
-	pins       map[string]HomePin // the homes' pins (the daemon owns the handles)
-	jail       *Jail              // the agent jail in force (nil: none); a reload swaps it with the homes
-	keep       *KeepClient        // default UDS keep-agent client when KeepAgentSocket is set
+	mu           sync.Mutex
+	capacities   map[string]int64
+	used         map[string]int64
+	engines      map[string]string
+	homes        map[string]string
+	homesSeen    map[string]bool      // every engine home seen since boot (active or retired)
+	homeCooldown map[string]time.Time // per-(homeKey, family) refusal cooldowns
+	pins         map[string]HomePin   // the homes' pins (the daemon owns the handles)
+	jail         *Jail                // the agent jail in force (nil: none); a reload swaps it with the homes
+	keep         *KeepClient          // default UDS keep-agent client when KeepAgentSocket is set
 
 	// live holds every job whose charges are not released: running,
 	// settling after its lease ended, or tainted (exit never confirmed:
@@ -1631,7 +1636,7 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		wrapErr, ret = result.WrapSandboxFailed, nil
 	}
 	if j.r2 != nil && j.r2.keep == nil && !j.r2.keepRetried && reason == "" && wrapErr == "" && sig == nil &&
-		exitCode != nil && *exitCode != 0 && (ret == nil || (ret.Head == ret.Base && ret.BundleBytes == 0)) {
+		exitCode != nil && (ret == nil || (ret.Head == ret.Base && ret.BundleBytes == 0)) {
 		switch out, retryAfter, retryTrusted := classifyKeepError(logText, j.e.cfg.Now); out {
 		case "quota_exhausted":
 			if retryAfter <= 0 {
@@ -1639,14 +1644,17 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 			}
 			j.r2.quotaS = strconv.FormatInt(retryAfter, 10)
 			j.r2.quotaTrusted = retryTrusted
+			j.e.noteHomeFault(j.r2.homeKey, j.in.Engine, j.in.Model, out, retryAfter)
 			wrapErr, ret = result.WrapQuotaExhausted, nil
 		case "rate_limited":
 			if retryAfter > 0 {
 				j.r2.quotaS = strconv.FormatInt(retryAfter, 10)
 				j.r2.quotaTrusted = retryTrusted
 			}
+			j.e.noteHomeFault(j.r2.homeKey, j.in.Engine, j.in.Model, out, retryAfter)
 			wrapErr, ret = result.WrapRateLimited, nil
 		case "auth_broken":
+			j.e.noteHomeFault(j.r2.homeKey, j.in.Engine, j.in.Model, out, 0)
 			wrapErr, ret = result.WrapAuthFailure, nil
 		}
 	}
