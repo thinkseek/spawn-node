@@ -107,56 +107,64 @@ func (j *Job) usageReport(exitCode *int, wrapErr string) proto.UsageReport {
 // credential refusal and an unexplained exit stay distinct.
 func (j *Job) usageFault(exitCode *int, wrapErr string, sampledAtMs int64) (string, int64) {
 	st := j.r2
-	quotaS := ""
-	if st != nil {
-		quotaS = st.quotaS
+	wrapKind := SpawnUsageFaultWrapFaultKindWrapNone
+	switch wrapErr {
+	case result.WrapRateLimited:
+		wrapKind = SpawnUsageFaultWrapFaultKindWrapRateLimited
+	case result.WrapAuthFailure:
+		wrapKind = SpawnUsageFaultWrapFaultKindWrapAuthFailure
+	case result.WrapQuotaExhausted:
+		wrapKind = SpawnUsageFaultWrapFaultKindWrapQuotaExhausted
 	}
-	var out string
-	var retryS int64
-	trusted := false
-	switch {
-	case wrapErr == result.WrapRateLimited:
-		out = proto.FaultRateLimited
-		if quotaS != "" {
-			retryS, trusted = atoi64(quotaS), st.quotaTrusted
+	hasQuotaS := false
+	var quotaRetryS int64
+	quotaTrusted := false
+	if st != nil && st.quotaS != "" {
+		hasQuotaS = true
+		quotaRetryS, quotaTrusted = atoi64(st.quotaS), st.quotaTrusted
+	}
+	hasKeep := false
+	keepKind := SpawnUsageFaultKeepFaultKindKeepNone
+	var keepRetryS int64
+	keepTrusted := false
+	if st != nil && st.keep != nil {
+		hasKeep = true
+		switch st.keep.out {
+		case "rate_limited":
+			keepKind = SpawnUsageFaultKeepFaultKindKeepRateLimited
+		case "quota_exhausted":
+			keepKind = SpawnUsageFaultKeepFaultKindKeepQuotaExhausted
+		case "auth_broken":
+			keepKind = SpawnUsageFaultKeepFaultKindKeepAuthBroken
 		}
-	case wrapErr == result.WrapAuthFailure:
-		out = proto.FaultAuthFailure
-	case quotaS != "":
-		out = proto.FaultQuotaExhausted
-		retryS, trusted = atoi64(quotaS), st.quotaTrusted
-	case st != nil && st.keep != nil:
-		out, retryS = keepFault(st.keep.out), st.keep.retryAfter
-		trusted = st.keep.retryTrusted
-	case wrapErr == result.WrapQuotaExhausted:
-		out = proto.FaultQuotaExhausted
+		keepRetryS, keepTrusted = st.keep.retryAfter, st.keep.retryTrusted
 	}
-	if out == "" && wrapErr == "" && j.getReason() == "" {
-		if (exitCode != nil && *exitCode != 0) || j.signal() != nil {
-			out = proto.FaultUnknownExit
-		}
+	nonzeroExitOrSignal := (exitCode != nil && *exitCode != 0) || j.signal() != nil
+	res := SpawnUsageFaultDecideUsageFault(
+		wrapKind,
+		hasQuotaS,
+		quotaRetryS,
+		quotaTrusted,
+		hasKeep,
+		keepKind,
+		keepRetryS,
+		keepTrusted,
+		j.getReason() != "",
+		nonzeroExitOrSignal,
+		sampledAtMs,
+	)
+	switch res.Fault {
+	case SpawnUsageFaultUsageFaultKindFaultRateLimited:
+		return proto.FaultRateLimited, res.ResetAtMs
+	case SpawnUsageFaultUsageFaultKindFaultQuotaExhausted:
+		return proto.FaultQuotaExhausted, res.ResetAtMs
+	case SpawnUsageFaultUsageFaultKindFaultAuthFailure:
+		return proto.FaultAuthFailure, res.ResetAtMs
+	case SpawnUsageFaultUsageFaultKindFaultUnknownExit:
+		return proto.FaultUnknownExit, res.ResetAtMs
+	default:
+		return "", 0
 	}
-	if out != proto.FaultQuotaExhausted || !trusted || retryS <= 0 {
-		return out, 0
-	}
-	reset := sampledAtMs + retryS*1000
-	if reset <= sampledAtMs {
-		return out, 0
-	}
-	return out, reset
-}
-
-// keepFault maps a Keep run outcome to the report's closed fault set.
-func keepFault(out string) string {
-	switch out {
-	case "rate_limited":
-		return proto.FaultRateLimited
-	case "quota_exhausted":
-		return proto.FaultQuotaExhausted
-	case "auth_broken":
-		return proto.FaultAuthFailure
-	}
-	return ""
 }
 
 // redactPoolEntry is the pool identity a report may carry: a digest of the
