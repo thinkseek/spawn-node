@@ -195,6 +195,10 @@ func (e *Executor) selectEngineHome(engine, model, profile string) (string, stri
 
 	slices.SortFunc(unique, compareHomeCandidates)
 	picked := unique[0]
+	if e.cfg.Logf != nil {
+		e.cfg.Logf("agent home-select: home=%s engine=%s model=%s family=%s candidates=%d active=%d five_hour_pct=%d",
+			picked.key, engine, model, family, len(unique), picked.active, picked.fiveHourPct)
+	}
 	return picked.key, picked.home, e.pins[picked.key], jail
 }
 

@@ -106,3 +106,58 @@ func TestGuardianScreenPreviewTrimmedBeforeCandidates(t *testing.T) {
 		t.Fatalf("never observed ScreenPreview trimmed before Candidates")
 	}
 }
+
+func TestDisksAndWarmBasesTrimmedBeforeLocalQuotas(t *testing.T) {
+	p := 72
+	h := newHarness(t, opts{script: `sleep 300`, cfg: func(c *Config) {
+		c.LocalQuotasReport = func() []proto.LocalQuotaBeat {
+			return []proto.LocalQuotaBeat{
+				{Engine: "agy", Profile: "default", Family: "gemini", RemainingPct: &p, ProbedAtMs: 1795600000000},
+				{Engine: "agy", Profile: "t3-q12", Family: "claude_gpt", RemainingPct: &p, ProbedAtMs: 1795600000000},
+			}
+		}
+		c.WarmBases = func() []string {
+			return []string{
+				"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				"cccccccccccccccccccccccccccccccccccccccc",
+				"dddddddddddddddddddddddddddddddddddddddd",
+				"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+				"ffffffffffffffffffffffffffffffffffffffff",
+			}
+		}
+		c.Storage = func() Storage {
+			return Storage{
+				Disks: []proto.Disk{
+					{MountPoint: "/data01", FSType: "ext4", Role: proto.DiskData, TotalBytes: 2 << 40, AvailBytes: 1 << 40, UsedPct: 50},
+					{MountPoint: "/data00", FSType: "ext4", Role: proto.DiskData, TotalBytes: 2 << 40, AvailBytes: 1 << 40, UsedPct: 50},
+					{MountPoint: "/", FSType: "ext4", Role: proto.DiskRoot, TotalBytes: 1 << 37, AvailBytes: 1 << 36, UsedPct: 50},
+				},
+			}
+		}
+	}})
+	defer h.mgr.StopAll()
+	crossed := false
+	for n := 20; n <= 90; n++ {
+		pools := make(proto.Pools, n)
+		for i := range pools {
+			pools[i] = proto.Pool{Name: fmt.Sprintf("pool_pad_%03d_xxxxxxxxxxxxxxxxxxxx", i), Free: 1, Total: 1}
+		}
+		h.loop.SetSpecPools(h.loop.Spec(), pools)
+		raw, fits, err := h.loop.BuildBeat(proto.EdgeTimer)
+		if err != nil || !fits {
+			continue
+		}
+		got, err := proto.ParseHeartbeat(raw)
+		if err != nil {
+			t.Fatalf("n=%d: ParseHeartbeat err=%v", n, err)
+		}
+		if len(got.Disks) == 0 && len(got.LocalQuotas) == 2 {
+			crossed = true
+			break
+		}
+	}
+	if !crossed {
+		t.Fatalf("never observed Disks trimmed while preserving LocalQuotas")
+	}
+}

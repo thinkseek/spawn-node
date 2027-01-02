@@ -430,16 +430,28 @@ func (l *Loop) encodeBeat(edge string, specBody []byte, pools proto.Pools, tmpfs
 			return body, err == nil, err
 		}
 	}
-	hb.Disks, hb.RootDiskMisuse, hb.LocalQuotas = nil, nil, nil
+	hb.Disks, hb.RootDiskMisuse = nil, nil
 	if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
 		return body, err == nil, err
+	}
+	if len(hb.WarmBases) > 0 {
+		hb.WarmBases = nil
+		if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
+			return body, err == nil, err
+		}
 	}
 	if hb.Guardian != nil && (hb.Guardian.Activity != "" || hb.Guardian.LastError != "") {
 		trimmed := *hb.Guardian
 		trimmed.Activity, trimmed.LastError = "", ""
 		hb.Guardian = &trimmed
-		if body, err = hb.Marshal(); err != nil {
-			return nil, false, err
+		if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
+			return body, err == nil, err
+		}
+	}
+	if len(hb.LocalQuotas) > 0 {
+		hb.LocalQuotas = nil
+		if body, err = hb.Marshal(); err != nil || len(body) <= proto.MaxHeartbeatBody {
+			return body, err == nil, err
 		}
 	}
 	return body, len(body) <= proto.MaxHeartbeatBody, nil

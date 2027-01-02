@@ -1635,27 +1635,35 @@ func (j *Job) finishResult(exitCode *int, wrapErr string, handoff *result.AgentH
 		// No outcome at all (the gateway refuses such a result).
 		wrapErr, ret = result.WrapSandboxFailed, nil
 	}
-	if j.r2 != nil && j.r2.keep == nil && !j.r2.keepRetried && reason == "" && wrapErr == "" && sig == nil &&
-		exitCode != nil && (ret == nil || (ret.Head == ret.Base && ret.BundleBytes == 0)) {
-		switch out, retryAfter, retryTrusted := classifyKeepError(logText, j.e.cfg.Now); out {
-		case "quota_exhausted":
-			if retryAfter <= 0 {
-				retryAfter = keepQuotaRetryDefault
-			}
-			j.r2.quotaS = strconv.FormatInt(retryAfter, 10)
-			j.r2.quotaTrusted = retryTrusted
-			j.e.noteHomeFault(j.r2.homeKey, j.in.Engine, j.in.Model, out, retryAfter)
-			wrapErr, ret = result.WrapQuotaExhausted, nil
-		case "rate_limited":
-			if retryAfter > 0 {
+	if j.r2 != nil && j.r2.keep == nil && !j.r2.keepRetried && reason == "" && wrapErr == "" && sig == nil && exitCode != nil {
+		noCommit := ret == nil || (ret.Head == ret.Base && ret.BundleBytes == 0)
+		if noCommit || *exitCode != 0 {
+			switch out, retryAfter, retryTrusted := classifyKeepError(logText, j.e.cfg.Now); out {
+			case "quota_exhausted":
+				if retryAfter <= 0 {
+					retryAfter = keepQuotaRetryDefault
+				}
 				j.r2.quotaS = strconv.FormatInt(retryAfter, 10)
 				j.r2.quotaTrusted = retryTrusted
+				j.e.noteHomeFault(j.r2.homeKey, j.in.Engine, j.in.Model, out, retryAfter)
+				if noCommit {
+					wrapErr, ret = result.WrapQuotaExhausted, nil
+				}
+			case "rate_limited":
+				if retryAfter > 0 {
+					j.r2.quotaS = strconv.FormatInt(retryAfter, 10)
+					j.r2.quotaTrusted = retryTrusted
+				}
+				j.e.noteHomeFault(j.r2.homeKey, j.in.Engine, j.in.Model, out, retryAfter)
+				if noCommit {
+					wrapErr, ret = result.WrapRateLimited, nil
+				}
+			case "auth_broken":
+				j.e.noteHomeFault(j.r2.homeKey, j.in.Engine, j.in.Model, out, 0)
+				if noCommit {
+					wrapErr, ret = result.WrapAuthFailure, nil
+				}
 			}
-			j.e.noteHomeFault(j.r2.homeKey, j.in.Engine, j.in.Model, out, retryAfter)
-			wrapErr, ret = result.WrapRateLimited, nil
-		case "auth_broken":
-			j.e.noteHomeFault(j.r2.homeKey, j.in.Engine, j.in.Model, out, 0)
-			wrapErr, ret = result.WrapAuthFailure, nil
 		}
 	}
 	j.noteKeepOutcome(exitCode, reason != "" || wrapErr != "" || sig != nil, logText)
