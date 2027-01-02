@@ -1,0 +1,20 @@
+{
+  "schema": "cairn.proof.v1",
+  "backend": "inproc-eval-smt",
+  "compiler": "inproc-eval-smt-v1",
+  "sources": [
+    {"path": "watchdog_policy.ca", "sha256": "c7aa53eda05480a0d8a9f7584706297e1cab490991c08fc090584c91d4f581fa"}
+  ],
+  "canonical_ir_sha256": "5af6c1ee0b4d102b6f9b97a7cbf169347200aebc462d68699a6f6fa6196bc59c",
+  "verify_llvm_ir_sha256": "21148e880b900e27bf963439cfd94f67a84ef3e5e46ba5fb2916753263e27624",
+  "release_llvm_ir_sha256": "27551535956344ce2590be1292b0960f72291acda5fc18f806247e0f5805ed26",
+  "header_sha256": "eaff4d2df3a03e20b2ec3876f4faf3c826704aab50cc45616df9d281d61317a4",
+  "emitted_targets": ["go"],
+  "go_package": "watchdog",
+  "go_sha256": "ebad06f7cb8204a583401701a128220f85adae42e307d2101a06eac9a41e3dbd",
+  "verified_cases": 26370,
+  "extern_policy": "require_real",
+  "extern_stubbed": [],
+  "extern_inputs": [],
+  "extern_bindings": []
+}

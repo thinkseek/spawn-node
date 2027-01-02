@@ -128,4 +128,21 @@ chmod +x "$FAKEBAD/cairnc"
 OUT=$(PATH="$FAKEBAD:$NOCAIRN_PATH" python3 -I "$CHK" --root "$D" --enforce 2>&1) && RC=0 || RC=$?
 [ "$RC" = 1 ] || fail "cairn warn rc=$RC want=1 ($OUT)"
 case "$OUT" in *"[cairn-lint]"*"struct_copy_bloat"*) pass=$((pass + 1)) ;; *) fail "missing cairn-lint finding: $OUT" ;; esac
+# 11. Optional cairnc proof verify --manifest check (skip if missing, pass if valid, fail on drift)
+DM="$WORK/cairn-mf"; cp -a "$FX" "$DM"
+printf '{"schema":"cairn.manifest.v1","entries":[]}\n' > "$DM/cairn.manifest.json"
+git -C "$DM" add cairn.manifest.json
+OUT=$(PATH="$NOCAIRN_PATH" python3 -I "$CHK" --root "$DM" --enforce 2>&1) || fail "cairn manifest skip failed: $OUT"
+case "$OUT" in *"cairn-manifest: skipped (cairnc not in PATH)"*) pass=$((pass + 1)) ;; *) fail "missing cairn manifest skip note: $OUT" ;; esac
+FAKEMFOK="$WORK/bin-cairnmfok"; mkdir -p "$FAKEMFOK"
+printf '#!/bin/sh\nprintf '\''{"failed":0,"ok":true,"results":[{"name":"demo","ok":true,"status":"valid","verified_cases":42}],"schema":"cairn.manifest.v1","total":1,"verified":1,"verified_cases":42}\n'\''\n' > "$FAKEMFOK/cairnc"
+chmod +x "$FAKEMFOK/cairnc"
+OUT=$(PATH="$FAKEMFOK:$NOCAIRN_PATH" python3 -I "$CHK" --root "$DM" --enforce 2>&1) || fail "cairn manifest ok failed: $OUT"
+case "$OUT" in *"cairn-manifest: ok (1/1 entries, 42 cases)"*) pass=$((pass + 1)) ;; *) fail "missing cairn manifest ok note: $OUT" ;; esac
+FAKEMFBAD="$WORK/bin-cairnmfbad"; mkdir -p "$FAKEMFBAD"
+printf '#!/bin/sh\nprintf '\''{"failed":1,"ok":false,"results":[{"message":"go_sha256 mismatch","name":"demo","ok":false,"status":"digest_mismatch"}],"schema":"cairn.manifest.v1","total":1,"verified":0,"verified_cases":0}\n'\''\nexit 5\n' > "$FAKEMFBAD/cairnc"
+chmod +x "$FAKEMFBAD/cairnc"
+OUT=$(PATH="$FAKEMFBAD:$NOCAIRN_PATH" python3 -I "$CHK" --root "$DM" --enforce 2>&1) && RC=0 || RC=$?
+[ "$RC" = 1 ] || fail "cairn manifest fail rc=$RC want=1 ($OUT)"
+case "$OUT" in *"[cairn-manifest]"*"digest_mismatch"*) pass=$((pass + 1)) ;; *) fail "missing cairn-manifest finding: $OUT" ;; esac
 echo "test-check-code-health: $pass assertions passed"
