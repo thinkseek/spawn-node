@@ -96,7 +96,7 @@ type ObserveOptions struct {
 }
 
 type t3ControlTarget struct {
-	bin, home, threadID, title, agent string
+	bin, home, threadID, title string
 }
 
 type ObserveBackend struct {
@@ -407,7 +407,7 @@ func (b *ObserveBackend) Attach(ctx context.Context, local string, scope proto.B
 			return nil, false, rpcErr(403, "forbidden_external", "viewer cannot attach external process "+local)
 		}
 		if target, ok := b.lookupT3Target(ctx, local); ok {
-			return b.attachT3Thread(ctx, local, target, emit, interactive)
+			return b.attachT3Thread(ctx, target, emit, interactive)
 		}
 		if interactive {
 			// Bare host processes are observation-only: never pretend a
@@ -485,7 +485,7 @@ func (b *ObserveBackend) listHerdr(ctx context.Context, pIdx *procIndex, preview
 				raw, err := c.ReadTerminal(readCtx, local, herdrScreenPreviewReadLines)
 				cancel()
 				if err == nil && raw != "" {
-					summary.ScreenPreview = proto.SanitizeScreenPreview(agentobs.RedactString(stripANSI(raw)))
+					summary.ScreenPreview = proto.SanitizeScreenPreview(agentobs.RedactString(proto.StripANSI(raw)))
 				}
 			}
 			out = append(out, summary)
@@ -1196,7 +1196,7 @@ func (b *ObserveBackend) execTmuxRPC(ctx context.Context, p TmuxPane, cmd proto.
 				ended := true
 				return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: p.Local, Ended: &ended, Reason: "exit", Turn: &turn}, true
 			}
-			if cmd.OutputContains != nil && strings.Contains(stripANSI(cur), *cmd.OutputContains) {
+			if cmd.OutputContains != nil && strings.Contains(proto.StripANSI(cur), *cmd.OutputContains) {
 				ended := true
 				return &proto.BridgeRpcResult{Method: cmd.Method, Terminal: p.Local, Ended: &ended, Reason: "output", Status: ptrStr("idle"), Turn: &turn}, true
 			}
@@ -1250,7 +1250,7 @@ func (b *ObserveBackend) snapshotTmux(ctx context.Context, p TmuxPane) (*proto.R
 	if len(vt) > proto.MaxSnapshotVTBytes {
 		vt = agentobs.TailUTF8(vt, proto.MaxSnapshotVTBytes)
 	}
-	plain, how, title := stripANSI(vt), "screen", cmp.Or(p.Title, p.Session)
+	plain, how, title := proto.StripANSI(vt), "screen", cmp.Or(p.Title, p.Session)
 	agent, phase, status, _ := deriveTerminalPhaseAndActivity(statusInput{
 		Alive: p.PID > 0, PID: p.PID, Cwd: p.Cwd, Title: title,
 		FgCommand: p.Command, ScreenText: plain, Procs: b.procIdx(ctx), ReadAgentTail: b.opts.ReadAgentTail,
@@ -1597,29 +1597,6 @@ func sanitizeLocal(s string) string {
 		}
 		return '_'
 	}, s)
-}
-
-func stripANSI(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] == 0x1b && i+1 < len(s) {
-			if s[i+1] == '[' {
-				for i += 2; i < len(s) && (s[i] < 0x40 || s[i] > 0x7e); i++ {
-				}
-				continue
-			} else if s[i+1] == ']' {
-				for i += 2; i < len(s) && s[i] != 0x07 && !(s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\'); i++ {
-				}
-				if i+1 < len(s) && s[i] == 0x1b {
-					i++
-				}
-				continue
-			}
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
 }
 
 func rpcErr(status uint16, kind, msg string) *proto.BridgeRpcError {

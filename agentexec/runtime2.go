@@ -1020,7 +1020,7 @@ func copyChecked(jobDir, name, dst string, size int64, sum string) error {
 		return err
 	}
 	cleanup = false
-	return syncParentDir(tmpDir)
+	return safedir.SyncDir(tmpDir)
 }
 
 // r2Done releases what a runtime-2 job held and removes its scratch (the

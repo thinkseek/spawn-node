@@ -3,6 +3,7 @@ package front
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,12 +59,15 @@ func TestStreamHubRejectsSSEInjectionEventNameAudit146(t *testing.T) {
 	}
 }
 
-// Audit 146 P2-7: ResolveArtifactPath rejects short digests before slicing
+// Audit 146 P2-7: openArtifactFile rejects short digests before slicing
 // and refuses symlink components at every level.
-func TestResolveArtifactPathShortDigestAndSymlinksAudit146(t *testing.T) {
+func TestOpenArtifactFileShortDigestAndSymlinksAudit146(t *testing.T) {
 	for _, short := range []string{"", "a", "ab", "abc", strings.Repeat("a", 63)} {
-		if p, ok := ResolveArtifactPath(t.TempDir(), t.TempDir(), short); ok || p != "" {
-			t.Fatalf("ResolveArtifactPath(%q) = (%q, %v), want empty/false", short, p, ok)
+		if f, ok := openArtifactFile(t.TempDir(), t.TempDir(), short); ok || f != nil {
+			if f != nil {
+				f.Close()
+			}
+			t.Fatalf("openArtifactFile(%q) = (%v, %v), want nil/false", short, f, ok)
 		}
 	}
 	hexDigest := strings.Repeat("ab", 32)
@@ -80,14 +84,26 @@ func TestResolveArtifactPathShortDigestAndSymlinksAudit146(t *testing.T) {
 	}
 
 	casDir := t.TempDir()
-	wantCas := writeFile(casDir, "objects", "sha256", shard, hexDigest)
-	if p, ok := ResolveArtifactPath(casDir, "", hexDigest); !ok || p != wantCas {
-		t.Fatalf("valid CAS resolve = (%q, %v), want %q", p, ok, wantCas)
+	writeFile(casDir, "objects", "sha256", shard, hexDigest)
+	if f, ok := openArtifactFile(casDir, "", hexDigest); !ok {
+		t.Fatal("valid CAS openArtifactFile returned false")
+	} else {
+		got, err := io.ReadAll(f)
+		f.Close()
+		if err != nil || string(got) != "obj" {
+			t.Fatalf("valid CAS content = (%q, %v), want obj", got, err)
+		}
 	}
 	artDir := t.TempDir()
-	wantArt := writeFile(artDir, "sha256", shard, hexDigest)
-	if p, ok := ResolveArtifactPath("", artDir, hexDigest); !ok || p != wantArt {
-		t.Fatalf("valid artifacts resolve = (%q, %v), want %q", p, ok, wantArt)
+	writeFile(artDir, "sha256", shard, hexDigest)
+	if f, ok := openArtifactFile("", artDir, hexDigest); !ok {
+		t.Fatal("valid artifacts openArtifactFile returned false")
+	} else {
+		got, err := io.ReadAll(f)
+		f.Close()
+		if err != nil || string(got) != "obj" {
+			t.Fatalf("valid artifacts content = (%q, %v), want obj", got, err)
+		}
 	}
 
 	// Symlinked cas objects/component.
@@ -97,8 +113,9 @@ func TestResolveArtifactPathShortDigestAndSymlinksAudit146(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(root, "objects")); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ResolveArtifactPath(root, "", hexDigest); ok {
-		t.Fatal("ResolveArtifactPath accepted symlinked objects/")
+	if f, ok := openArtifactFile(root, "", hexDigest); ok {
+		f.Close()
+		t.Fatal("openArtifactFile accepted symlinked objects/")
 	}
 
 	// Symlinked objects/sha256.
@@ -111,8 +128,9 @@ func TestResolveArtifactPathShortDigestAndSymlinksAudit146(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(root, "objects", "sha256")); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ResolveArtifactPath(root, "", hexDigest); ok {
-		t.Fatal("ResolveArtifactPath accepted symlinked objects/sha256")
+	if f, ok := openArtifactFile(root, "", hexDigest); ok {
+		f.Close()
+		t.Fatal("openArtifactFile accepted symlinked objects/sha256")
 	}
 
 	// Symlinked shard directory.
@@ -125,11 +143,13 @@ func TestResolveArtifactPathShortDigestAndSymlinksAudit146(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(root, "objects", "sha256", shard)); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ResolveArtifactPath(root, "", hexDigest); ok {
-		t.Fatal("ResolveArtifactPath accepted symlinked shard directory")
+	if f, ok := openArtifactFile(root, "", hexDigest); ok {
+		f.Close()
+		t.Fatal("openArtifactFile accepted symlinked shard directory")
 	}
-	if _, ok := ResolveArtifactPath(root, outside, hexDigest); ok {
-		t.Fatal("ResolveArtifactPath accepted symlinked artifacts directory")
+	if f, ok := openArtifactFile(root, outside, hexDigest); ok {
+		f.Close()
+		t.Fatal("openArtifactFile accepted symlinked artifacts directory")
 	}
 
 	// Symlinked artifacts shard directory.
@@ -142,8 +162,9 @@ func TestResolveArtifactPathShortDigestAndSymlinksAudit146(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(artDir, "sha256", shard)); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ResolveArtifactPath("", artDir, hexDigest); ok {
-		t.Fatal("ResolveArtifactPath accepted symlinked artifacts shard directory")
+	if f, ok := openArtifactFile("", artDir, hexDigest); ok {
+		f.Close()
+		t.Fatal("openArtifactFile accepted symlinked artifacts shard directory")
 	}
 
 	// Symlinked CAS root itself.
@@ -153,58 +174,60 @@ func TestResolveArtifactPathShortDigestAndSymlinksAudit146(t *testing.T) {
 	if err := os.Symlink(realRoot, linkRoot); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ResolveArtifactPath(linkRoot, "", hexDigest); ok {
-		t.Fatal("ResolveArtifactPath accepted symlinked CAS root")
+	if f, ok := openArtifactFile(linkRoot, "", hexDigest); ok {
+		f.Close()
+		t.Fatal("openArtifactFile accepted symlinked CAS root")
 	}
 }
 
-// Audit 146 P2-7: WriteCASObject refuses symlinked objects/sha256 and shard
+// Audit 146 P2-7: writeCASObject refuses symlinked objects/sha256 and shard
 // directories without writing to the symlink target.
 func TestWriteCASObjectRejectsSymlinkParentsAudit146(t *testing.T) {
 	payload := []byte("symlink-cas-payload")
 	hexDigest := proto.SHA256Hex(payload)
 	shard := hexDigest[:2]
 	casDir := t.TempDir()
-	if _, err := cas.Open(casDir); err != nil {
+	store, err := cas.Open(casDir)
+	if err != nil {
 		t.Fatal(err)
 	}
 	outside := t.TempDir()
 
-	if err := os.Symlink(outside, filepath.Join(casDir, "objects", "sha256")); err != nil {
+	if err := os.Symlink(outside, filepath.Join(store.Root, "objects", "sha256")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := WriteCASObject(casDir, hexDigest, uint64(len(payload)), 1<<20, bytes.NewReader(payload)); !errors.Is(err, cas.ErrNotPlain) {
-		t.Fatalf("WriteCASObject through symlinked objects/sha256 = %v, want ErrNotPlain", err)
+	if _, err := writeCASObject(store.Root, hexDigest, uint64(len(payload)), 1<<20, bytes.NewReader(payload)); !errors.Is(err, cas.ErrNotPlain) {
+		t.Fatalf("writeCASObject through symlinked objects/sha256 = %v, want ErrNotPlain", err)
 	}
 	if _, err := os.Lstat(filepath.Join(outside, shard, hexDigest)); !os.IsNotExist(err) {
-		t.Fatalf("WriteCASObject wrote through objects/sha256 symlink: %v", err)
+		t.Fatalf("writeCASObject wrote through objects/sha256 symlink: %v", err)
 	}
-	if err := os.Remove(filepath.Join(casDir, "objects", "sha256")); err != nil {
+	if err := os.Remove(filepath.Join(store.Root, "objects", "sha256")); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := os.MkdirAll(filepath.Join(casDir, "objects", "sha256"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(store.Root, "objects", "sha256"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(casDir, "objects", "sha256", shard)); err != nil {
+	if err := os.Symlink(outside, filepath.Join(store.Root, "objects", "sha256", shard)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := WriteCASObject(casDir, hexDigest, uint64(len(payload)), 1<<20, bytes.NewReader(payload)); !errors.Is(err, cas.ErrNotPlain) {
-		t.Fatalf("WriteCASObject through symlinked shard = %v, want ErrNotPlain", err)
+	if _, err := writeCASObject(store.Root, hexDigest, uint64(len(payload)), 1<<20, bytes.NewReader(payload)); !errors.Is(err, cas.ErrNotPlain) {
+		t.Fatalf("writeCASObject through symlinked shard = %v, want ErrNotPlain", err)
 	}
 	if _, err := os.Lstat(filepath.Join(outside, hexDigest)); !os.IsNotExist(err) {
-		t.Fatalf("WriteCASObject wrote through shard symlink: %v", err)
+		t.Fatalf("writeCASObject wrote through shard symlink: %v", err)
 	}
-	if err := os.Remove(filepath.Join(casDir, "objects", "sha256", shard)); err != nil {
+	if err := os.Remove(filepath.Join(store.Root, "objects", "sha256", shard)); err != nil {
 		t.Fatal(err)
 	}
 
-	n, err := WriteCASObject(casDir, hexDigest, uint64(len(payload)), 1<<20, bytes.NewReader(payload))
+	n, err := writeCASObject(store.Root, hexDigest, uint64(len(payload)), 1<<20, bytes.NewReader(payload))
 	if err != nil || n != int64(len(payload)) {
-		t.Fatalf("WriteCASObject plain = (%d, %v), want (%d, nil)", n, err, len(payload))
+		t.Fatalf("writeCASObject plain = (%d, %v), want (%d, nil)", n, err, len(payload))
 	}
-	if _, err := os.Lstat(filepath.Join(casDir, "objects", "sha256", shard, hexDigest)); err != nil {
-		t.Fatalf("WriteCASObject plain target missing: %v", err)
+	if _, err := os.Lstat(filepath.Join(store.Root, "objects", "sha256", shard, hexDigest)); err != nil {
+		t.Fatalf("writeCASObject plain target missing: %v", err)
 	}
 }
 

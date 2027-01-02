@@ -380,7 +380,7 @@ type t3WSClient struct {
 	shellProjects                            map[string]t3ProjectEntry
 	threads                                  map[string]t3ThreadEntry
 	activeRuns                               map[string]string
-	lastAttempt, nextDialAt, connectAt       time.Time
+	nextDialAt, connectAt                    time.Time
 	gen                                      uint64
 	dialing                                  bool
 	dialDone, stopCh, lostCh                 chan struct{}

@@ -666,8 +666,6 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 		title    string
 		markdown string
 		steps    []t3PlanStep
-		runID    string
-		kind     string
 	}
 	details := map[string]turnReqDetail{}
 	planDetails := map[string]planTurnDetail{}
@@ -751,8 +749,6 @@ func (c *t3WSClient) GetThreadProjection(ctx context.Context, threadID string) (
 					title:    title,
 					markdown: ti.Markdown,
 					steps:    steps,
-					runID:    ti.RunID,
-					kind:     ti.Type,
 				}
 			}
 		case "checkpoint":

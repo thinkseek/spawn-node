@@ -226,7 +226,7 @@ func TestKeepACPDisguisedQuotaFailover(t *testing.T) {
 		r2:     &r2{dir: jobDir, unattended: true},
 		logBuf: boundedTailBuffer{max: 16 << 10},
 	}
-	ks, _, err := ex.acquireKeepForJob(g, in, "agy-main", jobDir)
+	ks, _, err := ex.acquireKeepForJobCtx(context.Background(), g, in, "agy-main", jobDir)
 	mustOK(t, err)
 	j.r2.keep = ks
 	t.Cleanup(func() {

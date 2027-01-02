@@ -520,8 +520,10 @@ func VerifyBridgeUpgrade(primary ed25519.PublicKey, req Envelope, status int, h 
 	return st, nil
 }
 
-// SanitizeActivity strips NUL/control runes, collapses whitespace, and clamps
-// to MaxGuardianActivityChars runes. Callers should redact secrets first.
+// SanitizeActivity strips ANSI escapes and NUL/control runes, collapses
+// whitespace, and clamps to MaxGuardianActivityChars runes. Callers should
+// strip ANSI and redact secrets first when input may carry terminal escapes
+// inside credential tokens.
 func SanitizeActivity(s string) string {
 	clean := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
 		if r == '\r' || r == '\n' || r == '\t' {
@@ -531,7 +533,7 @@ func SanitizeActivity(s string) string {
 			return -1
 		}
 		return r
-	}, s)), " ")
+	}, StripANSI(s))), " ")
 	n := 0
 	for i := range clean {
 		if n == MaxGuardianActivityChars {
@@ -549,7 +551,7 @@ func SanitizeScreenPreview(raw string) []string {
 	if raw == "" {
 		return nil
 	}
-	return SanitizeScreenPreviewLines(strings.Split(stripANSI(raw), "\n"))
+	return SanitizeScreenPreviewLines(strings.Split(StripANSI(raw), "\n"))
 }
 
 // SanitizeScreenPreviewLines normalizes pre-split screen preview lines with
@@ -561,7 +563,7 @@ func SanitizeScreenPreviewLines(lines []string) []string {
 	}
 	out := make([]string, 0, min(len(lines), MaxScreenPreviewLines))
 	for _, entry := range lines {
-		for _, seg := range strings.Split(stripANSI(entry), "\n") {
+		for _, seg := range strings.Split(StripANSI(entry), "\n") {
 			clean := strings.Map(func(r rune) rune {
 				if r == '\t' {
 					return ' '
@@ -591,7 +593,8 @@ func SanitizeScreenPreviewLines(lines []string) []string {
 	return out
 }
 
-func stripANSI(s string) string {
+// StripANSI removes terminal CSI and OSC escape sequences from s.
+func StripANSI(s string) string {
 	if !strings.ContainsRune(s, '\x1b') {
 		return s
 	}

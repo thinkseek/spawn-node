@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/internal/transport"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -60,7 +61,7 @@ func WriteTelemetry(dir string, t Telemetry) error {
 		return err
 	}
 	cleanup = false
-	return syncParentDir(dir)
+	return safedir.SyncDir(dir)
 }
 
 // ReadTelemetry reads and parses dir/telemetry.json.

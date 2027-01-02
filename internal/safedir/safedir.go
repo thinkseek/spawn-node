@@ -203,3 +203,13 @@ func RemovePath(path string, fsOf FSIDFunc) error {
 	}
 	return RemoveEntry(pr, filepath.Base(clean), clean, want, fsOf)
 }
+
+// SyncDir fsyncs dir so a just-renamed or created directory entry inside it is
+// durable on disk.
+func SyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}

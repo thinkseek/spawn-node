@@ -427,101 +427,6 @@ func openRootRegularNoFollow(root *os.Root, name string) (*os.File, error) {
 	return f, nil
 }
 
-func plainArtifactCandidateExists(rootDir string, parts ...string) bool {
-	if len(parts) < 2 {
-		return false
-	}
-	dir, err := openPlainDirNoFollow(rootDir, false, parts[:len(parts)-1]...)
-	if err != nil {
-		return false
-	}
-	defer dir.Close()
-	name := parts[len(parts)-1]
-	fi, err := dir.Lstat(name)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return false
-	}
-	f, err := openRootRegularNoFollow(dir, name)
-	if err != nil {
-		return false
-	}
-	ffi, serr := f.Stat()
-	_ = f.Close()
-	return serr == nil && ffi.Mode().IsRegular() && os.SameFile(fi, ffi)
-}
-
-// ResolveArtifactPath resolves `<cas>/objects/sha256/<2>/<hex>` or `<artifacts>/sha256/<2>/<hex>`
-// without following symlinks at any path component.
-func ResolveArtifactPath(casDir, artifactsDir, hexStr string) (string, bool) {
-	if !proto.IsLowerHex(hexStr, 64) {
-		return "", false
-	}
-	shard := hexStr[:2]
-	type candidate struct {
-		dir   string
-		parts []string
-	}
-	candidates := make([]candidate, 0, 2)
-	if casDir != "" {
-		candidates = append(candidates, candidate{casDir, []string{"objects", "sha256", shard, hexStr}})
-	}
-	if artifactsDir != "" {
-		candidates = append(candidates, candidate{artifactsDir, []string{"sha256", shard, hexStr}})
-	}
-	for _, c := range candidates {
-		if !plainArtifactCandidateExists(c.dir, c.parts...) {
-			continue
-		}
-		return filepath.Join(append([]string{c.dir}, c.parts...)...), true
-	}
-	return "", false
-}
-
-// artifactPathRoot splits path into the configured store directory to open as
-// an os.Root and the relative components to walk inside it without following
-// symlinks. Store-layout paths are rooted at their cas/artifacts directory so
-// symlinked system ancestors (e.g. /tmp -> /private/tmp, /var, /home) work
-// while every component inside the store is still checked with O_NOFOLLOW.
-func artifactPathRoot(path string) (string, []string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", nil, err
-	}
-	vol := filepath.VolumeName(abs)
-	rest := strings.TrimPrefix(abs[len(vol):], string(filepath.Separator))
-	if rest == "" {
-		return "", nil, cas.ErrNotPlain
-	}
-	parts := strings.Split(rest, string(filepath.Separator))
-	n := len(parts)
-	if n >= 5 && parts[n-4] == "objects" && parts[n-3] == "sha256" {
-		root := vol + string(filepath.Separator) + filepath.Join(parts[:n-4]...)
-		return root, parts[n-4:], nil
-	}
-	if n >= 4 && parts[n-3] == "sha256" {
-		root := vol + string(filepath.Separator) + filepath.Join(parts[:n-3]...)
-		return root, parts[n-3:], nil
-	}
-	return filepath.Dir(abs), []string{filepath.Base(abs)}, nil
-}
-
-// openRegularPathNoFollow opens path by walking its relative components from
-// the configured store directory through held *os.Root descriptors with
-// O_NOFOLLOW/O_NONBLOCK and inode checks, then verifies the opened fd itself is
-// a regular file. No path string is re-opened after verification.
-func openRegularPathNoFollow(path string) (*os.File, error) {
-	rootDir, parts, err := artifactPathRoot(path)
-	if err != nil || len(parts) == 0 {
-		return nil, cas.ErrNotPlain
-	}
-	dir, err := openPlainDirNoFollow(rootDir, false, parts[:len(parts)-1]...)
-	if err != nil {
-		return nil, err
-	}
-	defer dir.Close()
-	return openRootRegularNoFollow(dir, parts[len(parts)-1])
-}
-
 // openArtifactCandidate opens and verifies one artifact candidate fd directly
 // through a held *os.Root chain instead of a path string round-trip.
 func openArtifactCandidate(rootDir string, parts ...string) (*os.File, bool) {
@@ -601,16 +506,6 @@ func serveArtifactFileFD(w http.ResponseWriter, r *http.Request, f *os.File) boo
 		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
 	}
 	return true
-}
-
-// ServeArtifactFile serves a regular artifact file with 200, single-Range 206, or 416.
-func ServeArtifactFile(w http.ResponseWriter, r *http.Request, path string) bool {
-	f, err := openRegularPathNoFollow(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	return serveArtifactFileFD(w, r, f)
 }
 
 type rangeKind int
@@ -761,20 +656,9 @@ var (
 	errCASDigestMismatch = errors.New("cas upload sha256 or length mismatch")
 )
 
-// WriteCASObject verifies streamed body bytes equal expectedLen and hash to hexStr,
-// syncs a temporary file under `<casDir>/tmp`, and atomically publishes it (mode 0444)
-// to `<casDir>/objects/sha256/<hex[:2]>/<hex>`.
-func WriteCASObject(casDir, hexStr string, expectedLen, maxBytes uint64, body io.Reader) (int64, error) {
-	if casDir == "" {
-		return 0, errors.New("cas directory not configured")
-	}
-	store, err := cas.Open(casDir)
-	if err != nil {
-		return 0, err
-	}
-	return writeCASObject(store.Root, hexStr, expectedLen, maxBytes, body)
-}
-
+// writeCASObject verifies streamed body bytes equal expectedLen and hash to hexStr,
+// syncs a temporary file under `<casRoot>/tmp`, and atomically publishes it (mode 0444)
+// to `<casRoot>/objects/sha256/<hex[:2]>/<hex>`.
 func writeCASObject(casRoot, hexStr string, expectedLen, maxBytes uint64, body io.Reader) (int64, error) {
 	if casRoot == "" {
 		return 0, errors.New("cas directory not configured")

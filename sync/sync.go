@@ -35,6 +35,7 @@ import (
 
 	"github.com/thinkseek/spawn-node/artifacts"
 	"github.com/thinkseek/spawn-node/cas"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/internal/untar"
 	"github.com/thinkseek/spawn-node/proto"
 )
@@ -920,7 +921,7 @@ func (s *Syncer) syncToolchain(ctx context.Context, ch string) error {
 // same directory is written, chmod'ed 0600, closed and renamed into place.
 // The temp file is removed if any step fails.
 func writeToolchainHomeStamp(chDir, rustupHome string) error {
-	return writeToolchainHomeStampWith(chDir, rustupHome, syncParentDir)
+	return writeToolchainHomeStampWith(chDir, rustupHome, safedir.SyncDir)
 }
 
 // writeToolchainHomeStampWith is writeToolchainHomeStamp with the
@@ -984,14 +985,6 @@ func removeStampIfSame(path string, fi os.FileInfo, cause error) error {
 		return cause
 	}
 	return errors.Join(cause, os.Remove(path))
-}
-
-func syncParentDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
 }
 
 func (s *Syncer) runCmd(ctx context.Context, dir string, argv []string) error {

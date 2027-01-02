@@ -161,7 +161,6 @@ type Job struct {
 
 type entry struct {
 	Job
-	added    time.Time
 	seq      uint64
 	killed   bool
 	full     bool
@@ -236,7 +235,7 @@ func (w *Watchdog) Add(j Job) {
 	// A charge is at most MaxTmpfsBudgetMB << 20 bytes; held within that
 	// range so the sums below cannot wrap.
 	j.ChargeBytes = min(max(j.ChargeBytes, 0), int64(proto.MaxTmpfsBudgetMB)<<20)
-	e := &entry{Job: j, added: w.Now(), seq: w.seq}
+	e := &entry{Job: j, seq: w.seq}
 	if k, ok := w.killers[j.ID]; ok && k.charge == 0 {
 		delete(w.killers, j.ID)
 		e.killed = w.victims[j.ID]

@@ -898,8 +898,7 @@ func (j *Job) run() {
 }
 
 type prepared struct {
-	plan   *sandbox.Plan
-	commit struct{ base, candidate string }
+	plan *sandbox.Plan
 }
 
 // prepare fetches and checks everything before the sandbox starts. Any
@@ -1314,9 +1313,7 @@ func (j *Job) prepare(cleanups *[]func(), meta *result.Meta) (*prepared, error) 
 	if err := ctx.Err(); err != nil {
 		return nil, wrap(result.WrapSandboxFailed, err)
 	}
-	p := &prepared{plan: plan}
-	p.commit.base, p.commit.candidate = in.Base, in.Candidate
-	return p, nil
+	return &prepared{plan: plan}, nil
 }
 
 func isDir(p string) bool {

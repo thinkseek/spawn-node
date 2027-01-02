@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/thinkseek/spawn-node/agentobs"
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -90,9 +91,9 @@ type GuardianOptions struct {
 }
 
 type candidateCooldown struct {
-	failures        uint32
-	until           time.Time
-	reason, lastErr string
+	failures uint32
+	until    time.Time
+	reason   string
 }
 
 type GuardianManager struct {
@@ -325,13 +326,13 @@ func (m *GuardianManager) activeKeyLocked() string {
 	return m.activeEngine + "\x00" + m.activeModel + "\x00" + cmp.Or(m.activeProfile, "default")
 }
 
-func (m *GuardianManager) recordCooldownLocked(cfg *GuardianConfig, key, reason, errMsg string, retryAfter time.Duration, retryTrusted bool, now time.Time) {
+func (m *GuardianManager) recordCooldownLocked(cfg *GuardianConfig, key, reason string, retryAfter time.Duration, retryTrusted bool, now time.Time) {
 	cd := m.cooldowns[key]
 	if cd == nil {
 		cd = &candidateCooldown{}
 		m.cooldowns[key] = cd
 	}
-	cd.failures, cd.reason, cd.lastErr = cd.failures+1, reason, truncateGuardianErr(errMsg)
+	cd.failures, cd.reason = cd.failures+1, reason
 	minD := cmp.Or(time.Duration(cfg.FailoverCooldownMinMs)*time.Millisecond, DefaultGuardianCooldownMin)
 	maxD := max(cmp.Or(time.Duration(cfg.FailoverCooldownMaxMs)*time.Millisecond, DefaultGuardianCooldownMax), minD)
 	delay := min(max(minD<<min(cd.failures-1, 16), minD), maxD)
@@ -460,7 +461,7 @@ func (m *GuardianManager) handleExitedPane(cfg *GuardianConfig, snap GuardianPoo
 	}
 	reason := proto.GuardianFallbackReasonProcessCrashed
 	if len(snap.Candidates) > 1 && uptime < guardianEarlyCrashWindow && m.activeEngine != "" {
-		m.recordCooldownLocked(cfg, m.activeKeyLocked(), reason, fmt.Sprintf("guardian exited after %s", uptime.Round(time.Millisecond)), 0, false, now)
+		m.recordCooldownLocked(cfg, m.activeKeyLocked(), reason, 0, false, now)
 	}
 	if m.beat != nil {
 		m.beat.State, m.beat.PID, m.beat.TerminalLocal, m.beat.UpdatedAtMs = proto.GuardianStateRestarting, nil, "", now.UnixMilli()
@@ -552,7 +553,7 @@ func (m *GuardianManager) assessOrFailoverPane(ctx context.Context, client Herdr
 	now := m.opts.Now()
 	var preview *[]string
 	if screenOK {
-		lines := proto.SanitizeScreenPreview(agentobs.RedactString(stripANSI(screen)))
+		lines := proto.SanitizeScreenPreview(agentobs.RedactString(proto.StripANSI(screen)))
 		if lines == nil {
 			lines = []string{}
 		}
@@ -572,7 +573,7 @@ func (m *GuardianManager) assessOrFailoverPane(ctx context.Context, client Herdr
 		faultDesc = "guardian api blocked: " + act
 	}
 	m.mu.Lock()
-	m.recordCooldownLocked(cfg, activeKey, reason, faultDesc, retryAfter, retryTrusted, now)
+	m.recordCooldownLocked(cfg, activeKey, reason, retryAfter, retryTrusted, now)
 	nexts := m.selectCandidatesLocked(snap, activeKey, false, quotas, now)
 	m.mu.Unlock()
 	if len(nexts) == 0 {
@@ -671,7 +672,7 @@ func (m *GuardianManager) launchFromPool(ctx context.Context, client HerdrAPI, c
 		if berr != nil {
 			lastErr, lastReason = berr, proto.GuardianFallbackReasonLaunchFailed
 			m.mu.Lock()
-			m.recordCooldownLocked(cfg, cand.key(), lastReason, berr.Error(), 0, false, m.opts.Now())
+			m.recordCooldownLocked(cfg, cand.key(), lastReason, 0, false, m.opts.Now())
 			m.mu.Unlock()
 			continue
 		}
@@ -692,7 +693,7 @@ func (m *GuardianManager) launchFromPool(ctx context.Context, client HerdrAPI, c
 		if rerr != nil {
 			lastErr, lastReason = rerr, proto.GuardianFallbackReasonLaunchFailed
 			m.mu.Lock()
-			m.recordCooldownLocked(cfg, cand.key(), lastReason, rerr.Error(), 0, false, m.opts.Now())
+			m.recordCooldownLocked(cfg, cand.key(), lastReason, 0, false, m.opts.Now())
 			m.mu.Unlock()
 			continue
 		}
@@ -861,7 +862,7 @@ func writeGuardianHandoff(workdir, nodeName, prevModel, nextModel, reason, fault
 		return "", err
 	}
 	var tailLines []string
-	for _, ln := range strings.Split(stripANSI(screen+"\n"+rawTail), "\n") {
+	for _, ln := range strings.Split(proto.StripANSI(screen+"\n"+rawTail), "\n") {
 		if t := strings.TrimSpace(agentobs.RedactString(ln)); t != "" {
 			tailLines = append(tailLines, t)
 		}
@@ -900,7 +901,7 @@ func writeGuardianHandoff(workdir, nodeName, prevModel, nextModel, reason, fault
 		return "", err
 	}
 	cleanup = false
-	if err := syncParentDir(workdir); err != nil {
+	if err := safedir.SyncDir(workdir); err != nil {
 		return "", err
 	}
 	return target, nil

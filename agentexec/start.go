@@ -151,10 +151,6 @@ func (e *Executor) discardLive(j *Job) {
 	}
 }
 
-func (e *Executor) startRuntime2(g *proto.Grant, in proto.AgentGrantInputs, resultDir string) (*Job, error) {
-	return e.startRuntime2Ctx(e.ctx, g, in, resultDir)
-}
-
 const snapshotMaterializeTimeout = 10 * time.Minute
 
 func (j *Job) prepareSnapshot() error {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/thinkseek/spawn-node/internal/safedir"
 	"github.com/thinkseek/spawn-node/proto"
 )
 
@@ -487,5 +488,5 @@ func WriteMeta(dir string, line []byte) error {
 		return err
 	}
 	cleanup = false
-	return syncParentDir(dir)
+	return safedir.SyncDir(dir)
 }

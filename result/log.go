@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/thinkseek/spawn-node/internal/safedir"
 )
 
 // LogInfo describes a built log.
@@ -135,7 +137,7 @@ func BuildLog(dir string, stdout, stderr *Capture, lim Limits) (LogInfo, error) 
 	stderr.Close()
 	stdout.Remove()
 	stderr.Remove()
-	if err := syncParentDir(dir); err != nil {
+	if err := safedir.SyncDir(dir); err != nil {
 		return LogInfo{}, err
 	}
 	return LogInfo{Bytes: cw.n, SHA256: hex.EncodeToString(h.Sum(nil)), StdoutBytes: outBytes,

@@ -462,7 +462,7 @@ func (b *ObserveBackend) discoverT3Catalog(ctx context.Context, procs []HostProc
 					labels[t3ModelLabelKey] = th.Model
 				}
 			}
-			b.setT3Target(local, t3ControlTarget{bin: hc.hi.bin, home: hc.home, threadID: th.ThreadID, title: fullTitle, agent: agent})
+			b.setT3Target(local, t3ControlTarget{bin: hc.hi.bin, home: hc.home, threadID: th.ThreadID, title: fullTitle})
 			var preview []string
 			if th.BackgroundTaskSummary != "" && (th.AwaitedBackgroundTasks > 0 || th.BlockedOnThreadWait) {
 				preview = append(preview, t3Scrub(th.BackgroundTaskSummary, 96))
@@ -852,7 +852,6 @@ func (b *ObserveBackend) execT3RPC(ctx context.Context, local string, target t3C
 
 type t3AttachStream struct {
 	b           *ObserveBackend
-	local       string
 	target      t3ControlTarget
 	interactive bool
 	emit        func(byte, []byte) bool
@@ -936,7 +935,7 @@ func (s *t3AttachStream) Write(data []byte) error {
 	}
 	return nil
 }
-func (b *ObserveBackend) attachT3Thread(ctx context.Context, local string, target t3ControlTarget, emit func(byte, []byte) bool, interactive bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
+func (b *ObserveBackend) attachT3Thread(ctx context.Context, target t3ControlTarget, emit func(byte, []byte) bool, interactive bool) (agentobs.BridgeAttachStream, bool, *proto.BridgeRpcError) {
 	sCtx, cancel := context.WithCancel(ctx)
 	_, initialVT, _, _ := b.renderT3Thread(sCtx, target, target.title, "working")
 	if emit != nil && initialVT != "" {
@@ -946,7 +945,7 @@ func (b *ObserveBackend) attachT3Thread(ctx context.Context, local string, targe
 	if interval <= 0 {
 		interval = t3AttachPollInterval
 	}
-	stream := &t3AttachStream{b: b, local: local, target: target, interactive: interactive, emit: emit, cancel: cancel}
+	stream := &t3AttachStream{b: b, target: target, interactive: interactive, emit: emit, cancel: cancel}
 	client := b.t3WSClientFor(target.home, target.bin)
 	go func() {
 		prev := initialVT

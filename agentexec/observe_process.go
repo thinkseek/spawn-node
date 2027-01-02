@@ -164,7 +164,7 @@ func (b *ObserveBackend) processSummary(p HostProcess, t hostTurn) proto.NodeTer
 	labels := map[string]string{carrierLabelKey: "process", controlLabelKey: "observe_only", sourceLabelKey: t.source}
 	if t.source == "t3_code" && t.id != "" && t.t3Home != "" && b.opts.ResolveT3Binary != nil {
 		if bin := b.opts.ResolveT3Binary(t.t3Home); bin != "" {
-			b.setT3Target(local, t3ControlTarget{bin: bin, home: t.t3Home, threadID: t.id, title: title, agent: agent})
+			b.setT3Target(local, t3ControlTarget{bin: bin, home: t.t3Home, threadID: t.id, title: title})
 			labels = map[string]string{carrierLabelKey: "t3_code", sourceLabelKey: t.source, t3ThreadLabelKey: t.id}
 		}
 	}

@@ -119,12 +119,6 @@ func TestArtifactAndManifestSymlinkedParentRootAudit175(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if p, ok := ResolveArtifactPath(casDir, "", hexStr); !ok || p != casObj {
-		t.Fatalf("ResolveArtifactPath CAS under symlinked parent = (%q, %v), want %q", p, ok, casObj)
-	}
-	if p, ok := ResolveArtifactPath("", artifactsDir, hexStr); !ok || p != artObj {
-		t.Fatalf("ResolveArtifactPath artifacts under symlinked parent = (%q, %v), want %q", p, ok, artObj)
-	}
 	for _, tc := range []struct {
 		casDir, artDir, want string
 	}{
@@ -135,25 +129,12 @@ func TestArtifactAndManifestSymlinkedParentRootAudit175(t *testing.T) {
 		if !ok {
 			t.Fatalf("openArtifactFile(%q, %q) refused valid artifact", tc.casDir, tc.artDir)
 		}
-		got, rerr := io.ReadAll(f)
+		rec := httptest.NewRecorder()
+		served := serveArtifactFileFD(rec, httptest.NewRequest(http.MethodGet, "/artifact", nil), f)
 		f.Close()
-		if rerr != nil || string(got) != tc.want {
-			t.Fatalf("openArtifactFile body = (%q, %v), want %q", got, rerr, tc.want)
+		if !served || rec.Body.String() != tc.want {
+			t.Fatalf("serveArtifactFileFD(%q, %q) = (%v, %q), want (true, %q)", tc.casDir, tc.artDir, served, rec.Body.String(), tc.want)
 		}
-	}
-	rec := httptest.NewRecorder()
-	if !ServeArtifactFile(rec, httptest.NewRequest(http.MethodGet, "/artifact", nil), casObj) {
-		t.Fatal("ServeArtifactFile refused CAS artifact under symlinked parent")
-	}
-	if rec.Body.String() != "cas-artifact" {
-		t.Fatalf("ServeArtifactFile body = %q, want cas-artifact", rec.Body.String())
-	}
-	rec = httptest.NewRecorder()
-	if !ServeArtifactFile(rec, httptest.NewRequest(http.MethodGet, "/artifact", nil), artObj) {
-		t.Fatal("ServeArtifactFile refused artifacts file under symlinked parent")
-	}
-	if rec.Body.String() != "art-artifact" {
-		t.Fatalf("ServeArtifactFile body = %q, want art-artifact", rec.Body.String())
 	}
 	body, err := LoadRegistryManifest(artifactsDir, 4242)
 	if err != nil {
@@ -178,16 +159,9 @@ func TestArtifactAndManifestSymlinkedParentRootAudit175(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outside, "sha256"), filepath.Join(badCas, "objects", "sha256")); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := ResolveArtifactPath(badCas, "", hexStr); ok {
-		t.Fatal("ResolveArtifactPath accepted symlinked objects/sha256 under symlinked parent")
-	}
-	if _, ok := openArtifactFile(badCas, "", hexStr); ok {
+	if f, ok := openArtifactFile(badCas, "", hexStr); ok {
+		f.Close()
 		t.Fatal("openArtifactFile accepted symlinked objects/sha256 under symlinked parent")
-	}
-	rec = httptest.NewRecorder()
-	if ServeArtifactFile(rec, httptest.NewRequest(http.MethodGet, "/artifact", nil),
-		filepath.Join(badCas, "objects", "sha256", shard, hexStr)) {
-		t.Fatal("ServeArtifactFile accepted symlinked objects/sha256 under symlinked parent")
 	}
 }
 
