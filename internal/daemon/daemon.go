@@ -595,8 +595,12 @@ func Run(ctx context.Context, o Options) error {
 		}
 	}
 	n.telemetryNotify = make(chan struct{}, 1)
+	pushGW := o.Gateway.CloneTransport()
+	if pushGW != nil && pushGW.Client != nil {
+		defer pushGW.Client.CloseIdleConnections()
+	}
 	n.Submitter = &result.Submitter{
-		Gateway:     o.Gateway,
+		Gateway:     pushGW,
 		Primary:     primary,
 		Logf:        logf,
 		OnTelemetry: n.MarkTelemetryDirty,
@@ -964,7 +968,7 @@ func Run(ctx context.Context, o Options) error {
 	}
 	// Rebind Pusher Signer safely before starting AgentPusher goroutine.
 	n.AgentPusher, err = agentobs.NewPusher(agentobs.PusherConfig{
-		Gateway:     o.Gateway,
+		Gateway:     pushGW,
 		Signer:      n.Loop,
 		Primary:     primary,
 		CellID:      initCell,

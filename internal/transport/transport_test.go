@@ -56,6 +56,10 @@ func TestParseGatewayDefaultTransport(t *testing.T) {
 	if !tr.ForceAttemptHTTP2 {
 		t.Error("ForceAttemptHTTP2 = false, want true")
 	}
+	if tr.HTTP2 == nil || tr.HTTP2.SendPingTimeout != 15*time.Second || tr.HTTP2.PingTimeout != 5*time.Second {
+		t.Errorf("default Transport.HTTP2 = %+v, want SendPingTimeout=15s PingTimeout=5s", tr.HTTP2)
+	}
+	g.ResetIdleConnections()
 	if tr.ReadBufferSize != 256<<10 {
 		t.Errorf("ReadBufferSize = %d, want %d", tr.ReadBufferSize, 256<<10)
 	}

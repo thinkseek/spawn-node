@@ -117,6 +117,10 @@ func DefaultTransport() *http.Transport {
 	tr.MaxIdleConnsPerHost = 32
 	tr.MaxConnsPerHost = 32
 	tr.ForceAttemptHTTP2 = true
+	tr.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout: 15 * time.Second,
+		PingTimeout:     5 * time.Second,
+	}
 	tr.ReadBufferSize = 256 << 10
 	tr.WriteBufferSize = 256 << 10
 	tr.IdleConnTimeout = 180 * time.Second
@@ -131,6 +135,15 @@ type Result struct {
 	Header    http.Header
 	Body      []byte
 	Truncated bool
+}
+
+// ResetIdleConnections drops pooled idle connections (including stalled
+// HTTP/2 sessions) so the next request dials a fresh TCP/TLS connection.
+func (g *Gateway) ResetIdleConnections() {
+	if g == nil || g.Client == nil {
+		return
+	}
+	g.Client.CloseIdleConnections()
 }
 
 // URL is the absolute URL a signed target is sent to.

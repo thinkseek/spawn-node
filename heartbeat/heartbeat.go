@@ -966,6 +966,9 @@ func (l *Loop) send(ctx context.Context, method, target string, body []byte) (*p
 	}
 	res, err := l.cfg.Gateway.Do(ctx, req, l.cfg.Timeout, proto.MaxResponseBody)
 	if err != nil {
+		if ctx.Err() == nil {
+			l.cfg.Gateway.ResetIdleConnections()
+		}
 		l.recordRefusal(RefusalTransport)
 		return nil, nil, nil, &outcome{kind: failure, class: RefusalTransport, err: fmt.Errorf("%s: %w", target, err)}
 	}
