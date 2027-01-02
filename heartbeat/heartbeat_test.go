@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -706,5 +707,54 @@ func TestPowerTelemetryInBeatsAndEarlyMoveTrigger(t *testing.T) {
 		second.Power.BatteryPct == nil || *second.Power.BatteryPct != 75 ||
 		second.Power.RemainingMins == nil || *second.Power.RemainingMins != 180 {
 		t.Fatalf("second beat power = %+v", second.Power)
+	}
+}
+
+type resetTrackingTransport struct {
+	base   http.RoundTripper
+	resets atomic.Int64
+}
+
+func (r *resetTrackingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return r.base.RoundTrip(req)
+}
+
+func (r *resetTrackingTransport) CloseIdleConnections() {
+	r.resets.Add(1)
+	if closer, ok := r.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// A transport timeout must close pooled idle connections so the next retry
+// dials a fresh TCP/TLS session instead of pinning retries to a black-holed
+// HTTP/2 connection; a subsequent healthy beat must not reset connections.
+func TestSendResetsIdleConnectionsOnTimeout(t *testing.T) {
+	h := newHarness(t, opts{
+		cfg: func(c *Config) { c.Timeout = 80 * time.Millisecond },
+	})
+	tracker := &resetTrackingTransport{base: h.gateway.Client.Transport}
+	h.gateway.Client.Transport = tracker
+
+	var calls atomic.Int64
+	h.gw.OnBeat = func(env proto.Envelope, hb proto.Heartbeat, raw []byte) fakegw.Reply {
+		if calls.Add(1) == 1 {
+			return fakegw.Reply{Status: 200, Delay: 250 * time.Millisecond}
+		}
+		return h.gw.Ack(proto.Ack{NextBeatMs: 30000, LeaseTTLS: 90})
+	}
+
+	if out := h.loop.cycle(context.Background(), proto.EdgeBoot); out.kind != failure || out.class != RefusalTransport {
+		t.Fatalf("stalled beat outcome = %+v, want transport failure", out)
+	}
+	if got := tracker.resets.Load(); got != 1 {
+		t.Fatalf("CloseIdleConnections calls after timeout = %d, want 1", got)
+	}
+
+	if out := h.loop.cycle(context.Background(), proto.EdgeBoot); out.kind != beatOK {
+		t.Fatalf("recovery beat outcome = %+v, want beatOK", out)
+	}
+	if got := tracker.resets.Load(); got != 1 {
+		t.Fatalf("CloseIdleConnections calls after recovery = %d, want 1", got)
 	}
 }
